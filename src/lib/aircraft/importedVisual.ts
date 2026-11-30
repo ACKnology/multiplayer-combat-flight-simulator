@@ -64,6 +64,8 @@ interface ParsedEntry {
   clips: THREE.AnimationClip[];
   refs: number;
   maxTex: number;
+  /** texturas reduzidas no parse */
+  downscaled: number;
 }
 const parsed = new Map<string, Promise<ParsedEntry>>();
 
@@ -122,8 +124,8 @@ async function acquire(url: string, maxTex: number, onProgress?: (p: number) => 
       loader.setMeshoptDecoder(MeshoptDecoder);
       const base = url.slice(0, url.lastIndexOf("/") + 1);
       const gltf = await loader.parseAsync(bytes.slice(0), base);
-      downscaleTextures(gltf.scene, maxTex);
-      return { scene: gltf.scene, clips: gltf.animations ?? [], refs: 0, maxTex };
+      const downscaled = downscaleTextures(gltf.scene, maxTex);
+      return { scene: gltf.scene, clips: gltf.animations ?? [], refs: 0, maxTex, downscaled };
     })();
     p.catch(() => parsed.delete(key));
     parsed.set(key, p);
@@ -185,7 +187,7 @@ export interface ImportedVisual {
   /** modo cabine: exibe apenas os nós de cabine do próprio GLB (quando configurados) */
   setCockpitView(on: boolean): void;
   dispose(): void;
-  info: { triangles: number; nodes: number; articulations: number; boundArticulations: number; textureDownscaled: boolean };
+  info: { triangles: number; nodes: number; articulations: number; boundArticulations: number; textureLimit: number; texturesDownscaled: number };
 }
 
 const DEG = Math.PI / 180;
@@ -408,7 +410,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     const tmp = new THREE.Vector3();
 
     let propAcc = 0;
-    const info = { triangles: Math.round(triangles), nodes, articulations: lab.articulations.length, boundArticulations: bound, textureDownscaled: maxTex > 0 };
+    const info = { triangles: Math.round(triangles), nodes, articulations: lab.articulations.length, boundArticulations: bound, textureLimit: maxTex, texturesDownscaled: entry.downscaled };
 
     return {
       model,
