@@ -1,6 +1,6 @@
 // E2E da API do catálogo (PRD 03) contra um servidor em execução.
 // Uso: BASE=http://localhost:3000 [ADMIN_TOKEN=...] node scripts/e2e-catalog-api.mjs [etapa]
-// etapas: upload-v1 (padrão: tudo) | check | upload-v2 | rollback
+// etapas: upload-v1 (padrão: tudo) | check | upload-v2 | rollback | write-glb <arquivo>
 import { build } from "esbuild";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -80,6 +80,12 @@ async function negative() {
   console.log("rejeições: GLB falso → 400, aeronave inexistente → 404");
 }
 
+if (step === "write-glb") {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(process.argv[3], syntheticAircraftGlb(process.argv[4] === "v2" ? "v2" : "v1"));
+  console.log(`GLB sintético gravado em ${process.argv[3]}`);
+  process.exit(0);
+}
 if (step === "upload-v1" || step === "all") {
   await negative();
   await upload("v1");

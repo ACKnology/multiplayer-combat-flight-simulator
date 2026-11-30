@@ -30,6 +30,8 @@ import {
   type ArticulationDef, type LabConfig,
 } from "@/lib/aircraft/articulation";
 import AnimationLab from "./AnimationLab";
+import CatalogPanel from "./CatalogPanel";
+import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 
 interface Props {
   entry?: RegistryEntry | null;
@@ -145,6 +147,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     state: { rollIn: number; pitchIn: number; yawIn: number; flaps: number; spoilerPos: number; gearDown: boolean; propAngle: number };
   };
   const engineRef = useRef<Engine | null>(null);
+  /** arquivos originais da última importação local (PRD 03: SALVAR NO CATÁLOGO) */
+  const sourceFilesRef = useRef<File[] | null>(null);
 
   const [catalog] = useState<RegistryEntry[]>(() => safeListAircraft());
   const [selectedId, setSelectedId] = useState<string>(entry?.id ?? catalog[0]?.id ?? "");
@@ -187,7 +191,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [matInfo, setMatInfo] = useState<{ name: string; type: string; color: string; metal: number | null; rough: number | null; opacity: number; transparent: boolean; slots: { slot: string; size: string }[] }[]>([]);
   const [localName, setLocalName] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab">("hier");
+  const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat">("hier");
 
   // ---------------- laboratório de animações / articulações (PRD 02) ----------------
   const [lab, setLab] = useState<ArticulationDef[]>([]);
@@ -484,6 +488,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         e.shadowPlane.position.y = box.min.y - 0.02;
         frame("persp");
         setLocalName(res.name);
+        sourceFilesRef.current = files;
         setTree(buildTree(res.root));
         const st = computeStats(res.root);
         setStats(st);
@@ -685,6 +690,42 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       ? "Para usar na simulação, cadastre o GLB no Registry e abra esta aeronave pelo catálogo."
       : `Sessão salva: ${cfg.articulations.length} articulações (${id}).`);
   };
+  /** Miniatura (PRD 03): renderiza a vista atual sem auxiliares e recorta em 384×216 (WebP; PNG se o navegador não suportar). */
+  const captureThumbnail = useCallback(async (): Promise<Blob | null> => {
+    const e = engineRef.current;
+    if (!e?.model) return null;
+    const cam = e.active === "persp" ? e.persp : e.ortho;
+    const hide = [e.grid, e.axes, e.highlight, e.shadowPlane].filter(Boolean) as THREE.Object3D[];
+    const prev = hide.map((o) => o.visible);
+    hide.forEach((o) => (o.visible = false));
+    const out = document.createElement("canvas");
+    out.width = 384;
+    out.height = 216;
+    const ctx = out.getContext("2d");
+    try {
+      e.renderer.render(e.scene, cam);
+      const src = e.renderer.domElement;
+      const k = Math.max(out.width / src.width, out.height / src.height);
+      const w = out.width / k, h = out.height / k;
+      ctx?.drawImage(src, (src.width - w) / 2, (src.height - h) / 2, w, h, 0, 0, out.width, out.height);
+    } finally {
+      hide.forEach((o, i) => (o.visible = prev[i]));
+    }
+    return new Promise((res) => out.toBlob((b) => res(b), "image/webp", 0.85));
+  }, []);
+
+  /** .gltf multi-arquivo → GLB único (GLTFExporter) a partir de uma importação limpa (sem pivôs do laboratório). */
+  const packGltf = useCallback(async (files: File[]): Promise<Blob> => {
+    const res = await importFiles(files, () => undefined);
+    try {
+      const out = await new GLTFExporter().parseAsync(res.root, { binary: true, animations: res.clips, onlyVisible: false });
+      if (!(out instanceof ArrayBuffer)) throw new Error("exportação GLB falhou");
+      return new Blob([out], { type: "model/gltf-binary" });
+    } finally {
+      disposeImported(res.root);
+    }
+  }, []);
+
   const labSessionIdFromMode = () => (mode === "local" ? `imported:${localName ?? "modelo"}` : selectedId);
 
   useEffect(() => {
@@ -995,6 +1036,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                     e.highlight?.removeFromParent(); e.highlight = null;
                   }
                   setStats(null); setTree([]); setClips([]); setMatInfo([]); setReport(null); setChannels([]); setLocalName(null); setSelNode(null); setLab([]); setShowPivots(false);
+                  sourceFilesRef.current = null;
                 }}
                 className="flex items-center gap-1 rounded border border-red-800/70 bg-red-950/40 px-2 py-1.5 text-[10px] font-bold text-red-300 hover:border-red-500"
               >
@@ -1174,8 +1216,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             {(
               [
                 ["hier", "HIERARQUIA"], ["mats", `MATERIAIS (${matInfo.length})`],
-                ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`],
-              ] as ["hier" | "mats" | "anims" | "lab", string][]
+                ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`], ["cat", "CATÁLOGO"],
+              ] as ["hier" | "mats" | "anims" | "lab" | "cat", string][]
             ).map(([k, l]) => (
               <button key={k} onClick={() => setTab(k)} className={`flex-1 py-2 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
             ))}
@@ -1283,6 +1325,25 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                   </div>
                 )}
               </div>
+            )}
+
+            {tab === "cat" && (
+              <CatalogPanel
+                getRoot={() => (mode === "local" ? engineRef.current?.model ?? null : null)}
+                getLab={() => {
+                  const e = engineRef.current;
+                  if (!e?.art) return null;
+                  return e.art.serialize(labSessionId || labSessionIdFromMode(), localName ?? "Importado", { idx: clipIdx, speed, loop: clipLoop }, labPreset);
+                }}
+                getSourceFiles={() => (mode === "local" ? sourceFilesRef.current : null)}
+                packGltf={packGltf}
+                captureThumbnail={captureThumbnail}
+                modelName={mode === "local" ? localName : null}
+                scale={calib}
+                stats={stats}
+                clips={clips.map((c) => c.name)}
+                materials={matInfo.map((m) => m.name)}
+              />
             )}
 
             {tab === "lab" && (

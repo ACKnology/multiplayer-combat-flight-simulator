@@ -79,7 +79,7 @@ def main():
         info = None
         while time.time() - t0 < 180:
             info = pg.evaluate("() => window.__sim ? { v: window.__sim.visualInfo, d: window.__sim.visualDiagnostics } : null")
-            if info and info["d"]:
+            if info and (info["d"] or (EXPECT == "procedural" and time.time() - t0 > 20)):
                 break
             time.sleep(2)
         print("visual em voo:", json.dumps(info, ensure_ascii=False))
@@ -103,6 +103,13 @@ def main():
             ql, qr = now["Aileron_L"]["q"], now["Aileron_R"]["q"]
             print("ailerons em sentidos opostos:", (ql[0] > 0) != (qr[0] > 0), [round(x, 3) for x in ql], [round(x, 3) for x in qr])
             pg.screenshot(path=f"{OUT}/voo-comandos.png", timeout=120000)
+            # vista externa limpa (oculta a interface sobre o canvas) para registrar o GLB articulado
+            pg.evaluate("""() => { const c = window.__sim.renderer.domElement; let n = c;
+              while (n && n.parentElement) { for (const sib of n.parentElement.children) if (sib !== n) sib.dataset.e2eHidden = sib.style.visibility || '_', sib.style.visibility = 'hidden'; n = n.parentElement; }
+              window.__sim.cameraMode = 'orbit'; }""")
+            time.sleep(4)
+            pg.screenshot(path=f"{OUT}/voo-glb-orbita.png", timeout=120000)
+            pg.evaluate("""() => { document.querySelectorAll('[data-e2e-hidden]').forEach(e => { e.style.visibility = e.dataset.e2eHidden === '_' ? '' : e.dataset.e2eHidden; delete e.dataset.e2eHidden; }); window.__sim.cameraMode = 'chase'; }""")
             pg.keyboard.up("KeyE")
             pg.evaluate("() => window.__sim.releaseVirtualStick()")
             pg.keyboard.press("KeyF")
@@ -114,10 +121,10 @@ def main():
             pg.evaluate("() => { const s = window.__sim; s.pos.y += 400; const f = s.forward(); s.vel.copy(f.multiplyScalar(160)); }")
             time.sleep(1.5)
             pg.keyboard.press("KeyG")
-            time.sleep(6)
+            time.sleep(12)
             gp = pg.evaluate(NODE_ANGLE, "LandingGear")
             dy = round(gp["p"][1] - base["LandingGear"]["p"][1], 3)
-            print("trem (tecla G em voo) → gearPos =", round(pg.evaluate("() => window.__sim.gearPos"), 2), "| deslocamento Y do nó:", dy, "m")
+            print("trem (tecla G em voo) → gearPos =", round(pg.evaluate("() => window.__sim.gearPos"), 2), "| deslocamento Y do nó:", dy, "m | rotação do nó:", ang(base["LandingGear"], gp), "°")
             # armas: montagem do hardpoint IR usada pelo motor de armas existente
             hp = pg.evaluate("() => { const s = window.__sim; const p = s.mountWorld('missileIR', 1); return p && s.model.group.worldToLocal(p.clone()).toArray().map(v => +v.toFixed(2)); }")
             st = pg.evaluate("() => window.__sim.model.stores.missileIR.map(o => o.name + ':' + o.visible)")
