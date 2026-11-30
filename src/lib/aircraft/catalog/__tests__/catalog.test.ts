@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ArticulationDef } from "../../articulation";
+import * as THREE from "three";
+import { ArticulationEngine, suggestArticulations, toArticulationState, type ArticulationDef } from "../../articulation";
 import {
   validateManifest, manifestFromLab, labConfigFromManifest, componentsFromArticulations,
   type AircraftAssetManifest,
@@ -376,4 +377,39 @@ test("serviço: leitura de arquivo isolada por versão/aeronave e texturas sanit
   await assert.rejects(() => readVersionFile("f16", 1, "textures/outra.png", d));
   await assert.rejects(() => readVersionFile("a10", 1, "model.glb", d));
   await assert.rejects(() => readVersionFile("f16", 1, "../a10/v1/model.glb", d));
+});
+
+// ------------------------------------------------------------------ integração com o mecanismo do PRD 02
+test("articulações do manifesto respondem aos estados do motor (flaps/trem/ailerons) pelo mesmo ArticulationEngine", () => {
+  const root = new THREE.Group();
+  for (const n of ["Aileron_L", "Aileron_R", "Flap_L", "LandingGear"]) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1, 0.2, 0.5));
+    m.name = n;
+    root.add(m);
+  }
+  const lab = labConfigFromManifest(syntheticF16Manifest());
+  const e = new ArticulationEngine(root);
+  e.setDefs(lab.articulations);
+  const st = { rollIn: 1, pitchIn: 0, yawIn: 0, flaps: 1, spoilerPos: 0, gearPos: 0, gearDown: false, eng: 0.5 };
+  for (let i = 0; i < 240; i++) e.update(1 / 60, toArticulationState(st, 1 / 60));
+  const rot = (n: string) => THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(root.getObjectByName(n)!.parent!.quaternion.w))));
+  assert.ok(rot("Flap_L") > 30, `flap deflete (${rot("Flap_L").toFixed(1)}°)`);
+  assert.ok(rot("Aileron_L") > 15 && rot("Aileron_R") > 15, "ailerons defletem");
+  const gearWrap = root.getObjectByName("LandingGear")!.parent!;
+  assert.ok(gearWrap.position.y > 1, "trem recolhido (translação para cima)");
+  e.dispose();
+  assert.equal(root.getObjectByName("Flap_L")!.parent, root, "dispose restaura a hierarquia");
+});
+
+test("preset do laboratório: flaps (máx negativo) deflete com comando positivo", () => {
+  const root = new THREE.Group();
+  const m = new THREE.Mesh(new THREE.BoxGeometry(1, 0.2, 0.5));
+  m.name = "Flap_L";
+  root.add(m);
+  const defs = suggestArticulations(root);
+  assert.equal(defs.length, 1);
+  const e = new ArticulationEngine(root);
+  e.setDefs(defs);
+  for (let i = 0; i < 240; i++) e.update(1 / 60, { flaps: 1 });
+  assert.ok(Math.abs(e.valueOf(defs[0].id)) > 30, `valor ${e.valueOf(defs[0].id)}`);
 });

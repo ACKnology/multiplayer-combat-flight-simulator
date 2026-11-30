@@ -159,7 +159,9 @@ function defFromGroup(
     id: nextId(), label: g.label, channel: g.channel,
     object: obj.uuid, objectName: obj.name || "(sem nome)",
     axis: [...g.axis] as [number, number, number],
-    reverse: rightSide && ["aileron", "spoiler"].includes(g.channel),
+    // grupos com deflexão no sentido negativo (ex.: flaps min 0 / máx −35°): o comando positivo
+    // precisa ser invertido, senão o clamp [máx, mín] zera a deflexão (correção PRD 03)
+    reverse: (rightSide && ["aileron", "spoiler"].includes(g.channel)) || g.max < g.min,
     neutral: 0, min: g.min, max: g.max, gain: g.gain, slew: 8,
     pivot: null, autoPivot: source !== "manual", enabled: true, manual: null,
     confidence, source,

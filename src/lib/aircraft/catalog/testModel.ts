@@ -107,8 +107,8 @@ export const SYNTHETIC_LAB: LabConfig = {
     art("e1", "Profundor esquerdo", "elevator", "Elevator_L", { min: -25, max: 25, gain: 25 }),
     art("e2", "Profundor direito", "elevator", "Elevator_R", { min: -25, max: 25, gain: 25 }),
     art("r", "Leme", "rudder", "Rudder", { axis: [0, 1, 0], min: -25, max: 25, gain: 25 }),
-    art("f1", "Flap esquerdo", "flaps", "Flap_L", { min: 0, max: -35, gain: 35 }),
-    art("f2", "Flap direito", "flaps", "Flap_R", { min: 0, max: -35, gain: 35 }),
+    art("f1", "Flap esquerdo", "flaps", "Flap_L", { min: 0, max: -35, gain: 35, reverse: true }),
+    art("f2", "Flap direito", "flaps", "Flap_R", { min: 0, max: -35, gain: 35, reverse: true }),
     // trem: translação (recolhe 1,2 m para dentro da fuselagem quando gearPos → 0)
     art("g", "Trem de pouso", "gear", "LandingGear", { translate: { vector: [0, 1, 0], distance: 1.2 }, min: -100, max: 0, gain: 100, reverse: true, neutral: 100 }),
   ],
