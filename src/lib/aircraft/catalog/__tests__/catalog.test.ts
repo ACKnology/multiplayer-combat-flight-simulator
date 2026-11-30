@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ArticulationDef, LabConfig } from "../../articulation";
+import type { ArticulationDef } from "../../articulation";
 import {
   validateManifest, manifestFromLab, labConfigFromManifest, componentsFromArticulations,
   type AircraftAssetManifest,
@@ -16,7 +16,7 @@ import {
   createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog,
   readVersionFile, listCatalog, sha256Hex, CatalogError, type CatalogDeps,
 } from "../service";
-import { syntheticAircraftGlb, SYNTHETIC_NODES } from "../testModel";
+import { syntheticAircraftGlb, syntheticF16Manifest, SYNTHETIC_LAB, SYNTHETIC_NODES } from "../testModel";
 import { MemoryStorage } from "../../../storage/memory";
 import { FsStorage } from "../../../storage/fs";
 import { assetKey, isValidKey } from "../../../storage/keys";
@@ -30,38 +30,9 @@ function art(id: string, channel: ArticulationDef["channel"], objectName: string
     min: -20, max: 20, slew: 8, gain: 20, pivot: null, autoPivot: true, enabled: true, manual: null, ...extra,
   };
 }
-const LAB: LabConfig = {
-  version: 1, aircraftId: "imported:teste", name: "Teste", preset: "fighter",
-  articulations: [
-    { ...art("a1", "aileron", "Aileron_L"), label: "Aileron esquerdo" },
-    { ...art("a2", "aileron", "Aileron_R", { reverse: true }), label: "Aileron direito" },
-    { ...art("e1", "elevator", "Elevator_L"), label: "Profundor esquerdo" },
-    { ...art("e2", "elevator", "Elevator_R"), label: "Profundor direito" },
-    { ...art("r", "rudder", "Rudder", { axis: [0, 1, 0] }), label: "Leme" },
-    { ...art("f1", "flaps", "Flap_L", { min: 0, max: -35, gain: 35 }), label: "Flap esquerdo" },
-    { ...art("f2", "flaps", "Flap_R", { min: 0, max: -35, gain: 35 }), label: "Flap direito" },
-    { ...art("g", "gear", "LandingGear", { min: 0, max: 90, gain: 90 }), label: "Trem de pouso" },
-  ],
-  clip: { idx: -1, speed: 1, loop: true }, updatedAt: 0,
-};
+const LAB = SYNTHETIC_LAB;
 function f16Manifest(overrides: Partial<AircraftAssetManifest> = {}): AircraftAssetManifest {
-  const m = manifestFromLab({
-    aircraftId: "f16", name: "F-16C (sintético)", lab: LAB, scale: 1, orientation: { x: 0, y: 180, z: 0 },
-    dimensions: { length: 15.9, wingspan: 10.2, height: 4.8 },
-    points: {
-      hardpoints: [
-        { id: "ir-l", kind: "missileIR", position: [-4.6, -0.3, -0.5], node: "Pylon_IR_L", index: 0 },
-        { id: "ir-r", kind: "missileIR", position: [4.6, -0.3, -0.5], node: "Pylon_IR_R", index: 1 },
-        { id: "gun", kind: "cannon", position: [-0.8, 0.3, 5], node: null },
-      ],
-      engines: [{ id: "eng1", position: [0, 0, -8.2], node: "Nozzle", afterburner: true, radius: 0.45 }],
-      emitters: [{ id: "smk", kind: "smoke", position: [0, 0, -8.4] }],
-      lights: [{ id: "nav-l", kind: "nav", position: [-4.8, 0, -0.5], color: "#ff0000" }],
-      landingGear: { retractable: true, nodes: ["LandingGear"] },
-      cockpit: { eye: [0, 1.1, 4.6], orientation: { pitch: -3, yaw: 0, roll: 0 }, fov: 70, nodes: ["Canopy"] },
-    },
-  });
-  return { ...m, ...overrides };
+  return { ...syntheticF16Manifest(), ...overrides };
 }
 const enc = (o: unknown) => JSON.stringify(o);
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);

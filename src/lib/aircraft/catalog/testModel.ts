@@ -4,7 +4,9 @@
  * ter (Aileron_L/R, Elevator_L/R, Rudder, Flap_L/R, LandingGear, pilones…).
  * Nariz para +Z (convenção glTF) → o manifesto usa orientação y = 180°.
  */
+import type { ArticulationDef, LabConfig } from "../articulation";
 import { buildGlb } from "./files";
+import { manifestFromLab, type AircraftAssetManifest } from "./manifest";
 
 function cube(): { pos: Float32Array; nrm: Float32Array; idx: Uint16Array } {
   const faces: [number[], number[]][] = [
@@ -87,4 +89,62 @@ export function syntheticAircraftGlb(tag: "v1" | "v2" = "v1"): Uint8Array {
     buffers: [{ byteLength: bin.byteLength }],
   };
   return buildGlb(json, bin);
+}
+
+function art(id: string, label: string, channel: ArticulationDef["channel"], objectName: string, extra: Partial<ArticulationDef> = {}): ArticulationDef {
+  return {
+    id, label, channel, object: `uuid-${id}`, objectName, axis: [1, 0, 0], reverse: false, neutral: 0,
+    min: -20, max: 20, slew: 8, gain: 20, pivot: null, autoPivot: true, enabled: true, manual: null, source: "alias", ...extra,
+  };
+}
+
+/** LabConfig equivalente ao que o laboratório (PRD 02) produz para o GLB sintético. */
+export const SYNTHETIC_LAB: LabConfig = {
+  version: 1, aircraftId: "imported:sintetico", name: "Sintético", preset: "fighter",
+  articulations: [
+    art("a1", "Aileron esquerdo", "aileron", "Aileron_L"),
+    art("a2", "Aileron direito", "aileron", "Aileron_R", { reverse: true }),
+    art("e1", "Profundor esquerdo", "elevator", "Elevator_L", { min: -25, max: 25, gain: 25 }),
+    art("e2", "Profundor direito", "elevator", "Elevator_R", { min: -25, max: 25, gain: 25 }),
+    art("r", "Leme", "rudder", "Rudder", { axis: [0, 1, 0], min: -25, max: 25, gain: 25 }),
+    art("f1", "Flap esquerdo", "flaps", "Flap_L", { min: 0, max: -35, gain: 35 }),
+    art("f2", "Flap direito", "flaps", "Flap_R", { min: 0, max: -35, gain: 35 }),
+    // trem: translação (recolhe 1,2 m para dentro da fuselagem quando gearPos → 0)
+    art("g", "Trem de pouso", "gear", "LandingGear", { translate: { vector: [0, 1, 0], distance: 1.2 }, min: -100, max: 0, gain: 100, reverse: true, neutral: 100 }),
+  ],
+  clip: { idx: -1, speed: 1, loop: true }, updatedAt: 0,
+};
+
+/** Manifesto completo do F-16C sintético (coordenadas no referencial do GLB, nariz +Z). */
+export function syntheticF16Manifest(name = "F-16C (modelo sintético de teste)"): AircraftAssetManifest {
+  return manifestFromLab({
+    aircraftId: "f16", name, lab: SYNTHETIC_LAB, scale: 1, orientation: { x: 0, y: 180, z: 0 },
+    dimensions: { length: 15.9, wingspan: 10.2, height: 4.9 },
+    points: {
+      hardpoints: [
+        { id: "ir-l", kind: "missileIR", position: [-4.6, -0.5, -0.5], node: "Pylon_IR_L", index: 0 },
+        { id: "ir-r", kind: "missileIR", position: [4.6, -0.5, -0.5], node: "Pylon_IR_R", index: 1 },
+        { id: "rad-c", kind: "missileRAD", position: [0, -0.9, 1], node: null, index: 0 },
+        { id: "bomb-c", kind: "bomb", position: [0, -1, -1.5], node: null, index: 0 },
+        { id: "gun", kind: "cannon", position: [-0.8, 0.3, 5.5], node: null },
+        { id: "cm", kind: "countermeasure", position: [0, -0.4, -6.5], node: null },
+      ],
+      engines: [{ id: "eng1", position: [0, 0, -8.2], node: "Nozzle", afterburner: true, radius: 0.45 }],
+      emitters: [
+        { id: "smk", kind: "smoke", position: [0, 0, -8.4] },
+        { id: "ab", kind: "afterburner", position: [0, 0, -8.3], scale: 1 },
+        { id: "boom", kind: "explosion", position: [0, 0, 0] },
+      ],
+      lights: [
+        { id: "nav-l", kind: "nav", position: [-4.8, 0, -0.5], color: "#ff2a2a" },
+        { id: "nav-r", kind: "nav", position: [4.8, 0, -0.5], color: "#22ff55" },
+        { id: "beacon", kind: "beacon", position: [0, 3.4, -7.2], color: "#ff3b1f" },
+        { id: "strobe", kind: "strobe", position: [0, -0.8, -7.6], color: "#ffffff" },
+        { id: "land", kind: "landing", position: [0, -1.1, 1.2], color: "#fff4e0" },
+      ],
+      landingGear: { retractable: true, nodes: ["LandingGear"] },
+      materials: [{ name: "Paint", texture: null }, { name: "Surfaces", texture: null }],
+      cockpit: { eye: [0, 1.15, 4.6], orientation: { pitch: -2, yaw: 0, roll: 0 }, fov: 70, nodes: ["Canopy"] },
+    },
+  });
 }
