@@ -1,4 +1,4 @@
-import { pgTable, text, real, serial, timestamp, boolean, index, integer } from "drizzle-orm/pg-core";
+import { pgTable, text, real, serial, timestamp, boolean, index, integer, jsonb, uniqueIndex, primaryKey, customType } from "drizzle-orm/pg-core";
 
 export const players = pgTable("players", {
   id: text("id").primaryKey(),
@@ -52,4 +52,89 @@ export const events = pgTable(
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("events_target_idx").on(t.targetId, t.id)]
+);
+
+// ============================================================================
+// PRD 03 — catálogo persistente de modelos visuais importados (GLB)
+// ============================================================================
+// `aircraft_id` referencia as aeronaves físicas EXISTENTES de src/sim/aircraft.ts
+// (f16, a10, su35, fa18, c172, b737). Nenhum dado físico/aerodinâmico é
+// duplicado aqui: estas tabelas guardam apenas a representação visual.
+
+/** bytea ⇄ Buffer (node-postgres devolve Buffer para bytea). */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
+
+/** Um registro por aeronave física que possui modelo importado; aponta para a versão ativa. */
+export const aircraftAssets = pgTable(
+  "aircraft_assets",
+  {
+    id: serial("id").primaryKey(),
+    aircraftId: text("aircraft_id").notNull(),
+    name: text("name").notNull(),
+    format: text("format").notNull().default("glb"),
+    /** versão ativa (null = nenhuma ativa → hangar usa o procedural) */
+    activeVersion: integer("active_version"),
+    /** chaves lógicas da versão ativa (denormalizadas para leitura rápida) */
+    storageKey: text("storage_key"),
+    thumbnailKey: text("thumbnail_key"),
+    manifestKey: text("manifest_key"),
+    /** número da última versão criada (sequência por aeronave) */
+    version: integer("version").notNull().default(0),
+    fileSize: integer("file_size").notNull().default(0),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("aircraft_assets_aircraft_idx").on(t.aircraftId)]
+);
+
+/** Histórico imutável de versões. status: draft | validated | active | invalid */
+export const aircraftAssetVersions = pgTable(
+  "aircraft_asset_versions",
+  {
+    id: serial("id").primaryKey(),
+    assetId: integer("asset_id").notNull().references(() => aircraftAssets.id, { onDelete: "cascade" }),
+    version: integer("version").notNull(),
+    status: text("status").notNull().default("draft"),
+    storageKey: text("storage_key").notNull(),
+    manifestKey: text("manifest_key").notNull(),
+    thumbnailKey: text("thumbnail_key"),
+    /** sha256 hex do model.glb */
+    checksum: text("checksum").notNull(),
+    fileSize: integer("file_size").notNull(),
+    manifest: jsonb("manifest").notNull(),
+    /** resultado da última validação { errors: [], warnings: [] } */
+    validation: jsonb("validation").notNull().default({}),
+    /** texturas externas armazenadas em textures/ */
+    textures: jsonb("textures").notNull().default([]),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    validatedAt: timestamp("validated_at"),
+    /** última vez em que esta versão foi ativada (base do rollback) */
+    activatedAt: timestamp("activated_at"),
+  },
+  (t) => [uniqueIndex("aircraft_asset_versions_asset_version_idx").on(t.assetId, t.version)]
+);
+
+/** Driver de armazenamento PostgreSQL: metadados do objeto (chave lógica). */
+export const storageObjects = pgTable("storage_objects", {
+  key: text("key").primaryKey(),
+  contentType: text("content_type").notNull(),
+  size: integer("size").notNull(),
+  sha256: text("sha256"),
+  chunks: integer("chunks").notNull(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+/** Conteúdo binário em blocos (bytea) para arquivos grandes. */
+export const storageChunks = pgTable(
+  "storage_chunks",
+  {
+    key: text("key").notNull(),
+    seq: integer("seq").notNull(),
+    data: bytea("data").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.key, t.seq] })]
 );

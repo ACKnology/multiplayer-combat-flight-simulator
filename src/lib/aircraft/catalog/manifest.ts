@@ -1,0 +1,610 @@
+/**
+ * Manifesto VISUAL de aeronave importada (PRD 03 §4).
+ *
+ * Isomórfico (servidor + navegador), sem dependências: o schema é validado por um
+ * validador escrito à mão (mesma abordagem do `LabConfig` do PRD 02), evitando
+ * adicionar uma biblioteca só para isto.
+ *
+ * Princípios:
+ *  - O manifesto descreve SOMENTE a representação visual. Dados físicos e
+ *    aerodinâmicos continuam em `src/sim/aircraft.ts` (PRD 03 §5); `dimensions`
+ *    é informativo e NUNCA é usado para recalcular a dinâmica de voo.
+ *  - Articulações NÃO têm formato paralelo: o manifesto embute o `LabConfig` do
+ *    laboratório (`ArticulationDef[]`), o mesmo consumido pelo `ArticulationEngine`.
+ *  - Coordenadas (`position`, `eye`, `pivot`) estão no referencial do ARQUIVO GLB
+ *    (antes de escala/orientação/offset); o runtime aplica a mesma transformação
+ *    do modelo, então os pontos acompanham a geometria. Quando `node` é informado,
+ *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
+ */
+import type { ArticulationDef, LabChannel, LabConfig } from "../articulation";
+
+export const MANIFEST_SCHEMA = "sbvs.aircraft-manifest" as const;
+export const MANIFEST_SCHEMA_VERSION = 1 as const;
+
+/** Ids das aeronaves físicas existentes (src/sim/aircraft.ts). Associação obrigatória. */
+export const CATALOG_AIRCRAFT_IDS = ["f16", "a10", "su35", "fa18", "c172", "b737"] as const;
+export type CatalogAircraftId = (typeof CATALOG_AIRCRAFT_IDS)[number];
+export const isCatalogAircraftId = (s: unknown): s is CatalogAircraftId =>
+  typeof s === "string" && (CATALOG_AIRCRAFT_IDS as readonly string[]).includes(s);
+
+export type Vec3 = [number, number, number];
+
+export type HardpointKind = "missileIR" | "missileRAD" | "bomb" | "cannon" | "countermeasure";
+export type EmitterKind = "smoke" | "flame" | "afterburner" | "explosion" | "missileTrail";
+export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi";
+
+export const HARDPOINT_KINDS: HardpointKind[] = ["missileIR", "missileRAD", "bomb", "cannon", "countermeasure"];
+export const EMITTER_KINDS: EmitterKind[] = ["smoke", "flame", "afterburner", "explosion", "missileTrail"];
+export const LIGHT_KINDS: LightKind[] = ["nav", "beacon", "strobe", "landing", "taxi"];
+
+export interface ManifestHardpoint {
+  id: string;
+  kind: HardpointKind;
+  /** ponto no referencial do GLB */
+  position: Vec3;
+  /** nó do GLB que representa a carga (o motor de armas controla a visibilidade) */
+  node?: string | null;
+  /** ordem de disparo (0 = primeiro) */
+  index?: number;
+}
+
+export interface ManifestEmitter {
+  id: string;
+  kind: EmitterKind;
+  position: Vec3;
+  /** direção de emissão (referencial do GLB); padrão = para trás */
+  direction?: Vec3;
+  node?: string | null;
+  /** escala relativa do efeito (1 = padrão do simulador) */
+  scale?: number;
+}
+
+export interface ManifestEngine {
+  id: string;
+  position: Vec3;
+  node?: string | null;
+  afterburner?: boolean;
+  /** raio do bocal (m, referencial do GLB) — usado só para dimensionar a chama */
+  radius?: number;
+}
+
+export interface ManifestLight {
+  id: string;
+  kind: LightKind;
+  position: Vec3;
+  /** cor CSS hex (#rrggbb) */
+  color?: string;
+  node?: string | null;
+}
+
+export interface ManifestLandingGear {
+  retractable: boolean;
+  /** nós que compõem o trem (informativo + ocultação opcional) */
+  nodes: string[];
+  wheels?: string[];
+  /** oculta `nodes` quando o trem está recolhido (modelos sem articulação de trem) */
+  hideWhenRetracted?: boolean;
+}
+
+export interface ManifestMaterialRef {
+  name: string;
+  /** textura externa dentro de textures/ (opcional) */
+  texture?: string | null;
+}
+
+export interface ManifestLod {
+  level: number;
+  /** nó raiz deste nível dentro do mesmo GLB */
+  node: string;
+  /** distância (m) a partir da qual este nível é usado */
+  distance: number;
+}
+
+export interface ManifestAnimation {
+  name: string;
+  /** nome do AnimationClip no GLB */
+  clip: string;
+  loop: boolean;
+  speed: number;
+  /** canal do simulador que dispara o clipe (opcional) */
+  channel?: LabChannel | null;
+}
+
+export interface ManifestCockpit {
+  /** posição do olho do piloto (referencial do GLB); null = câmera atual do simulador */
+  eye: Vec3 | null;
+  /** orientação inicial do olhar, graus */
+  orientation: { pitch: number; yaw: number; roll: number };
+  /** campo de visão recomendado (graus); null = padrão do simulador */
+  fov: number | null;
+  /** nós que formam a cabine (opcional; cabine completa não é exigida) */
+  nodes: string[];
+}
+
+/** Recorte do LabConfig (PRD 02) embutido no manifesto — mesmo formato, sem paralelo. */
+export type ManifestLab = Pick<LabConfig, "preset" | "articulations" | "clip">;
+
+export interface AircraftAssetManifest {
+  schema: typeof MANIFEST_SCHEMA;
+  schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
+  /** id da aeronave física existente */
+  id: CatalogAircraftId;
+  name: string;
+  model: "model.glb";
+  format: "glb";
+  /** preenchido pelo servidor ao criar a versão */
+  version: number;
+  /** escala uniforme aplicada ao GLB (ex.: 0,01 para centímetros) */
+  scale: number;
+  /** rotação (graus) aplicada ao GLB para alinhar o nariz a −Z, +Y para cima */
+  orientation: { x: number; y: number; z: number };
+  /** "auto" centraliza e apoia o trem no solo usando a altura do trem do SBVS; "manual" usa `offset` */
+  alignment: "auto" | "manual";
+  /** deslocamento (m, referencial da aeronave) quando alignment = manual */
+  offset: Vec3;
+  /** dimensões VISUAIS medidas (m). Informativo — não altera a física. */
+  dimensions: { length: number; wingspan: number; height: number };
+  units: { length: "meters"; angles: "degrees" };
+  /** chave semântica → nome do nó (derivado das articulações; legível como no exemplo do PRD) */
+  components: Record<string, string>;
+  lab: ManifestLab;
+  animations: ManifestAnimation[];
+  hardpoints: ManifestHardpoint[];
+  emitters: ManifestEmitter[];
+  engines: ManifestEngine[];
+  lights: ManifestLight[];
+  landingGear: ManifestLandingGear;
+  materials: ManifestMaterialRef[];
+  lods: ManifestLod[];
+  cockpit: ManifestCockpit;
+  /** texturas externas armazenadas em textures/ */
+  textures: string[];
+  thumbnail: string | null;
+  createdAt: string;
+  notes?: string;
+}
+
+export interface ValidationIssue {
+  path: string;
+  message: string;
+}
+export interface ManifestValidation {
+  ok: boolean;
+  errors: ValidationIssue[];
+  warnings: ValidationIssue[];
+  manifest: AircraftAssetManifest | null;
+}
+
+// ---------------------------------------------------------------- limites
+export const MANIFEST_LIMITS = {
+  maxBytes: 512 * 1024,
+  maxString: 200,
+  maxArticulations: 128,
+  maxPoints: 64,
+  maxNodesList: 256,
+  maxTextures: 32,
+} as const;
+
+const LAB_CHANNELS: LabChannel[] = [
+  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "throttle", "afterburner",
+  "propeller", "reverser", "canopy", "doors", "brake", "custom",
+];
+
+// ---------------------------------------------------------------- validador
+class V {
+  errors: ValidationIssue[] = [];
+  warnings: ValidationIssue[] = [];
+  err(path: string, message: string) {
+    this.errors.push({ path, message });
+  }
+  warn(path: string, message: string) {
+    this.warnings.push({ path, message });
+  }
+  obj(v: unknown, path: string): Record<string, unknown> | null {
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      this.err(path, "deve ser um objeto");
+      return null;
+    }
+    for (const k of Object.keys(v)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") this.err(`${path}.${k}`, "chave proibida");
+    }
+    return v as Record<string, unknown>;
+  }
+  str(v: unknown, path: string, opt: { optional?: boolean; max?: number; re?: RegExp; nullable?: boolean } = {}): string | null | undefined {
+    if (v === undefined && opt.optional) return undefined;
+    if (v === null && (opt.nullable || opt.optional)) return null;
+    if (typeof v !== "string") {
+      this.err(path, "deve ser texto");
+      return undefined;
+    }
+    if (v.length > (opt.max ?? MANIFEST_LIMITS.maxString)) this.err(path, `texto acima de ${opt.max ?? MANIFEST_LIMITS.maxString} caracteres`);
+    if (/[\u0000-\u001f\u007f]/.test(v)) this.err(path, "contém caracteres de controle");
+    if (opt.re && !opt.re.test(v)) this.err(path, "formato inválido");
+    return v;
+  }
+  num(v: unknown, path: string, opt: { min?: number; max?: number; optional?: boolean; int?: boolean; nullable?: boolean } = {}): number | null | undefined {
+    if (v === undefined && opt.optional) return undefined;
+    if (v === null && opt.nullable) return null;
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      this.err(path, "deve ser número finito");
+      return undefined;
+    }
+    if (opt.int && !Number.isInteger(v)) this.err(path, "deve ser inteiro");
+    if (opt.min !== undefined && v < opt.min) this.err(path, `mínimo ${opt.min}`);
+    if (opt.max !== undefined && v > opt.max) this.err(path, `máximo ${opt.max}`);
+    return v;
+  }
+  bool(v: unknown, path: string, optional = false): boolean | undefined {
+    if (v === undefined && optional) return undefined;
+    if (typeof v !== "boolean") {
+      this.err(path, "deve ser booleano");
+      return undefined;
+    }
+    return v;
+  }
+  vec3(v: unknown, path: string, nullable = false): Vec3 | null | undefined {
+    if (v === null && nullable) return null;
+    if (!Array.isArray(v) || v.length !== 3 || v.some((x) => typeof x !== "number" || !Number.isFinite(x) || Math.abs(x) > 1e5)) {
+      this.err(path, "deve ser [x, y, z] numérico (|v| ≤ 100000)");
+      return undefined;
+    }
+    return [v[0], v[1], v[2]];
+  }
+  arr(v: unknown, path: string, max: number): unknown[] {
+    if (!Array.isArray(v)) {
+      this.err(path, "deve ser uma lista");
+      return [];
+    }
+    if (v.length > max) this.err(path, `máximo de ${max} itens`);
+    return v.slice(0, max);
+  }
+  oneOf<T extends string>(v: unknown, path: string, list: readonly T[]): T | undefined {
+    if (typeof v !== "string" || !list.includes(v as T)) {
+      this.err(path, `valor deve ser um de: ${list.join(", ")}`);
+      return undefined;
+    }
+    return v as T;
+  }
+}
+
+const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const TEXTURE_RE = /^[a-z0-9][a-z0-9_.-]{0,95}\.(png|jpg|jpeg|webp)$/;
+
+function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef | null {
+  const o = v.obj(raw, path);
+  if (!o) return null;
+  const id = v.str(o.id, `${path}.id`, { re: ID_RE }) ?? "";
+  const label = v.str(o.label, `${path}.label`) ?? "";
+  const channel = v.oneOf(o.channel, `${path}.channel`, LAB_CHANNELS) ?? "custom";
+  const object = v.str(o.object, `${path}.object`, { max: 80 }) ?? "";
+  const objectName = v.str(o.objectName, `${path}.objectName`) ?? "";
+  const axis = v.vec3(o.axis, `${path}.axis`) ?? [1, 0, 0];
+  if (axis[0] === 0 && axis[1] === 0 && axis[2] === 0) v.err(`${path}.axis`, "eixo nulo");
+  const reverse = v.bool(o.reverse, `${path}.reverse`) ?? false;
+  const neutral = v.num(o.neutral, `${path}.neutral`, { min: -360, max: 360 }) ?? 0;
+  const min = v.num(o.min, `${path}.min`, { min: -720, max: 720 }) ?? 0;
+  const max = v.num(o.max, `${path}.max`, { min: -720, max: 720 }) ?? 0;
+  const slew = v.num(o.slew, `${path}.slew`, { min: 0, max: 1000 }) ?? 0;
+  const gain = v.num(o.gain, `${path}.gain`, { min: -1000, max: 1000 }) ?? 0;
+  let translate: ArticulationDef["translate"];
+  if (o.translate !== undefined && o.translate !== null) {
+    const t = v.obj(o.translate, `${path}.translate`);
+    if (t) {
+      translate = {
+        vector: v.vec3(t.vector, `${path}.translate.vector`) ?? [0, 1, 0],
+        distance: v.num(t.distance, `${path}.translate.distance`, { min: -100, max: 100 }) ?? 0,
+      };
+    }
+  }
+  const pivot = o.pivot === null || o.pivot === undefined ? null : v.vec3(o.pivot, `${path}.pivot`) ?? null;
+  const autoPivot = v.bool(o.autoPivot, `${path}.autoPivot`) ?? false;
+  const enabled = v.bool(o.enabled, `${path}.enabled`) ?? false;
+  if (enabled && !objectName) v.err(`${path}.objectName`, "articulação habilitada sem nome de nó (o uuid não é estável entre carregamentos)");
+  const confidence = v.num(o.confidence, `${path}.confidence`, { min: 0, max: 1, optional: true }) ?? undefined;
+  const source = o.source === undefined ? undefined : v.oneOf(o.source, `${path}.source`, ["alias", "manual", "preset"] as const);
+  return {
+    id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
+    ...(translate ? { translate } : {}),
+    pivot, autoPivot, enabled, manual: null,
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(source ? { source } : {}),
+  };
+}
+
+function optNode(v: V, raw: unknown, path: string): string | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  return (v.str(raw, path) as string | undefined) ?? null;
+}
+
+/**
+ * Valida e NORMALIZA um manifesto. Nunca lança. Campos opcionais ausentes recebem
+ * padrões seguros; campos inválidos geram `errors` (manifesto rejeitado).
+ * `opts.nodeNames`: quando informado (validação no servidor com o JSON do GLB),
+ * referências a nós inexistentes viram erro (articulações habilitadas) ou aviso.
+ */
+export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>; clipNames?: Set<string>; textures?: Set<string> } = {}): ManifestValidation {
+  const v = new V();
+  let raw = input;
+  if (typeof raw === "string") {
+    if (raw.length > MANIFEST_LIMITS.maxBytes) return { ok: false, errors: [{ path: "$", message: "manifesto acima de 512 KB" }], warnings: [], manifest: null };
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return { ok: false, errors: [{ path: "$", message: "JSON inválido" }], warnings: [], manifest: null };
+    }
+  }
+  const o = v.obj(raw, "$");
+  if (!o) return { ok: false, errors: v.errors, warnings: v.warnings, manifest: null };
+
+  if (o.schema !== MANIFEST_SCHEMA) v.err("schema", `deve ser "${MANIFEST_SCHEMA}"`);
+  if (o.schemaVersion !== MANIFEST_SCHEMA_VERSION) v.err("schemaVersion", `versão de schema suportada: ${MANIFEST_SCHEMA_VERSION}`);
+  const id = isCatalogAircraftId(o.id) ? o.id : (v.err("id", `deve ser uma aeronave existente: ${CATALOG_AIRCRAFT_IDS.join(", ")}`), "f16" as CatalogAircraftId);
+  const name = (v.str(o.name, "name") as string | undefined) ?? "";
+  if (o.model !== "model.glb") v.err("model", 'deve ser "model.glb" (caminho lógico fixo; o cliente não escolhe caminhos)');
+  if (o.format !== "glb") v.err("format", 'formato suportado: "glb"');
+  const version = (v.num(o.version, "version", { min: 0, max: 1e6, int: true }) as number | undefined) ?? 0;
+  const scale = (v.num(o.scale, "scale", { min: 1e-5, max: 1e4 }) as number | undefined) ?? 1;
+  const ori = v.obj(o.orientation ?? { x: 0, y: 0, z: 0 }, "orientation");
+  const orientation = {
+    x: (v.num(ori?.x, "orientation.x", { min: -360, max: 360 }) as number | undefined) ?? 0,
+    y: (v.num(ori?.y, "orientation.y", { min: -360, max: 360 }) as number | undefined) ?? 0,
+    z: (v.num(ori?.z, "orientation.z", { min: -360, max: 360 }) as number | undefined) ?? 0,
+  };
+  const alignment = o.alignment === undefined ? "auto" : v.oneOf(o.alignment, "alignment", ["auto", "manual"] as const) ?? "auto";
+  const offset = o.offset === undefined ? ([0, 0, 0] as Vec3) : v.vec3(o.offset, "offset") ?? [0, 0, 0];
+  const dim = v.obj(o.dimensions ?? { length: 0, wingspan: 0, height: 0 }, "dimensions");
+  const dimensions = {
+    length: (v.num(dim?.length, "dimensions.length", { min: 0, max: 1000 }) as number | undefined) ?? 0,
+    wingspan: (v.num(dim?.wingspan, "dimensions.wingspan", { min: 0, max: 1000 }) as number | undefined) ?? 0,
+    height: (v.num(dim?.height, "dimensions.height", { min: 0, max: 1000 }) as number | undefined) ?? 0,
+  };
+
+  // lab (LabConfig embutido)
+  const labRaw = v.obj(o.lab ?? { preset: "none", articulations: [], clip: { idx: -1, speed: 1, loop: true } }, "lab");
+  const preset = v.oneOf(labRaw?.preset ?? "none", "lab.preset", ["none", "fighter", "airliner", "propeller"] as const) ?? "none";
+  const arts = v.arr(labRaw?.articulations ?? [], "lab.articulations", MANIFEST_LIMITS.maxArticulations)
+    .map((a, i) => validateArticulation(v, a, `lab.articulations[${i}]`))
+    .filter((a): a is ArticulationDef => a !== null);
+  const ids = new Set<string>();
+  arts.forEach((a, i) => {
+    if (ids.has(a.id)) v.err(`lab.articulations[${i}].id`, "id duplicado");
+    ids.add(a.id);
+  });
+  const clipRaw = v.obj(labRaw?.clip ?? { idx: -1, speed: 1, loop: true }, "lab.clip");
+  const clip = {
+    idx: (v.num(clipRaw?.idx, "lab.clip.idx", { min: -1, max: 10000, int: true }) as number | undefined) ?? -1,
+    speed: (v.num(clipRaw?.speed, "lab.clip.speed", { min: 0, max: 10 }) as number | undefined) ?? 1,
+    loop: v.bool(clipRaw?.loop, "lab.clip.loop") ?? true,
+  };
+
+  // components: chave → nó
+  const components: Record<string, string> = {};
+  const compRaw = o.components === undefined ? {} : v.obj(o.components, "components") ?? {};
+  for (const [k, val] of Object.entries(compRaw).slice(0, MANIFEST_LIMITS.maxNodesList)) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(k)) {
+      v.err(`components.${k}`, "chave inválida");
+      continue;
+    }
+    const s = v.str(val, `components.${k}`);
+    if (typeof s === "string") components[k] = s;
+  }
+
+  const animations = v.arr(o.animations ?? [], "animations", MANIFEST_LIMITS.maxPoints).map((a, i) => {
+    const r = v.obj(a, `animations[${i}]`) ?? {};
+    return {
+      name: (v.str(r.name, `animations[${i}].name`) as string | undefined) ?? "",
+      clip: (v.str(r.clip, `animations[${i}].clip`) as string | undefined) ?? "",
+      loop: v.bool(r.loop, `animations[${i}].loop`) ?? true,
+      speed: (v.num(r.speed, `animations[${i}].speed`, { min: 0, max: 10 }) as number | undefined) ?? 1,
+      channel: r.channel === undefined || r.channel === null ? null : v.oneOf(r.channel, `animations[${i}].channel`, LAB_CHANNELS) ?? null,
+    } satisfies ManifestAnimation;
+  });
+
+  const hardpoints = v.arr(o.hardpoints ?? [], "hardpoints", MANIFEST_LIMITS.maxPoints).map((h, i) => {
+    const r = v.obj(h, `hardpoints[${i}]`) ?? {};
+    const hp: ManifestHardpoint = {
+      id: (v.str(r.id, `hardpoints[${i}].id`, { re: ID_RE }) as string | undefined) ?? `hp${i}`,
+      kind: v.oneOf(r.kind, `hardpoints[${i}].kind`, HARDPOINT_KINDS) ?? "bomb",
+      position: v.vec3(r.position, `hardpoints[${i}].position`) ?? [0, 0, 0],
+      node: optNode(v, r.node, `hardpoints[${i}].node`),
+    };
+    const idx = v.num(r.index, `hardpoints[${i}].index`, { min: 0, max: 1000, int: true, optional: true });
+    if (typeof idx === "number") hp.index = idx;
+    return hp;
+  });
+  const emitters = v.arr(o.emitters ?? [], "emitters", MANIFEST_LIMITS.maxPoints).map((e, i) => {
+    const r = v.obj(e, `emitters[${i}]`) ?? {};
+    const em: ManifestEmitter = {
+      id: (v.str(r.id, `emitters[${i}].id`, { re: ID_RE }) as string | undefined) ?? `em${i}`,
+      kind: v.oneOf(r.kind, `emitters[${i}].kind`, EMITTER_KINDS) ?? "smoke",
+      position: v.vec3(r.position, `emitters[${i}].position`) ?? [0, 0, 0],
+      node: optNode(v, r.node, `emitters[${i}].node`),
+    };
+    if (r.direction !== undefined) em.direction = v.vec3(r.direction, `emitters[${i}].direction`) ?? undefined;
+    const sc = v.num(r.scale, `emitters[${i}].scale`, { min: 0.01, max: 100, optional: true });
+    if (typeof sc === "number") em.scale = sc;
+    return em;
+  });
+  const engines = v.arr(o.engines ?? [], "engines", MANIFEST_LIMITS.maxPoints).map((e, i) => {
+    const r = v.obj(e, `engines[${i}]`) ?? {};
+    const en: ManifestEngine = {
+      id: (v.str(r.id, `engines[${i}].id`, { re: ID_RE }) as string | undefined) ?? `eng${i}`,
+      position: v.vec3(r.position, `engines[${i}].position`) ?? [0, 0, 0],
+      node: optNode(v, r.node, `engines[${i}].node`),
+    };
+    const ab = v.bool(r.afterburner, `engines[${i}].afterburner`, true);
+    if (ab !== undefined) en.afterburner = ab;
+    const rad = v.num(r.radius, `engines[${i}].radius`, { min: 0, max: 100, optional: true });
+    if (typeof rad === "number") en.radius = rad;
+    return en;
+  });
+  const lights = v.arr(o.lights ?? [], "lights", MANIFEST_LIMITS.maxPoints).map((l, i) => {
+    const r = v.obj(l, `lights[${i}]`) ?? {};
+    const li: ManifestLight = {
+      id: (v.str(r.id, `lights[${i}].id`, { re: ID_RE }) as string | undefined) ?? `light${i}`,
+      kind: v.oneOf(r.kind, `lights[${i}].kind`, LIGHT_KINDS) ?? "nav",
+      position: v.vec3(r.position, `lights[${i}].position`) ?? [0, 0, 0],
+      node: optNode(v, r.node, `lights[${i}].node`),
+    };
+    if (r.color !== undefined) li.color = (v.str(r.color, `lights[${i}].color`, { re: COLOR_RE }) as string | undefined) ?? undefined;
+    return li;
+  });
+
+  const lgRaw = v.obj(o.landingGear ?? { retractable: true, nodes: [] }, "landingGear") ?? {};
+  const landingGear: ManifestLandingGear = {
+    retractable: v.bool(lgRaw.retractable, "landingGear.retractable") ?? true,
+    nodes: v.arr(lgRaw.nodes ?? [], "landingGear.nodes", MANIFEST_LIMITS.maxNodesList).map((n, i) => (v.str(n, `landingGear.nodes[${i}]`) as string | undefined) ?? "").filter(Boolean),
+  };
+  if (lgRaw.wheels !== undefined) landingGear.wheels = v.arr(lgRaw.wheels, "landingGear.wheels", MANIFEST_LIMITS.maxNodesList).map((n, i) => (v.str(n, `landingGear.wheels[${i}]`) as string | undefined) ?? "").filter(Boolean);
+  const hide = v.bool(lgRaw.hideWhenRetracted, "landingGear.hideWhenRetracted", true);
+  if (hide !== undefined) landingGear.hideWhenRetracted = hide;
+
+  const materials = v.arr(o.materials ?? [], "materials", MANIFEST_LIMITS.maxNodesList).map((m, i) => {
+    const r = v.obj(m, `materials[${i}]`) ?? {};
+    const t = r.texture === undefined || r.texture === null ? null : (v.str(r.texture, `materials[${i}].texture`, { re: TEXTURE_RE }) as string | undefined) ?? null;
+    return { name: (v.str(r.name, `materials[${i}].name`) as string | undefined) ?? "", texture: t };
+  });
+  const lods = v.arr(o.lods ?? [], "lods", 8).map((l, i) => {
+    const r = v.obj(l, `lods[${i}]`) ?? {};
+    return {
+      level: (v.num(r.level, `lods[${i}].level`, { min: 0, max: 7, int: true }) as number | undefined) ?? i,
+      node: (v.str(r.node, `lods[${i}].node`) as string | undefined) ?? "",
+      distance: (v.num(r.distance, `lods[${i}].distance`, { min: 0, max: 1e5 }) as number | undefined) ?? 0,
+    };
+  });
+  const ckRaw = v.obj(o.cockpit ?? { eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] }, "cockpit") ?? {};
+  const ckOri = v.obj(ckRaw.orientation ?? { pitch: 0, yaw: 0, roll: 0 }, "cockpit.orientation") ?? {};
+  const cockpit: ManifestCockpit = {
+    eye: ckRaw.eye === undefined ? null : v.vec3(ckRaw.eye, "cockpit.eye", true) ?? null,
+    orientation: {
+      pitch: (v.num(ckOri.pitch, "cockpit.orientation.pitch", { min: -90, max: 90 }) as number | undefined) ?? 0,
+      yaw: (v.num(ckOri.yaw, "cockpit.orientation.yaw", { min: -180, max: 180 }) as number | undefined) ?? 0,
+      roll: (v.num(ckOri.roll, "cockpit.orientation.roll", { min: -180, max: 180 }) as number | undefined) ?? 0,
+    },
+    fov: ckRaw.fov === undefined ? null : (v.num(ckRaw.fov, "cockpit.fov", { min: 20, max: 120, nullable: true }) as number | null | undefined) ?? null,
+    nodes: v.arr(ckRaw.nodes ?? [], "cockpit.nodes", MANIFEST_LIMITS.maxNodesList).map((n, i) => (v.str(n, `cockpit.nodes[${i}]`) as string | undefined) ?? "").filter(Boolean),
+  };
+  const textures = v.arr(o.textures ?? [], "textures", MANIFEST_LIMITS.maxTextures).map((t, i) => (v.str(t, `textures[${i}]`, { re: TEXTURE_RE }) as string | undefined) ?? "").filter(Boolean);
+  const thumbnail = o.thumbnail === undefined || o.thumbnail === null ? null : (v.str(o.thumbnail, "thumbnail", { re: /^thumbnail\.(webp|png)$/ }) as string | undefined) ?? null;
+  const createdAt = typeof o.createdAt === "string" && o.createdAt.length < 40 ? o.createdAt : new Date(0).toISOString();
+  const notes = o.notes === undefined ? undefined : (v.str(o.notes, "notes", { max: 2000 }) as string | undefined);
+
+  // --------- consistência cruzada
+  for (const m of materials) if (m.texture && !textures.includes(m.texture)) v.err("materials", `textura "${m.texture}" não listada em textures`);
+  if (opts.textures) for (const t of textures) if (!opts.textures.has(t)) v.err("textures", `textura "${t}" não foi enviada`);
+  if (opts.nodeNames) {
+    const has = (n: string) => opts.nodeNames!.has(n);
+    arts.forEach((a, i) => {
+      if (a.enabled && a.objectName && !has(a.objectName)) v.err(`lab.articulations[${i}].objectName`, `nó "${a.objectName}" não existe no GLB`);
+    });
+    for (const [k, n] of Object.entries(components)) if (!has(n)) v.warn(`components.${k}`, `nó "${n}" não existe no GLB`);
+    const pts: [string, { node?: string | null }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
+    for (const [p, list] of pts) list.forEach((x, i) => {
+      if (x.node && !has(x.node)) v.warn(`${p}[${i}].node`, `nó "${x.node}" não existe no GLB — será usada a posição`);
+    });
+    lods.forEach((l, i) => {
+      if (!has(l.node)) v.err(`lods[${i}].node`, `nó "${l.node}" não existe no GLB`);
+    });
+    for (const n of [...landingGear.nodes, ...cockpit.nodes]) if (!has(n)) v.warn("nodes", `nó "${n}" não existe no GLB`);
+  }
+  if (opts.clipNames) animations.forEach((a, i) => {
+    if (!opts.clipNames!.has(a.clip)) v.warn(`animations[${i}].clip`, `clipe "${a.clip}" não existe no GLB`);
+  });
+  if (!arts.some((a) => a.enabled)) v.warn("lab.articulations", "nenhuma articulação habilitada — o modelo será exibido estático");
+
+  const manifest: AircraftAssetManifest = {
+    schema: MANIFEST_SCHEMA, schemaVersion: MANIFEST_SCHEMA_VERSION, id, name, model: "model.glb", format: "glb",
+    version, scale, orientation, alignment, offset, dimensions, units: { length: "meters", angles: "degrees" },
+    components, lab: { preset, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
+    landingGear, materials, lods, cockpit, textures, thumbnail, createdAt,
+    ...(notes ? { notes } : {}),
+  };
+  return { ok: v.errors.length === 0, errors: v.errors, warnings: v.warnings, manifest: v.errors.length === 0 ? manifest : null };
+}
+
+// ---------------------------------------------------------------- conversões LabConfig ⇄ manifesto
+
+/** nome semântico (como no exemplo do PRD) para cada articulação conhecida */
+const COMPONENT_KEY: Record<string, string> = {
+  "Aileron esquerdo": "aileronLeft", "Aileron direito": "aileronRight",
+  "Profundor esquerdo": "elevatorLeft", "Profundor direito": "elevatorRight", Profundor: "elevator",
+  Leme: "rudder", "Flap esquerdo": "flapsLeft", "Flap direito": "flapsRight", Flaps: "flaps",
+  "Spoiler esquerdo": "spoilerLeft", "Spoiler direito": "spoilerRight", "Spoilers / freio aerodinâmico": "spoilers",
+  "Trem dianteiro": "landingGearNose", "Trem principal esquerdo": "landingGearLeft", "Trem principal direito": "landingGearRight",
+  "Trem de pouso": "landingGear", "Portas do trem": "gearDoors", Hélice: "propeller", "Fan / compressor": "fan",
+  "Pós-combustão": "afterburner", Canopy: "canopy", Reversores: "reverser",
+};
+
+/** Deriva `components` (chave legível → nó) das articulações habilitadas. */
+export function componentsFromArticulations(defs: ArticulationDef[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const d of defs) {
+    if (!d.enabled || !d.objectName) continue;
+    let key = COMPONENT_KEY[d.label] ?? d.channel;
+    let n = 2;
+    while (out[key] && out[key] !== d.objectName) key = `${COMPONENT_KEY[d.label] ?? d.channel}${n++}`;
+    out[key] = d.objectName;
+  }
+  return out;
+}
+
+/** Converte o manifesto de volta ao LabConfig do PRD 02 (mesmo formato do laboratório). */
+export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
+  return {
+    version: 1,
+    aircraftId: m.id,
+    name: m.name,
+    preset: m.lab.preset,
+    articulations: m.lab.articulations.map((a) => ({ ...a, manual: null })),
+    clip: { ...m.lab.clip },
+    updatedAt: Date.parse(m.createdAt) || 0,
+  };
+}
+
+export interface ManifestDraftInput {
+  aircraftId: CatalogAircraftId;
+  name: string;
+  lab: LabConfig;
+  scale: number;
+  orientation: { x: number; y: number; z: number };
+  dimensions: { length: number; wingspan: number; height: number };
+  clips?: string[];
+  points?: Partial<Pick<AircraftAssetManifest, "hardpoints" | "emitters" | "engines" | "lights" | "landingGear" | "materials" | "lods" | "cockpit" | "textures">>;
+  thumbnail?: string | null;
+}
+
+/** Monta um manifesto a partir do estado do Inspector/Laboratório (sem formato paralelo). */
+export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifest {
+  const arts = input.lab.articulations.map((a) => ({ ...a, manual: null }));
+  const p = input.points ?? {};
+  return {
+    schema: MANIFEST_SCHEMA,
+    schemaVersion: MANIFEST_SCHEMA_VERSION,
+    id: input.aircraftId,
+    name: input.name.slice(0, MANIFEST_LIMITS.maxString),
+    model: "model.glb",
+    format: "glb",
+    version: 0,
+    scale: input.scale,
+    orientation: { ...input.orientation },
+    alignment: "auto",
+    offset: [0, 0, 0],
+    dimensions: { ...input.dimensions },
+    units: { length: "meters", angles: "degrees" },
+    components: componentsFromArticulations(arts),
+    lab: { preset: input.lab.preset, articulations: arts, clip: { ...input.lab.clip } },
+    animations: (input.clips ?? []).filter(Boolean).map((c) => ({ name: c, clip: c, loop: true, speed: 1, channel: null })),
+    hardpoints: p.hardpoints ?? [],
+    emitters: p.emitters ?? [],
+    engines: p.engines ?? [],
+    lights: p.lights ?? [],
+    landingGear: p.landingGear ?? { retractable: true, nodes: [] },
+    materials: p.materials ?? [],
+    lods: p.lods ?? [],
+    cockpit: p.cockpit ?? { eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] },
+    textures: p.textures ?? [],
+    thumbnail: input.thumbnail ?? null,
+    createdAt: new Date().toISOString(),
+  };
+}
