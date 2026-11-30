@@ -33,6 +33,8 @@ import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
 import { RadioCommunicationManager } from "@/lib/radio/RadioCommunicationManager";
 import { cleanForTts } from "@/lib/radio/text";
 import { icaoSpeech } from "@/lib/atc/phonetic";
+import { loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
+import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import { profileForMessage } from "@/lib/radio/profiles";
 import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
 
@@ -56,6 +58,8 @@ interface FlightConfig {
   runway: string;
   mapProvider: MapProvider;
   quality: Quality;
+  /** PRD 03: modelo visual importado escolhido no hangar (física continua a do aircraftId) */
+  importedVisual?: ImportedModelRef | null;
 }
 
 const norm = (s: string) => s.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -112,6 +116,27 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [online, setOnline] = useState<{ id: string; callsign: string; aircraft: string; airport: string }[]>([]);
   const spec = byId(sel);
   const ap = airportByIcao(icao);
+  // ---- PRD 03: catálogo persistente de modelos importados (falha → procedural, nunca bloqueia)
+  const [catalog, setCatalog] = useState<CatalogDto | null>(null);
+  const [visualPick, setVisualPick] = useState<Record<string, VisualSource>>({});
+  const [visualDiag, setVisualDiag] = useState<{ d: VisualDiagnostics | null; loading: boolean }>({ d: null, loading: false });
+  useEffect(() => {
+    let alive = true;
+    void loadCatalog().then((c) => {
+      if (alive) setCatalog(c);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const importedRef = refFromEntry(catalog?.aircraft.find((a) => a.aircraftId === sel));
+  const visualSrc: VisualSource = visualPick[sel] ?? (mounted ? visualSourceFor(sel, Boolean(importedRef)) : "procedural");
+  const useImported = Boolean(importedRef) && visualSrc === "imported";
+  const pickVisual = (src: VisualSource) => {
+    setVisualSource(sel, src);
+    setVisualPick((p) => ({ ...p, [sel]: src }));
+  };
+  const onPreviewDiag = useCallback((d: VisualDiagnostics | null, loading: boolean) => setVisualDiag({ d, loading }), []);
 
   useEffect(() => {
     let cancel = false;
@@ -184,7 +209,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
     }
     const mp = provider === "google" && !google ? "esri" : provider;
     localStorage.setItem("sbvs-prefs", JSON.stringify({ sel, icao, runway, provider: mp, quality, timeMode, startHour, liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade }));
-    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality });
+    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality, importedVisual: useImported ? importedRef : null });
   };
 
   const filtered = AIRPORTS.filter((a) => norm(`${a.icao} ${a.iata} ${a.name} ${a.city} ${a.country}`).includes(norm(query)));
@@ -326,10 +351,19 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
         <section>
           <h2 className="mb-2 flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400"><Plane size={14} className="text-amber-300" /> HANGAR — {AIRCRAFT.length} AERONAVES</h2>
           <div className="space-y-2">
-            {AIRCRAFT.map((a) => (
-              <button key={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
-                <div className="flex items-center justify-between">
-                  <span className={`font-display text-sm font-bold tracking-wide ${sel === a.id ? "text-amber-300" : "text-slate-200"}`}>{a.short}</span>
+            {AIRCRAFT.map((a) => {
+              const imp = refFromEntry(catalog?.aircraft.find((x) => x.aircraftId === a.id));
+              return (
+              <button key={a.id} data-aircraft={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    {imp?.thumbnailUrl && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={imp.thumbnailUrl} alt="" loading="lazy" className="h-7 w-11 shrink-0 rounded border border-slate-700 bg-slate-950 object-cover" onError={(e) => ((e.target as HTMLImageElement).style.display = "none")} />
+                    )}
+                    <span className={`font-display text-sm font-bold tracking-wide ${sel === a.id ? "text-amber-300" : "text-slate-200"}`}>{a.short}</span>
+                    {imp && <span className="rounded bg-fuchsia-500/15 px-1 py-0.5 font-mono text-[8px] font-bold text-fuchsia-300" title="Modelo 3D importado disponível">GLB v{imp.version}</span>}
+                  </span>
                   <span className="text-[9px] tracking-widest text-slate-500">{a.nation}</span>
                 </div>
                 <div className="mt-0.5 text-[10px] text-slate-400">{a.name}</div>
@@ -338,7 +372,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                   <span>{a.length.toFixed(1)} m · {a.topKmh.toLocaleString("pt-BR")} km/h</span>
                 </div>
               </button>
-            ))}
+              );
+            })}
           </div>
           {online.length > 0 && (
             <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
@@ -359,7 +394,25 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
         <section className="space-y-4">
           <div className="flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-950/50">
             <div className="relative h-[300px] shrink-0 md:h-[340px]">
-              <HangarPreview aircraftId={sel} />
+              <HangarPreview aircraftId={sel} imported={useImported ? importedRef : null} onDiagnostics={onPreviewDiag} />
+              {importedRef && (
+                <div className="absolute right-3 top-3 flex overflow-hidden rounded border border-slate-700 bg-slate-950/80 text-[9px] font-bold tracking-widest backdrop-blur" data-testid="visual-toggle">
+                  {(["procedural", "imported"] as const).map((k) => (
+                    <button key={k} onClick={() => pickVisual(k)} className={`px-2 py-1 transition ${visualSrc === k ? "bg-amber-400/20 text-amber-300" : "text-slate-400 hover:text-slate-200"}`}>
+                      {k === "procedural" ? "PROCEDURAL" : `IMPORTADO v${importedRef.version}`}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(visualDiag.loading || visualDiag.d?.error || (catalog && !catalog.ok)) && (
+                <div className="pointer-events-none absolute bottom-3 left-4 max-w-[60%] rounded border border-slate-700 bg-slate-950/80 px-2 py-1 text-[10px] leading-4 text-slate-300 backdrop-blur" data-testid="visual-diag">
+                  {visualDiag.loading
+                    ? "Carregando modelo 3D importado…"
+                    : visualDiag.d?.error
+                      ? <span className="text-amber-300">⚠ Modelo importado indisponível ({visualDiag.d.error}). Exibindo o procedural.</span>
+                      : <span className="text-slate-400">Catálogo de modelos indisponível — usando modelos procedurais.</span>}
+                </div>
+              )}
               <div className="pointer-events-none absolute left-4 top-3">
                 <div className="font-display text-4xl font-black tracking-wide text-slate-100/95 md:text-5xl">{spec.short}</div>
                 <div className="mt-0.5 text-xs tracking-[0.25em] text-amber-300/90">{spec.role.toUpperCase()}</div>
@@ -1018,6 +1071,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         aircraftId: config.aircraftId, callsign: config.callsign, airport: ap, runway: config.runway,
         mapProvider: config.mapProvider, quality: config.quality, timeMode: config.timeMode, startHour: config.startHour,
         liveWeather: config.liveWeather, glare: config.glare, rudderCoupled: config.rudderCoupled, spawnLocation: config.spawnLocation, arcade: config.arcade,
+        importedVisual: config.importedVisual ?? null,
         onSnapshot: (s) => {
           snapRef.current = s;
           setSnap(s);

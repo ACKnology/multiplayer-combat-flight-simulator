@@ -4,14 +4,37 @@ import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { byId } from "@/sim/aircraft";
 import { buildAircraft } from "@/sim/models";
+import { createAircraftVisual, type FactoryVisual, type VisualDiagnostics } from "@/lib/aircraft/factory";
+import type { ImportedModelRef } from "@/lib/aircraft/catalog/client";
 
-export default function HangarPreview({ aircraftId }: { aircraftId: string }) {
+/**
+ * Preview do hangar. Procedural (padrão) ou modelo importado do catálogo (PRD 03),
+ * carregado pelo AircraftFactory — falha do GLB mantém o procedural na tela.
+ * `demo`: movimenta superfícies/trem do GLB pelo mesmo caminho de estados do voo.
+ */
+export default function HangarPreview({
+  aircraftId,
+  imported = null,
+  demo = true,
+  onDiagnostics,
+}: {
+  aircraftId: string;
+  imported?: ImportedModelRef | null;
+  demo?: boolean;
+  onDiagnostics?: (d: VisualDiagnostics | null, loading: boolean) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
+  const diagRef = useRef(onDiagnostics);
+  useEffect(() => {
+    diagRef.current = onDiagnostics;
+  }, [onDiagnostics]);
+  const importedKey = imported ? `${imported.aircraftId}:${imported.version}:${imported.checksum}` : "";
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    let disposed = false;
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(el.clientWidth, el.clientHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -27,6 +50,22 @@ export default function HangarPreview({ aircraftId }: { aircraftId: string }) {
     const model = buildAircraft(spec);
     model.gear.visible = false;
     scene.add(model.group);
+    let glb: FactoryVisual | null = null;
+
+    if (imported) {
+      diagRef.current?.(null, true);
+      void createAircraftVisual({ specId: spec.id, imported }).then((v) => {
+        if (disposed) {
+          v.dispose();
+          return;
+        }
+        diagRef.current?.(v.diagnostics, false);
+        if (!v.imported) return; // fallback: o procedural continua em exibição
+        glb = v;
+        scene.remove(model.group);
+        scene.add(v.group);
+      });
+    } else diagRef.current?.(null, false);
 
     scene.add(new THREE.HemisphereLight(0xbfd8ff, 0x2a3324, 1.1));
     const key = new THREE.DirectionalLight(0xfff0d8, 2.4);
@@ -47,15 +86,29 @@ export default function HangarPreview({ aircraftId }: { aircraftId: string }) {
 
     let raf = 0;
     let ang = 0.6;
+    let last = performance.now();
+    let t = 0;
     const loop = () => {
       raf = requestAnimationFrame(loop);
+      const now = performance.now();
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      t += dt;
       ang += 0.004;
       const r = 30 * spec.scale;
       camera.position.set(Math.cos(ang) * r, 7 * spec.scale, Math.sin(ang) * r);
       camera.lookAt(0, 0, 0);
-      model.group.rotation.z = Math.sin(ang * 2) * 0.06;
-      model.group.position.y = Math.sin(ang * 1.6) * 0.6;
-      if (model.prop) model.prop.rotation.z += 0.4;
+      const target = glb ? glb.group : model.group;
+      target.rotation.z = Math.sin(ang * 2) * 0.06;
+      target.position.y = Math.sin(ang * 1.6) * 0.6;
+      if (!glb) {
+        if (model.prop) model.prop.rotation.z += 0.4;
+      } else if (demo) {
+        // mesmos estados que o motor de voo produz (sem física): comandos em seno, trem/flaps em ciclo
+        const w = Math.sin(t * 1.3);
+        const cyc = (Math.sin(t * 0.35) + 1) / 2;
+        glb.update(dt, { rollIn: w, pitchIn: Math.sin(t * 0.9) * 0.8, yawIn: Math.sin(t * 0.7) * 0.6, flaps: cyc, spoilerPos: 0, gearPos: cyc > 0.5 ? 1 : 0, gearMoving: false, gearDown: cyc > 0.5, eng: 0.6 });
+      }
       renderer.render(scene, camera);
     };
     loop();
@@ -67,12 +120,16 @@ export default function HangarPreview({ aircraftId }: { aircraftId: string }) {
     };
     window.addEventListener("resize", onResize);
     return () => {
+      disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", onResize);
+      (glb as FactoryVisual | null)?.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     };
-  }, [aircraftId]);
+    // importedKey identifica a versão; o objeto `imported` pode mudar de identidade sem mudar de conteúdo
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aircraftId, importedKey, demo]);
 
   return <div ref={ref} className="h-full w-full" />;
 }
