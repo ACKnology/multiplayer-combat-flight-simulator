@@ -1,0 +1,485 @@
+"use client";
+/**
+ * GLBAircraft (PRD 03 §7) — instancia um modelo importado do catálogo como
+ * representação VISUAL de uma aeronave física existente.
+ *
+ *  - Geometria/materiais/animações: GLTFLoader (+ Meshopt quando presente).
+ *  - Articulações: o MESMO `ArticulationEngine` do laboratório (PRD 02), dirigido
+ *    pela conversão única `toArticulationState` — nenhuma física nova.
+ *  - Adaptador `AircraftModel`: o FlightEngine continua usando a mesma API da
+ *    geometria procedural (luzes, pós-combustão, cargas, escapamentos…).
+ *  - Pontos de montagem (armas/efeitos), cabine e LOD expostos para o motor.
+ *  - Cache: bytes por URL (LRU) + cena parseada com contagem de referências;
+ *    instâncias compartilham geometria/materiais via SkeletonUtils.clone.
+ */
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
+import { clone as skeletonClone } from "three/examples/jsm/utils/SkeletonUtils.js";
+import type { AircraftModel } from "@/sim/models";
+import type { AircraftSpec } from "@/sim/aircraft";
+import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
+import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3 } from "./catalog/manifest";
+
+// ------------------------------------------------------------------ cache de bytes (LRU)
+const BYTES_MAX = 3;
+const bytesCache = new Map<string, Promise<ArrayBuffer>>();
+
+function fetchBytes(url: string, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const hit = bytesCache.get(url);
+  if (hit) {
+    bytesCache.delete(url);
+    bytesCache.set(url, hit);
+    return hit;
+  }
+  const p = (async () => {
+    const r = await fetch(url, { signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status} ao baixar o modelo`);
+    const total = Number(r.headers.get("content-length") ?? 0);
+    if (!r.body || !total) return r.arrayBuffer();
+    // carregamento progressivo (stream com progresso)
+    const reader = r.body.getReader();
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (off + value.byteLength > total) throw new Error("tamanho recebido difere do anunciado");
+      out.set(value, off);
+      off += value.byteLength;
+      onProgress?.(off / total);
+    }
+    if (off !== total) throw new Error("download incompleto");
+    return out.buffer;
+  })();
+  p.catch(() => bytesCache.delete(url));
+  bytesCache.set(url, p);
+  while (bytesCache.size > BYTES_MAX) bytesCache.delete(bytesCache.keys().next().value as string);
+  return p;
+}
+
+// ------------------------------------------------------------------ cena parseada com refcount
+interface ParsedEntry {
+  scene: THREE.Group;
+  clips: THREE.AnimationClip[];
+  refs: number;
+  maxTex: number;
+}
+const parsed = new Map<string, Promise<ParsedEntry>>();
+
+function disposeDeep(root: THREE.Object3D) {
+  const geos = new Set<THREE.BufferGeometry>();
+  const mats = new Set<THREE.Material>();
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    if (m.geometry) geos.add(m.geometry);
+    (Array.isArray(m.material) ? m.material : [m.material]).forEach((x) => x && mats.add(x));
+  });
+  for (const m of mats) {
+    for (const v of Object.values(m)) if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose();
+    m.dispose();
+  }
+  for (const g of geos) g.dispose();
+}
+
+/** Reduz texturas maiores que `max` (dispositivos móveis / qualidade baixa). */
+function downscaleTextures(root: THREE.Object3D, max: number) {
+  if (!max || typeof document === "undefined") return 0;
+  let n = 0;
+  const seen = new Set<THREE.Texture>();
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
+      for (const v of Object.values(mat ?? {})) {
+        const tex = v as THREE.Texture;
+        if (!tex?.isTexture || seen.has(tex)) continue;
+        seen.add(tex);
+        const img = tex.image as { width?: number; height?: number } | undefined;
+        if (!img?.width || !img.height || Math.max(img.width, img.height) <= max) continue;
+        const k = max / Math.max(img.width, img.height);
+        const cv = document.createElement("canvas");
+        cv.width = Math.max(1, Math.round(img.width * k));
+        cv.height = Math.max(1, Math.round(img.height * k));
+        cv.getContext("2d")?.drawImage(img as CanvasImageSource, 0, 0, cv.width, cv.height);
+        tex.image = cv;
+        tex.needsUpdate = true;
+        n++;
+      }
+    }
+  });
+  return n;
+}
+
+async function acquire(url: string, maxTex: number, onProgress?: (p: number) => void): Promise<ParsedEntry> {
+  const key = `${url}#${maxTex}`;
+  let p = parsed.get(key);
+  if (!p) {
+    p = (async () => {
+      const bytes = await fetchBytes(url, onProgress);
+      const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      const base = url.slice(0, url.lastIndexOf("/") + 1);
+      const gltf = await loader.parseAsync(bytes.slice(0), base);
+      downscaleTextures(gltf.scene, maxTex);
+      return { scene: gltf.scene, clips: gltf.animations ?? [], refs: 0, maxTex };
+    })();
+    p.catch(() => parsed.delete(key));
+    parsed.set(key, p);
+  }
+  const e = await p;
+  e.refs++;
+  return e;
+}
+
+function release(url: string, maxTex: number) {
+  const key = `${url}#${maxTex}`;
+  const p = parsed.get(key);
+  if (!p) return;
+  void p.then((e) => {
+    e.refs--;
+    if (e.refs <= 0) {
+      parsed.delete(key);
+      disposeDeep(e.scene);
+    }
+  });
+}
+
+/** Somente diagnóstico/testes. */
+export function importedCacheStats() {
+  return { bytes: bytesCache.size, parsed: parsed.size };
+}
+
+// ------------------------------------------------------------------ instância
+export interface ImportedVisualOptions {
+  spec: AircraftSpec;
+  modelUrl: string;
+  manifest: AircraftAssetManifest;
+  /** limite de textura (px); 0 = sem redução */
+  maxTextureSize?: number;
+  onProgress?: (p: number) => void;
+}
+
+export interface MountPoints {
+  /** posição no referencial da aeronave (group local) para a n-ésima carga do tipo */
+  hardpoint(kind: HardpointKind, n: number): THREE.Vector3 | null;
+  emitter(kind: EmitterKind, n?: number): THREE.Vector3 | null;
+  count(kind: HardpointKind): number;
+}
+
+export interface ImportedVisual {
+  /** adaptador com a MESMA API da geometria procedural, consumido pelo FlightEngine */
+  model: AircraftModel;
+  manifest: AircraftAssetManifest;
+  mounts: MountPoints;
+  /** olho do piloto no referencial da aeronave (null = câmera atual do simulador) */
+  cockpitEye: THREE.Vector3 | null;
+  cockpitFov: number | null;
+  cockpitRotation: THREE.Quaternion;
+  hasCockpitNodes: boolean;
+  /** segue os estados produzidos pelo motor de voo */
+  update(dt: number, s: FlightVisualState & { gearMoving?: boolean }): void;
+  /** LOD por distância da câmera (no-op sem LODs) */
+  updateLod(cameraWorld: THREE.Vector3): void;
+  /** modo cabine: exibe apenas os nós de cabine do próprio GLB (quando configurados) */
+  setCockpitView(on: boolean): void;
+  dispose(): void;
+  info: { triangles: number; nodes: number; articulations: number; boundArticulations: number; textureDownscaled: boolean };
+}
+
+const DEG = Math.PI / 180;
+const v3 = (p: Vec3) => new THREE.Vector3(p[0], p[1], p[2]);
+
+function glowMat(color: string | number, opacity = 1) {
+  return new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, depthWrite: false, toneMapped: false });
+}
+
+/**
+ * Constrói o GLBAircraft. Lança em qualquer falha (download, decode, manifesto) —
+ * o AircraftFactory captura e cai para o procedural.
+ */
+export async function buildImportedVisual(o: ImportedVisualOptions): Promise<ImportedVisual> {
+  // manifesto é validado por schema antes de ser usado pelo simulador
+  const val = validateManifest(o.manifest);
+  if (!val.ok || !val.manifest) throw new Error(`manifesto inválido: ${val.errors.slice(0, 3).map((e) => `${e.path} ${e.message}`).join("; ")}`);
+  const m = val.manifest;
+  const maxTex = o.maxTextureSize ?? 0;
+  const entry = await acquire(o.modelUrl, maxTex, o.onProgress);
+  let disposed = false;
+  try {
+    const scene = skeletonClone(entry.scene) as THREE.Group;
+    const spec = o.spec;
+
+    const root = new THREE.Group();
+    root.name = `Imported_${m.id}_v${m.version}`;
+    const align = new THREE.Group();
+    align.name = "__align";
+    const orient = new THREE.Group();
+    orient.name = "__orient";
+    orient.rotation.set(m.orientation.x * DEG, m.orientation.y * DEG, m.orientation.z * DEG, "YXZ");
+    orient.scale.setScalar(m.scale);
+    orient.add(scene);
+    align.add(orient);
+    root.add(align);
+    let triangles = 0;
+    let nodes = 0;
+    scene.traverse((ob) => {
+      nodes++;
+      const mesh = ob as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        const g = mesh.geometry;
+        triangles += g.index ? g.index.count / 3 : (g.getAttribute("position")?.count ?? 0) / 3;
+      }
+    });
+    if (triangles === 0) throw new Error("modelo sem geometria renderizável");
+    root.updateMatrixWorld(true);
+    // alinhamento: auto = centraliza X/Z e apoia o ponto mais baixo no solo pela altura do trem do SBVS
+    if (m.alignment === "auto") {
+      const box = new THREE.Box3().setFromObject(align);
+      const c = box.getCenter(new THREE.Vector3());
+      align.position.set(-c.x, -spec.gearHeight - box.min.y, -c.z);
+    } else align.position.copy(v3(m.offset));
+    root.updateMatrixWorld(true);
+
+    /** ponto do referencial do GLB → referencial da aeronave (root local) */
+    const toAircraft = (p: Vec3) => root.worldToLocal(scene.localToWorld(v3(p)));
+    const nodeOf = (name?: string | null) => (name ? scene.getObjectByName(name) ?? null : null);
+    const livePoint = (p: Vec3, node: string | null | undefined) => {
+      const n = nodeOf(node);
+      if (!n) return toAircraft(p);
+      root.updateMatrixWorld(true);
+      return root.worldToLocal(n.getWorldPosition(new THREE.Vector3()));
+    };
+
+    // ---------- articulações (mesmo motor do laboratório)
+    const lab = labConfigFromManifest(m);
+    const art = lab.articulations.length ? new ArticulationEngine(scene) : null;
+    art?.setDefs(lab.articulations);
+    const bound = art ? lab.articulations.filter((a) => a.enabled && Boolean(scene.getObjectByName(a.objectName))).length : 0;
+
+    // ---------- animações incorporadas (clipes ligados a canais ou em loop)
+    const mixer = entry.clips.length && m.animations.length ? new THREE.AnimationMixer(scene) : null;
+    const actions: { action: THREE.AnimationAction; channel: string | null; dur: number }[] = [];
+    if (mixer) {
+      for (const a of m.animations) {
+        const clip = entry.clips.find((c) => c.name === a.clip);
+        if (!clip) continue;
+        const action = mixer.clipAction(clip);
+        action.setLoop(a.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+        action.timeScale = a.channel ? 0 : a.speed;
+        action.clampWhenFinished = true;
+        action.play();
+        actions.push({ action, channel: a.channel ?? null, dur: clip.duration });
+      }
+    }
+
+    // ---------- adaptador AircraftModel
+    const created: THREE.Object3D[] = [];
+    const add = (ob: THREE.Object3D) => {
+      root.add(ob);
+      created.push(ob);
+      return ob;
+    };
+    const len = Math.max(1, m.dimensions.length || spec.length);
+    const bulb = THREE.MathUtils.clamp(len * 0.012, 0.08, 0.35);
+    const lights = { nav: [] as THREE.Object3D[], beacons: [] as THREE.Object3D[], strobes: [] as THREE.Object3D[], landing: [] as THREE.Object3D[] };
+    for (const l of m.lights) {
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, 10, 8), glowMat(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : "#ffffff")));
+      mesh.position.copy(livePoint(l.position, l.node));
+      mesh.name = `__light_${l.id}`;
+      add(mesh);
+      (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+    }
+    const abGroups: THREE.Group[] = [];
+    const nozzleGlow: THREE.Mesh[] = [];
+    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
+    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node), r: len * 0.03 * (e.scale ?? 1), ab: true }));
+    for (const e of abPts.length ? abPts : engPts) {
+      if (!e.ab) continue;
+      const g = new THREE.Group();
+      g.position.copy(e.p);
+      const flameLen = e.r * 7;
+      const outer = new THREE.ConeGeometry(e.r * 0.95, flameLen, 16, 1, true).rotateX(Math.PI / 2).translate(0, 0, flameLen / 2);
+      const inner = new THREE.ConeGeometry(e.r * 0.6, flameLen * 0.6, 12, 1, true).rotateX(Math.PI / 2).translate(0, 0, flameLen * 0.3);
+      const mo = glowMat(0xff7a2a, 0.55);
+      mo.blending = THREE.AdditiveBlending;
+      const mi = glowMat(0x9ad0ff, 0.8);
+      mi.blending = THREE.AdditiveBlending;
+      g.add(new THREE.Mesh(outer, mo), new THREE.Mesh(inner, mi));
+      g.visible = false;
+      g.name = "__afterburner";
+      add(g);
+      abGroups.push(g);
+    }
+    for (const e of engPts) {
+      const disc = new THREE.Mesh(new THREE.CircleGeometry(e.r * 0.85, 18), glowMat(0xff8a3c, 0.1));
+      disc.position.copy(e.p).add(new THREE.Vector3(0, 0, 0.02));
+      disc.name = "__nozzle_glow";
+      add(disc);
+      nozzleGlow.push(disc);
+    }
+
+    // cargas: nó do GLB (controlado pelo motor de armas) ou marcador procedural no ponto
+    const stores = { bomb: [] as THREE.Object3D[], missileIR: [] as THREE.Object3D[], missileRAD: [] as THREE.Object3D[] };
+    const storeMat = new THREE.MeshStandardMaterial({ color: 0xd6dbe0, roughness: 0.5, metalness: 0.4 });
+    const sortedHp = (kind: HardpointKind) => m.hardpoints.filter((h) => h.kind === kind).sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    for (const kind of ["bomb", "missileIR", "missileRAD"] as const) {
+      for (const h of sortedHp(kind)) {
+        const n = nodeOf(h.node);
+        if (n) stores[kind].push(n);
+        else {
+          const geo = kind === "bomb" ? new THREE.CapsuleGeometry(0.18, 1.6, 4, 10).rotateX(Math.PI / 2) : new THREE.CylinderGeometry(0.07, 0.07, 2.9, 8).rotateX(Math.PI / 2);
+          const mesh = new THREE.Mesh(geo, storeMat);
+          mesh.position.copy(toAircraft(h.position));
+          mesh.castShadow = true;
+          mesh.name = `__store_${h.id}`;
+          add(mesh);
+          stores[kind].push(mesh);
+        }
+      }
+    }
+
+    // pontos de efeitos: fumaça/chamas de dano saem dos emissores (ou dos motores)
+    const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => toAircraft(e.position));
+    const box = new THREE.Box3().setFromObject(align);
+    const exhausts = fxPts.length ? fxPts : engPts.length ? engPts.map((e) => e.p.clone()) : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    const wingtips = [new THREE.Vector3(box.min.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2), new THREE.Vector3(box.max.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2)];
+
+    // trem: o motor anima o `gear` procedural por escala — aqui é um grupo neutro
+    // (o trem do GLB é movido pelas articulações; ocultação opcional pelo manifesto)
+    const gearDummy = new THREE.Group();
+    gearDummy.name = "__gear_proxy";
+    add(gearDummy);
+    const gearNodes = m.landingGear.hideWhenRetracted ? m.landingGear.nodes.map((n) => nodeOf(n)).filter((x): x is THREE.Object3D => Boolean(x)) : [];
+
+    const model: AircraftModel = {
+      group: root,
+      gear: gearDummy,
+      ab: abGroups,
+      nozzleGlow,
+      prop: null,
+      propDisc: null,
+      strobes: lights.strobes,
+      beacons: lights.beacons,
+      nav: lights.nav,
+      landing: lights.landing,
+      spoilers: [],
+      stores,
+      wingtips,
+      exhausts,
+      landingLight: null,
+    };
+
+    // ---------- montagens (armas/efeitos)
+    const mounts: MountPoints = {
+      count: (kind) => sortedHp(kind).length,
+      hardpoint(kind, n) {
+        const list = sortedHp(kind);
+        if (!list.length) {
+          if (kind === "missileIR" || kind === "missileRAD") {
+            const trail = m.emitters.filter((e) => e.kind === "missileTrail");
+            if (trail.length) return toAircraft(trail[Math.abs(n) % trail.length].position);
+          }
+          return null;
+        }
+        const h = list[Math.abs(n) % list.length];
+        return livePoint(h.position, h.node);
+      },
+      emitter(kind, n = 0) {
+        const list = m.emitters.filter((e) => e.kind === kind);
+        if (!list.length) return null;
+        const e = list[Math.abs(n) % list.length];
+        return livePoint(e.position, e.node);
+      },
+    };
+
+    // ---------- cabine
+    const cockpitEye = m.cockpit.eye ? toAircraft(m.cockpit.eye) : null;
+    const cockpitRotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(m.cockpit.orientation.pitch * DEG, m.cockpit.orientation.yaw * DEG, m.cockpit.orientation.roll * DEG, "YXZ"));
+    const cockpitSet = new Set<THREE.Object3D>();
+    for (const n of m.cockpit.nodes) nodeOf(n)?.traverse((x) => cockpitSet.add(x));
+    const hidden = new Map<THREE.Object3D, boolean>();
+
+    // ---------- LOD (nós do mesmo GLB)
+    const lods = m.lods.map((l) => ({ ...l, obj: nodeOf(l.node) })).filter((l) => l.obj).sort((a, b) => a.distance - b.distance);
+    const tmp = new THREE.Vector3();
+
+    let propAcc = 0;
+    const info = { triangles: Math.round(triangles), nodes, articulations: lab.articulations.length, boundArticulations: bound, textureDownscaled: maxTex > 0 };
+
+    return {
+      model,
+      manifest: m,
+      mounts,
+      cockpitEye,
+      cockpitFov: m.cockpit.fov,
+      cockpitRotation,
+      hasCockpitNodes: cockpitSet.size > 0,
+      info,
+      update(dt, s) {
+        propAcc = (propAcc + dt * (8 + s.eng * 70)) % (Math.PI * 2);
+        const st = toArticulationState({ ...s, propAngle: s.propAngle ?? (propAcc * 180) / Math.PI }, dt);
+        art?.update(dt, st);
+        if (mixer) {
+          for (const a of actions) {
+            if (!a.channel) continue;
+            const v = (st as Record<string, number | undefined>)[a.channel] ?? 0;
+            a.action.time = THREE.MathUtils.clamp(Math.abs(v), 0, 1) * a.dur;
+          }
+          mixer.update(dt);
+        }
+        if (gearNodes.length) for (const g of gearNodes) g.visible = s.gearPos > 0.05;
+      },
+      updateLod(cameraWorld) {
+        if (!lods.length) return;
+        const d = cameraWorld.distanceTo(root.getWorldPosition(tmp));
+        let pick = lods[0];
+        for (const l of lods) if (d >= l.distance) pick = l;
+        for (const l of lods) l.obj!.visible = l === pick;
+      },
+      setCockpitView(on) {
+        if (!cockpitSet.size) return;
+        if (on && !hidden.size) {
+          scene.traverse((x) => {
+            if ((x as THREE.Mesh).isMesh && !cockpitSet.has(x)) {
+              hidden.set(x, x.visible);
+              x.visible = false;
+            }
+          });
+          for (const c of created) {
+            hidden.set(c, c.visible);
+            c.visible = false;
+          }
+        } else if (!on && hidden.size) {
+          for (const [x, vis] of hidden) x.visible = vis;
+          hidden.clear();
+        }
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        mixer?.stopAllAction();
+        art?.dispose();
+        for (const c of created) {
+          c.removeFromParent();
+          c.traverse((x) => {
+            const mm = x as THREE.Mesh;
+            if (mm.isMesh) {
+              mm.geometry.dispose();
+              (mm.material as THREE.Material).dispose();
+            }
+          });
+        }
+        storeMat.dispose();
+        root.removeFromParent();
+        release(o.modelUrl, maxTex);
+      },
+    };
+  } catch (e) {
+    if (!disposed) release(o.modelUrl, maxTex);
+    throw e;
+  }
+}
