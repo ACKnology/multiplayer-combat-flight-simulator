@@ -17,6 +17,9 @@ import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic"
 import { Precip } from "./precip";
 import { FlightAudio } from "./sound";
 import type { WeatherRadarCell } from "./clouds";
+import { createAircraftVisual, defaultMaxTextureSize, type VisualDiagnostics } from "@/lib/aircraft/factory";
+import type { ImportedVisual } from "@/lib/aircraft/importedVisual";
+import type { ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { tzOf, type Airport } from "./airports";
 import { DEFAULT_WX, airDensity, fetchWeather, startEpoch, windKt, windText, type Weather } from "./weather";
 
@@ -109,6 +112,8 @@ export interface EngineOpts {
   rudderCoupled?: boolean;
   /** local de nascimento: "apron" (pátio, padrão) ou "runway" (pista) */
   spawnLocation?: "apron" | "runway";
+  /** modelo visual importado (PRD 03); ausente = geometria procedural. A física não muda. */
+  importedVisual?: ImportedModelRef | null;
   arcade: boolean;
   onSnapshot: (s: Snapshot) => void;
   onRadio: (callsign: string, text: string, kind: "pilot" | "atc" | "system") => void;
@@ -146,6 +151,9 @@ export class FlightEngine {
   scars: Scars;
   precip: Precip;
   model: AircraftModel;
+  /** GLB importado em uso (null = procedural) e diagnóstico do último carregamento */
+  private imported: ImportedVisual | null = null;
+  visualDiagnostics: VisualDiagnostics | null = null;
   world!: World;
   weapons!: WeaponSystem;
   traffic!: TrafficSystem;
@@ -321,6 +329,9 @@ export class FlightEngine {
     this.landLight.position.set(0, -0.6, -this.spec.length * 0.35);
     this.landLight.target.position.set(0, -60, -500);
     this.model.group.add(this.landLight, this.landLight.target);
+    // PRD 03: o procedural já está na cena (nunca bloqueia); o GLB importado troca
+    // apenas a representação visual quando termina de carregar.
+    if (opts.importedVisual) void this.loadImportedVisual(opts.importedVisual);
 
     this.simMs = startEpoch(tzOf(opts.airport), opts.timeMode, opts.startHour);
 
@@ -335,6 +346,62 @@ export class FlightEngine {
     cvs.addEventListener("wheel", this.onWheel, { passive: false });
     cvs.addEventListener("contextmenu", this.onContext);
     void this.init();
+  }
+
+  /** Carrega o modelo importado pelo AircraftFactory e troca SOMENTE o visual. */
+  private async loadImportedVisual(ref: ImportedModelRef) {
+    const res = await createAircraftVisual({
+      specId: this.spec.id, registration: this.opts.callsign, imported: ref,
+      maxTextureSize: defaultMaxTextureSize(this.opts.quality),
+    });
+    this.visualDiagnostics = res.diagnostics;
+    if (this.disposed) {
+      res.dispose();
+      return;
+    }
+    if (!res.imported) {
+      this.opts.onRadio("SISTEMA", `⚠ Modelo 3D importado indisponível (${res.diagnostics.error ?? "erro"}). Usando o modelo procedural.`, "system");
+      return;
+    }
+    const old = this.model;
+    const nm = res.engineModel;
+    nm.group.position.copy(old.group.position);
+    nm.group.quaternion.copy(old.group.quaternion);
+    nm.group.visible = old.group.visible;
+    old.group.remove(this.abLight, this.landLight, this.landLight.target);
+    nm.group.add(this.abLight, this.landLight, this.landLight.target);
+    this.abLight.position.copy(nm.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
+    this.scene.remove(old.group);
+    old.group.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) {
+        m.geometry?.dispose();
+        (Array.isArray(m.material) ? m.material : [m.material]).forEach((x) => x?.dispose());
+      }
+    });
+    this.scene.add(nm.group);
+    this.model = nm;
+    this.imported = res.imported;
+    const i = res.imported.info;
+    this.opts.onRadio("SISTEMA", `✈ Modelo 3D importado v${ref.version} em uso (${i.boundArticulations}/${i.articulations} articulações). Física e parâmetros do ${this.spec.short} inalterados.`, "system");
+  }
+
+  /** Estado visual atual (diagnóstico/testes). */
+  get visualInfo() {
+    return {
+      source: this.imported ? ("imported" as const) : ("procedural" as const),
+      version: this.imported?.manifest.version ?? null,
+      error: this.visualDiagnostics?.error ?? null,
+      info: this.imported?.info ?? null,
+    };
+  }
+
+  /** ponto de montagem (mundo) do GLB importado; null = usa o deslocamento atual */
+  private mountWorld(kind: "missileIR" | "missileRAD" | "bomb" | "cannon" | "countermeasure", n: number): THREE.Vector3 | null {
+    const p = this.imported?.mounts.hardpoint(kind, n);
+    if (!p) return null;
+    this.model.group.updateMatrixWorld(true);
+    return this.model.group.localToWorld(p);
   }
 
   get windString() {
@@ -833,13 +900,13 @@ export class FlightEngine {
     if (this.weapon === "bomb" && this.ammo.bomb > 0) {
       this.ammo.bomb--;
       this.fireT = 0.45;
-      this.weapons.fireBomb(this.pos.clone().addScaledVector(this.up(), -1.6), this.vel);
+      this.weapons.fireBomb(this.mountWorld("bomb", this.ammo.bomb) ?? this.pos.clone().addScaledVector(this.up(), -1.6), this.vel);
       this.blip(160, 0.15, 0.1, "sine");
     } else if (this.weapon === "missileIR" && this.ammo.missileIR > 0) {
       if (this.lockTarget) {
         this.ammo.missileIR--;
         this.fireT = 1.0;
-        this.weapons.fireIR(nose.addScaledVector(this.up(), -1), fwd, this.vel, this.lockTarget);
+        this.weapons.fireIR(this.mountWorld("missileIR", this.ammo.missileIR) ?? nose.addScaledVector(this.up(), -1), fwd, this.vel, this.lockTarget);
         this.noiseBurst(1.2, 0.35, 900, "lowpass");
       } else {
         this.opts.onRadio("SISTEMA", "Sem trava IR. Aponte o nariz para um alvo quente (blindados, drones, aeronaves) até ouvir o tom.", "system");
@@ -847,7 +914,7 @@ export class FlightEngine {
     } else if (this.weapon === "missileRAD" && this.ammo.missileRAD > 0) {
       this.ammo.missileRAD--;
       this.fireT = 1.0;
-      this.weapons.fireRadio(nose.addScaledVector(this.up(), -1), fwd, this.vel);
+      this.weapons.fireRadio(this.mountWorld("missileRAD", this.ammo.missileRAD) ?? nose.addScaledVector(this.up(), -1), fwd, this.vel);
       this.noiseBurst(1.2, 0.35, 800, "lowpass");
     }
   }
@@ -862,14 +929,14 @@ export class FlightEngine {
       const n = Math.min(2, this.cm.flare);
       this.cm.flare -= n;
       this.netFl += n;
-      this.weapons.dispenseFlares(this.pos, this.vel, this.up(), right, n);
+      this.weapons.dispenseFlares(this.mountWorld("countermeasure", 0) ?? this.pos, this.vel, this.up(), right, n);
       this.noiseBurst(0.18, 0.2, 1800, "bandpass");
     }
     if ((k.has("KeyN") || this.virtualChaff) && this.cm.chaff > 0 && this.chaffT <= 0) {
       this.chaffT = 0.45;
       this.cm.chaff -= 1;
       this.netCh += 1;
-      this.weapons.dispenseChaff(this.pos, this.vel, this.up());
+      this.weapons.dispenseChaff(this.mountWorld("countermeasure", 1) ?? this.pos, this.vel, this.up());
       this.noiseBurst(0.12, 0.14, 2600, "highpass");
     }
   }
@@ -933,7 +1000,9 @@ export class FlightEngine {
     this.crashTimer = 5;
     this.hp = 0;
     const gy = groundHeight(this.pos.x, this.pos.z);
-    this.fx.explosion(this.pos.clone(), Math.max(18, this.spec.span * 1.2), { groundY: gy, water: isWater(this.pos.x, this.pos.z) });
+    const boomLocal = this.imported?.mounts.emitter("explosion");
+    const boomAt = boomLocal ? this.model.group.localToWorld(boomLocal) : this.pos.clone();
+    this.fx.explosion(boomAt, Math.max(18, this.spec.span * 1.2), { groundY: gy, water: isWater(this.pos.x, this.pos.z) });
     this.fx.burn(this.pos.clone().setY(Math.max(this.pos.y, gy + 1)), this.spec.span * 0.2, 30000);
     this.boomSound(0, 40);
     this.model.group.visible = false;
@@ -1567,7 +1636,7 @@ export class FlightEngine {
         this.cannonT = 1 / (a10 ? 32 : 16);
         for (let i = 0; i < (a10 ? 2 : 1) && this.ammo.cannon > 0; i++) {
           this.ammo.cannon--;
-          this.weapons.fireCannon(this.pos.clone().addScaledVector(fwd, s.length * 0.48), fwd, this.vel, a10 ? 0.011 : 0.005, WEAPON_DMG[s.id] ?? 16);
+          this.weapons.fireCannon(this.mountWorld("cannon", 0) ?? this.pos.clone().addScaledVector(fwd, s.length * 0.48), fwd, this.vel, a10 ? 0.011 : 0.005, WEAPON_DMG[s.id] ?? 16);
         }
         this.blip(a10 ? 85 : 140, 0.05, 0.08, "sawtooth");
       } else if (this.weapon !== "cannon") this.fireOnce();
@@ -1626,6 +1695,11 @@ export class FlightEngine {
     mdl.stores.bomb.forEach((o, j) => (o.visible = j < this.ammo.bomb));
     mdl.stores.missileIR.forEach((o, j) => (o.visible = j < this.ammo.missileIR));
     mdl.stores.missileRAD.forEach((o, j) => (o.visible = j < this.ammo.missileRAD));
+    // GLB importado: superfícies/trem/motor seguem os MESMOS estados do motor de voo
+    this.imported?.update(dt, {
+      rollIn: this.ctl.roll, pitchIn: this.ctl.pitch, yawIn: this.ctl.yaw, flaps: this.flaps,
+      spoilerPos: this.spoilerPos, gearPos: this.gearPos, gearDown: this.gearDown(), eng: ab ? 1 : Math.min(this.eng, 0.89),
+    });
 
     this.trailT -= dt;
     if (this.trailT <= 0) {
@@ -1766,10 +1840,13 @@ export class FlightEngine {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, 60 + this.vel.length() * 0.02, 0.05);
     } else if (this.cameraMode === "cockpit") {
       const compOffset = -this.gearCompression * s.gearHeight * 0.32;
-      this.camera.position.copy(this.pos).add(new THREE.Vector3(0, s.cockpit[0] + compOffset, s.cockpit[1]).applyQuaternion(this.quat));
+      const eye = this.imported?.cockpitEye;
+      // PRD 03 §8: olho/orientação/FOV do manifesto quando configurados; senão o mecanismo atual
+      this.camera.position.copy(this.pos).add((eye ? eye.clone().setY(eye.y + compOffset) : new THREE.Vector3(0, s.cockpit[0] + compOffset, s.cockpit[1])).applyQuaternion(this.quat));
       this.camera.quaternion.copy(this.quat);
+      if (eye) this.camera.quaternion.multiply(this.imported!.cockpitRotation);
       this.camera.up.copy(up);
-      this.camera.fov = 74;
+      this.camera.fov = this.imported?.cockpitFov ?? 74;
     } else if (this.cameraMode === "tower") {
       this.camera.position.copy(this.layout.tower);
       this.camera.up.copy(UP);
@@ -1802,7 +1879,12 @@ export class FlightEngine {
       this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
     }
     this.camera.updateProjectionMatrix();
-    this.model.group.visible = !this.crashed && this.cameraMode !== "cockpit";
+    const glbCockpit = Boolean(this.imported?.hasCockpitNodes && this.imported.cockpitEye);
+    this.model.group.visible = !this.crashed && (this.cameraMode !== "cockpit" || glbCockpit);
+    if (this.imported) {
+      this.imported.setCockpitView(this.cameraMode === "cockpit" && glbCockpit);
+      this.imported.updateLod(this.camera.position);
+    }
   }
 
   // ------------------------------------------------------------ loop
@@ -2007,6 +2089,8 @@ export class FlightEngine {
     cvs.removeEventListener("wheel", this.onWheel);
     cvs.removeEventListener("contextmenu", this.onContext);
     this.audio?.dispose();
+    this.imported?.dispose();
+    this.imported = null;
     this.live?.dispose();
     this.terrain.dispose();
     setActiveTerrain(null);
