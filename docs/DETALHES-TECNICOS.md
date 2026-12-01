@@ -556,9 +556,8 @@ Layout lógico estável das chaves (gerado no servidor, nunca vindo do cliente):
   `invalid`), chaves de armazenamento, manifesto, sha256, tamanho.
 - `storage_objects` / `storage_chunks`: blobs do driver PostgreSQL.
 
-**Migração:** `npx drizzle-kit push` contra o banco de produção. O
-`drizzle.config.json` aponta para `127.0.0.1`; troque a URL (ou rode com a URL de
-produção) antes de aplicar.
+**Migração:** `npm run db:push` (usa `DATABASE_URL`; sem ela, o banco local).
+Na Vercel o script `vercel-build` aplica o schema automaticamente antes do build.
 
 ### Manifesto
 Schema TypeScript + validador próprio (`src/lib/aircraft/catalog/manifest.ts`, sem

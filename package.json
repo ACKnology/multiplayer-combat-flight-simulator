@@ -6,7 +6,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "db:push": "drizzle-kit push --force",
+    "vercel-build": "drizzle-kit push --force && next build"
   },
   "dependencies": {
     "@types/three": "^0.186.0",
