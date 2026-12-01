@@ -579,7 +579,41 @@ existem no GLB.
 | POST | `/:aircraftId/versions/:v/validate` | valida arquivo + manifesto |
 | POST | `/:aircraftId/versions/:v/activate` | ativa (só se `validated`) |
 | POST | `/:aircraftId/rollback` | volta à versão ativa anterior |
-| GET | `/:aircraftId/versions/:v/files/*` | serve arquivo (ETag, cache imutável) |
+| GET | `/:aircraftId/versions/:v/files/*` | serve arquivo (ETag, cache imutável); `?part=n` ou `Range` para partes |
+| POST | `/:aircraftId/uploads` | inicia upload em partes → `uploadId` + `chunkSize` |
+| PUT | `/:aircraftId/uploads/:uploadId/files/:i/chunks/:n` | envia uma parte (bytes crus, ≤ 3,5 MiB) |
+| POST | `/:aircraftId/uploads/:uploadId/complete` | monta, confere sha256 → nova versão `draft` |
+
+#### Upload e download em partes (limite de 4,5 MB da Vercel)
+Na Vercel, o **corpo da requisição e a resposta** de uma Function são limitados a
+4,5 MB (acima disso: HTTP 413). Por isso:
+
+- **Upload em partes** (`chunkedUpload.ts`, `chunkedHttp.ts`). O cliente (`client.ts`)
+  usa esse fluxo automaticamente quando o total passa de 3,5 MB; abaixo disso segue o
+  multipart único, que continua funcionando.
+  1. `POST /uploads` com `{ files: [{ kind: "model"|"thumbnail"|"texture", name, size, sha256 }] }`:
+     o servidor valida nomes (sanitizados), extensões, tamanhos e limites e devolve
+     `uploadId` e `chunkSize` (3,5 MiB).
+  2. `PUT …/files/:i/chunks/:n` com `application/octet-stream`: cada parte precisa ter
+     exatamente o tamanho esperado (acima do limite → 413). O reenvio é idempotente. O
+     cliente envia 2 partes em paralelo e tenta cada uma até 3 vezes, mostrando o
+     progresso no painel.
+  3. `POST …/complete` com `{ manifest }`: o servidor monta cada arquivo, confere tamanho
+     e sha256 e chama o mesmo `createDraftVersion` do multipart (mesma semântica de
+     rascunho). Se faltar parte, responde **409** com a lista `missing`. Se o sha256
+     não bater, responde **400**. Nos dois casos o staging fica guardado para reenvio.
+  - O staging usa o próprio `StorageDriver` (funciona entre invocações serverless), sob
+    `uploads/<uploadId>/meta.json` e `uploads/<uploadId>/f<i>/c<n>`. As chaves são geradas
+    pelo servidor e o `uploadId` traz o instante de criação. Depois do `complete` o
+    staging é apagado. Uploads abandonados expiram em **24 h** (410) e são limpos a
+    cada novo init. O token de administração é exigido em todas as chamadas.
+- **Download em partes**: o `GLBAircraft` (`importedVisual.ts`) baixa arquivos do
+  catálogo com `fetchInParts` (`transfer.ts`), usando `?part=n` (partes de 3,5 MiB, URL
+  única por parte, cacheável) e concatenando. Texturas externas também vêm em partes e
+  passam ao GLTFLoader por `blob:`. O servidor também aceita `Range: bytes=…` (206,
+  recortado a 3,5 MiB). Sem parâmetros, o arquivo vai inteiro (compatível, mas na
+  Vercel só funciona até 4,5 MB). O driver PostgreSQL lê só os blocos `bytea` que
+  cobrem o intervalo pedido (`getRange`).
 
 Segurança: extensões permitidas + tipo confirmado pelos bytes (magic/cabeçalho GLB),
 limites configuráveis, nomes sanitizados, URIs externas ou executáveis recusadas,
@@ -625,7 +659,9 @@ inválido) → modelo procedural, erro registrado e diagnóstico visível no han
   `AIRCRAFT_MAX_THUMBNAIL_KB`, `AIRCRAFT_MAX_TEXTURES`.
 
 ### Testes
-- `node scripts/test-catalog.mjs` (27): manifesto, sanitização, cabeçalho GLB,
+- `node scripts/test-catalog.mjs` (36; +9 do upload/download em partes: partes fora de
+  ordem, parte faltando, sha256 divergente, parte grande demais, nomes maliciosos,
+  token ausente, expiração, `?part`/`Range` e `readRange` nos drivers): manifesto, sanitização, cabeçalho GLB,
   checksum, máquina de estados de versão, contrato dos drivers (memória e fs),
   vetor SigV4, fluxo completo do serviço e integração com articulações.
 - E2E (PostgreSQL 17 local + Chromium headless; `scripts/e2e-catalog-*.{mjs,py}`):
@@ -634,6 +670,9 @@ inválido) → modelo procedural, erro registrado e diagnóstico visível no han
   leme 20,4°, flaps 34,6°, trem girando ao recolher), física inalterada; v2 pelo
   Inspector → ativar → voltar à v1; arquivo apagado e banco parado → fallback
   procedural com diagnóstico.
+- `scripts/e2e-catalog-chunked.mjs`: GLB sintético de ~12 MB pelo upload em partes
+  contra `next dev` com PostgreSQL, validação, download em partes com sha256 conferido.
+  Nenhum corpo de requisição ou resposta passa de 3,5 MiB.
 - Correção do PRD 02: o preset padrão de flaps dava deflexão zero; agora inverte o
   comando por padrão (com teste).
 

@@ -1,5 +1,5 @@
 /** Driver em memória — usado nos testes de contrato e como referência. NÃO persistente. */
-import type { ObjectInfo, StorageDriver, StoredObject } from "./types";
+import type { ObjectInfo, RangeRead, StorageDriver, StoredObject } from "./types";
 
 export class MemoryStorage implements StorageDriver {
   readonly name = "memory";
@@ -24,6 +24,14 @@ export class MemoryStorage implements StorageDriver {
     this.check();
     const o = this.objects.get(key);
     return o ? { key, contentType: o.contentType, size: o.size, sha256: o.sha256 } : null;
+  }
+  async getRange(key: string, start: number, end: number): Promise<RangeRead | null> {
+    this.check();
+    const o = this.objects.get(key);
+    if (!o) return null;
+    const s = Math.max(0, Math.min(start, o.size));
+    const e = Math.max(s, Math.min(end, o.size));
+    return { data: o.data.slice(s, e), size: o.size, contentType: o.contentType, sha256: o.sha256 };
   }
   async delete(key: string) {
     this.check();

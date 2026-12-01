@@ -4,6 +4,7 @@
  * nunca são bloqueados (fallback procedural).
  */
 import type { AircraftAssetManifest, CatalogAircraftId, ValidationIssue } from "./manifest";
+import { CHUNKED_UPLOAD_THRESHOLD, runPool, TransferError, withRetry } from "./transfer";
 
 export interface VersionSummaryDto {
   version: number;
@@ -139,16 +140,93 @@ const adminHeaders = (): Record<string, string> => {
   return t ? { "x-aircraft-admin-token": t } : {};
 };
 
-export async function uploadVersion(
-  aircraftId: CatalogAircraftId,
-  files: { model: Blob; modelName: string; manifest: AircraftAssetManifest; thumbnail?: Blob | null; textures?: { name: string; blob: Blob }[] }
-): Promise<VersionSummaryDto> {
+export interface UploadFiles {
+  model: Blob;
+  modelName: string;
+  manifest: AircraftAssetManifest;
+  thumbnail?: Blob | null;
+  textures?: { name: string; blob: Blob }[];
+}
+export interface UploadProgress {
+  /** bytes já confirmados pelo servidor */
+  sent: number;
+  total: number;
+  /** partes concluídas / total (upload em partes) */
+  chunksDone: number;
+  chunksTotal: number;
+  phase: "hash" | "upload" | "complete";
+}
+
+/**
+ * Cria uma nova versão em rascunho. Acima de ~3,5 MB usa o upload em partes
+ * (corpos de requisição na Vercel são limitados a 4,5 MB); abaixo, o multipart único.
+ */
+export async function uploadVersion(aircraftId: CatalogAircraftId, files: UploadFiles, opts: { onProgress?: (p: UploadProgress) => void; forceChunked?: boolean } = {}): Promise<VersionSummaryDto> {
+  const manifestText = JSON.stringify(files.manifest);
+  const total = files.model.size + (files.thumbnail?.size ?? 0) + (files.textures ?? []).reduce((a, t) => a + t.blob.size, 0) + manifestText.length;
+  if (opts.forceChunked || total > CHUNKED_UPLOAD_THRESHOLD) return uploadVersionChunked(aircraftId, files, manifestText, opts.onProgress);
   const fd = new FormData();
   fd.set("model", files.model, files.modelName);
-  fd.set("manifest", JSON.stringify(files.manifest));
+  fd.set("manifest", manifestText);
   if (files.thumbnail) fd.set("thumbnail", files.thumbnail, files.thumbnail.type === "image/png" ? "thumbnail.png" : "thumbnail.webp");
   for (const t of files.textures ?? []) fd.append("textures", t.blob, t.name);
   const d = await fetchJson<{ version: VersionSummaryDto }>(`${API}/${aircraftId}/versions`, { method: "POST", body: fd, headers: adminHeaders(), timeoutMs: 300000 });
+  opts.onProgress?.({ sent: total, total, chunksDone: 1, chunksTotal: 1, phase: "complete" });
+  return d.version;
+}
+
+async function sha256Blob(b: Blob): Promise<string> {
+  const h = await crypto.subtle.digest("SHA-256", await b.arrayBuffer());
+  return Array.from(new Uint8Array(h), (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** Lança TransferError com a mensagem do servidor (status decide se `withRetry` repete). */
+async function sendJson<T>(url: string, init: RequestInit, timeoutMs: number): Promise<T> {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { ...init, signal: ctl.signal }).catch((e: unknown) => {
+      throw new TransferError(0, e instanceof Error ? (e.name === "AbortError" ? "tempo esgotado" : e.message) : String(e));
+    });
+    const d = (await r.json().catch(() => ({}))) as T & { error?: string };
+    if (!r.ok) throw new TransferError(r.status, d.error || `HTTP ${r.status}`);
+    return d;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** Upload em partes: init → PUT de cada parte (concorrência 2, até 3 tentativas) → complete. */
+export async function uploadVersionChunked(aircraftId: CatalogAircraftId, files: UploadFiles, manifestText: string, onProgress?: (p: UploadProgress) => void): Promise<VersionSummaryDto> {
+  const blobs: { kind: "model" | "thumbnail" | "texture"; name: string; blob: Blob }[] = [{ kind: "model", name: files.modelName, blob: files.model }];
+  if (files.thumbnail) blobs.push({ kind: "thumbnail", name: files.thumbnail.type === "image/png" ? "thumbnail.png" : "thumbnail.webp", blob: files.thumbnail });
+  for (const t of files.textures ?? []) blobs.push({ kind: "texture", name: t.name, blob: t.blob });
+  const total = blobs.reduce((a, b) => a + b.blob.size, 0);
+  onProgress?.({ sent: 0, total, chunksDone: 0, chunksTotal: 0, phase: "hash" });
+  const specs: { kind: string; name: string; size: number; sha256: string }[] = [];
+  for (const b of blobs) specs.push({ kind: b.kind, name: b.name, size: b.blob.size, sha256: await sha256Blob(b.blob) });
+
+  const json = { ...adminHeaders(), "content-type": "application/json" };
+  const init = await withRetry(() =>
+    sendJson<{ uploadId: string; chunkSize: number; files: { index: number; size: number; chunks: number }[] }>(`${API}/${aircraftId}/uploads`, { method: "POST", headers: json, body: JSON.stringify({ files: specs }) }, 30000)
+  );
+  const cs = init.chunkSize;
+  const jobs = init.files.flatMap((f) => Array.from({ length: f.chunks }, (_, n) => ({ index: f.index, n, start: n * cs, end: Math.min(f.size, (n + 1) * cs) })));
+  let sent = 0;
+  let done = 0;
+  onProgress?.({ sent, total, chunksDone: 0, chunksTotal: jobs.length, phase: "upload" });
+  await runPool(jobs, 2, async (j) => {
+    const part = blobs[j.index].blob.slice(j.start, j.end);
+    await withRetry(() =>
+      sendJson(`${API}/${aircraftId}/uploads/${init.uploadId}/files/${j.index}/chunks/${j.n}`, { method: "PUT", headers: { ...adminHeaders(), "content-type": "application/octet-stream" }, body: part }, 120000)
+    );
+    sent += j.end - j.start;
+    done++;
+    onProgress?.({ sent, total, chunksDone: done, chunksTotal: jobs.length, phase: "upload" });
+  });
+  onProgress?.({ sent, total, chunksDone: done, chunksTotal: jobs.length, phase: "complete" });
+  // complete não é repetido em 5xx: pode já ter criado a versão (evita duplicar)
+  const d = await sendJson<{ version: VersionSummaryDto }>(`${API}/${aircraftId}/uploads/${init.uploadId}/complete`, { method: "POST", headers: json, body: JSON.stringify({ manifest: manifestText }) }, 300000);
   return d.version;
 }
 export async function validateVersionRemote(aircraftId: string, version: number): Promise<VersionSummaryDto> {

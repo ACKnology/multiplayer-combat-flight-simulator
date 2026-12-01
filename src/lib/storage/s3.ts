@@ -8,7 +8,7 @@
  * não foi executado contra um bucket real neste ambiente.
  */
 import { createHash, createHmac } from "node:crypto";
-import type { ObjectInfo, StorageDriver, StoredObject } from "./types";
+import type { ObjectInfo, RangeRead, StorageDriver, StoredObject } from "./types";
 import { StorageUnavailableError } from "./types";
 
 export interface S3Config {
@@ -120,6 +120,19 @@ export class S3Storage implements StorageDriver {
     if (!r.ok) throw new StorageUnavailableError(`S3 GET ${r.status}`);
     const data = new Uint8Array(await r.arrayBuffer());
     return { key, data, contentType: r.headers.get("content-type") ?? "application/octet-stream", size: data.byteLength, sha256: r.headers.get("x-amz-meta-sha256") };
+  }
+  async getRange(key: string, start: number, end: number): Promise<RangeRead | null> {
+    const info = await this.head(key);
+    if (!info) return null;
+    const s = Math.max(0, Math.min(start, info.size));
+    const e = Math.max(s, Math.min(end, info.size));
+    if (e === s) return { data: new Uint8Array(0), size: info.size, contentType: info.contentType, sha256: info.sha256 };
+    const r = await this.req("GET", this.url(key), undefined, { range: `bytes=${s}-${e - 1}` });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new StorageUnavailableError(`S3 GET(range) ${r.status}`);
+    let data = new Uint8Array(await r.arrayBuffer());
+    if (r.status === 200) data = data.slice(s, e); // servidor ignorou Range
+    return { data, size: info.size, contentType: info.contentType, sha256: info.sha256 };
   }
   async head(key: string): Promise<ObjectInfo | null> {
     const r = await this.req("HEAD", this.url(key));

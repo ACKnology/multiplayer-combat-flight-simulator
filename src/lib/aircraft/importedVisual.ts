@@ -19,7 +19,28 @@ import { clone as skeletonClone } from "three/examples/jsm/utils/SkeletonUtils.j
 import type { AircraftModel } from "@/sim/models";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
+import { inspectGlb } from "./catalog/files";
+import { fetchInParts } from "./catalog/transfer";
 import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3 } from "./catalog/manifest";
+
+const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
+
+/**
+ * Texturas externas (`textures/x.png`) de um GLB do catálogo também podem passar
+ * de 4,5 MB: são baixadas em partes e entregues ao GLTFLoader por blob: URLs.
+ */
+async function externalTextureUrls(glb: ArrayBuffer, base: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!isCatalogUrl(base) || typeof URL.createObjectURL !== "function") return out;
+  const uris = inspectGlb(new Uint8Array(glb)).externalImageUris;
+  for (const uri of uris) {
+    const full = base + uri;
+    if (out.has(full)) continue;
+    const bytes = await fetchInParts(full);
+    out.set(full, URL.createObjectURL(new Blob([bytes])));
+  }
+  return out;
+}
 
 // ------------------------------------------------------------------ cache de bytes (LRU)
 const BYTES_MAX = 3;
@@ -33,6 +54,9 @@ function fetchBytes(url: string, onProgress?: (p: number) => void, signal?: Abor
     return hit;
   }
   const p = (async () => {
+    // arquivos do catálogo passam por Function: na Vercel a resposta é limitada a
+    // 4,5 MB → baixa em partes de 3,5 MiB (`?part=n`) e concatena
+    if (isCatalogUrl(url)) return fetchInParts(url, { onProgress, signal });
     const r = await fetch(url, { signal });
     if (!r.ok) throw new Error(`HTTP ${r.status} ao baixar o modelo`);
     const total = Number(r.headers.get("content-length") ?? 0);
@@ -120,10 +144,13 @@ async function acquire(url: string, maxTex: number, onProgress?: (p: number) => 
   if (!p) {
     p = (async () => {
       const bytes = await fetchBytes(url, onProgress);
-      const loader = new GLTFLoader();
-      loader.setMeshoptDecoder(MeshoptDecoder);
       const base = url.slice(0, url.lastIndexOf("/") + 1);
-      const gltf = await loader.parseAsync(bytes.slice(0), base);
+      const blobs = await externalTextureUrls(bytes, base);
+      const manager = new THREE.LoadingManager();
+      if (blobs.size) manager.setURLModifier((u) => blobs.get(u) ?? u);
+      const loader = new GLTFLoader(manager);
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      const gltf = await loader.parseAsync(bytes.slice(0), base).finally(() => blobs.forEach((b) => URL.revokeObjectURL(b)));
       const downscaled = downscaleTextures(gltf.scene, maxTex);
       return { scene: gltf.scene, clips: gltf.animations ?? [], refs: 0, maxTex, downscaled };
     })();

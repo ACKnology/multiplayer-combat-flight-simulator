@@ -22,7 +22,10 @@ import { MemoryStorage } from "../../../storage/memory";
 import { FsStorage } from "../../../storage/fs";
 import { assetKey, isValidKey } from "../../../storage/keys";
 import { signV4 } from "../../../storage/s3";
-import type { StorageDriver } from "../../../storage/types";
+import { readRange, type StorageDriver } from "../../../storage/types";
+import { initChunkedUpload, putUploadChunk, completeChunkedUpload, UPLOAD_CHUNK_SIZE, UPLOAD_PREFIX, UPLOAD_TTL_MS } from "../chunkedUpload";
+import { initUploadHttp, putChunkHttp, completeUploadHttp, serveFileHttp, parseRange } from "../chunkedHttp";
+import { fetchInParts, TRANSFER_PART_SIZE } from "../transfer";
 
 // ------------------------------------------------------------------ fixtures
 function art(id: string, channel: ArticulationDef["channel"], objectName: string, extra: Partial<ArticulationDef> = {}): ArticulationDef {
@@ -412,4 +415,247 @@ test("preset do laboratório: flaps (máx negativo) deflete com comando positivo
   e.setDefs(defs);
   for (let i = 0; i < 240; i++) e.update(1 / 60, { flaps: 1 });
   assert.ok(Math.abs(e.valueOf(defs[0].id)) > 30, `valor ${e.valueOf(defs[0].id)}`);
+});
+
+// ------------------------------------------------------------------ upload em partes (limite de 4,5 MB da Vercel)
+/** GLB válido inflado com um chunk desconhecido (só gera aviso) até ~`extra` bytes a mais. */
+function bigGlb(extra: number, tag: "v1" | "v2" = "v1"): Uint8Array {
+  const base = syntheticAircraftGlb(tag);
+  const pad = Math.ceil(extra / 4) * 4;
+  const out = new Uint8Array(base.byteLength + 8 + pad);
+  out.set(base);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(8, out.byteLength, true);
+  dv.setUint32(base.byteLength, pad, true);
+  dv.setUint32(base.byteLength + 4, 0x5458454e, true); // tipo desconhecido → aviso
+  for (let i = base.byteLength + 8; i < out.byteLength; i++) out[i] = (i * 31 + 7) & 0xff;
+  return out;
+}
+const specOf = (kind: "model" | "thumbnail" | "texture", name: string, b: Uint8Array) => ({ kind, name, size: b.byteLength, sha256: sha256Hex(b) });
+const chunksOf = (b: Uint8Array, cs: number) => Array.from({ length: Math.ceil(b.byteLength / cs) }, (_, n) => b.subarray(n * cs, Math.min(b.byteLength, (n + 1) * cs)));
+const statusOf = async (p: Promise<unknown>) => {
+  try {
+    await p;
+    return 0;
+  } catch (e) {
+    return e instanceof CatalogError ? e.status : -1;
+  }
+};
+
+test("upload em partes: init → partes fora de ordem → complete cria rascunho idêntico ao multipart; staging limpo", async () => {
+  const d = deps();
+  const model = bigGlb(9 * 1024 * 1024); // ~9 MB → 3 partes
+  const init = await initChunkedUpload("f16", { files: [specOf("model", "F16 Grande.GLB", model), specOf("thumbnail", "t.webp", WEBP), specOf("texture", "../Pintura.PNG", PNG)] }, d);
+  assert.equal(init.chunkSize, UPLOAD_CHUNK_SIZE);
+  assert.ok(init.chunkSize <= 3.5 * 1024 * 1024);
+  assert.deepEqual(init.files.map((f) => [f.kind, f.name, f.chunks]), [["model", "f16-grande.glb", 3], ["thumbnail", "t.webp", 1], ["texture", "pintura.png", 1]]);
+  const parts = chunksOf(model, init.chunkSize);
+  for (const n of [2, 0, 1]) await putUploadChunk("f16", init.uploadId, 0, n, parts[n], d);
+  await putUploadChunk("f16", init.uploadId, 0, 1, parts[1], d); // reenvio idempotente
+  await putUploadChunk("f16", init.uploadId, 2, 0, PNG, d);
+  await putUploadChunk("f16", init.uploadId, 1, 0, WEBP, d);
+  // staging só usa chaves geradas pelo servidor
+  for (const k of await d.storage.list(UPLOAD_PREFIX)) assert.match(k, new RegExp(`^uploads/${init.uploadId}/(meta\\.json|f\\d+/c\\d+)$`));
+  const v = await completeChunkedUpload("f16", init.uploadId, { manifest: enc(f16Manifest()) }, d);
+  assert.equal(v.version, 1);
+  assert.equal(v.status, "draft");
+  assert.equal(v.checksum, sha256Hex(model));
+  assert.deepEqual(v.textures, ["pintura.png"]);
+  assert.deepEqual(await d.storage.list(UPLOAD_PREFIX), [], "staging apagado");
+  const stored = await readVersionFile("f16", 1, "model.glb", d);
+  assert.equal(sha256Hex(stored.data), sha256Hex(model));
+  const val = await validateVersion("f16", 1, d);
+  assert.equal(val.status, "validated", JSON.stringify(val.errors));
+  assert.equal(await statusOf(completeChunkedUpload("f16", init.uploadId, { manifest: enc(f16Manifest()) }, d)), 404, "complete não repete");
+});
+
+test("upload em partes: parte faltando → 409 com a lista; reenvio e complete funcionam", async () => {
+  const d = deps();
+  const model = bigGlb(5 * 1024 * 1024);
+  const init = await initChunkedUpload("f16", { files: [specOf("model", "m.glb", model)] }, d);
+  const parts = chunksOf(model, init.chunkSize);
+  await putUploadChunk("f16", init.uploadId, 0, 0, parts[0], d);
+  await assert.rejects(
+    () => completeChunkedUpload("f16", init.uploadId, { manifest: enc(f16Manifest()) }, d),
+    (e: unknown) => e instanceof CatalogError && e.status === 409 && JSON.stringify(e.details) === JSON.stringify({ missing: [{ index: 0, chunks: [1] }] })
+  );
+  assert.equal(d.repo.versions.length, 0);
+  await putUploadChunk("f16", init.uploadId, 0, 1, parts[1], d);
+  const v = await completeChunkedUpload("f16", init.uploadId, { manifest: enc(f16Manifest()) }, d);
+  assert.equal(v.fileSize, model.byteLength);
+});
+
+test("upload em partes: sha256 divergente → 400 e nenhuma versão criada", async () => {
+  const d = deps();
+  const model = bigGlb(4 * 1024 * 1024);
+  const init = await initChunkedUpload("f16", { files: [{ ...specOf("model", "m.glb", model), sha256: "0".repeat(64) }] }, d);
+  for (const [n, p] of chunksOf(model, init.chunkSize).entries()) await putUploadChunk("f16", init.uploadId, 0, n, p, d);
+  assert.equal(await statusOf(completeChunkedUpload("f16", init.uploadId, { manifest: enc(f16Manifest()) }, d)), 400);
+  assert.equal(d.repo.versions.length, 0);
+  // conteúdo adulterado numa parte também é pego
+  const d2 = deps();
+  const i2 = await initChunkedUpload("f16", { files: [specOf("model", "m.glb", model)] }, d2);
+  const ps = chunksOf(model, i2.chunkSize);
+  const bad = ps[1].slice();
+  bad[0] ^= 0xff;
+  await putUploadChunk("f16", i2.uploadId, 0, 0, ps[0], d2);
+  await putUploadChunk("f16", i2.uploadId, 0, 1, bad, d2);
+  assert.equal(await statusOf(completeChunkedUpload("f16", i2.uploadId, { manifest: enc(f16Manifest()) }, d2)), 400);
+});
+
+test("upload em partes: parte acima do limite → 413, tamanho errado → 400, índices fora → 404", async () => {
+  const d = deps();
+  const model = bigGlb(4 * 1024 * 1024);
+  const init = await initChunkedUpload("f16", { files: [specOf("model", "m.glb", model)] }, d);
+  const over = new Uint8Array(UPLOAD_CHUNK_SIZE + 1);
+  assert.equal(await statusOf(putUploadChunk("f16", init.uploadId, 0, 0, over, d)), 413);
+  assert.equal(await statusOf(putUploadChunk("f16", init.uploadId, 0, 1, new Uint8Array(10), d)), 400);
+  assert.equal(await statusOf(putUploadChunk("f16", init.uploadId, 0, 2, new Uint8Array(10), d)), 404);
+  assert.equal(await statusOf(putUploadChunk("f16", init.uploadId, 5, 0, new Uint8Array(10), d)), 404);
+  assert.equal(await statusOf(putUploadChunk("a10", init.uploadId, 0, 0, model.subarray(0, UPLOAD_CHUNK_SIZE), d)), 404, "upload de outra aeronave");
+  // via HTTP: corpo acima do limite é cortado antes de ler tudo
+  const res = await putChunkHttp(
+    new Request(`http://x/api/aircraft-assets/f16/uploads/${init.uploadId}/files/0/chunks/0`, { method: "PUT", body: over, headers: { "content-type": "application/octet-stream" } }),
+    { aircraftId: "f16", uploadId: init.uploadId, index: "0", n: "0" },
+    async () => d
+  );
+  assert.equal(res.status, 413);
+  // limite de tamanho do arquivo é checado já no init
+  assert.equal(await statusOf(initChunkedUpload("f16", { files: [specOf("model", "m.glb", model)] }, { ...d, limits: { maxModelBytes: 1024, maxTextureBytes: 1, maxThumbBytes: 1, maxTextures: 1 } })), 413);
+});
+
+test("upload em partes: nomes maliciosos, ids forjados e lista inválida", async () => {
+  const d = deps();
+  const glb = syntheticAircraftGlb();
+  const st = (files: unknown, id = "f16") => statusOf(initChunkedUpload(id, { files }, d));
+  assert.equal(await st([specOf("model", "../../x.exe", glb)]), 400);
+  assert.equal(await st([specOf("model", "m.glb", glb), specOf("texture", "../../evil.svg", PNG)]), 400);
+  assert.equal(await st([specOf("model", "m.glb", glb), specOf("texture", "a.png", PNG), specOf("texture", "A.PNG", PNG)]), 400, "duplicada após sanitização");
+  assert.equal(await st([specOf("model", "m.glb", glb), specOf("model", "n.glb", glb)]), 400);
+  assert.equal(await st([specOf("texture", "a.png", PNG)]), 400, "sem modelo");
+  assert.equal(await st([{ kind: "model", name: "m.glb", size: -1, sha256: "x" }]), 400);
+  assert.equal(await st([{ kind: "script", name: "m.glb", size: 1, sha256: "0".repeat(64) }]), 400);
+  assert.equal(await st([specOf("model", "m.glb", glb)], "../etc"), 404);
+  const ok = await initChunkedUpload("f16", { files: [specOf("model", "../../../aircraft/a10/v1/model.glb", glb)] }, d);
+  assert.equal(ok.files[0].name, "model.glb", "diretórios descartados");
+  for (const k of await d.storage.list("")) assert.ok(k.startsWith(`uploads/${ok.uploadId}/`), k);
+  for (const forged of ["../../aircraft/f16/v1", "ZZZ", `${ok.uploadId}/../x`]) assert.equal(await statusOf(putUploadChunk("f16", forged, 0, 0, glb, d)), 404, forged);
+});
+
+test("upload em partes: token de administração exigido em init, PUT e complete", async () => {
+  const prev = process.env.AIRCRAFT_ADMIN_TOKEN;
+  process.env.AIRCRAFT_ADMIN_TOKEN = "s3cret-token";
+  try {
+    const d = deps();
+    let touched = 0;
+    const get = async () => {
+      touched++;
+      return d;
+    };
+    const glb = syntheticAircraftGlb();
+    const initBody = JSON.stringify({ files: [specOf("model", "m.glb", glb)] });
+    const mk = (headers: Record<string, string> = {}) => new Request("http://x/api/aircraft-assets/f16/uploads", { method: "POST", body: initBody, headers: { "content-type": "application/json", ...headers } });
+    assert.equal((await initUploadHttp(mk(), "f16", get)).status, 401);
+    assert.equal((await initUploadHttp(mk({ "x-aircraft-admin-token": "errado" }), "f16", get)).status, 403);
+    const id = "0".repeat(36);
+    assert.equal((await putChunkHttp(new Request("http://x/", { method: "PUT", body: glb as unknown as BodyInit }), { aircraftId: "f16", uploadId: id, index: "0", n: "0" }, get)).status, 401);
+    assert.equal((await completeUploadHttp(new Request("http://x/", { method: "POST", body: "{}" }), { aircraftId: "f16", uploadId: id }, get)).status, 401);
+    assert.equal(touched, 0, "nada acessado sem token");
+    // fluxo completo autenticado via handlers HTTP
+    const auth = { "x-aircraft-admin-token": "s3cret-token" };
+    const r1 = await initUploadHttp(mk(auth), "f16", get);
+    assert.equal(r1.status, 201);
+    const j = (await r1.json()) as { uploadId: string };
+    const r2 = await putChunkHttp(new Request("http://x/", { method: "PUT", body: glb as unknown as BodyInit, headers: { ...auth, "content-type": "application/octet-stream" } }), { aircraftId: "f16", uploadId: j.uploadId, index: "0", n: "0" }, get);
+    assert.equal(r2.status, 200);
+    const r3 = await completeUploadHttp(new Request("http://x/", { method: "POST", body: JSON.stringify({ manifest: enc(f16Manifest()) }), headers: { ...auth, authorization: "" } }), { aircraftId: "f16", uploadId: j.uploadId }, get);
+    assert.equal(r3.status, 201);
+    assert.equal(((await r3.json()) as { version: { version: number } }).version.version, 1);
+  } finally {
+    if (prev === undefined) delete process.env.AIRCRAFT_ADMIN_TOKEN;
+    else process.env.AIRCRAFT_ADMIN_TOKEN = prev;
+  }
+});
+
+test("upload em partes: uploads abandonados expiram (410) e são limpos no próximo init", async () => {
+  let t = Date.parse("2026-01-01T00:00:00Z");
+  const d: CatalogDeps & { storage: MemoryStorage } = { storage: new MemoryStorage(), repo: new MemoryCatalogRepository(), now: () => t };
+  const glb = syntheticAircraftGlb();
+  const old = await initChunkedUpload("f16", { files: [specOf("model", "m.glb", glb)] }, d);
+  await putUploadChunk("f16", old.uploadId, 0, 0, glb, d);
+  await d.storage.put("uploads/lixo/qualquer", new Uint8Array(1), "application/octet-stream");
+  t += UPLOAD_TTL_MS + 60_000;
+  assert.equal(await statusOf(putUploadChunk("f16", old.uploadId, 0, 0, glb, d)), 410);
+  await putUploadChunk("f16", (await initChunkedUpload("f16", { files: [specOf("model", "m.glb", glb)] }, d)).uploadId, 0, 0, glb, d);
+  const left = await d.storage.list(UPLOAD_PREFIX);
+  assert.ok(left.every((k) => !k.startsWith(`uploads/${old.uploadId}/`) && !k.startsWith("uploads/lixo/")), left.join(","));
+  assert.equal(left.length, 2, "só o upload novo (meta + 1 parte)");
+});
+
+// ------------------------------------------------------------------ download em partes (respostas ≤ 3,5 MiB)
+test("download em partes: ?part=n, Range 206/416 e fetchInParts remonta um modelo > 4,5 MB", async () => {
+  const d = deps();
+  const model = bigGlb(10 * 1024 * 1024);
+  await createDraftVersion({ aircraftId: "f16", model: { name: "m.glb", bytes: model }, manifest: enc(f16Manifest()) }, d);
+  const params = { aircraftId: "f16", version: "1", path: ["model.glb"] };
+  const serve = (url: string, headers: Record<string, string> = {}) => serveFileHttp(new Request(url, { headers }), params, async () => d);
+  const URL0 = "http://x/api/aircraft-assets/f16/versions/1/files/model.glb";
+
+  const p0 = await serve(`${URL0}?part=0`);
+  assert.equal(p0.status, 200);
+  assert.equal(p0.headers.get("x-asset-size"), String(model.byteLength));
+  assert.equal(p0.headers.get("x-asset-parts"), String(Math.ceil(model.byteLength / TRANSFER_PART_SIZE)));
+  assert.equal((await p0.arrayBuffer()).byteLength, TRANSFER_PART_SIZE);
+  const last = Math.ceil(model.byteLength / TRANSFER_PART_SIZE) - 1;
+  const pl = new Uint8Array(await (await serve(`${URL0}?part=${last}`)).arrayBuffer());
+  assert.deepEqual(pl, model.subarray(last * TRANSFER_PART_SIZE));
+  assert.equal((await serve(`${URL0}?part=99`)).status, 416);
+  assert.equal((await serve(`${URL0}?part=-1`)).status, 400);
+  const etag = p0.headers.get("etag")!;
+  assert.equal((await serve(`${URL0}?part=0`, { "if-none-match": etag })).status, 304);
+
+  const r = await serve(URL0, { range: "bytes=100-199" });
+  assert.equal(r.status, 206);
+  assert.equal(r.headers.get("content-range"), `bytes 100-199/${model.byteLength}`);
+  assert.deepEqual(new Uint8Array(await r.arrayBuffer()), model.subarray(100, 200));
+  const big = await serve(URL0, { range: "bytes=0-" });
+  assert.equal(big.status, 206);
+  assert.equal((await big.arrayBuffer()).byteLength, TRANSFER_PART_SIZE, "resposta recortada a 3,5 MiB");
+  const tail = await serve(URL0, { range: "bytes=-16" });
+  assert.deepEqual(new Uint8Array(await tail.arrayBuffer()), model.subarray(model.byteLength - 16));
+  assert.equal((await serve(URL0, { range: `bytes=${model.byteLength}-` })).status, 416);
+  assert.equal(parseRange("bytes=0-1,5-6", 10), null, "múltiplos intervalos → arquivo inteiro");
+
+  // cliente: baixa em partes (concorrência 2) e remonta byte a byte, com progresso e retry
+  let calls = 0;
+  let flaky = 1;
+  const fakeFetch = (async (u: string) => {
+    calls++;
+    if (u.endsWith("part=1") && flaky-- > 0) return new Response("{}", { status: 503 });
+    return serve(`http://x${u}`);
+  }) as unknown as typeof fetch;
+  const prog: number[] = [];
+  const buf = await fetchInParts("/api/aircraft-assets/f16/versions/1/files/model.glb", { fetchImpl: fakeFetch, onProgress: (p) => prog.push(p) });
+  assert.equal(sha256Hex(new Uint8Array(buf)), sha256Hex(model));
+  assert.equal(calls, last + 2, "uma repetição da parte 1");
+  assert.equal(prog[prog.length - 1], 1);
+  // servidor sem suporte a partes: usa a resposta inteira
+  const plain = await fetchInParts("/x.glb", { fetchImpl: (async () => new Response(new Uint8Array([1, 2, 3]))) as unknown as typeof fetch });
+  assert.deepEqual(new Uint8Array(plain), new Uint8Array([1, 2, 3]));
+});
+
+test("readRange: drivers memória e fs devolvem só o intervalo pedido e o tamanho total", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "range-"));
+  try {
+    const data = new Uint8Array(1000).map((_, i) => i & 0xff);
+    for (const s of [new MemoryStorage(), new FsStorage(dir)] as StorageDriver[]) {
+      await s.put("aircraft/f16/v1/model.glb", data, "model/gltf-binary");
+      const r = await readRange(s, "aircraft/f16/v1/model.glb", 990, 2000);
+      assert.equal(r!.size, 1000, s.name);
+      assert.deepEqual(r!.data, data.subarray(990), s.name);
+      assert.equal(await readRange(s, "aircraft/f16/v1/nada.glb", 0, 1), null);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

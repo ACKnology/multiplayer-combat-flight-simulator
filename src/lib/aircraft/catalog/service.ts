@@ -5,7 +5,7 @@
  * e os testes usam MemoryStorage + MemoryCatalogRepository.
  */
 import { createHash } from "node:crypto";
-import type { StorageDriver } from "@/lib/storage/types";
+import { readRange, type StorageDriver } from "@/lib/storage/types";
 import { assetKey, contentTypeOf, isAssetFile } from "@/lib/storage/keys";
 import { byId } from "@/sim/aircraft";
 import { extOf, IMAGE_MIME, inspectGlb, sanitizeFilename, sniffImage } from "./files";
@@ -326,16 +326,38 @@ export async function getVersionManifest(aircraftId: string, version: number, de
  * Lê um arquivo de uma versão. O caminho é validado contra a lista branca e contra
  * os arquivos registrados NAQUELA versão (isolamento entre aeronaves/versões).
  */
-export async function readVersionFile(aircraftId: string, version: number, file: string, deps: CatalogDeps) {
+async function resolveVersionFile(aircraftId: string, version: number, file: string, deps: CatalogDeps) {
   if (!isAssetFile(file)) throw new CatalogError(404, "arquivo não permitido");
   const { row } = await loadVersion(aircraftId, version, deps);
   const allowed = new Set<string>([row.storageKey, row.manifestKey, ...(row.thumbnailKey ? [row.thumbnailKey] : []), ...row.textures.map((t) => assetKey(aircraftId, version, `textures/${t}`))]);
   const key = assetKey(aircraftId, version, file);
   if (!allowed.has(key)) throw new CatalogError(404, "arquivo não pertence a esta versão");
-  const obj = await deps.storage.get(key).catch((e: unknown) => {
-    throw new CatalogError(503, `armazenamento indisponível: ${e instanceof Error ? e.message : String(e)}`);
-  });
+  return { row, key };
+}
+
+const storageDown = (e: unknown): never => {
+  throw new CatalogError(503, `armazenamento indisponível: ${e instanceof Error ? e.message : String(e)}`);
+};
+
+export async function readVersionFile(aircraftId: string, version: number, file: string, deps: CatalogDeps) {
+  const { row, key } = await resolveVersionFile(aircraftId, version, file, deps);
+  const obj = await deps.storage.get(key).catch(storageDown);
   if (!obj) throw new CatalogError(404, "arquivo ausente no armazenamento");
   const etag = file === "model.glb" ? row.checksum : obj.sha256 ?? sha256Hex(obj.data);
   return { data: obj.data, contentType: contentTypeOf(file), etag, status: row.status };
+}
+
+/**
+ * Lê os bytes [start, end) de um arquivo de uma versão (mesmas regras de
+ * isolamento de `readVersionFile`). Devolve também o tamanho total — base do
+ * download em partes (respostas de Function na Vercel são limitadas a 4,5 MB).
+ * `start` além do fim → CatalogError 416.
+ */
+export async function readVersionFileRange(aircraftId: string, version: number, file: string, start: number, end: number, deps: CatalogDeps) {
+  const { row, key } = await resolveVersionFile(aircraftId, version, file, deps);
+  const r = await readRange(deps.storage, key, start, end).catch(storageDown);
+  if (!r) throw new CatalogError(404, "arquivo ausente no armazenamento");
+  if (start >= r.size && !(start === 0 && r.size === 0)) throw new CatalogError(416, "intervalo fora do arquivo", { size: r.size });
+  const etag = file === "model.glb" ? row.checksum : r.sha256 ?? `${row.checksum.slice(0, 16)}-${r.size}`;
+  return { data: r.data, start, end: start + r.data.byteLength, size: r.size, contentType: contentTypeOf(file), etag, status: row.status };
 }

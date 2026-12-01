@@ -4,10 +4,10 @@
  * Binários são gravados em blocos `bytea` (CHUNK_SIZE) dentro de uma transação:
  * um upload interrompido nunca deixa objeto parcial visível.
  */
-import { and, asc, eq, like } from "drizzle-orm";
+import { and, asc, eq, gte, like, lte } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { storageChunks, storageObjects } from "@/db/schema";
-import type { ObjectInfo, StorageDriver, StoredObject } from "./types";
+import type { ObjectInfo, RangeRead, StorageDriver, StoredObject } from "./types";
 import { StorageUnavailableError } from "./types";
 
 export const PG_CHUNK_SIZE = 4 * 1024 * 1024;
@@ -60,6 +60,39 @@ export class PostgresStorage implements StorageDriver {
       }
       if (off !== obj.size) return null;
       return { key, data: out, contentType: obj.contentType, size: obj.size, sha256: obj.sha256 ?? null };
+    });
+  }
+
+  /** Lê somente os blocos `bytea` que cobrem [start, end) — nunca o objeto inteiro. */
+  getRange(key: string, start: number, end: number): Promise<RangeRead | null> {
+    return wrap(async () => {
+      const [obj] = await this.db.select().from(storageObjects).where(eq(storageObjects.key, key)).limit(1);
+      if (!obj) return null;
+      const s = Math.max(0, Math.min(start, obj.size));
+      const e = Math.max(s, Math.min(end, obj.size));
+      const meta = { size: obj.size, contentType: obj.contentType, sha256: obj.sha256 ?? null };
+      if (e === s) return { data: new Uint8Array(0), ...meta };
+      const first = Math.floor(s / PG_CHUNK_SIZE);
+      const last = Math.floor((e - 1) / PG_CHUNK_SIZE);
+      const rows = await this.db
+        .select()
+        .from(storageChunks)
+        .where(and(eq(storageChunks.key, key), gte(storageChunks.seq, first), lte(storageChunks.seq, last)))
+        .orderBy(asc(storageChunks.seq));
+      if (rows.length !== last - first + 1) return null; // objeto incompleto = inexistente
+      const out = new Uint8Array(e - s);
+      let off = 0;
+      for (const r of rows) {
+        const b = r.data as Buffer;
+        const base = r.seq * PG_CHUNK_SIZE;
+        const from = Math.max(s, base) - base;
+        const to = Math.min(e, base + b.byteLength) - base;
+        if (to <= from) continue;
+        out.set(b.subarray(from, to), off);
+        off += to - from;
+      }
+      if (off !== out.byteLength) return null;
+      return { data: out, ...meta };
     });
   }
 

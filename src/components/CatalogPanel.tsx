@@ -162,7 +162,18 @@ export default function CatalogPanel(p: Props) {
         modelName = `${(p.modelName ?? "modelo").replace(/\.[^.]+$/, "")}.glb`;
       }
       setBusy(`Enviando ${mb(model.size)}…`);
-      const draft = await uploadVersion(aircraftId, { model, modelName, manifest: { ...local.manifest!, thumbnail: thumb ? (thumb.type === "image/png" ? "thumbnail.png" : "thumbnail.webp") : null }, thumbnail: thumb });
+      const draft = await uploadVersion(
+        aircraftId,
+        { model, modelName, manifest: { ...local.manifest!, thumbnail: thumb ? (thumb.type === "image/png" ? "thumbnail.png" : "thumbnail.webp") : null }, thumbnail: thumb },
+        {
+          onProgress: (pr) =>
+            setBusy(
+              pr.phase === "hash" ? `Calculando sha256 de ${mb(pr.total)}…`
+              : pr.phase === "complete" ? `Montando ${mb(pr.total)} no servidor…`
+              : `Enviando ${mb(pr.sent)} / ${mb(pr.total)} (parte ${pr.chunksDone}/${pr.chunksTotal})…`
+            ),
+        }
+      );
       setBusy(`Validando versão ${draft.version}…`);
       const v = await validateVersionRemote(aircraftId, draft.version);
       setResult(v);

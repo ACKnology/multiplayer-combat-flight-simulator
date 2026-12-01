@@ -3,10 +3,10 @@
  * (AIRCRAFT_STORAGE_DRIVER=fs + AIRCRAFT_STORAGE_FS_DIR). O filesystem de uma
  * instância de deploy não é considerado persistente (PRD 03 §2).
  */
-import { mkdir, readFile, rm, writeFile, readdir, stat, rename } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile, readdir, stat, rename, open } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
-import type { ObjectInfo, StorageDriver, StoredObject } from "./types";
+import type { ObjectInfo, RangeRead, StorageDriver, StoredObject } from "./types";
 import { contentTypeOf } from "./keys";
 
 export class FsStorage implements StorageDriver {
@@ -42,6 +42,29 @@ export class FsStorage implements StorageDriver {
       return { key, contentType: contentTypeOf(key), size: s.size, sha256: null };
     } catch {
       return null;
+    }
+  }
+  async getRange(key: string, start: number, end: number): Promise<RangeRead | null> {
+    let fh;
+    try {
+      fh = await open(this.path(key), "r");
+    } catch {
+      return null;
+    }
+    try {
+      const size = (await fh.stat()).size;
+      const s = Math.max(0, Math.min(start, size));
+      const e = Math.max(s, Math.min(end, size));
+      const buf = Buffer.alloc(e - s);
+      let off = 0;
+      while (off < buf.length) {
+        const { bytesRead } = await fh.read(buf, off, buf.length - off, s + off);
+        if (!bytesRead) break;
+        off += bytesRead;
+      }
+      return { data: new Uint8Array(buf.buffer, buf.byteOffset, off), size, contentType: contentTypeOf(key), sha256: null };
+    } finally {
+      await fh.close();
     }
   }
   async delete(key: string) {
