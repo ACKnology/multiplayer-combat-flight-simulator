@@ -40,7 +40,9 @@ export function checkAdmin(req: Request): { ok: true } | { ok: false; status: nu
 export function errorResponse(e: unknown): Response {
   if (e instanceof CatalogError) return Response.json({ ok: false, error: e.message, details: e.details ?? null }, { status: e.status });
   const msg = e instanceof Error ? e.message : String(e);
-  const unavailable = e instanceof StorageUnavailableError || /ECONNREFUSED|ENOTFOUND|connect|timeout|terminat|relation .* does not exist/i.test(msg);
+  const cause = e instanceof Error && e.cause ? (e.cause instanceof Error ? e.cause.message : String(e.cause)) : "";
+  const DB_DOWN = /ECONNREFUSED|ENOTFOUND|connect|timeout|terminat|relation .* does not exist|Failed query/i;
+  const unavailable = e instanceof StorageUnavailableError || DB_DOWN.test(msg) || DB_DOWN.test(cause);
   console.error(`[aircraft-assets] ${msg}`);
   return Response.json(
     { ok: false, error: unavailable ? `catálogo indisponível: ${msg.slice(0, 200)}` : "erro interno do catálogo" },

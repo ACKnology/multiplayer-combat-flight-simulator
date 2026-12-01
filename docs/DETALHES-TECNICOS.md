@@ -521,3 +521,130 @@ cada quadro. A física/aerodinâmica continua 100% no `FlightEngine`.
   articulações procedurais atuam sobre `Object3D` (nós/grupos/meshes).
 - Pivô automático usa o centro da bounding box — em superfícies complexas pode exigir
   ajuste manual do XYZ (a UI permite e mostra o centro no 3D).
+
+---
+
+## PRD 03 — Persistência, catálogo e integração com o simulador
+
+Fecha o ciclo **importar → configurar → salvar → selecionar → voar**. Um GLB/GLTF
+configurado no Inspector (PRD 01) e no Laboratório (PRD 02) passa a ficar salvo,
+sobrevive a reinícios, aparece no hangar e é usado em voo — sem tocar na física.
+
+### Decisão de armazenamento (o que existe de verdade)
+O único recurso persistente garantido no ambiente do Arena.ai é o **PostgreSQL**
+(`DATABASE_URL`). Por isso o driver padrão grava os arquivos no próprio banco, em
+blocos `bytea` de 4 MB, numa única transação. O filesystem local **não** é tratado
+como persistente.
+
+Camada de abstração em `src/lib/storage/` (`StorageDriver`):
+
+| Driver | Quando | Observação |
+|---|---|---|
+| `postgres` (padrão) | sempre que há `DATABASE_URL` | tabelas `storage_objects` + `storage_chunks` |
+| `s3` | só com `AIRCRAFT_STORAGE_DRIVER=s3` e todas as `AIRCRAFT_S3_*` | `fetch` + assinatura SigV4, sem dependência nova; validado pelo vetor oficial da AWS, ainda não testado num bucket real |
+| `fs` | só desenvolvimento (`AIRCRAFT_STORAGE_FS_DIR`) | recusado em produção |
+| `memory` | testes | — |
+
+Layout lógico estável das chaves (gerado no servidor, nunca vindo do cliente):
+`aircraft/<aircraftId>/v<n>/{model.glb, manifest.json, thumbnail.webp, textures/…}`.
+
+### Banco de dados (Drizzle)
+- `aircraft_assets`: uma linha por aeronave do catálogo físico (`f16`, `a10`, `su35`,
+  `fa18`, `c172`, `b737`), com ponteiro para a versão ativa. **Os dados físicos não
+  são duplicados**: continuam em `src/sim/aircraft.ts`.
+- `aircraft_asset_versions`: versão, status (`draft` / `validated` / `active` /
+  `invalid`), chaves de armazenamento, manifesto, sha256, tamanho.
+- `storage_objects` / `storage_chunks`: blobs do driver PostgreSQL.
+
+**Migração:** `npx drizzle-kit push` contra o banco de produção. O
+`drizzle.config.json` aponta para `127.0.0.1`; troque a URL (ou rode com a URL de
+produção) antes de aplicar.
+
+### Manifesto
+Schema TypeScript + validador próprio (`src/lib/aircraft/catalog/manifest.ts`, sem
+zod, no mesmo estilo do PRD 02). Embute a `LabConfig` do Laboratório **como está**
+(não há segundo formato de articulação) e cobre: escala, orientação, dimensões,
+componentes, eixos, pivôs, limites, sentidos, animações, pontos de armamento (IR,
+radar, bombas, canhão, contramedidas), emissores de efeitos (fumaça, chamas,
+pós-combustão, explosões, rastro de mísseis), motores, luzes, trem, materiais, LODs
+e cockpit (olho do piloto, orientação inicial, FOV recomendado, referências). É
+validado antes de salvar e antes de usar, inclusive conferindo se os nós citados
+existem no GLB.
+
+### API (`/api/aircraft-assets`)
+| Método | Rota | Função |
+|---|---|---|
+| GET | `/api/aircraft-assets` | catálogo (versão ativa por aeronave) |
+| GET | `/:aircraftId` | aeronave + versões |
+| POST | `/:aircraftId/versions` | upload multipart → nova versão `draft` |
+| POST | `/:aircraftId/versions/:v/validate` | valida arquivo + manifesto |
+| POST | `/:aircraftId/versions/:v/activate` | ativa (só se `validated`) |
+| POST | `/:aircraftId/rollback` | volta à versão ativa anterior |
+| GET | `/:aircraftId/versions/:v/files/*` | serve arquivo (ETag, cache imutável) |
+
+Segurança: extensões permitidas + tipo confirmado pelos bytes (magic/cabeçalho GLB),
+limites configuráveis, nomes sanitizados, URIs externas ou executáveis recusadas,
+checksum sha256, isolamento por aeronave/versão. Escrita exige `AIRCRAFT_ADMIN_TOKEN`
+(cabeçalho `x-aircraft-admin-token` ou `Authorization: Bearer`); sem a variável, a
+escrita só funciona fora de produção. Banco/armazenamento fora do ar → **503**.
+
+### Versionamento
+Cada substituição cria uma nova versão; uma versão inválida nunca vira ativa; a
+anterior é mantida e o **VOLTAR À VERSÃO ANTERIOR** reativa-a.
+
+### Integração no cliente
+- **Inspector → aba CATÁLOGO** (`CatalogPanel.tsx`): escolhe a aeronave física,
+  captura a miniatura, monta o manifesto a partir do Inspector/Laboratório (`.gltf`
+  é empacotado em GLB), envia, mostra a validação e permite **TESTAR VERSÃO**,
+  **ATIVAR** e **VOLTAR À VERSÃO ANTERIOR**. `detectPoints.ts` sugere pontos de
+  armamento/efeitos pelos nomes dos nós.
+- **AircraftFactory** devolve a mesma interface visual para o modelo procedural ou
+  o `GLBAircraft` (geometria, materiais, animações, articulações).
+- **Hangar**: miniatura, selo "GLB vN", preview com demonstração das articulações e
+  alternância **Procedural / Importado** (salva no `localStorage`).
+- **Em voo**: o procedural aparece na hora e é trocado pelo GLB quando termina de
+  carregar. O GLB segue os estados do `FlightEngine` via `toArticulationState` +
+  `ArticulationEngine` (ailerons, profundor, leme, flaps, spoilers, trem, motor,
+  pós-combustão). Câmera de cabine usa olho/orientação/FOV do manifesto; armas,
+  flares, chaff e explosões saem dos pontos do manifesto quando existem.
+- **Desempenho**: carregamento assíncrono com progresso, cache com geometria
+  compartilhada, LOD, texturas reduzidas a 1024 px em mobile/qualidade baixa, só a
+  aeronave selecionada é carregada e descartada na troca.
+
+### Fallback
+Qualquer falha (banco ou armazenamento fora, 404, GLB corrompido, manifesto
+inválido) → modelo procedural, erro registrado e diagnóstico visível no hangar
+("Catálogo indisponível") e no Inspector. O simulador nunca é bloqueado.
+
+### Variáveis de ambiente
+- `AIRCRAFT_ADMIN_TOKEN` — necessária para permitir upload em produção.
+- `AIRCRAFT_STORAGE_DRIVER` — `postgres` (padrão), `s3` ou `fs`.
+- `AIRCRAFT_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_ACCESS_KEY_ID`,
+  `_SECRET_ACCESS_KEY`, `_PREFIX`, `_PATH_STYLE` — só para o driver S3.
+- `AIRCRAFT_STORAGE_FS_DIR` — só desenvolvimento.
+- `AIRCRAFT_MAX_MODEL_MB` (padrão 150), `AIRCRAFT_MAX_TEXTURE_MB`,
+  `AIRCRAFT_MAX_THUMBNAIL_KB`, `AIRCRAFT_MAX_TEXTURES`.
+
+### Testes
+- `node scripts/test-catalog.mjs` (27): manifesto, sanitização, cabeçalho GLB,
+  checksum, máquina de estados de versão, contrato dos drivers (memória e fs),
+  vetor SigV4, fluxo completo do serviço e integração com articulações.
+- E2E (PostgreSQL 17 local + Chromium headless; `scripts/e2e-catalog-*.{mjs,py}`):
+  upload do modelo sintético associado ao F-16C, validação, ativação, reinício do
+  servidor (continua listado), hangar, voo com o GLB (ailerons ±16,3°, profundor e
+  leme 20,4°, flaps 34,6°, trem girando ao recolher), física inalterada; v2 pelo
+  Inspector → ativar → voltar à v1; arquivo apagado e banco parado → fallback
+  procedural com diagnóstico.
+- Correção do PRD 02: o preset padrão de flaps dava deflexão zero; agora inverte o
+  comando por padrão (com teste).
+
+### Limitações reais
+- A validação de referência usou um **modelo sintético**; falta importar um F-16
+  GLB real para completar a lista do PRD e depois A-10C, Su-35S, F/A-18E, C-172 e
+  B737-800.
+- Danos: só fumaça e chamas existentes posicionadas nos emissores.
+- Jogadores remotos continuam aparecendo com o modelo procedural.
+- Draco e KTX2 são recusados (sem decodificador embutido); meshopt é suportado.
+- O preset padrão do trem gira com o trem baixado: calibrar por modelo.
+- Sem regressão manual completa de ADS-B, ATC, rádio e multiplayer (testes
+  automatizados anteriores passam).

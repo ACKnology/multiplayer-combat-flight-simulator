@@ -16,6 +16,7 @@ Simulador de voo 3D **no navegador**, multiplayer, com aeroportos reais, **tráf
 - **Terreno** procedural, satélite (Esri), OpenStreetMap ou Google, com relevo 3D.
 - **HUD e cockpit completos**: horizonte artificial, velocímetro, altímetro, variômetro, bússola, radar com camada meteorológica WX e mapa real.
 - **Inspector de aeronaves**: importa modelos GLB/GLTF, detecta superfícies móveis e liveries.
+- **Catálogo persistente de modelos 3D**: salva GLB + manifesto validado no PostgreSQL com versões, ativação e retorno, e usa o modelo importado no hangar e em voo, com fallback procedural.
 
 ## Screenshots
 
