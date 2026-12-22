@@ -10,6 +10,9 @@ export interface SimOptions {
   controlMode: "stick" | "tilt";
   /** altura do plano do oceano acima de seaY, em metros (ajuste fino anti-flickering/alagamento) */
   oceanOffset: number;
+  waterPolygonOffset: boolean;
+  dynamicNearFar: boolean;
+  logDepthBuffer: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -18,6 +21,9 @@ export const DEFAULT_OPTIONS: SimOptions = {
   invertHands: false,
   controlMode: "stick",
   oceanOffset: 0.9,
+  waterPolygonOffset: true,
+  dynamicNearFar: false,
+  logDepthBuffer: false,
 };
 
 interface Props {
@@ -124,6 +130,13 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <input type="range" min={-100} max={100} step={0.1} value={options.oceanOffset} onChange={(e) => set({ oceanOffset: Number(e.target.value) })} className="w-full accent-sky-400" aria-label="Nível do oceano" />
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
+
+        <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
+          label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
+        <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
+          label="Near/Far dinâmico da câmera" hint="Ajusta a precisão de profundidade conforme a altitude" />
+        <Toggle on={options.logDepthBuffer} onClick={() => set({ logDepthBuffer: !options.logDepthBuffer })}
+          label="LogarithmicDepthBuffer" hint="Profundidade logarítmica; vale ao reiniciar o voo" />
 
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}

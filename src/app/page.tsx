@@ -743,6 +743,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const setOptions = useCallback((o: SimOptions) => {
     setOptionsState(o);
     engineRef.current?.setOceanOffset(o.oceanOffset);
+    engineRef.current?.setDepthOptions(o);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -768,6 +769,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (!o) next = { ...next, showVirtualControls: window.matchMedia("(pointer: coarse)").matches };
       setOptionsState(next);
       engineRef.current?.setOceanOffset(next.oceanOffset);
+      engineRef.current?.setDepthOptions(next);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1086,6 +1088,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           setReady(true);
           engineRef.current?.setLabels(labelsRef.current.labels3d);
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
+          engineRef.current?.setDepthOptions(optionsRef.current);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

@@ -113,6 +113,7 @@ export interface World {
   setGlare(k: number): void;
   /** Ajusta a altura do plano do oceano acima de seaY (metros). */
   setOceanOffset(m: number): void;
+  setWaterPolygonOffset(on: boolean): void;
   /** Reposiciona a luz solar ancorada no jogador com SNAP à grade de texels da
    *  shadow map — elimina o "crawling" (sombras que tremulam no solo a cada fração
    *  de texel de movimento), segunda fonte real do flickering. */
@@ -849,6 +850,9 @@ export function buildWorld(c: {
     sun, hemi, lightDir, layout: L, clouds, state: st,
     towerAlive: () => towerAlive,
     setEnvironment,
+    setWaterPolygonOffset(on: boolean) {
+      for (const m of waterMats) { m.polygonOffset = on; m.needsUpdate = true; }
+    },
     setOceanOffset(m: number) {
       if (ocean) ocean.position.y = terrain.seaY + THREE.MathUtils.clamp(m, -100, 100);
     },

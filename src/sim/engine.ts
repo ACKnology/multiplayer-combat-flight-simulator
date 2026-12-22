@@ -198,6 +198,8 @@ export class FlightEngine {
   /** 0 = sem brilho, 1 = máximo (regulagem do hangar) */
   glare = 0.5;
   oceanOffset = 0.9;
+  waterPolygonOffset = true;
+  dynamicNearFar = false;
   /** pausa da simulação (mantém render e HUD vivos) */
   paused = false;
   /** mute global de todos os áudios */
@@ -299,7 +301,9 @@ export class FlightEngine {
     this.clmax = ((2 * this.spec.mass * 9.81) / (1.225 * this.spec.stallSpeed ** 2 * this.spec.wingArea)) * 1.22;
     this.kInd = 1 / (Math.PI * 0.8 * (this.spec.span ** 2 / this.spec.wingArea));
     const q = opts.quality;
-    this.renderer = new THREE.WebGLRenderer({ antialias: q !== "low", powerPreference: "high-performance" });
+    let logDepth = false;
+    try { logDepth = Boolean(JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.logDepthBuffer); } catch { /* storage bloqueado */ }
+    this.renderer = new THREE.WebGLRenderer({ antialias: q !== "low", powerPreference: "high-performance", logarithmicDepthBuffer: logDepth });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, q === "high" ? 2 : q === "medium" ? 1.5 : 1));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = q !== "low";
@@ -460,6 +464,7 @@ export class FlightEngine {
     this.glare = this.opts.glare ?? 0.5;
     this.world.setGlare(0.15 + 1.7 * this.glare);
     this.world.setOceanOffset(this.oceanOffset);
+    this.world.setWaterPolygonOffset(this.waterPolygonOffset);
     this.applyWeather();
     this.respawn();
     const qnh = Math.round(this.wx.pressureHpa);
@@ -848,6 +853,13 @@ export class FlightEngine {
   setOceanOffset(m: number) {
     this.oceanOffset = Math.min(100, Math.max(-100, m));
     if (this.ready) this.world.setOceanOffset(this.oceanOffset);
+  }
+
+  setDepthOptions(o: { waterPolygonOffset: boolean; dynamicNearFar: boolean }) {
+    this.waterPolygonOffset = o.waterPolygonOffset;
+    this.dynamicNearFar = o.dynamicNearFar;
+    if (!this.dynamicNearFar) { this.camera.near = 0.8; this.camera.far = 46000; this.camera.updateProjectionMatrix(); }
+    if (this.ready) this.world.setWaterPolygonOffset(this.waterPolygonOffset);
   }
 
   setLabels(on: boolean) {
@@ -1885,6 +1897,11 @@ export class FlightEngine {
     const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.stallFlag ? 0.14 : 0) + (this.inCloud * (this.inCB ? 0.25 : 0.08));
     if (shake > 0 && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
       this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
+    }
+    if (this.dynamicNearFar) {
+      const alt = Math.max(0, this.camera.position.y - groundHeight(this.camera.position.x, this.camera.position.z));
+      this.camera.near = THREE.MathUtils.clamp(alt / 50, 0.8, 60);
+      this.camera.far = 46000;
     }
     this.camera.updateProjectionMatrix();
     const glbCockpit = Boolean(this.imported?.hasCockpitNodes && this.imported.cockpitEye);
