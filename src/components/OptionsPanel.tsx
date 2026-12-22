@@ -135,8 +135,6 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
           label="Near/Far dinâmico da câmera" hint="Ajusta a precisão de profundidade conforme a altitude" />
-        <Toggle on={options.logDepthBuffer} onClick={() => set({ logDepthBuffer: !options.logDepthBuffer })}
-          label="LogarithmicDepthBuffer" hint="Profundidade logarítmica; vale ao reiniciar o voo" />
 
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
