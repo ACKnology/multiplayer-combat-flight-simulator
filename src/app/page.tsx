@@ -742,6 +742,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   // ---------------- opções de interface (persistidas) ----------------
   const setOptions = useCallback((o: SimOptions) => {
     setOptionsState(o);
+    engineRef.current?.setOceanOffset(o.oceanOffset);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -766,6 +767,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       // em telas de toque, os manches já vêm habilitados
       if (!o) next = { ...next, showVirtualControls: window.matchMedia("(pointer: coarse)").matches };
       setOptionsState(next);
+      engineRef.current?.setOceanOffset(next.oceanOffset);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -785,6 +787,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [adsbPanelOpen, setAdsbPanelOpen] = useState(true);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [options, setOptionsState] = useState<SimOptions>(DEFAULT_OPTIONS);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   const [glare, setGlareState] = useState(config.glare ?? 0.5);
   /** barra superior: hover/toque no topo revela quando o auto-recolher está ativo */
   const [toolbarHover, setToolbarHover] = useState(false);
@@ -1081,6 +1085,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onReady: () => {
           setReady(true);
           engineRef.current?.setLabels(labelsRef.current.labels3d);
+          engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

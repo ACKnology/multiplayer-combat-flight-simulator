@@ -111,6 +111,8 @@ export interface World {
   towerAlive: () => boolean;
   setEnvironment(date: Date, wx: Weather): void;
   setGlare(k: number): void;
+  /** Ajusta a altura do plano do oceano acima de seaY (metros). */
+  setOceanOffset(m: number): void;
   /** Reposiciona a luz solar ancorada no jogador com SNAP à grade de texels da
    *  shadow map — elimina o "crawling" (sombras que tremulam no solo a cada fração
    *  de texel de movimento), segunda fonte real do flickering. */
@@ -313,11 +315,12 @@ export function buildWorld(c: {
     waterMats.push(m);
     return m;
   };
+  let ocean: THREE.Mesh | null = null;
   if (terrain.mode === "map" && terrain.coastal) {
-    const w = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
-    w.position.y = terrain.seaY + 1.6;
-    w.renderOrder = 1;
-    scene.add(w);
+    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
+    ocean.position.y = terrain.seaY + 1.6;
+    ocean.renderOrder = 1;
+    scene.add(ocean);
   }
   for (const lk of terrain.lakes) {
     const w = new THREE.Mesh(new THREE.CircleGeometry(lk.r * 1.02, 48).rotateX(-Math.PI / 2), waterMat(0.95, 120));
@@ -846,6 +849,9 @@ export function buildWorld(c: {
     sun, hemi, lightDir, layout: L, clouds, state: st,
     towerAlive: () => towerAlive,
     setEnvironment,
+    setOceanOffset(m: number) {
+      if (ocean) ocean.position.y = terrain.seaY + THREE.MathUtils.clamp(m, -2, 3);
+    },
     setGlare(k: number) {
       glare = THREE.MathUtils.clamp(k, 0.15, 1.85);
       lastElev = 999; // força recálculo imediato na próxima chamada

@@ -1,13 +1,15 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
-import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles } from "lucide-react";
+import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves } from "lucide-react";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
   showVirtualControls: boolean;
   invertHands: boolean;
   controlMode: "stick" | "tilt";
+  /** altura do plano do oceano acima de seaY, em metros (ajuste fino anti-flickering/alagamento) */
+  oceanOffset: number;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -15,6 +17,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   showVirtualControls: false,
   invertHands: false,
   controlMode: "stick",
+  oceanOffset: 1.6,
 };
 
 interface Props {
@@ -110,6 +113,16 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             <span className="font-mono text-[10px] text-amber-300">{Math.round(glare * 100)}%</span>
           </div>
           <input type="range" min={0} max={1} step={0.05} value={glare} onChange={(e) => setGlare(Number(e.target.value))} className="w-full accent-amber-400" aria-label="Brilho do sol" />
+        </div>
+
+        {/* nível do oceano */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> NÍVEL DO OCEANO</span>
+            <span className="font-mono text-[10px] text-amber-300">{options.oceanOffset.toFixed(1)} m</span>
+          </div>
+          <input type="range" min={-2} max={3} step={0.1} value={options.oceanOffset} onChange={(e) => set({ oceanOffset: Number(e.target.value) })} className="w-full accent-sky-400" aria-label="Nível do oceano" />
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
 
         {/* interface */}

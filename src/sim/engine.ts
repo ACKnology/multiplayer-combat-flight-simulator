@@ -197,6 +197,7 @@ export class FlightEngine {
   spoilerPos = 0;
   /** 0 = sem brilho, 1 = máximo (regulagem do hangar) */
   glare = 0.5;
+  oceanOffset = 1.6;
   /** pausa da simulação (mantém render e HUD vivos) */
   paused = false;
   /** mute global de todos os áudios */
@@ -458,6 +459,7 @@ export class FlightEngine {
     this.onResize();
     this.glare = this.opts.glare ?? 0.5;
     this.world.setGlare(0.15 + 1.7 * this.glare);
+    this.world.setOceanOffset(this.oceanOffset);
     this.applyWeather();
     this.respawn();
     const qnh = Math.round(this.wx.pressureHpa);
@@ -840,6 +842,12 @@ export class FlightEngine {
   setGlare(v: number) {
     this.glare = Math.min(1, Math.max(0, v));
     if (this.ready) this.world.setGlare(0.15 + 1.7 * this.glare);
+  }
+
+  /** Altura do plano do oceano acima de seaY, em metros (slider nas Opções). */
+  setOceanOffset(m: number) {
+    this.oceanOffset = Math.min(3, Math.max(-2, m));
+    if (this.ready) this.world.setOceanOffset(this.oceanOffset);
   }
 
   setLabels(on: boolean) {
