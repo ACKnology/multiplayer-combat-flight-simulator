@@ -119,9 +119,9 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> NÍVEL DO OCEANO</span>
-            <span className="font-mono text-[10px] text-amber-300">{options.oceanOffset.toFixed(1)} m</span>
+            <span className="font-mono text-[10px] text-amber-300">{Math.round(options.oceanOffset)} m</span>
           </div>
-          <input type="range" min={-5} max={5} step={0.1} value={options.oceanOffset} onChange={(e) => set({ oceanOffset: Number(e.target.value) })} className="w-full accent-sky-400" aria-label="Nível do oceano" />
+          <input type="range" min={-100} max={100} step={1} value={options.oceanOffset} onChange={(e) => set({ oceanOffset: Number(e.target.value) })} className="w-full accent-sky-400" aria-label="Nível do oceano" />
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
 
