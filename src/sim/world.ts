@@ -318,7 +318,7 @@ export function buildWorld(c: {
   let ocean: THREE.Mesh | null = null;
   if (terrain.mode === "map" && terrain.coastal) {
     ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
-    ocean.position.y = terrain.seaY + 1.6;
+    ocean.position.y = terrain.seaY + 0.9;
     ocean.renderOrder = 1;
     scene.add(ocean);
   }

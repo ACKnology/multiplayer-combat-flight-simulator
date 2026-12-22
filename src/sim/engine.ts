@@ -197,7 +197,7 @@ export class FlightEngine {
   spoilerPos = 0;
   /** 0 = sem brilho, 1 = máximo (regulagem do hangar) */
   glare = 0.5;
-  oceanOffset = 1.6;
+  oceanOffset = 0.9;
   /** pausa da simulação (mantém render e HUD vivos) */
   paused = false;
   /** mute global de todos os áudios */
