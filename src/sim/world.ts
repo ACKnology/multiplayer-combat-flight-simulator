@@ -304,19 +304,25 @@ export function buildWorld(c: {
     const m = new THREE.MeshStandardMaterial({
       color: 0x1d4a63, roughness: 0.07, metalness: 0.1, normalMap: waterNormal,
       normalScale: new THREE.Vector2(0.35, 0.35), transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
+      // anti z-fighting com os tiles: o fundo do mar dos tiles fica exatamente
+      // em seaY e a câmera (near 0,8 / far 46000) não resolve ~1 m de separação
+      // a quilômetros de distância; o offset faz a água vencer o empate de
+      // profundidade de forma determinística (mesmo truque dos decks de pista)
+      polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
     });
     waterMats.push(m);
     return m;
   };
   if (terrain.mode === "map" && terrain.coastal) {
     const w = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
-    w.position.y = terrain.seaY + 0.9;
+    w.position.y = terrain.seaY + 1.6;
     w.renderOrder = 1;
     scene.add(w);
   }
   for (const lk of terrain.lakes) {
     const w = new THREE.Mesh(new THREE.CircleGeometry(lk.r * 1.02, 48).rotateX(-Math.PI / 2), waterMat(0.95, 120));
     w.position.set(lk.x, -3, lk.z);
+    w.renderOrder = 1;
     scene.add(w);
   }
 
