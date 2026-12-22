@@ -1096,35 +1096,43 @@ export class FlightEngine {
     if (!this.spawnSlots.length) return L.spawn.clone();
     const span = Math.max(this.spec.span, 24);
     const clearance = Math.max(45, span * 1.35);
-    const busy: { x: number; z: number }[] = [];
+    const busy: { x: number; z: number; r: number }[] = [];
     for (const r of this.remotes.values()) {
       if (!r.alive) continue;
       const g = r.model.group.position;
-      busy.push({ x: g.x, z: g.z });
+      busy.push({ x: g.x, z: g.z, r: clearance });
     }
-    // aeronaves estacionadas / tráfego IA no solo também ocupam espaço
+    // tudo que está no chão ocupa espaço: prédios, estruturas, veículos e
+    // aeronaves estacionadas — nascer sobre qualquer um deles explode os dois
     for (const d of this.registry.items) {
-      if (!d.alive || d.kind !== "aircraft") continue;
-      if (d.center.y > 40) continue; // só o que está no chão
-      busy.push({ x: d.center.x, z: d.center.z });
+      if (!d.alive) continue;
+      if (d.kind === "aircraft" && d.center.y > 40) continue; // só o que está no chão
+      const foot = d.half ? Math.hypot(d.half.x, d.half.z) : Math.min(d.radius, 30);
+      busy.push({ x: d.center.x, z: d.center.z, r: foot + span / 2 + 6 });
     }
     for (const p of this.traffic.planes) {
       if (p.state !== "ok") continue;
-      busy.push({ x: p.pos.x, z: p.pos.z });
+      busy.push({ x: p.pos.x, z: p.pos.z, r: clearance });
     }
     let best: THREE.Vector3 | null = null;
     let bestMin = -1;
     for (const slot of this.spawnSlots) {
       let min = Infinity;
-      for (const b of busy) min = Math.min(min, Math.hypot(slot.x - b.x, slot.z - b.z));
+      let clear = true;
+      for (const b of busy) {
+        const dist = Math.hypot(slot.x - b.x, slot.z - b.z);
+        min = Math.min(min, dist - b.r);
+        if (dist < b.r) clear = false;
+      }
       if (!busy.length) return slot.clone();
-      if (min >= clearance) return slot.clone();
+      if (clear) return slot.clone();
       if (min > bestMin) {
         bestMin = min;
         best = slot;
       }
     }
-    return (best ?? this.spawnSlots[0]).clone();
+    if (best && bestMin > -span) return best.clone();
+    return (this.spawnLocation === "runway" ? L.spawn : L.apron).clone();
   }
 
   respawn() {
