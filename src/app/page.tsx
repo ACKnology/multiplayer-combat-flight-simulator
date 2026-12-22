@@ -111,6 +111,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [rudderCoupled, setRudderCoupled] = useState(false);
   const [spawnLocation, setSpawnLocation] = useState<"apron" | "runway">("apron");
   const [startFullscreen, setStartFullscreen] = useState(true);
+  const [logDepth, setLogDepth] = useState(false);
   const [query, setQuery] = useState("");
   const [google, setGoogle] = useState(false);
   const [online, setOnline] = useState<{ id: string; callsign: string; aircraft: string; airport: string }[]>([]);
@@ -170,6 +171,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
         if (typeof p.startFullscreen === "boolean") setStartFullscreen(p.startFullscreen);
         if (typeof p.rudderCoupled === "boolean") setRudderCoupled(p.rudderCoupled);
         if (typeof p.arcade === "boolean") setArcade(p.arcade);
+        try { setLogDepth(Boolean(JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.logDepthBuffer)); } catch { /* ignore */ }
       }
     } catch {
       /* ignore */
@@ -597,6 +599,14 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
             <div className="flex justify-between text-[8px] text-slate-600">
               <span>suave / nublado</span><span>padrão</span><span>forte</span>
             </div>
+
+            <button onClick={() => { const next = !logDepth; setLogDepth(next); try { const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "{}"); localStorage.setItem("sbvs-options", JSON.stringify({ ...o, logDepthBuffer: next })); } catch { /* storage bloqueado */ } }} className={`mt-3 flex w-full items-center justify-between rounded border px-3 py-2 transition ${logDepth ? "border-sky-500/60 bg-sky-500/10" : "border-slate-700 bg-slate-900"}`}>
+              <span className="text-[11px] font-bold tracking-wide text-slate-300">LOGARITHMIC DEPTH BUFFER</span>
+              <span className={`relative h-5 w-9 rounded-full transition ${logDepth ? "bg-sky-500" : "bg-slate-700"}`}>
+                <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${logDepth ? "left-[18px]" : "left-0.5"}`} />
+              </span>
+            </button>
+            <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Profundidade logarítmica contra o flickering da água; vale já no voo que você iniciar daqui.</p>
 
             <label className="mt-3 block text-[10px] font-bold tracking-widest text-slate-500">LOCAL DE INÍCIO</label>
             <div className="mt-1 grid grid-cols-2 gap-1.5">
