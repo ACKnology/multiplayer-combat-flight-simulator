@@ -846,7 +846,7 @@ export class FlightEngine {
 
   /** Altura do plano do oceano acima de seaY, em metros (slider nas Opções). */
   setOceanOffset(m: number) {
-    this.oceanOffset = Math.min(3, Math.max(-2, m));
+    this.oceanOffset = Math.min(5, Math.max(-5, m));
     if (this.ready) this.world.setOceanOffset(this.oceanOffset);
   }
 

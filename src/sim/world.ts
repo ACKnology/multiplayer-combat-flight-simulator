@@ -850,7 +850,7 @@ export function buildWorld(c: {
     towerAlive: () => towerAlive,
     setEnvironment,
     setOceanOffset(m: number) {
-      if (ocean) ocean.position.y = terrain.seaY + THREE.MathUtils.clamp(m, -2, 3);
+      if (ocean) ocean.position.y = terrain.seaY + THREE.MathUtils.clamp(m, -5, 5);
     },
     setGlare(k: number) {
       glare = THREE.MathUtils.clamp(k, 0.15, 1.85);
