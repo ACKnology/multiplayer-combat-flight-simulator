@@ -443,7 +443,7 @@ export class FlightEngine {
     });
     this.weapons.buildTargets(this.layout, this.terrain);
     this.traffic = new TrafficSystem(this.scene, this.layout, this.registry, this.fx, { atcName: ap.atcName, gnd: ap.freqs.gnd, wind: this.windString }, ap.traffic, (c, t, k) => this.opts.onRadio(c, t, k));
-    this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"));
+    this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout);
     this.registry.remoteHit = (owner, dmg, w) => {
       this.opts.onRemoteHit(owner, dmg, w);
       const r = this.remotes.get(owner);

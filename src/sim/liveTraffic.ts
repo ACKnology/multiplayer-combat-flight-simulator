@@ -3,6 +3,7 @@ import { byId, type AircraftSpec } from "./aircraft";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import type { GeoFrame } from "./geo";
 import { groundHeight } from "./terrain";
+import type { Layout } from "./world";
 import { resolveAdsbIdentity, type ResolvedIdentity } from "@/lib/aircraft/identity";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
@@ -72,6 +73,11 @@ interface Entry {
   prevTrack: number;
   prevFixT: number;
   trailT: number;
+  /** live = feed real; synthetic = feed sumiu em aproximação, continua e pousa;
+      rollout/taxi/parked = sequência sintética no solo até estacionar e sumir */
+  phase: "live" | "synthetic" | "rollout" | "taxi" | "parked";
+  phaseT: number; // início da fase atual (ms)
+  taxiDist: number; // metros taxiados na fase taxi
 }
 
 const MAX_MODELS = 36;
@@ -191,7 +197,8 @@ export class LiveTraffic {
     private elevM: number,
     private lat: number,
     private lon: number,
-    private onEvent: (text: string) => void
+    private onEvent: (text: string) => void,
+    private layout?: Layout
   ) {
     void this.poll();
     this.timer = window.setInterval(() => void this.poll(), POLL_MS);
@@ -301,7 +308,7 @@ export class LiveTraffic {
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
-          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0,
+          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
         };
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
@@ -331,12 +338,13 @@ export class LiveTraffic {
         e.trackT = trackRad;
         e.data = a;
         e.lastFix = now;
+        if (e.phase !== "live") { e.phase = "live"; e.phaseT = now; }
         e.dmg.name = `${a.flight || a.reg || a.hex.toUpperCase()} (TRÁFEGO REAL)`;
       }
     }
     // remove quem sumiu do feed (pousou fora do raio, transponder desligado…)
     for (const e of [...this.entries.values()]) {
-      if (!seen.has(e.hex) && now - e.lastFix > 25000) this.release(e);
+      if (!seen.has(e.hex) && e.phase === "live" && now - e.lastFix > 25000) this.release(e);
     }
   }
 
@@ -345,7 +353,53 @@ export class LiveTraffic {
     this.followHex = followHex;
     if (!this.enabled) return;
     for (const e of [...this.entries.values()]) {
-      const ground = e.data.onGround;
+      // ---- continuação sintética de pouso ----
+      // O feed ADS-B costuma sumir em baixa altitude na aproximação; em vez de
+      // a aeronave parar/oscilar na rampa e sumir, ela completa o pouso,
+      // desacelera, taxia para o lado do pátio, estaciona e só então some.
+      const gy0 = groundHeight(e.pos.x, e.pos.z);
+      const agl = e.pos.y - gy0;
+      if (e.phase === "live" && !e.data.onGround && now - e.lastFix > 8000
+        && e.vsT < -1 && agl < 700 && e.vel.length() > 35) {
+        e.phase = "synthetic"; e.phaseT = now;
+      }
+      if (e.phase === "synthetic") {
+        if (now - e.phaseT > 180000) { this.release(e); continue; }
+        // alinha gradualmente ao eixo da pista se estiver perto dela
+        if (this.layout && Math.hypot(e.pos.x - this.layout.active.cx, e.pos.z - this.layout.active.cz) < 6000) {
+          const axis = Math.atan2(this.layout.dir.x, -this.layout.dir.z);
+          let dA = axis - e.trackRad;
+          while (dA > Math.PI) dA -= 2 * Math.PI;
+          while (dA < -Math.PI) dA += 2 * Math.PI;
+          e.trackT = e.trackRad + (Math.abs(dA) > Math.PI / 2 ? dA - Math.sign(dA) * Math.PI : dA);
+        }
+        const spd = Math.max(48, e.vel.length());
+        e.velT.set(Math.sin(e.trackT) * spd, 0, -Math.cos(e.trackT) * spd);
+        // flare: razão de descida amacia perto do solo até tocar
+        e.vsT = agl < 30 ? -0.6 : clamp(-agl / 16, -6, -1.2);
+        e.bank *= Math.max(0, 1 - dt);
+        if (agl <= e.model.gearH + 0.5) { e.phase = "rollout"; e.phaseT = now; e.vsT = 0; }
+      } else if (e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked") {
+        const spd = e.vel.length();
+        if (e.phase === "rollout") {
+          const ns = Math.max(8, spd - 2.5 * dt);
+          e.velT.set(Math.sin(e.trackRad) * ns, 0, -Math.cos(e.trackRad) * ns);
+          e.trackT = e.trackRad;
+          if (ns <= 8.5) { e.phase = "taxi"; e.phaseT = now; e.taxiDist = 0; }
+        } else if (e.phase === "taxi") {
+          // curva suave para o lado do pátio e anda um trecho curto
+          if (this.layout) e.trackT = Math.atan2(this.layout.out.x, -this.layout.out.z);
+          e.velT.set(Math.sin(e.trackRad) * 8, 0, -Math.cos(e.trackRad) * 8);
+          e.taxiDist += spd * dt;
+          if (e.taxiDist > 65) { e.phase = "parked"; e.phaseT = now; }
+        } else {
+          e.velT.set(0, 0, 0);
+          if (now - e.phaseT > 25000) { this.release(e); continue; }
+        }
+        e.vsT = 0;
+        e.bank = 0;
+      }
+      const ground = e.data.onGround || e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
       // velocidade, razão vertical e rumo transitam suave (sem tranco a cada fix)
       const kv = 1 - Math.exp(-0.8 * dt);
       e.vel.lerp(e.velT, kv);
@@ -359,10 +413,12 @@ export class LiveTraffic {
       if (!ground) e.target.y += e.vsMs * dt;
       e.pos.addScaledVector(e.vel, dt);
       if (!ground) e.pos.y += e.vsMs * dt;
-      e.pos.lerp(e.target, 1 - Math.exp(-0.55 * dt));
+      if (e.phase === "live") e.pos.lerp(e.target, 1 - Math.exp(-0.55 * dt));
+      else e.target.copy(e.pos);
       const gy = groundHeight(e.pos.x, e.pos.z);
       if (ground) e.pos.y = gy + e.model.gearH;
-      else if (e.pos.y < gy + 8) e.pos.y = gy + 8;
+      else if (e.phase === "live" && e.pos.y < gy + 8) e.pos.y = gy + 8;
+      else if (e.pos.y < gy + e.model.gearH) e.pos.y = gy + e.model.gearH;
 
       const dist = e.pos.distanceTo(playerPos);
       const vis = dist < RENDER_DIST || e.hex === followHex;
@@ -380,7 +436,7 @@ export class LiveTraffic {
       e.dmg.center.copy(e.pos);
       e.dmg.rotY = -e.trackRad;
 
-      const parked = ground && e.data.gsKt < 2;
+      const parked = e.phase === "parked" || (ground && e.phase === "live" && e.data.gsKt < 2);
       e.model.gear.visible = ground || e.pos.y - gy < 300;
       if (e.model.prop) e.model.prop.rotation.z += dt * (parked ? 0 : 45);
       if (e.model.rotor) e.model.rotor.rotation.y += dt * (parked ? 4 : 28);
