@@ -496,6 +496,22 @@ export class LiveTraffic {
         // a aeronave nunca chegava ao limiar do taxi e seguia reta na
         // velocidade de pouso, com y seguindo o relevo — montanha e oceano.
         e.vsT = 0; e.vsMs = 0; e.bank = 0;
+        // confinamento: o taxi sintético vive na superfície do aeroporto
+        // (pista → saída → pátio). Se por algum caminho sair dessa área no
+        // solo, encerra/remove — nunca atravessa terreno, montanha ou oceano
+        // como se não houvesse colisão
+        const Lc = this.layout;
+        if (Lc) {
+          const dCenter = Math.hypot(e.pos.x - Lc.active.cx, e.pos.z - Lc.active.cz);
+          const dApron = Math.hypot(e.pos.x - Lc.apron.x, e.pos.z - Lc.apron.z);
+          const alongC = (e.pos.x - Lc.active.cx) * e.gndDirX + (e.pos.z - Lc.active.cz) * e.gndDirZ;
+          if ((dCenter > Lc.active.len / 2 + 1500 && dApron > 1500)
+            || (e.phase === "rollout" && alongC > Lc.active.len / 2 + 250)) {
+            this.release(e); continue;
+          }
+        } else if (e.taxiPts.length && e.pos.distanceTo(e.taxiPts[e.taxiPts.length - 1]) > 1200) {
+          this.release(e); continue;
+        }
         if (e.phase === "rollout") {
           const exit = e.taxiPts[0];
           const distExit = (exit.x - e.pos.x) * e.gndDirX + (exit.z - e.pos.z) * e.gndDirZ;
