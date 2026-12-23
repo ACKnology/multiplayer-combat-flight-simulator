@@ -1,9 +1,9 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
-import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb } from "lucide-react";
+import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical } from "lucide-react";
 import PanelShell from "./PanelShell";
 
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -404,6 +404,37 @@ export default function Cockpit({
     const t = window.setTimeout(() => setCrashSplash(true), 3000);
     return () => window.clearTimeout(t);
   }, [snap.crashed]);
+  // quadro de placar/dano arrastável pela alça (posição salva no navegador)
+  const [statusPos, setStatusPos] = useState<{ x: number; y: number } | null>(null);
+  const statusDrag = useRef<{ dx: number; dy: number } | null>(null);
+  useEffect(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("sbvs-hud-status-pos") ?? "null") as { x: number; y: number } | null;
+      if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) setStatusPos(v);
+    } catch { /* storage bloqueado */ }
+  }, []);
+  const onStatusPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const box = ev.currentTarget.parentElement?.getBoundingClientRect();
+    if (!box) return;
+    statusDrag.current = { dx: ev.clientX - box.left, dy: ev.clientY - box.top };
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  };
+  const onStatusPointerMove = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const d = statusDrag.current;
+    if (!d) return;
+    const x = Math.min(Math.max(0, ev.clientX - d.dx), window.innerWidth - 80);
+    const y = Math.min(Math.max(0, ev.clientY - d.dy), window.innerHeight - 60);
+    setStatusPos({ x, y });
+  };
+  const onStatusPointerUp = () => {
+    if (!statusDrag.current) return;
+    statusDrag.current = null;
+    setStatusPos((pos) => {
+      try { if (pos) localStorage.setItem("sbvs-hud-status-pos", JSON.stringify(pos)); } catch { /* storage bloqueado */ }
+      return pos;
+    });
+  };
 
   return (
     <>
@@ -546,7 +577,12 @@ export default function Cockpit({
       )}
 
       {/* status topo-esquerda */}
-      <div className="pointer-events-none absolute left-3 top-3 z-10 rounded-md border border-slate-700/60 bg-slate-950/70 px-3 py-2 backdrop-blur-sm">
+      <div className="pointer-events-none absolute z-10 rounded-md border border-slate-700/60 bg-slate-950/70 py-2 pl-5 pr-3 backdrop-blur-sm"
+        style={statusPos ? { left: statusPos.x, top: statusPos.y } : { left: 12, top: 12 }}>
+        <div title="Arrastar quadro" onPointerDown={onStatusPointerDown} onPointerMove={onStatusPointerMove} onPointerUp={onStatusPointerUp} onPointerCancel={onStatusPointerUp}
+          className="pointer-events-auto absolute left-0 top-0 flex h-full w-4 cursor-grab touch-none items-start justify-center rounded-l-md pt-1 text-slate-500 hover:bg-slate-800/70 hover:text-slate-300 active:cursor-grabbing">
+          <GripVertical size={12} />
+        </div>
         <div className="flex items-center gap-2 font-display text-sm font-bold tracking-wider text-slate-100">
           <Radar size={14} className="text-emerald-400" /> {spec.short}
           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{snap.camera.toUpperCase()}</span>
