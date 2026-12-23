@@ -306,19 +306,18 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
   );
 }
 
-function LightsPanel({ snap, onToggleSpoiler, onToggleRudder }: {
+function LightsPanel({ snap, onToggleLight, onToggleSpoiler, onToggleRudder }: {
   snap: Snapshot;
+  onToggleLight?: (key: keyof Snapshot["lights"]) => void;
   onToggleSpoiler?: () => void;
   onToggleRudder?: () => void;
 }) {
-  const items: { key: keyof Snapshot["lights"]; digit: string; label: string; color: string }[] = [
-    { key: "nav", digit: "5", label: "NAV", color: "#ff5a4a" },
-    { key: "beacon", digit: "6", label: "BCN", color: "#ff3a2a" },
-    { key: "strobe", digit: "7", label: "STRB", color: "#ffffff" },
-    { key: "landing", digit: "8", label: "POUSO", color: "#ffe9a8" },
+  const items: { key: keyof Snapshot["lights"]; digit: string; label: string; color: string; title: string }[] = [
+    { key: "nav", digit: "5", label: "NAV", color: "#ff5a4a", title: "Luzes de navegação (vermelha/verde/cauda)" },
+    { key: "beacon", digit: "6", label: "BCN", color: "#ff3a2a", title: "Beacon anti-colisão vermelho" },
+    { key: "strobe", digit: "7", label: "STRB", color: "#ffffff", title: "Strobes brancos" },
+    { key: "landing", digit: "8", label: "POUSO", color: "#ffe9a8", title: "Luzes de pouso/táxi" },
   ];
-  const on = (v: boolean) => v;
-  void on;
   return (
     <PanelShell
       title="LUZES EXTERNAS"
@@ -332,8 +331,12 @@ function LightsPanel({ snap, onToggleSpoiler, onToggleRudder }: {
       <div className="flex items-center justify-between gap-1.5 px-2 py-2">
         {items.map((it) => (
           <div key={it.key} className="flex flex-col items-center gap-0.5">
-            <div
-              className="flex h-6 w-[42px] items-center justify-center rounded-sm border font-mono text-[8px] font-bold tracking-wide transition-all"
+            <button
+              type="button"
+              onClick={() => onToggleLight?.(it.key)}
+              aria-pressed={snap.lights[it.key]}
+              title={`${it.title} — clique ou tecla ${it.digit} para ${snap.lights[it.key] ? "apagar" : "acender"}`}
+              className="flex h-6 w-[42px] cursor-pointer items-center justify-center rounded-sm border font-mono text-[8px] font-bold tracking-wide transition-all hover:brightness-125 active:scale-95"
               style={{
                 borderColor: snap.lights[it.key] ? it.color : "#3a4250",
                 color: snap.lights[it.key] ? "#0b0f14" : "#5a636e",
@@ -342,7 +345,7 @@ function LightsPanel({ snap, onToggleSpoiler, onToggleRudder }: {
               }}
             >
               {it.label}
-            </div>
+            </button>
             <span className="font-mono text-[7px] text-slate-500">{it.digit}</span>
           </div>
         ))}
@@ -379,18 +382,19 @@ function LightsPanel({ snap, onToggleSpoiler, onToggleRudder }: {
         <span className="font-mono text-[7px] text-slate-500">TAB</span>
       </div>
       <div className="px-2 pb-1.5 text-center text-[7px] tracking-[0.14em] text-slate-600">
-        5 NAV · 6 BEACON · 7 STROBE · 8 POUSO
+        CLIQUE OU TECLAS 5 NAV · 6 BEACON · 7 STROBE · 8 POUSO
       </div>
     </PanelShell>
   );
 }
 
 export default function Cockpit({
-  snap, spec, panelHidden = false, onToggleSpoiler, onToggleRudder, onRespawn,
+  snap, spec, panelHidden = false, onToggleLight, onToggleSpoiler, onToggleRudder, onRespawn,
 }: {
   snap: Snapshot;
   spec: AircraftSpec;
   panelHidden?: boolean;
+  onToggleLight?: (key: keyof Snapshot["lights"]) => void;
   onToggleSpoiler?: () => void;
   onToggleRudder?: () => void;
   onRespawn?: () => void;
@@ -442,7 +446,7 @@ export default function Cockpit({
   return (
     <>
       <GunsightHUD snap={snap} spec={spec} />
-      <LightsPanel snap={snap} onToggleSpoiler={onToggleSpoiler} onToggleRudder={onToggleRudder} />
+      <LightsPanel snap={snap} onToggleLight={onToggleLight} onToggleSpoiler={onToggleSpoiler} onToggleRudder={onToggleRudder} />
       <Warnings snap={snap} />
       {/* efeito de G: grey-out/blackout (+G) e red-out (-G), bordas primeiro */}
       {(() => {

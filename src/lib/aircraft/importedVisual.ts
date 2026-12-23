@@ -322,6 +322,17 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       add(mesh);
       (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
     }
+    // nós de luz do próprio GLB (nomes padronizados do Blender) obedecem aos
+    // mesmos interruptores das procedurais: Luz_Navegacao_*, Luz_Cauda_Branca,
+    // Beacon_*, Strobe_* (e pouso/táxi quando houver)
+    scene.traverse((ob) => {
+      const n = ob.name;
+      if (!n || n.startsWith("__")) return;
+      if (/^(luz_)?navegacao_|^luz_cauda|^nav[_-]/i.test(n)) lights.nav.push(ob);
+      else if (/^beacon[_-]/i.test(n)) lights.beacons.push(ob);
+      else if (/^strobe[_-]/i.test(n)) lights.strobes.push(ob);
+      else if (/^(luz_)?(pouso|taxi|landing)[_-]/i.test(n)) lights.landing.push(ob);
+    });
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
     const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));

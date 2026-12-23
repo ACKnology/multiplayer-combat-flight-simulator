@@ -610,22 +610,10 @@ export class FlightEngine {
         break;
       case "Digit0": this.syncRealTime(); break;
       case "KeyU": this.toggleLiveTraffic(); break;
-      case "Digit5":
-        this.lights.nav = !this.lights.nav;
-        say(`Luzes de navegação ${this.lights.nav ? "ACESAS" : "APAGADAS"} (5)`);
-        break;
-      case "Digit6":
-        this.lights.beacon = !this.lights.beacon;
-        say(`Beacon (anti-colisão vermelho) ${this.lights.beacon ? "LIGADO" : "DESLIGADO"} (6)`);
-        break;
-      case "Digit7":
-        this.lights.strobe = !this.lights.strobe;
-        say(`Strobes (flash branco) ${this.lights.strobe ? "LIGADOS" : "DESLIGADOS"} (7)`);
-        break;
-      case "Digit8":
-        this.lights.landing = !this.lights.landing;
-        say(`Luzes de pouso/táxi ${this.lights.landing ? "ACESAS" : "APAGADAS"} (8)`);
-        break;
+      case "Digit5": this.toggleLight("nav"); break;
+      case "Digit6": this.toggleLight("beacon"); break;
+      case "Digit7": this.toggleLight("strobe"); break;
+      case "Digit8": this.toggleLight("landing"); break;
       case "KeyK": {
         const scales = [1, 60, 600];
         this.timeScale = scales[(scales.indexOf(this.timeScale) + 1) % scales.length] ?? 1;
@@ -817,6 +805,19 @@ export class FlightEngine {
     const modes: CameraMode[] = ["chase", "cockpit", "tower", "orbit", "flyby"];
     this.cameraMode = modes[(modes.indexOf(this.cameraMode) + 1) % modes.length];
     if (this.cameraMode === "flyby") this.placeFlyby();
+  }
+
+  /** Luzes externas pelo painel ou pelas teclas 5-8 (mesmo estado). */
+  toggleLight(key: keyof FlightEngine["lights"]) {
+    this.lights[key] = !this.lights[key];
+    const on = this.lights[key];
+    const msg = {
+      nav: `Luzes de navegação ${on ? "ACESAS" : "APAGADAS"} (5)`,
+      beacon: `Beacon (anti-colisão vermelho) ${on ? "LIGADO" : "DESLIGADO"} (6)`,
+      strobe: `Strobes (flash branco) ${on ? "LIGADOS" : "DESLIGADOS"} (7)`,
+      landing: `Luzes de pouso/táxi ${on ? "ACESAS" : "APAGADAS"} (8)`,
+    }[key];
+    this.opts.onRadio("SISTEMA", msg, "system");
   }
 
   toggleSpoiler() {
