@@ -4,7 +4,10 @@ import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import type { GeoFrame } from "./geo";
 import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
+import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 import { resolveAdsbIdentity, type ResolvedIdentity } from "@/lib/aircraft/identity";
+import { loadCatalog, refFromEntry, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
+import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
@@ -49,6 +52,19 @@ interface LiveModel {
   tailRotor?: THREE.Object3D;
   span: number;
   gearH: number;
+  /** visual GLB do catálogo (quando trocado); dispose libera a referência */
+  imported?: ImportedVisual;
+}
+
+/** pista de um aeroporto do catálogo em coordenadas do mundo */
+interface GroundRunway { cx: number; cz: number; ux: number; uz: number; len: number; wid: number }
+/** contexto de solo de um aeroporto (ativo ou vizinho com pista procedural) */
+interface GroundCtx {
+  icao: string;
+  level: number; // platô em relação ao aeroporto ativo
+  runways: GroundRunway[];
+  apronX: number; apronZ: number;
+  outX: number; outZ: number; // lado físico do pátio
 }
 
 interface Entry {
@@ -86,6 +102,15 @@ interface Entry {
   gndDirZ: number;
   taxiPts: THREE.Vector3[]; // [saída da pista, taxiway, aproximação, vaga no pátio]
   taxiIdx: number; // waypoint atual do taxi
+  /** já esteve voando nesta sessão (distingue pouso de decolagem/taxi inicial) */
+  wasAirborne: boolean;
+  /** aeroporto/pista da sequência sintética no solo */
+  gndCtx: GroundCtx | null;
+  gndRwy: GroundRunway | null;
+  /** spec procedural (chave do GLB do catálogo) e escala da identidade */
+  specId: string;
+  specScale: number;
+  glbTried: boolean;
 }
 
 const MAX_MODELS = 36;
@@ -196,6 +221,11 @@ export class LiveTraffic {
   private playerPos = new THREE.Vector3();
   private followHex: string | null = null;
   private disposed = false;
+  /** aeroportos do catálogo no raio (ativo + vizinhos com pista procedural) */
+  private groundCtxs: GroundCtx[] = [];
+  /** GLBs ativos do catálogo por spec (b737/c172/caças), p/ tráfego próximo */
+  private glbRefs = new Map<string, ImportedModelRef>();
+  private glbCount = 0;
 
   constructor(
     private scene: THREE.Scene,
@@ -208,8 +238,107 @@ export class LiveTraffic {
     private onEvent: (text: string) => void,
     private layout?: Layout
   ) {
+    // Contexto de solo de TODOS os aeroportos do catálogo no raio das pistas
+    // procedurais — pouso em vizinho (ex.: Congonhas visto de Guarulhos)
+    // também freia, sai da pista e taxia até o pátio daquele aeroporto.
+    for (const ap of AIRPORTS) {
+      const c = frame.toWorld(ap.lat, ap.lon);
+      const isActive = Math.abs(ap.lat - lat) < 0.01 && Math.abs(ap.lon - lon) < 0.01;
+      if (!isActive && Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
+      const runways: GroundRunway[] = ap.runways.map((r) => {
+        const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
+        const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
+        return { cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC, len: Math.max(lenC, r.lengthM), wid: r.widthM };
+      });
+      const act = ap.runways.findIndex((r) => r.le.ident === ap.active || r.he.ident === ap.active);
+      const ar = runways[Math.max(0, act)];
+      const fromHe = ap.runways[Math.max(0, act)]?.he.ident === ap.active;
+      const dirx = fromHe ? -ar.ux : ar.ux, dirz = fromHe ? -ar.uz : ar.uz;
+      // out = direita do sentido ativo × lado do terminal (lado físico fixo)
+      const outX = -dirz * ap.terminalSide, outZ = dirx * ap.terminalSide;
+      const ctx: GroundCtx = {
+        icao: ap.icao, level: ap.elevM - elevM, runways,
+        apronX: ar.cx + outX * (ar.wid / 2 + 300), apronZ: ar.cz + outZ * (ar.wid / 2 + 300),
+        outX, outZ,
+      };
+      if (isActive && layout) {
+        // aeroporto ativo: usa o pátio real já posicionado no mundo
+        ctx.level = 0;
+        ctx.apronX = layout.apron.x; ctx.apronZ = layout.apron.z;
+        ctx.outX = layout.out.x; ctx.outZ = layout.out.z;
+        ctx.runways = layout.runways.map((r) => ({ cx: r.cx, cz: r.cz, ux: r.ux, uz: r.uz, len: r.len, wid: r.wid }));
+      }
+      this.groundCtxs.push(ctx);
+    }
+    // GLBs do catálogo (os mesmos do jogador: b737, c172, f16, a10, su35,
+    // fa18 quando enviados/ativos) para o tráfego ADS-B próximo
+    void loadCatalog().then((cat) => {
+      if (this.disposed) return;
+      for (const entry of cat.aircraft) {
+        const ref = refFromEntry(entry);
+        if (ref && visualSourceFor(entry.aircraftId, true) === "imported") this.glbRefs.set(entry.aircraftId, ref);
+      }
+      for (const e of this.entries.values()) this.maybeUpgradeGlb(e);
+    }).catch(() => { /* sem catálogo: tráfego segue procedural */ });
     void this.poll();
     this.timer = window.setInterval(() => void this.poll(), POLL_MS);
+  }
+
+  /** aeroporto do catálogo cuja pista está mais perto do ponto (ou null) */
+  private nearestCtx(x: number, z: number, maxDist: number): { ctx: GroundCtx; rwy: GroundRunway; along: number; across: number } | null {
+    let best: { ctx: GroundCtx; rwy: GroundRunway; along: number; across: number; d: number } | null = null;
+    for (const ctx of this.groundCtxs) {
+      for (const rwy of ctx.runways) {
+        const dx = x - rwy.cx, dz = z - rwy.cz;
+        const along = dx * rwy.ux + dz * rwy.uz;
+        const across = -dx * rwy.uz + dz * rwy.ux;
+        const dAlong = Math.max(0, Math.abs(along) - rwy.len / 2);
+        const d = Math.hypot(dAlong, across);
+        if (d < maxDist && (!best || d < best.d)) best = { ctx, rwy, along, across, d };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Troca o visual procedural pelo GLB do catálogo quando houver modelo
+   * compatível com o spec da identidade (comercial→b737, pequeno→c172,
+   * caça→spec do caça). Teto de instâncias e só tráfego próximo; geometria/
+   * materiais são compartilhados entre instâncias (cache do importedVisual).
+   * Qualquer falha mantém o procedural.
+   */
+  private maybeUpgradeGlb(e: Entry) {
+    if (e.glbTried || e.model.imported || this.disposed) return;
+    if (HELI_TYPES.test(e.data.type || "")) return; // sem GLB de helicóptero no catálogo
+    const ref = this.glbRefs.get(e.specId);
+    if (!ref || this.glbCount >= 8) return;
+    if (e.pos.distanceTo(this.playerPos) > 18000) return;
+    e.glbTried = true;
+    const spec = byId(e.specId);
+    void buildImportedVisual({ spec, modelUrl: ref.modelUrl, manifest: ref.manifest, maxTextureSize: 1024 })
+      .then((iv) => {
+        if (this.disposed || this.entries.get(e.hex) !== e || e.model.imported || this.glbCount >= 8) { iv.dispose(); return; }
+        const old = e.model;
+        iv.model.group.scale.multiplyScalar(e.specScale);
+        iv.model.group.position.copy(old.group.position);
+        iv.model.group.quaternion.copy(old.group.quaternion);
+        iv.model.group.visible = old.group.visible;
+        old.group.remove(e.label);
+        e.label.position.y = spec.span * e.specScale * 0.28 + 5;
+        iv.model.group.add(e.label);
+        this.scene.add(iv.model.group);
+        this.scene.remove(old.group);
+        const arr = this.pool.get(e.poolKey) ?? [];
+        if (arr.length < 10) arr.push(old);
+        this.pool.set(e.poolKey, arr);
+        e.model = {
+          group: iv.model.group, gear: iv.model.gear, prop: null,
+          strobes: iv.model.strobes, beacons: iv.model.beacons,
+          span: spec.span * e.specScale, gearH: spec.gearHeight * e.specScale, imported: iv,
+        };
+        this.glbCount++;
+      })
+      .catch(() => { /* GLB indisponível: segue procedural */ });
   }
 
   toggle(): boolean {
@@ -269,9 +398,14 @@ export class LiveTraffic {
     this.scene.remove(e.model.group);
     this.scene.remove(e.label);
     this.registry.remove(e.dmg);
-    const arr = this.pool.get(e.poolKey) ?? [];
-    if (arr.length < 10) arr.push(e.model);
-    this.pool.set(e.poolKey, arr);
+    if (e.model.imported) {
+      e.model.imported.dispose();
+      this.glbCount = Math.max(0, this.glbCount - 1);
+    } else {
+      const arr = this.pool.get(e.poolKey) ?? [];
+      if (arr.length < 10) arr.push(e.model);
+      this.pool.set(e.poolKey, arr);
+    }
     this.entries.delete(e.hex);
   }
 
@@ -316,8 +450,10 @@ export class LiveTraffic {
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
-          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
+          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(60, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
+          wasAirborne: !a.onGround, gndCtx: null, gndRwy: null,
+          specId: identity.proceduralSpec, specScale: scale, glbTried: false,
         };
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
@@ -336,17 +472,70 @@ export class LiveTraffic {
             onImpact: (hit) => this.registry.explode(hit, Math.max(30, ent.model.span), 140, "blast", false, performance.now()),
             onDone: () => {
               this.scene.remove(ent.model.group);
-              const arr = this.pool.get(ent.poolKey) ?? [];
-              if (arr.length < 10) arr.push(ent.model);
-              this.pool.set(ent.poolKey, arr);
+              if (ent.model.imported) {
+                ent.model.imported.dispose();
+                this.glbCount = Math.max(0, this.glbCount - 1);
+              } else {
+                const arr = this.pool.get(ent.poolKey) ?? [];
+                if (arr.length < 10) arr.push(ent.model);
+                this.pool.set(ent.poolKey, arr);
+              }
             },
           });
         };
         this.entries.set(a.hex, e);
+        this.maybeUpgradeGlb(e);
       } else {
+        // Idade REAL do fix: o adsb.fi mantém a aeronave na lista com a
+        // posição velha (seen_pos crescendo) durante pouso/taxi. Antes
+        // lastFix=now a cada poll, então o gatilho de "feed sumiu" (>8 s)
+        // nunca disparava e o dead-reckoning extrapolava reto na velocidade
+        // de pouso — subindo montanha e indo para o oceano.
+        const seenAge = Math.min(60, Math.max(0, a.seenSec || 0));
+        e.lastFix = Math.max(e.lastFix, now - seenAge * 1000);
+        e.data = a;
+        e.dmg.name = `${a.flight || a.reg || a.hex.toUpperCase()} (TRÁFEGO REAL)`;
+        if (!a.onGround && (altY > 50 || gsMs > 45)) e.wasAirborne = true;
+        const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
+        if (synthGround) {
+          // A sequência sintética no solo é dona da aeronave: fix novo NÃO
+          // devolve para "live" (era isso que fazia seguir direto). Só volta
+          // se o feed mostrar voo de verdade de novo (arremetida/decolagem).
+          if (!a.onGround && seenAge < 5 && altY > (e.gndCtx?.level ?? 0) + 150 && gsMs > 50) {
+            e.phase = "live"; e.phaseT = now; e.wasAirborne = true;
+            e.pos.set(w.x, altY, w.z); e.target.copy(e.pos);
+            e.vel.copy(vel); e.velT.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+          }
+          continue;
+        }
+        if (e.phase === "synthetic" && a.onGround) {
+          // toque confirmado pelo feed: assume a sequência no solo já
+          e.pos.set(w.x, altY + e.model.gearH, w.z);
+          e.vel.copy(vel); e.trackRad = trackRad;
+          this.beginGround(e, now);
+          continue;
+        }
+        if (e.phase === "synthetic" && seenAge >= 5) continue; // posição velha não cancela o pouso sintético
+        if (e.phase !== "live") { e.phase = "live"; e.phaseT = now; }
+        // TOQUE com feed vivo: pousou (estava voando, agora onGround rápido
+        // na área de um aeroporto do catálogo) → a sequência sintética
+        // assume na hora: freia, sai da pista, taxia ao pátio, estaciona e
+        // some. Seguir o feed no solo era o bug: gs/track do rollout vêm
+        // espaçados/velhos e a extrapolação seguia reta para fora.
+        if (a.onGround && e.wasAirborne && gsMs > 12) {
+          const near = this.nearestCtx(w.x, w.z, 900);
+          if (near) {
+            e.pos.set(w.x, near.ctx.level + e.model.gearH, w.z);
+            e.vel.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+            this.beginGround(e, now, near.ctx, near.rwy);
+            continue;
+          }
+        }
         // correção suave: a posição reportada já nasce velha (seenSec);
-        // extrapola até "agora" para o alvo não ficar para trás e saltar
-        const age = Math.min(15, Math.max(0, a.seenSec || 0));
+        // extrapola até "agora" para o alvo não ficar para trás e saltar.
+        // No solo a extrapolação é curta: posição de taxi velha não pode
+        // virar uma reta longa para fora do aeroporto.
+        const age = a.onGround ? Math.min(2, seenAge) : Math.min(15, seenAge);
         e.target.set(w.x + vel.x * age, altY + (a.onGround ? e.model.gearH : (a.vsFpm / 196.85) * age), w.z + vel.z * age);
         if (e.pos.distanceToSquared(e.target) > 2500 * 2500) e.pos.copy(e.target);
         // inclinação em curva a partir da razão de guinada reportada
@@ -361,10 +550,7 @@ export class LiveTraffic {
         e.velT.copy(vel);
         e.vsT = a.onGround ? 0 : a.vsFpm / 196.85;
         e.trackT = trackRad;
-        e.data = a;
-        e.lastFix = now;
-        if (e.phase !== "live") { e.phase = "live"; e.phaseT = now; }
-        e.dmg.name = `${a.flight || a.reg || a.hex.toUpperCase()} (TRÁFEGO REAL)`;
+        this.maybeUpgradeGlb(e);
       }
     }
     // remove quem sumiu do feed (pousou fora do raio, transponder desligado…)
@@ -383,21 +569,21 @@ export class LiveTraffic {
   }
 
   /**
-   * Inicia a sequência no solo (toque sintético ou feed que sumiu já no solo):
-   * captura velocidade/nível, escolhe uma saída da pista e monta a rota de
-   * taxi até uma vaga no pátio. Perto do aeroporto ativo o nível é o platô
-   * (y=0); longe dele, congela a altura do toque — nunca segue o relevo.
+   * Inicia a sequência no solo (toque com feed vivo, toque sintético ou feed
+   * que sumiu já no solo): captura velocidade, escolhe uma saída da pista e
+   * monta a rota de taxi até uma vaga no pátio DAQUELE aeroporto — ativo ou
+   * vizinho do catálogo. Nível plano do platô do aeroporto; nunca o relevo.
    */
-  private beginGround(e: Entry, now: number) {
+  private beginGround(e: Entry, now: number, ctxIn?: GroundCtx, rwyIn?: GroundRunway) {
     e.phase = "rollout"; e.phaseT = now; e.taxiDist = 0; e.taxiIdx = 1;
     e.gndSpd = Math.max(e.vel.length(), 8);
     e.vsT = 0; e.vsMs = 0; e.bank = 0;
-    const L = this.layout;
-    const nearActive = !!L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 3500;
-    e.gndY = nearActive ? 0 : groundHeight(e.pos.x, e.pos.z);
-    e.pos.y = e.gndY + e.model.gearH;
-    if (!L || !nearActive) {
-      // sem layout por perto: freia reto, taxia um trecho curto e estaciona
+    const near = ctxIn && rwyIn ? { ctx: ctxIn, rwy: rwyIn } : this.nearestCtx(e.pos.x, e.pos.z, 2500);
+    if (!near) {
+      // fora de qualquer aeroporto do catálogo: freia reto curto e estaciona
+      e.gndCtx = null; e.gndRwy = null;
+      e.gndY = groundHeight(e.pos.x, e.pos.z);
+      e.pos.y = e.gndY + e.model.gearH;
       e.gndDirX = Math.sin(e.trackRad); e.gndDirZ = -Math.cos(e.trackRad);
       const ahead = e.pos.clone(); ahead.y = e.gndY;
       ahead.x += e.gndDirX * 500; ahead.z += e.gndDirZ * 500;
@@ -405,30 +591,38 @@ export class LiveTraffic {
       e.taxiPts = [ahead, park, park.clone(), park.clone()];
       return;
     }
+    const { ctx, rwy } = near;
+    e.gndCtx = ctx; e.gndRwy = rwy;
+    e.gndY = ctx.level;
+    e.pos.y = e.gndY + e.model.gearH;
     // sentido de pouso = o do eixo da pista mais próximo do rumo atual
-    const sign = e.vel.x * L.dir.x + e.vel.z * L.dir.z >= 0 ? 1 : -1;
-    const dx = L.dir.x * sign, dz = L.dir.z * sign;
+    const sign = e.vel.x * rwy.ux + e.vel.z * rwy.uz >= 0 ? 1 : -1;
+    const dx = rwy.ux * sign, dz = rwy.uz * sign;
     e.gndDirX = dx; e.gndDirZ = dz;
-    const cx = L.active.cx, cz = L.active.cz, len = L.active.len, wid = L.active.wid;
+    // vetor unitário para o lado do pátio, perpendicular ao sentido de pouso
+    const px = -dz, pz = dx; // direita do sentido de pouso
+    const side = px * ctx.outX + pz * ctx.outZ >= 0 ? 1 : -1;
+    const ox = px * side, oz = pz * side;
+    const cx = rwy.cx, cz = rwy.cz, len = rwy.len, wid = rwy.wid;
     const relX = e.pos.x - cx, relZ = e.pos.z - cz;
     const along = relX * dx + relZ * dz; // ao longo da pista, no sentido do pouso
-    // saídas (conectores desenhados em -0,45/0/+0,45 do comprimento, em
-    // coordenadas de layout.dir) convertidas para o sentido do pouso;
-    // escolhe a primeira à frente com folga, senão sai perto da cabeceira final
+    const across = relX * ox + relZ * oz; // deslocamento para o lado do pátio
+    // saídas em -0,45/0/+0,45 do comprimento (conectores desenhados no
+    // aeroporto ativo; nos vizinhos são saídas sintéticas equivalentes),
+    // convertidas para o sentido do pouso; primeira à frente com folga,
+    // senão sai perto da cabeceira final
     const exits = [-0.45, 0, 0.45].map((f) => f * len * sign).sort((a, b) => a - b);
     const exitAlong = exits.find((x) => x > along + 120) ?? len / 2 - 140;
     const at = (a: number, o: number) => new THREE.Vector3(
-      cx + dx * a + L.out.x * o, e.gndY, cz + dz * a + L.out.z * o);
-    const taxiwayOut = wid / 2 + 110; // taxiway paralela desenhada no mundo
+      cx + dx * a + ox * o, e.gndY, cz + dz * a + oz * o);
+    const taxiwayOut = wid / 2 + 110; // taxiway paralela
     // vaga no pátio com deslocamento determinístico por hex (não empilha)
     let hash = 0;
     for (const ch of e.hex) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-    const apronAlong = (L.apron.x - cx) * dx + (L.apron.z - cz) * dz + ((hash % 5) - 2) * 55;
-    const apronOut = (L.apron.x - cx) * L.out.x + (L.apron.z - cz) * L.out.z + (hash % 3) * 45;
-    const across = relX * L.out.x + relZ * L.out.z;
+    const apronAlong = (ctx.apronX - cx) * dx + (ctx.apronZ - cz) * dz + ((hash % 5) - 2) * 55;
+    const apronOut = Math.max(taxiwayOut + 60, (ctx.apronX - cx) * ox + (ctx.apronZ - cz) * oz) + (hash % 3) * 45;
     if (Math.abs(across) > wid / 2 + 20 && e.gndSpd < 20) {
-      // já estava fora da pista (taxiando/pátio) quando o feed sumiu:
-      // vai direto para a vaga, sem voltar para a pista
+      // já estava fora da pista (taxiando/pátio): direto para a vaga
       e.phase = "taxi";
       e.gndSpd = Math.min(e.gndSpd, 8);
       const here = e.pos.clone(); here.y = e.gndY;
@@ -454,38 +648,68 @@ export class LiveTraffic {
       // desacelera, taxia para o lado do pátio, estaciona e só então some.
       const gy0 = groundHeight(e.pos.x, e.pos.z);
       const agl = e.pos.y - gy0;
-      if (e.phase === "live" && now - e.lastFix > 8000) {
-        if (!e.data.onGround && e.vsT < -1 && agl < 700 && e.vel.length() > 35) {
-          e.phase = "synthetic"; e.phaseT = now;
-        } else if (e.data.onGround && e.vel.length() > 5) {
-          // feed sumiu já no solo (pousou e o transponder calou): sem isto o
-          // dead-reckoning seguia reto na velocidade do último fix, subindo
-          // montanha e indo para o oceano até a remoção por idade
-          this.beginGround(e, now);
-        } else if (now - e.lastFix > 25000) {
-          // stale sem sequência sintética (ex.: poll offline, ingest não roda)
-          this.release(e); continue;
+      const fixAge = now - e.lastFix;
+      if (e.phase === "live") {
+        // toque sem flag onGround (alt_baro atrasa): estava voando, chegou
+        // ao nível do platô de um aeroporto do catálogo rápido → solo
+        const nearTouch = e.wasAirborne && e.vel.length() > 25 && e.vsT < 1
+          ? this.nearestCtx(e.pos.x, e.pos.z, 700) : null;
+        if (nearTouch && e.pos.y <= nearTouch.ctx.level + e.model.gearH + 4) {
+          this.beginGround(e, now, nearTouch.ctx, nearTouch.rwy);
+        } else if (fixAge > 6000) {
+          // feed sumiu/velho (idade real via seen_pos, não o poll)
+          const near = this.nearestCtx(e.pos.x, e.pos.z, 12000);
+          const aglCtx = near ? e.pos.y - near.ctx.level : agl;
+          const aligned = near
+            ? Math.abs(Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz) > 0.65
+            : false;
+          if (!e.data.onGround && near && aglCtx < 900 && e.vel.length() > 30
+            && (e.vsT < -0.5 || aglCtx < 350 || aligned)) {
+            // aproximação a aeroporto do catálogo (ativo ou vizinho):
+            // completa o pouso sintético em vez de seguir reto/sumir
+            e.phase = "synthetic"; e.phaseT = now;
+            e.gndCtx = near.ctx; e.gndRwy = near.rwy;
+          } else if (e.data.onGround && e.wasAirborne && e.vel.length() > 5) {
+            this.beginGround(e, now);
+          } else if (e.data.onGround && fixAge > 20000) {
+            // no solo sem sequência (taxi/decolagem de quem nunca voou aqui)
+            // e sem fix fresco: encerra em vez de extrapolar para fora
+            this.release(e); continue;
+          } else if (fixAge > 25000) {
+            this.release(e); continue;
+          }
+        }
+        // live no solo com fix velho: velocidade-alvo morre — nada de
+        // dead-reckoning reto para fora do aeroporto
+        if (e.phase === "live" && e.data.onGround && fixAge > 4000) {
+          e.velT.multiplyScalar(Math.max(0, 1 - dt * 0.8));
+          if (fixAge > 10000) e.velT.set(0, 0, 0);
         }
       }
       if (e.phase === "synthetic") {
         if (now - e.phaseT > 180000) { this.release(e); continue; }
-        // mira um ponto do eixo da pista à frente: alinha o rumo E corrige o
-        // deslocamento lateral, para tocar na pista (não ao lado dela)
-        const L = this.layout;
-        if (L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 6000) {
-          const sign = Math.sin(e.trackRad) * L.dir.x - Math.cos(e.trackRad) * L.dir.z >= 0 ? 1 : -1;
-          const dx = L.dir.x * sign, dz = L.dir.z * sign;
-          const along = (e.pos.x - L.active.cx) * dx + (e.pos.z - L.active.cz) * dz;
-          const aimAlong = clamp(along + 900, -L.active.len / 2 + 250, L.active.len / 2 - 250);
-          const aimX = L.active.cx + dx * aimAlong, aimZ = L.active.cz + dz * aimAlong;
+        // mira um ponto do eixo da pista (do aeroporto certo) à frente:
+        // alinha o rumo E corrige o deslocamento lateral
+        const near = e.gndCtx && e.gndRwy
+          ? { ctx: e.gndCtx, rwy: e.gndRwy }
+          : this.nearestCtx(e.pos.x, e.pos.z, 12000);
+        let level = gy0;
+        if (near) {
+          e.gndCtx = near.ctx; e.gndRwy = near.rwy; level = near.ctx.level;
+          const sign = Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz >= 0 ? 1 : -1;
+          const dx = near.rwy.ux * sign, dz = near.rwy.uz * sign;
+          const along = (e.pos.x - near.rwy.cx) * dx + (e.pos.z - near.rwy.cz) * dz;
+          const aimAlong = clamp(along + 900, -near.rwy.len / 2 + 250, near.rwy.len / 2 - 250);
+          const aimX = near.rwy.cx + dx * aimAlong, aimZ = near.rwy.cz + dz * aimAlong;
           e.trackT = Math.atan2(aimX - e.pos.x, -(aimZ - e.pos.z));
         }
         const spd = Math.max(48, e.vel.length());
         e.velT.set(Math.sin(e.trackT) * spd, 0, -Math.cos(e.trackT) * spd);
-        // flare: razão de descida amacia perto do solo até tocar
-        e.vsT = agl < 30 ? -0.6 : clamp(-agl / 16, -6, -1.2);
+        // flare até o nível do platô daquele aeroporto
+        const aglL = e.pos.y - level;
+        e.vsT = aglL < 30 ? -0.6 : clamp(-aglL / 16, -6, -1.2);
         e.bank *= Math.max(0, 1 - dt);
-        if (agl <= e.model.gearH + 0.5) this.beginGround(e, now);
+        if (aglL <= e.model.gearH + 0.5) this.beginGround(e, now, e.gndCtx ?? undefined, e.gndRwy ?? undefined);
       }
       const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
       if (synthGround) {
@@ -500,13 +724,13 @@ export class LiveTraffic {
         // (pista → saída → pátio). Se por algum caminho sair dessa área no
         // solo, encerra/remove — nunca atravessa terreno, montanha ou oceano
         // como se não houvesse colisão
-        const Lc = this.layout;
-        if (Lc) {
-          const dCenter = Math.hypot(e.pos.x - Lc.active.cx, e.pos.z - Lc.active.cz);
-          const dApron = Math.hypot(e.pos.x - Lc.apron.x, e.pos.z - Lc.apron.z);
-          const alongC = (e.pos.x - Lc.active.cx) * e.gndDirX + (e.pos.z - Lc.active.cz) * e.gndDirZ;
-          if ((dCenter > Lc.active.len / 2 + 1500 && dApron > 1500)
-            || (e.phase === "rollout" && alongC > Lc.active.len / 2 + 250)) {
+        const Lc = e.gndCtx;
+        if (Lc && e.gndRwy) {
+          const dCenter = Math.hypot(e.pos.x - e.gndRwy.cx, e.pos.z - e.gndRwy.cz);
+          const dApron = Math.hypot(e.pos.x - Lc.apronX, e.pos.z - Lc.apronZ);
+          const alongC = (e.pos.x - e.gndRwy.cx) * e.gndDirX + (e.pos.z - e.gndRwy.cz) * e.gndDirZ;
+          if ((dCenter > e.gndRwy.len / 2 + 1500 && dApron > 1500)
+            || (e.phase === "rollout" && alongC > e.gndRwy.len / 2 + 250)) {
             this.release(e); continue;
           }
         } else if (e.taxiPts.length && e.pos.distanceTo(e.taxiPts[e.taxiPts.length - 1]) > 1200) {
@@ -518,10 +742,9 @@ export class LiveTraffic {
           // perfil de frenagem: velocidade permitida para chegar à saída a
           // ~8 m/s freando a 3 m/s², sem atravessar o fim da pista rápido
           let allowed = Math.sqrt(64 + 6 * Math.max(distExit - 40, 0));
-          const L = this.layout;
-          if (L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 3500) {
-            const along = (e.pos.x - L.active.cx) * e.gndDirX + (e.pos.z - L.active.cz) * e.gndDirZ;
-            allowed = Math.min(allowed, Math.sqrt(64 + 7 * Math.max(L.active.len / 2 - along - 100, 0)));
+          if (e.gndRwy) {
+            const along = (e.pos.x - e.gndRwy.cx) * e.gndDirX + (e.pos.z - e.gndRwy.cz) * e.gndDirZ;
+            allowed = Math.min(allowed, Math.sqrt(64 + 7 * Math.max(e.gndRwy.len / 2 - along - 100, 0)));
           }
           const desired = Math.min(allowed, 45);
           if (e.gndSpd > desired) {
@@ -533,10 +756,12 @@ export class LiveTraffic {
           }
           // mantém o eixo da pista, corrigindo o deslocamento lateral
           let hx = e.gndDirX, hz = e.gndDirZ;
-          if (L) {
-            const across = (e.pos.x - L.active.cx) * L.out.x + (e.pos.z - L.active.cz) * L.out.z;
+          if (e.gndRwy) {
+            // deslocamento lateral em relação ao eixo (perp. ao sentido)
+            const px = -e.gndDirZ, pz = e.gndDirX;
+            const across = (e.pos.x - e.gndRwy.cx) * px + (e.pos.z - e.gndRwy.cz) * pz;
             const corr = clamp(across / 250, -0.35, 0.35);
-            hx -= L.out.x * corr; hz -= L.out.z * corr;
+            hx -= px * corr; hz -= pz * corr;
           }
           this.turnToward(e, Math.atan2(hx, -hz), clamp(14 / Math.max(e.gndSpd, 10), 0.07, 0.45), dt);
           if ((distExit < 55 || distExit < 0) && e.gndSpd < 14) {
@@ -555,12 +780,12 @@ export class LiveTraffic {
             e.phase = "parked"; e.phaseT = now;
           } else {
             const angErr = this.turnToward(e, Math.atan2(tdx, -tdz), 0.35, dt);
-            let desired = Math.abs(angErr) > 0.6 ? 4 : 8;
+            let desired = Math.abs(angErr) > 0.6 ? 4 : 11;
             if (last) desired = Math.min(desired, Math.max(2.5, dist * 0.15));
             e.gndSpd += clamp(desired - e.gndSpd, -2.5 * dt, 2.5 * dt);
             e.taxiDist += e.gndSpd * dt;
           }
-          if (now - e.phaseT > 180000) { e.phase = "parked"; e.phaseT = now; }
+          if (now - e.phaseT > 300000) { e.phase = "parked"; e.phaseT = now; }
         } else {
           // estacionado: para de vez e some após ~35 s (pousou, acabou ali)
           e.gndSpd = Math.max(0, e.gndSpd - 3 * dt);
@@ -618,6 +843,18 @@ export class LiveTraffic {
       for (const s of e.model.strobes) s.visible = !parked && now % 1300 < 70;
       for (const b of e.model.beacons) b.visible = !parked && now % 1000 < 120;
       e.label.visible = labelsOn && dist < LABEL_DIST;
+      if (!e.model.imported && dist < 18000) this.maybeUpgradeGlb(e);
+      if (e.model.imported) {
+        const gearPos = ground || e.pos.y - gy < 300 ? 1 : 0;
+        e.model.imported.update(dt, {
+          rollIn: clamp(-e.bank * 2, -1, 1), pitchIn: clamp(-e.pitch * 2, -1, 1), yawIn: 0,
+          flaps: ground ? 0.4 : e.pos.y - gy < 600 ? 0.7 : 0,
+          spoilerPos: e.phase === "rollout" && e.gndSpd > 15 ? 1 : 0,
+          gearPos, gearDown: gearPos > 0.5,
+          eng: parked ? 0 : ground ? 0.35 : 0.65,
+        });
+        e.model.imported.updateLod(playerPos);
+      }
 
       // esteira de condensação em altitude de cruzeiro
       if (!ground && e.pos.y > 8200 && dist < 26000) {
