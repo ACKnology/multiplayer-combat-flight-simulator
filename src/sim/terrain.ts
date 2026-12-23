@@ -1,9 +1,15 @@
 import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
+import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 
 export type Quality = "low" | "medium" | "high";
 
-export interface FlatZone { cx: number; cz: number; ux: number; uz: number; halfLen: number; halfWid: number }
+export interface FlatZone {
+  cx: number; cz: number; ux: number; uz: number; halfLen: number; halfWid: number;
+  /** altura do platô em relação à elevação do aeroporto principal (m);
+   *  0/ausente = aeroporto principal, outro valor = aeroporto vizinho */
+  level?: number;
+}
 
 // ---- amostrador global (usado por física, armas, IA) ----
 let active: Terrain | null = null;
@@ -68,7 +74,7 @@ export class Terrain {
   constructor(o: { frame: GeoFrame; elevM: number; zones: FlatZone[]; provider: MapProvider; quality: Quality; anisotropy: number }) {
     this.frame = o.frame;
     this.elevM = o.elevM;
-    this.zones = o.zones;
+    this.zones = [...o.zones, ...nearbyFlatZones(o.frame, o.elevM)];
     this.provider = o.provider;
     this.quality = o.quality;
     this.anisotropy = o.anisotropy;
@@ -94,8 +100,8 @@ export class Terrain {
         return (g[iz * n + ix] * (1 - ax) + g[iz * n + ix + 1] * ax) * (1 - az) + (g[(iz + 1) * n + ix] * (1 - ax) + g[(iz + 1) * n + ix + 1] * ax) * az;
       }
     }
-    const w = this.flatWeight(x, z);
-    if (w >= 1) return 0;
+    const { w, level } = this.flatBlend(x, z);
+    if (w >= 1) return level;
     let h: number;
     if (this.mode === "map") {
       const [mx, my] = this.frame.toMerc(x, z);
@@ -104,7 +110,7 @@ export class Terrain {
     } else {
       h = this.procHeight(x, z);
     }
-    return h * (1 - w);
+    return h * (1 - w) + level * w;
   }
 
   isWaterRaw(x: number, z: number): boolean {
@@ -122,17 +128,22 @@ export class Terrain {
   }
 
   flatWeight(x: number, z: number): number {
-    let w = 0;
+    return this.flatBlend(x, z).w;
+  }
+
+  /** peso do achatamento + nível do platô da zona dominante */
+  private flatBlend(x: number, z: number): { w: number; level: number } {
+    let w = 0, level = 0;
     for (const f of this.zones) {
       const dx = x - f.cx, dz = z - f.cz;
       const a = Math.abs(dx * f.ux + dz * f.uz) - f.halfLen;
       const c = Math.abs(-dx * f.uz + dz * f.ux) - f.halfWid;
       const d = Math.hypot(Math.max(a, 0), Math.max(c, 0));
       const ww = 1 - smooth(0, this.mode === "map" ? 1000 : 1600, d);
-      if (ww > w) w = ww;
+      if (ww > w) { w = ww; level = f.level ?? 0; }
       if (w >= 1) break;
     }
-    return w;
+    return { w, level };
   }
 
   procHeight(x: number, z: number): number {
@@ -224,7 +235,8 @@ export class Terrain {
       const x = pos.getX(i), z = pos.getZ(i);
       // o grid armazena o valor CRU (o plateau é somado por height() na leitura,
       // exatamente como em rawHeight → height dos tiles: mesma superfície física)
-      const h = this.procHeight(x, z) * (1 - this.flatWeight(x, z));
+      const fb = this.flatBlend(x, z);
+      const h = this.procHeight(x, z) * (1 - fb.w) + fb.level * fb.w;
       pos.setY(i, h);
       grid[i] = h;
       const v = n2(x * 2.1 + 500, z * 2.1 - 300);
@@ -503,4 +515,34 @@ export class Terrain {
       if (m.isMesh) m.geometry.dispose();
     });
   }
+}
+
+/**
+ * Platôs achatados das pistas dos aeroportos vizinhos do catálogo (até
+ * NEARBY_AIRPORT_RADIUS_M do principal), no nível real de cada um em relação
+ * ao principal — assim dá para pousar neles, não só no escolhido no hangar.
+ * O principal é identificado pela origem do frame + elevação.
+ */
+function nearbyFlatZones(frame: GeoFrame, elevM: number): FlatZone[] {
+  const main = AIRPORTS.find(
+    (a) => Math.abs(a.lat - frame.lat0) < 0.01 && Math.abs(a.lon - frame.lon0) < 0.01 && Math.abs(a.elevM - elevM) < 2
+  );
+  if (!main) return [];
+  const zones: FlatZone[] = [];
+  for (const a of AIRPORTS) {
+    if (a.icao === main.icao) continue;
+    const c = frame.toWorld(a.lat, a.lon);
+    if (Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
+    const level = a.elevM - elevM;
+    for (const r of a.runways) {
+      const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
+      const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
+      const len = Math.max(lenC, r.lengthM);
+      zones.push({
+        cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC,
+        halfLen: len / 2 + 200, halfWid: r.widthM / 2 + 240, level,
+      });
+    }
+  }
+  return zones;
 }

@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
-import type { Airport } from "./airports";
+import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M, type Airport } from "./airports";
 import type { GeoFrame } from "./geo";
 import { groundHeight, type FlatZone, type Terrain, type Quality } from "./terrain";
 import type { DamageRegistry, Damageable, Team } from "./damage";
@@ -332,16 +332,29 @@ export function buildWorld(c: {
 
   // ---------------------------------------------------------- pistas
   const procedural = terrain.mode === "procedural";
-  for (const r of L.runways) {
+  const drawRunway = (r: RunwayW, level: number) => {
     const m = new THREE.Mesh(
       new THREE.PlaneGeometry(r.len, r.wid).rotateX(-Math.PI / 2),
       new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 })
     );
-    m.position.set(r.cx, 0.132, r.cz);
+    m.position.set(r.cx, level + 0.132, r.cz);
     m.rotation.y = r.rotY;
     m.receiveShadow = true;
     m.renderOrder = 1;
     scene.add(m);
+  };
+  for (const r of L.runways) drawRunway(r, 0);
+  // pistas dos aeroportos vizinhos do catálogo (mesmo raio dos platôs do
+  // terreno): pavimento + luzes de borda/cabeceira, para pousar neles também
+  const nearby: { layout: Layout; level: number }[] = [];
+  for (const a of AIRPORTS) {
+    if (a.icao === ap.icao) continue;
+    const c = terrain.frame.toWorld(a.lat, a.lon);
+    if (Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
+    const layout = computeLayout(a, a.active, terrain.frame);
+    const level = a.elevM - ap.elevM;
+    nearby.push({ layout, level });
+    for (const r of layout.runways) drawRunway(r, level);
   }
   const rotY = Math.atan2(-L.dir.z, L.dir.x);
   const at = (a: number, o: number) => L.apron.clone().addScaledVector(L.dir, a).addScaledVector(L.out, o);
@@ -388,6 +401,24 @@ export function buildWorld(c: {
       for (let k = -r.wid / 2; k <= r.wid / 2; k += 3) {
         const a = (end * r.len) / 2;
         lights.push({ p: new THREE.Vector3(r.cx + r.ux * a - r.uz * k, 0.45, r.cz + r.uz * a + r.ux * k), c: isActive ? (isThr ? G : Rd) : G });
+      }
+    }
+  }
+  for (const nb of nearby) {
+    for (const r of nb.layout.runways) {
+      const n = Math.floor(r.len / 60);
+      for (let i = 0; i <= n; i++) {
+        const a = -r.len / 2 + (i * r.len) / n;
+        for (const sd of [-1, 1]) {
+          const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
+          lights.push({ p: new THREE.Vector3(x, nb.level + 0.45, z), c: W });
+        }
+      }
+      for (const end of [-1, 1]) {
+        for (let k = -r.wid / 2; k <= r.wid / 2; k += 3) {
+          const a = (end * r.len) / 2;
+          lights.push({ p: new THREE.Vector3(r.cx + r.ux * a - r.uz * k, nb.level + 0.45, r.cz + r.uz * a + r.ux * k), c: G });
+        }
       }
     }
   }

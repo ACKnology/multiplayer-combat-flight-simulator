@@ -229,6 +229,10 @@ export function qnhNow(t = Date.now()): number {
   return 1010 + (Math.floor(t / 600000) % 7);
 }
 
+/** raio (m) em que os demais aeroportos do catálogo ganham pista procedural
+ *  e platô achatado, para dar para pousar neles sem trocar de cenário */
+export const NEARBY_AIRPORT_RADIUS_M = 90000;
+
 export const airportByIcao = (icao: string | null | undefined): Airport =>
   AIRPORTS.find((a) => a.icao === icao) ?? AIRPORTS[0];
 
