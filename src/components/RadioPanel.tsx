@@ -23,8 +23,10 @@ export interface VoiceSettings {
   voiceURI: string;
   squelch: boolean;
   pilots: boolean;
-  /** Efeitos de rádio aeronáutico aplicados ao áudio do TTS (opcional, OFF por padrão) */
+  /** Sintetização de voz processada (efeitos de rádio). Mutuamente exclusiva com o TTS nativo. */
   radioFx: RadioFxSettings;
+  /** TTS nativo do navegador. Exclusivo com a sintetização: ligar um desliga o outro. */
+  ttsOn?: boolean;
 }
 
 export const DEFAULT_VOICE: VoiceSettings = {
@@ -219,7 +221,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
       headerRight={
         <>
           <button onClick={() => setSettings(!settings)} title="Configurações de voz" className={`rounded p-1 transition hover:bg-white/10 ${settings ? "text-emerald-300" : "text-emerald-500/70"}`}><Settings2 size={14} /></button>
-          <button onClick={() => setTtsOn(!ttsOn)} title={ttsOn ? "Silenciar voz" : "Ativar voz"} className={`rounded p-1 transition hover:bg-white/10 ${ttsOn ? "text-emerald-300" : "text-emerald-500/60"}`}>
+          <button onClick={() => setTtsOn(!ttsOn)} title={ttsOn ? "TTS ligado (voz nativa) — clique para desligar" : "Ligar TTS (voz nativa; desliga a sintetização)"} className={`rounded p-1 transition hover:bg-white/10 ${ttsOn ? "text-emerald-300" : "text-emerald-500/60"}`}>
             {ttsOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>
         </>
@@ -263,7 +265,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
 
             <div className="mt-1 flex items-center justify-between gap-1 font-mono text-[8px] text-slate-500" data-radio-status={radioStatus}>
               <span className="flex items-center gap-1"><Activity size={9} /> {txStatusLabel(radioStatus, RADIO_PROFILES[fx.profile]?.label)}</span>
-              <span>{fx.enabled ? "voz processada" : "TTS original (sem efeitos)"}</span>
+              <span>{fx.enabled ? "sintetização de voz ligada · TTS desligado" : ttsOn ? "TTS ligado · sintetização desligada" : "voz desligada"}</span>
             </div>
 
             {fx.enabled && (

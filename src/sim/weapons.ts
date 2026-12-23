@@ -63,6 +63,8 @@ export interface PlayerState {
   heat: number;
   onGround: boolean;
   agl: number;
+  /** Proteção inicial (solo/decolagem): SAMs não disparam mísseis contra o jogador. */
+  protected?: boolean;
   g: number;
   radius: number;
 }
@@ -485,7 +487,7 @@ export class WeaponSystem {
       s.tracking = false;
       if (!s.d.alive || !player.alive) continue;
       const dist = s.d.center.distanceTo(player.pos);
-      s.tracking = dist < 8000 && !player.onGround && player.agl > 25;
+      s.tracking = dist < 8000 && !player.onGround && player.agl > 25 && !player.protected;
       s.cd -= dt;
       if (s.tracking && s.cd <= 0 && dist > 700) {
         s.cd = 13 + Math.random() * 8;

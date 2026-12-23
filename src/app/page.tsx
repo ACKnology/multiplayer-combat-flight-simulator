@@ -734,7 +734,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [ready, setReady] = useState(false);
   const [msgs, setMsgs] = useState<RadioMsg[]>([]);
   const [online, setOnline] = useState<{ id: string; callsign: string; aircraft: string }[]>([]);
-  const [ttsOn, setTtsOn] = useState(true);
+  const [ttsOn, setTtsOnState] = useState(false); // padrão: sintetização ligada, TTS desligado
   const [voice, setVoiceState] = useState<VoiceSettings>(DEFAULT_VOICE);
   const [panelHidden, setPanelHidden] = useState(false);
   const [radioOpen, setRadioOpen] = useState(true);
@@ -864,7 +864,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   useEffect(() => {
     try {
       const v = JSON.parse(localStorage.getItem("sbvs-voice") ?? "null");
-      if (v) setVoiceState({ ...DEFAULT_VOICE, ...v, radioFx: normalizeRadioFx(v?.radioFx) });
+      if (v) {
+        const fx = normalizeRadioFx(v?.radioFx);
+        // exclusividade: preferência antiga com os dois ligados normaliza para
+        // sintetização ligada + TTS desligado; escolha já exclusiva é preservada
+        const savedTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : true;
+        setVoiceState({ ...DEFAULT_VOICE, ...v, radioFx: fx, ttsOn: savedTts });
+        setTtsOnState(savedTts);
+        voiceRef.current = { ...DEFAULT_VOICE, ...v, radioFx: fx, ttsOn: savedTts };
+      }
       const ui = JSON.parse(localStorage.getItem("sbvs-ui") ?? "null");
       if (ui) {
         setPanelHidden(Boolean(ui.panelHidden));
@@ -879,13 +887,29 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     localStorage.setItem("sbvs-ui", JSON.stringify({ panelHidden, radarOpen, mapOpen }));
   }, [panelHidden, radarOpen, mapOpen]);
   const setVoice = (v: VoiceSettings) => {
-    const normalized: VoiceSettings = { ...v, radioFx: normalizeRadioFx(v.radioFx) };
+    const fx = normalizeRadioFx(v.radioFx);
+    // mutuamente exclusivas: sintetização ligada => TTS desligado
+    const nextTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : ttsRef.current;
+    if (fx.enabled) window.speechSynthesis?.cancel();
+    const normalized: VoiceSettings = { ...v, radioFx: fx, ttsOn: nextTts };
+    setTtsOnState(nextTts);
     setVoiceState(normalized);
     localStorage.setItem("sbvs-voice", JSON.stringify(normalized));
     voiceRef.current = normalized;
     // efeito imediato: ligar/desligar processamento e/ou trocar perfil
     radioMgrRef.current?.configure(normalized.radioFx);
     if (!normalized.radioFx.enabled) setRadioStatus("disabled");
+  };
+  /** Ligar o TTS desliga a sintetização (e para qualquer fala em andamento). */
+  const setTtsOn = (on: boolean) => {
+    window.speechSynthesis?.cancel();
+    radioProcRef.current?.stopAll();
+    const cur = voiceRef.current;
+    if (on) {
+      setVoice({ ...cur, ttsOn: true, radioFx: { ...(cur.radioFx ?? DEFAULT_RADIO_FX), enabled: false } });
+    } else {
+      setVoice({ ...cur, ttsOn: false });
+    }
   };
   const setLabels3d = useCallback((v: boolean) => {
     setLabels3dState(v);
@@ -995,8 +1019,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   const speak = useCallback((m: RadioMsg) => {
-    if (!ttsRef.current || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
     const v = voiceRef.current;
+    // exclusividade: sintetização ligada fala só ela; TTS só fala com ela desligada
+    if (!(v.radioFx ?? DEFAULT_RADIO_FX).enabled && !ttsRef.current) return;
     const isAtc = m.kind === "atc";
     if (!isAtc && !(v.pilots && m.kind === "pilot" && m.playerId !== config.playerId)) return;
     const clean = cleanForTts(m.text);
@@ -1004,7 +1030,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     const spoken = icaoSpeech(clean);
     const text = isAtc ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
 
-    // Radio Communication Effects: OFF (padrão) → exatamente o comportamento anterior
+    // Sintetização (radioFx) ligada → só a voz processada; desligada + TTS ligado → TTS nativo
     const fx = v.radioFx ?? DEFAULT_RADIO_FX;
     if (fx.enabled) {
       const mgr = getRadioManager();
@@ -1022,13 +1048,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           label: m.callsign,
         })
         .then((res) => {
-          if (!res.ok && res.reason !== "disabled" && res.reason !== "aborted") {
-            // fallback único para o TTS nativo (não duplica: o processado não tocou)
-            radioProcRef.current?.stopAll();
-            speakNative(text, isAtc);
-          }
+          // sem fallback para o TTS nativo: com a sintetização ligada, só ela fala
+          if (!res.ok) radioProcRef.current?.stopAll();
         })
-        .catch(() => speakNative(text, isAtc));
+        .catch(() => radioProcRef.current?.stopAll());
       return;
     }
     speakNative(text, isAtc);

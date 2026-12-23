@@ -271,6 +271,9 @@ export class FlightEngine {
   private prevPos = new THREE.Vector3();
   private wasTouching = true;
   private onGroundNow = true;
+  /** Proteção contra mísseis no solo/decolagem (rearmada a cada respawn). */
+  private missileGrace = true;
+  private leftGroundAt: number | null = null;
   private stallFlag = false;
   private clmax: number;
   private kInd: number;
@@ -1006,10 +1009,21 @@ export class FlightEngine {
 
   private playerState(): PlayerState {
     const gnd = groundHeight(this.pos.x, this.pos.z);
+    const agl = this.pos.y - gnd;
+    // Graça inicial contra mísseis: protegido no solo e, após sair do solo,
+    // até cumprir os DOIS critérios (25 s de voo E 150 m sobre o solo) —
+    // ou seja, vale o que vier depois. Depois disso o combate é normal;
+    // pousar de novo não rearma (só o respawn).
+    if (this.onGroundNow) this.leftGroundAt = null;
+    else if (this.leftGroundAt === null) this.leftGroundAt = performance.now();
+    const airborneMs = this.leftGroundAt === null ? 0 : performance.now() - this.leftGroundAt;
+    const missileProtected = this.missileGrace && (this.onGroundNow || airborneMs < 25000 || agl < 150);
+    if (this.missileGrace && !missileProtected) this.missileGrace = false;
     return {
       pos: this.pos, vel: this.vel, alive: !this.crashed,
       heat: 0.5 + this.eng * 0.5 + (this.spec.afterburner && this.eng > 0.9 ? 0.5 : 0),
-      onGround: this.onGroundNow, agl: this.pos.y - gnd, g: this.gForce, radius: this.spec.span * 0.4,
+      onGround: this.onGroundNow, agl, g: this.gForce, radius: this.spec.span * 0.4,
+      protected: missileProtected,
     };
   }
 
@@ -1150,6 +1164,8 @@ export class FlightEngine {
     this.crashed = false;
     // proteção curta: evita colisão imediata caso outra aeronave chegue perto
     this.spawnProtectUntil = performance.now() + 4000;
+    this.missileGrace = true;
+    this.leftGroundAt = null;
     this.gear = true;
     this.gearPos = 1;
     this.brake = true;
