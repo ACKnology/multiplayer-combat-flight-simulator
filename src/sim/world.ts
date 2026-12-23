@@ -646,7 +646,7 @@ export function buildWorld(c: {
         model.group.visible = false;
         fx.explosion(center, spec.span * 0.6, { groundY: y0 });
         scars.scorch(new THREE.Vector3(center.x, y0, center.z), UPV, spec.span * 1.6);
-        fx.burn(center.clone().setY(y0 + 1), spec.span * 0.25, 60000);
+        fx.smokeColumn(center.clone().setY(y0 + 1), Math.max(10, spec.span * 0.7), 60000);
       },
       onRespawn: () => { model.group.visible = true; },
     });

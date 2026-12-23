@@ -171,6 +171,8 @@ export class FlightEngine {
   brake = true;
   crashed = false;
   crashTimer = 0;
+  /** modelo do jogador caindo como destroço em chamas após a destruição no céu */
+  private wreckFalling = false;
   fuel = 1;
   hp: number;
   hpMax: number;
@@ -1036,10 +1038,27 @@ export class FlightEngine {
     const gy = groundHeight(this.pos.x, this.pos.z);
     const boomLocal = this.imported?.mounts.emitter("explosion");
     const boomAt = boomLocal ? this.model.group.localToWorld(boomLocal) : this.pos.clone();
-    this.fx.explosion(boomAt, Math.max(18, this.spec.span * 1.2), { groundY: gy, water: isWater(this.pos.x, this.pos.z) });
-    this.fx.burn(this.pos.clone().setY(Math.max(this.pos.y, gy + 1)), this.spec.span * 0.2, 30000);
+    const water = isWater(this.pos.x, this.pos.z);
+    this.fx.explosion(boomAt, Math.max(18, this.spec.span * 1.2), { groundY: gy, water });
     this.boomSound(0, 40);
-    this.model.group.visible = false;
+    if (this.pos.y - gy > 25) {
+      // destruído no céu: o modelo cai pegando fogo com rastro longo e
+      // explode de novo no chão (se renascer antes, o destroço é cancelado)
+      this.wreckFalling = true;
+      this.model.group.visible = true;
+      this.fx.dropWreck({
+        obj: this.model.group, pos: this.pos.clone(), vel: this.vel, quat: this.quat, span: this.spec.span,
+        onImpact: (at) => {
+          this.registry.explode(at, Math.max(35, this.spec.span * 1.4), 180, "blast", false, performance.now());
+          this.boomSound(this.camera.position.distanceTo(at), 40);
+        },
+        onDone: () => { this.wreckFalling = false; },
+      });
+    } else {
+      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.2, 30000);
+      if (!water) this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(10, this.spec.span * 0.7), 45000);
+      this.model.group.visible = false;
+    }
     this.opts.onRadio("SISTEMA", `💥 ${this.opts.callsign}: ${cause}. Renascendo na pista ${this.layout.activeIdent}… (R)`, "system");
     this.opts.onKilled(by, cause);
   }
@@ -1150,6 +1169,7 @@ export class FlightEngine {
   }
 
   respawn() {
+    if (this.wreckFalling) { this.fx.cancelWreck(this.model.group); this.wreckFalling = false; }
     const slot = this.pickSpawnSlot();
     this.pos.copy(slot).setY(groundHeight(slot.x, slot.z) + this.spec.gearHeight);
     // alinha à pista (nascimento) ou ao eixo do pátio
@@ -1222,7 +1242,13 @@ export class FlightEngine {
       e.ch = r.chaff ?? 0;
       if (e.alive && !r.alive) {
         this.fx.explosion(g.position.clone(), Math.max(18, e.spec.span));
-        g.visible = false;
+        if (g.position.y - groundHeight(g.position.x, g.position.z) > 25) {
+          this.fx.dropWreck({
+            obj: g, pos: g.position.clone(), vel: new THREE.Vector3(r.vx, r.vy, r.vz),
+            quat: g.quaternion, span: e.spec.span,
+            onImpact: (at) => this.registry.explode(at, Math.max(35, e.spec.span * 1.4), 180, "blast", false, performance.now()),
+          });
+        } else g.visible = false;
         if (now - e.lastHitByMe < 15000) {
           this.score += 1000;
           this.kills++;
@@ -1230,6 +1256,7 @@ export class FlightEngine {
         }
       }
       if (!e.alive && r.alive) {
+        this.fx.cancelWreck(g);
         g.visible = true;
         g.position.set(r.x, r.y, r.z);
       }
@@ -1241,6 +1268,7 @@ export class FlightEngine {
     }
     for (const [id, e] of this.remotes) {
       if (seen.has(id)) continue;
+      this.fx.cancelWreck(e.model.group);
       this.scene.remove(e.model.group);
       this.registry.remove(e.dmg);
       this.remotes.delete(id);
@@ -1870,7 +1898,7 @@ export class FlightEngine {
         this.camera.lookAt(fv.pos);
         this.camera.fov = 58;
         this.camera.updateProjectionMatrix();
-        this.model.group.visible = !this.crashed;
+        this.model.group.visible = !this.crashed || this.wreckFalling;
         return;
       }
       // se o voo saiu do feed ADS-B, volta suavemente para a própria aeronave
@@ -1945,7 +1973,7 @@ export class FlightEngine {
     }
     this.camera.updateProjectionMatrix();
     const glbCockpit = Boolean(this.imported?.hasCockpitNodes && this.imported.cockpitEye);
-    this.model.group.visible = !this.crashed && (this.cameraMode !== "cockpit" || glbCockpit);
+    this.model.group.visible = (!this.crashed || this.wreckFalling) && (this.cameraMode !== "cockpit" || glbCockpit);
     if (this.imported) {
       this.imported.setCockpitView(this.cameraMode === "cockpit" && glbCockpit);
       this.imported.updateLod(this.camera.position);

@@ -144,7 +144,12 @@ export class TrafficSystem {
     p.spin = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random());
     p.label.visible = false;
     this.fx.explosion(p.pos.clone(), p.spec.span * 0.45);
-    this.fx.burn(p.pos, Math.max(2.5, p.spec.span * 0.12), 25000, () => (p.state === "falling" ? p.pos : null));
+    // destroço em chamas com rastro longo; no chão, explosão grande + fumaça
+    this.fx.dropWreck({
+      obj: p.model.group, pos: p.pos, vel: p.vel, quat: p.quat, span: p.spec.span,
+      onImpact: (at, gy) => this.registry.explode(at, 40, 180, "blast", false, performance.now()),
+      onDone: () => { p.state = "dead"; p.respawnAt = performance.now() + 75000; },
+    });
     this.queueRadio(p, [["TWR", `Atenção todas as estações: ${p.callsign} atingido! Emergência no setor, equipes de resgate acionadas.`]], performance.now());
   }
 
@@ -216,25 +221,7 @@ export class TrafficSystem {
         }
         continue;
       }
-      if (p.state === "falling") {
-        p.vel.y -= 9.81 * dt;
-        p.vel.multiplyScalar(1 - 0.08 * dt);
-        p.pos.addScaledVector(p.vel, dt);
-        this.orient(p, dt);
-        p.model.group.position.copy(p.pos);
-        p.model.group.quaternion.copy(p.quat);
-        const gy = groundHeight(p.pos.x, p.pos.z);
-        if (p.pos.y <= gy + 1) {
-          p.state = "dead";
-          p.respawnAt = now + 75000;
-          p.model.group.visible = false;
-          const at = p.pos.clone().setY(gy + 2);
-          this.fx.explosion(at, p.spec.span * 0.9, { groundY: gy });
-          this.fx.burn(at, p.spec.span * 0.2, 45000);
-          this.registry.explode(at, 35, 160, "blast", false, now);
-        }
-        continue;
-      }
+      if (p.state === "falling") continue; // queda/rastro/impacto a cargo do FX (dropWreck)
 
       const wp = p.wps[p.wpIndex];
       const onGroundPhase = GROUND.includes(wp.phase);

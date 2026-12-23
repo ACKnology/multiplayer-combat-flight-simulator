@@ -313,9 +313,25 @@ export class LiveTraffic {
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
           this.fx.explosion(at, Math.max(16, model.span * 0.9));
-          this.fx.burn(at.clone(), 4, 20000);
           const ent = this.entries.get(a.hex);
-          if (ent) this.release(ent);
+          if (!ent) return;
+          // sai do feed/registry, mas o modelo vira destroço em chamas até o chão
+          this.entries.delete(ent.hex);
+          this.registry.remove(ent.dmg);
+          ent.label.visible = false;
+          if (this.followHex === ent.hex) this.followHex = null;
+          const vel = ent.vel.clone(); vel.y = ent.vsMs;
+          this.fx.dropWreck({
+            obj: ent.model.group, pos: ent.pos.clone(), vel,
+            quat: ent.model.group.quaternion, span: ent.model.span,
+            onImpact: (hit) => this.registry.explode(hit, Math.max(30, ent.model.span), 140, "blast", false, performance.now()),
+            onDone: () => {
+              this.scene.remove(ent.model.group);
+              const arr = this.pool.get(ent.poolKey) ?? [];
+              if (arr.length < 10) arr.push(ent.model);
+              this.pool.set(ent.poolKey, arr);
+            },
+          });
         };
         this.entries.set(a.hex, e);
       } else {
