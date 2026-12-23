@@ -1017,7 +1017,7 @@ export class FlightEngine {
   private crash(cause: string, by: string | null = null) {
     if (this.crashed) return;
     this.crashed = true;
-    this.crashTimer = 5;
+    this.crashTimer = 8; // 3 s vendo a explosão + splash semitransparente (ENTER renasce antes)
     this.hp = 0;
     const gy = groundHeight(this.pos.x, this.pos.z);
     const boomLocal = this.imported?.mounts.emitter("explosion");

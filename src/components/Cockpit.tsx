@@ -1,4 +1,5 @@
 "use client";
+import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
@@ -396,6 +397,13 @@ export default function Cockpit({
   const armed = spec.loadout.cannon > 0;
   const weaponIcon = { cannon: <Crosshair size={13} />, bomb: <Bomb size={13} />, missileIR: <Flame size={13} />, missileRAD: <RadioTower size={13} /> };
   const hpPct = snap.hp / snap.hpMax;
+  // splash de aeronave perdida: espera 3 s para o piloto ver a explosão
+  const [crashSplash, setCrashSplash] = useState(false);
+  useEffect(() => {
+    if (!snap.crashed) { setCrashSplash(false); return; }
+    const t = window.setTimeout(() => setCrashSplash(true), 3000);
+    return () => window.clearTimeout(t);
+  }, [snap.crashed]);
 
   return (
     <>
@@ -561,14 +569,14 @@ export default function Cockpit({
       </div>
 
       {/* crash */}
-      {snap.crashed && (
-        <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-red-950/40">
-          <div className="rounded-lg border-2 border-red-500 bg-slate-950/90 px-10 py-6 text-center">
+      {snap.crashed && crashSplash && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center transition-opacity duration-700" style={{ background: "rgba(69,10,10,0.32)" }}>
+          <div className="rounded-lg border-2 border-red-500/80 bg-slate-950/55 px-10 py-6 text-center shadow-2xl">
             <TriangleAlert size={40} className="mx-auto text-red-500" />
             <div className="mt-2 font-display text-3xl font-black tracking-widest text-red-400">AERONAVE PERDIDA</div>
             <div className="mt-1 font-mono text-sm text-slate-400">Renascimento automático… ou pressione <kbd className="rounded bg-slate-800 px-1.5 text-slate-200">ENTER</kbd></div>
             {onRespawn && (
-              <button onClick={onRespawn} className="mt-3 rounded bg-red-600 px-4 py-1.5 text-xs font-bold tracking-wider text-white hover:bg-red-500">
+              <button onClick={onRespawn} className="pointer-events-auto mt-3 rounded bg-red-600/90 px-4 py-1.5 text-xs font-bold tracking-wider text-white hover:bg-red-500">
                 RENASCER AGORA
               </button>
             )}
