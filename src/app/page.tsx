@@ -1549,7 +1549,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
             {([
               ["W·↑ / S·↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["A / D · ← / →", "Rolar esquerda / direita"],
               ["Q / E · < / >", "Leme independente (guinada)"], ["TAB", "Leme + ailerons: acoplados vs. separados"],
-              ["SHIFT / CTRL", "Potência + / −"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
+              ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
               ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
               ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO / X", "Disparar arma selecionada"],
               ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9", "SPOILER — freio aerodinâmico"],

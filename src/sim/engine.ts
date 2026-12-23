@@ -30,6 +30,7 @@ export interface Snapshot {
   altFt: number; aglFt: number; vsFpm: number;
   headingDeg: number; pitchDeg: number; rollDeg: number;
   throttle: number; afterburner: boolean; gForce: number;
+  engineOn: boolean; rpm: number;
   fuelPct: number; gear: boolean; gearPos: number; flaps: number; brake: boolean;
   stall: boolean; overspeed: boolean; onGround: boolean; crashed: boolean;
   score: number; kills: number; callsign: string;
@@ -165,6 +166,10 @@ export class FlightEngine {
   quat = new THREE.Quaternion();
   throttle = 0;
   eng = 0;
+  /** motor ligado/desligado (F2 ou Ç) — nasce ligado em marcha lenta */
+  engineOn = true;
+  /** rotação do motor 0..1 (0 desligado, ~0,18 marcha lenta, 1 potência máxima) */
+  rpm = 0.18;
   gear = true;
   gearPos = 1;
   flaps = 0;
@@ -478,7 +483,7 @@ export class FlightEngine {
       `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · W/S/↑/↓ profundor · A/D aileron · Q/E ou ,/. leme (TAB acopla) · / ou 9 spoiler · SHIFT/CTRL potência · G trem · F flaps · Z/N flares/chaff · O mouse · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · W/S/↑/↓ profundor · A/D aileron · Q/E ou ,/. leme (TAB acopla) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · O mouse · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -548,6 +553,17 @@ export class FlightEngine {
         }
         break;
       case "KeyF": this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5; break;
+      case "F2":
+      case "Semicolon": {
+        e.preventDefault();
+        if (this.crashed) break;
+        if (!this.engineOn && this.fuel <= 0) { say("⚠ Sem combustível — motor não parte. Reabasteça no pátio."); break; }
+        this.engineOn = !this.engineOn;
+        say(this.engineOn
+          ? "🔑 Partida do motor… aguardando spool até a marcha lenta. (F2/Ç corta)"
+          : "🔑 Corte do motor — rotação caindo, sem empuxo. (F2/Ç dá partida)");
+        break;
+      }
       case "KeyB": this.brake = !this.brake; break;
       case "KeyC": {
         if (this.followHex) {
@@ -1023,7 +1039,7 @@ export class FlightEngine {
     if (this.missileGrace && !missileProtected) this.missileGrace = false;
     return {
       pos: this.pos, vel: this.vel, alive: !this.crashed,
-      heat: 0.5 + this.eng * 0.5 + (this.spec.afterburner && this.eng > 0.9 ? 0.5 : 0),
+      heat: 0.15 + this.rpm * 0.85 + (this.spec.afterburner && this.eng > 0.9 && this.engineOn ? 0.5 : 0),
       onGround: this.onGroundNow, agl, g: this.gForce, radius: this.spec.span * 0.4,
       protected: missileProtected,
     };
@@ -1181,6 +1197,8 @@ export class FlightEngine {
     this.quat.setFromAxisAngle(UP, yaw);
     this.throttle = 0;
     this.eng = 0;
+    this.engineOn = true;
+    this.rpm = 0.18;
     this.crashed = false;
     // proteção curta: evita colisão imediata caso outra aeronave chegue perto
     this.spawnProtectUntil = performance.now() + 4000;
@@ -1480,18 +1498,34 @@ export class FlightEngine {
     if (liftDir.lengthSq() < 0.05) liftDir.copy(up);
     else liftDir.normalize();
 
-    // ---- empuxo (spool realista da turbina / hélice)
-    const ab = s.afterburner && this.eng > 0.9 && this.fuel > 0;
-    const cmd = this.fuel > 0 ? this.throttle : 0;
+    // ---- motor ligado/desligado (F2/Ç) + empuxo (spool realista)
+    const IDLE_RPM = 0.18;
+    const running = this.engineOn && this.fuel > 0;
+    const ab = running && s.afterburner && this.eng > 0.9;
+    // só responde à manete depois do spool de partida passar da ignição
+    const cmd = running && this.rpm > 0.1 ? this.throttle : 0;
     const spool = s.propeller ? 2.4 : s.id === "b737" ? (cmd > this.eng ? 0.35 : 0.65) : cmd > this.eng ? 0.85 : 1.4;
     this.eng += Math.sign(cmd - this.eng) * Math.min(Math.abs(cmd - this.eng), spool * dt);
+    // RPM: partida sobe devagar até a marcha lenta; corte decai gradualmente
+    const rpmTgt = running ? IDLE_RPM + 0.82 * Math.max(this.eng, 0) : 0;
+    if (rpmTgt > this.rpm) {
+      const rate = this.rpm < IDLE_RPM ? (s.propeller ? 0.35 : 0.035) : s.propeller ? 2.2 : 0.9;
+      this.rpm = Math.min(rpmTgt, this.rpm + rate * dt);
+    } else if (running) {
+      this.rpm = Math.max(rpmTgt, this.rpm - (s.propeller ? 2.2 : 0.9) * dt);
+    } else {
+      this.rpm *= Math.exp(-dt / (s.propeller ? 1.8 : 5));
+      if (this.rpm < 0.004) this.rpm = 0;
+    }
     const e = this.eng;
     let T = s.thrust * (0.02 + (0.98 * Math.min(e, 0.9)) / 0.9) + (ab ? ((s.abThrust - s.thrust) * (e - 0.9)) / 0.1 : 0);
     if (s.propeller) T *= Math.max(0.22, 1 - V / (1.35 * s.maxSpeed)) * Math.pow(sigma, 0.9);
     else T *= Math.pow(sigma, 0.8);
     if (hpFrac < 0.3) T *= 0.55;
+    // sem empuxo com motor desligado/parando (some conforme o RPM cai)
+    T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
     if (this.fuel <= 0) T = 0;
-    this.fuel = Math.max(0, this.fuel - dt * (0.00035 + this.throttle * 0.0009 + (ab ? 0.0022 : 0)));
+    if (this.rpm > 0.03) this.fuel = Math.max(0, this.fuel - dt * (0.00035 + this.throttle * 0.0009 + (ab ? 0.0022 : 0)) * clamp(this.rpm / IDLE_RPM, 0, 1));
 
     // ---- forças
     const acc = new THREE.Vector3(0, -9.81, 0);
@@ -1758,10 +1792,10 @@ export class FlightEngine {
       g.visible = ab;
       if (ab) g.scale.set(1, 1, 0.75 + Math.random() * 0.45);
     }
-    for (const n of mdl.nozzleGlow) (n.material as THREE.MeshBasicMaterial).opacity = 0.1 + this.eng * 0.55;
+    for (const n of mdl.nozzleGlow) (n.material as THREE.MeshBasicMaterial).opacity = (0.1 + this.eng * 0.55) * clamp(this.rpm / 0.18, 0, 1);
     this.abLight.intensity = ab ? 900 + Math.random() * 300 : 0;
-    if (mdl.prop) mdl.prop.rotation.z += dt * (8 + this.eng * 70);
-    if (mdl.propDisc) (mdl.propDisc.material as THREE.MeshBasicMaterial).opacity = this.eng > 0.15 ? 0.13 : 0;
+    if (mdl.prop) mdl.prop.rotation.z += dt * this.rpm * 78; // hélice para com o motor desligado
+    if (mdl.propDisc) (mdl.propDisc.material as THREE.MeshBasicMaterial).opacity = this.rpm > 0.3 ? 0.13 : 0;
     // ---- luzes externas (nav / beacon / strobe / pouso-táxi)
     for (const n of mdl.nav) n.visible = this.lights.nav;
     const beaconPhase = now % 1100;
@@ -1833,7 +1867,7 @@ export class FlightEngine {
         });
       } else {
         this.audio.update({
-          eng: this.eng,
+          eng: this.rpm,
           ab,
           speed: V,
           alpha,
@@ -2112,7 +2146,9 @@ export class FlightEngine {
       pitchDeg: (eu.x * 180) / Math.PI,
       rollDeg: (-eu.z * 180) / Math.PI,
       throttle: this.throttle,
-      afterburner: this.spec.afterburner && this.eng > 0.9,
+      engineOn: this.engineOn,
+      rpm: this.rpm,
+      afterburner: this.engineOn && this.spec.afterburner && this.eng > 0.9,
       gForce: this.gForce,
       fuelPct: this.fuel * 100,
       gear: this.gearDown(),

@@ -293,6 +293,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("ALT", `${fmt(snap.altFt)} ft`)}
       {item("V/S", `${snap.vsFpm >= 0 ? "+" : ""}${fmt(snap.vsFpm)}`)}
       {item("PROA", `${String(Math.round(snap.headingDeg) % 360).padStart(3, "0")}°`)}
+      {item("MOTOR", snap.engineOn ? `${Math.round(snap.rpm * 100)}%` : "DESLIG", !snap.engineOn)}
       {item("POT", `${Math.round(snap.throttle * 100)}%${snap.afterburner ? " PC" : ""}`)}
       {item("G", snap.gForce.toFixed(1), snap.gForce > spec.gLimit)}
       {item("TREM", snap.gear ? "▼ BAIXO" : "▲ CIMA")}
@@ -511,7 +512,7 @@ export default function Cockpit({
               <Compass heading={snap.headingDeg} size={112} />
               <RoundDial label="SUBIDA" value={Math.abs(snap.vsFpm) / 100} unit={snap.vsFpm >= 0 ? "↑" : "↓"} max={20} />
               <div className="flex flex-col gap-1.5 pb-2 pl-2">
-                <Bar label="RPM" value={snap.throttle} color="#e8eef2" />
+                <Bar label="RPM" value={snap.rpm} color={snap.engineOn ? "#e8eef2" : "#ff5a4a"} />
                 <Bar label="COMB" value={snap.fuelPct / 100} color={snap.fuelPct < 20 ? "#ff5a4a" : "#e0b23c"} warn={snap.fuelPct < 15} />
                 <div className="flex gap-1.5 pt-1">
                   <Lamp on={snap.gear} label="TREM" />
@@ -578,7 +579,7 @@ export default function Cockpit({
                 </div>
               </div>
               <div className="flex w-28 flex-col justify-center gap-1.5 border-l border-slate-700/60 pl-3">
-                <Bar label="N1" value={snap.throttle} color="#7dd3fc" />
+                <Bar label="N1" value={snap.rpm} color={snap.engineOn ? "#7dd3fc" : "#ff5a4a"} />
                 <Bar label="FUEL" value={snap.fuelPct / 100} color={snap.fuelPct < 20 ? "#ff5a4a" : "#7dd3fc"} warn={snap.fuelPct < 15} />
                 <div className="mt-1 font-mono text-[9px] leading-4 text-slate-400">
                   <div>VS {snap.vsFpm >= 0 ? "+" : ""}{fmt(snap.vsFpm)} fpm</div>
