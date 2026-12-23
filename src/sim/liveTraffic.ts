@@ -61,8 +61,11 @@ interface Entry {
   pos: THREE.Vector3; // posição renderizada
   target: THREE.Vector3; // última posição reportada (avança por dead-reckoning)
   vel: THREE.Vector3;
+  velT: THREE.Vector3; // velocidade-alvo (transição suave)
   vsMs: number;
+  vsT: number;
   trackRad: number;
+  trackT: number;
   bank: number;
   pitch: number;
   lastFix: number;
@@ -74,7 +77,7 @@ interface Entry {
 const MAX_MODELS = 36;
 const RENDER_DIST = 48000;
 const LABEL_DIST = 30000;
-const POLL_MS = 6000;
+const POLL_MS = 3000;
 const FT = 3.28084;
 const clamp = THREE.MathUtils.clamp;
 
@@ -298,7 +301,7 @@ export class LiveTraffic {
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
-          vsMs: a.vsFpm / 196.85, trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0,
+          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0,
         };
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
@@ -309,8 +312,10 @@ export class LiveTraffic {
         };
         this.entries.set(a.hex, e);
       } else {
-        // correção suave: alvo salta para a posição real; renderização persegue
-        e.target.set(w.x, altY + (a.onGround ? e.model.gearH : 0), w.z);
+        // correção suave: a posição reportada já nasce velha (seenSec);
+        // extrapola até "agora" para o alvo não ficar para trás e saltar
+        const age = Math.min(15, Math.max(0, a.seenSec || 0));
+        e.target.set(w.x + vel.x * age, altY + (a.onGround ? e.model.gearH : (a.vsFpm / 196.85) * age), w.z + vel.z * age);
         if (e.pos.distanceToSquared(e.target) > 2500 * 2500) e.pos.copy(e.target);
         // inclinação em curva a partir da razão de guinada reportada
         let dT = trackRad - e.prevTrack;
@@ -321,9 +326,9 @@ export class LiveTraffic {
         e.bank = a.onGround ? 0 : clamp(Math.atan((gsMs * yawRate) / 9.81), -0.5, 0.5);
         e.prevTrack = trackRad;
         e.prevFixT = now;
-        e.vel.copy(vel);
-        e.vsMs = a.onGround ? 0 : a.vsFpm / 196.85;
-        e.trackRad = trackRad;
+        e.velT.copy(vel);
+        e.vsT = a.onGround ? 0 : a.vsFpm / 196.85;
+        e.trackT = trackRad;
         e.data = a;
         e.lastFix = now;
         e.dmg.name = `${a.flight || a.reg || a.hex.toUpperCase()} (TRÁFEGO REAL)`;
@@ -341,12 +346,20 @@ export class LiveTraffic {
     if (!this.enabled) return;
     for (const e of [...this.entries.values()]) {
       const ground = e.data.onGround;
+      // velocidade, razão vertical e rumo transitam suave (sem tranco a cada fix)
+      const kv = 1 - Math.exp(-0.8 * dt);
+      e.vel.lerp(e.velT, kv);
+      e.vsMs += (e.vsT - e.vsMs) * kv;
+      let dTr = e.trackT - e.trackRad;
+      while (dTr > Math.PI) dTr -= 2 * Math.PI;
+      while (dTr < -Math.PI) dTr += 2 * Math.PI;
+      e.trackRad += dTr * (1 - Math.exp(-0.8 * dt));
       // dead-reckoning entre transmissões
       e.target.addScaledVector(e.vel, dt);
       if (!ground) e.target.y += e.vsMs * dt;
       e.pos.addScaledVector(e.vel, dt);
       if (!ground) e.pos.y += e.vsMs * dt;
-      e.pos.lerp(e.target, 1 - Math.exp(-1.6 * dt));
+      e.pos.lerp(e.target, 1 - Math.exp(-0.55 * dt));
       const gy = groundHeight(e.pos.x, e.pos.z);
       if (ground) e.pos.y = gy + e.model.gearH;
       else if (e.pos.y < gy + 8) e.pos.y = gy + 8;

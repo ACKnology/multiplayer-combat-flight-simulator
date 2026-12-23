@@ -1908,7 +1908,8 @@ export class FlightEngine {
     }
     if (this.dynamicNearFar) {
       const alt = Math.max(0, this.camera.position.y - groundHeight(this.camera.position.x, this.camera.position.z));
-      this.camera.near = THREE.MathUtils.clamp(alt / 50, 0.8, 60);
+      // no cockpit o near fica curto: senão ele "come" painel e instrumentos
+      this.camera.near = this.cameraMode === "cockpit" ? 0.8 : THREE.MathUtils.clamp(alt / 50, 0.8, 60);
       this.camera.far = 46000;
     }
     this.camera.updateProjectionMatrix();
