@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
-import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical } from "lucide-react";
+import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical, ChevronUp, ChevronDown } from "lucide-react";
 import PanelShell from "./PanelShell";
 
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -406,11 +406,13 @@ export default function Cockpit({
   }, [snap.crashed]);
   // quadro de placar/dano arrastável pela alça (posição salva no navegador)
   const [statusPos, setStatusPos] = useState<{ x: number; y: number } | null>(null);
+  const [statusOpen, setStatusOpen] = useState(true);
   const statusDrag = useRef<{ dx: number; dy: number } | null>(null);
   useEffect(() => {
     try {
       const v = JSON.parse(localStorage.getItem("sbvs-hud-status-pos") ?? "null") as { x: number; y: number } | null;
       if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) setStatusPos(v);
+      if (localStorage.getItem("sbvs-hud-status-open") === "0") setStatusOpen(false);
     } catch { /* storage bloqueado */ }
   }, []);
   const onStatusPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -585,8 +587,16 @@ export default function Cockpit({
         </div>
         <div className="flex items-center gap-2 font-display text-sm font-bold tracking-wider text-slate-100">
           <Radar size={14} className="text-emerald-400" /> {spec.short}
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{snap.camera.toUpperCase()}</span>
+          {statusOpen
+            ? <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{snap.camera.toUpperCase()}</span>
+            : <span className="font-mono text-[10px] font-normal text-slate-300">{snap.callsign} · <span className="text-amber-300">🏆 {fmt(snap.score)} pts</span> · <span style={{ color: hpPct > 0.6 ? "#5aff8a" : hpPct > 0.3 ? "#ffb23c" : "#ff4a3a" }}>INTEG {Math.round(hpPct * 100)}%</span></span>}
+          <button title={statusOpen ? "Recolher" : "Expandir"}
+            onClick={() => { const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
+            className="pointer-events-auto ml-auto rounded p-0.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200">
+            {statusOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </button>
         </div>
+        {statusOpen && (<>
         <div className="mt-1 font-mono text-[10px] leading-4 text-slate-400">
           <div>{fmt(snap.speedKt)} kt GS · {fmt(snap.altFt)} ft MSL</div>
           <div className={snap.onGround ? "text-amber-300" : "text-emerald-400"}>{snap.onGround ? "NO SOLO" : "EM VOO"} · RWY {snap.runway} · AGL {fmt(snap.aglFt)} ft</div>
@@ -602,6 +612,7 @@ export default function Cockpit({
         {(armed || snap.score !== 0) && (
           <div className="mt-1 font-mono text-[10px] text-amber-300">🏆 {fmt(snap.score)} pts · {snap.kills} abates</div>
         )}
+        </>)}
       </div>
 
       {/* crash */}

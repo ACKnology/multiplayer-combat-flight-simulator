@@ -32,7 +32,7 @@ export interface Snapshot {
   throttle: number; afterburner: boolean; gForce: number;
   fuelPct: number; gear: boolean; gearPos: number; flaps: number; brake: boolean;
   stall: boolean; overspeed: boolean; onGround: boolean; crashed: boolean;
-  score: number; kills: number;
+  score: number; kills: number; callsign: string;
   weapon: WeaponKind;
   ammo: { cannon: number; bomb: number; missileIR: number; missileRAD: number };
   cm: { flare: number; chaff: number };
@@ -2072,7 +2072,7 @@ export class FlightEngine {
       overspeed: gs > this.spec.maxSpeed * 0.97,
       onGround: this.onGroundNow,
       crashed: this.crashed,
-      score: this.score,
+      score: this.score, callsign: this.opts.callsign,
       kills: this.kills,
       weapon: this.weapon,
       ammo: { ...this.ammo },
