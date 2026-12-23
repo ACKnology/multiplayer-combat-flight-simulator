@@ -1914,6 +1914,30 @@ export class FlightEngine {
   }
 
   // ------------------------------------------------------------ câmera
+  /**
+   * Near/Far dinâmico anti-flickering: o near cresce com a altitude, mas nunca
+   * a ponto de clipar a aeronave observada. Em altitude o near chegava a 60 m,
+   * maior que a distância câmera→avião na chase/orbit (~30–45 m), e o próprio
+   * avião sumia em certas posições. Teto: 1/4 da distância até o alvo (e nunca
+   * além da parte mais próxima dele), mantendo o benefício em altitude nas
+   * vistas distantes (tower/flyby). Cockpit mantém near curto p/ os instrumentos.
+   */
+  private applyDynamicNearFar(target: THREE.Vector3, targetLength: number) {
+    if (!this.dynamicNearFar) return;
+    if (this.cameraMode === "cockpit" && !this.followHex) {
+      this.camera.near = 0.8;
+    } else {
+      const alt = Math.max(0, this.camera.position.y - groundHeight(this.camera.position.x, this.camera.position.z));
+      const dist = this.camera.position.distanceTo(target);
+      const cap = Math.max(0.8, Math.min(dist / 4, dist - targetLength * 0.65));
+      const want = Math.min(THREE.MathUtils.clamp(alt / 50, 0.8, 60), cap);
+      // suaviza para não "pular" ao trocar de vista/zoom
+      this.camera.near = THREE.MathUtils.lerp(this.camera.near, want, 0.35);
+      if (this.camera.near > cap) this.camera.near = cap; // teto é duro: nunca clipa o alvo
+    }
+    this.camera.far = 46000;
+  }
+
   private updateCamera(dt: number, now: number) {
     // 1. Modo acompanhar voo ADS-B em 3D com câmera livre por mouse + zoom
     if (this.followHex) {
@@ -1931,6 +1955,7 @@ export class FlightEngine {
         this.camera.up.copy(UP);
         this.camera.lookAt(fv.pos);
         this.camera.fov = 58;
+        this.applyDynamicNearFar(fv.pos, fv.span);
         this.camera.updateProjectionMatrix();
         this.model.group.visible = !this.crashed || this.wreckFalling;
         return;
@@ -1999,12 +2024,7 @@ export class FlightEngine {
     if (shake > 0 && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
       this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
     }
-    if (this.dynamicNearFar) {
-      const alt = Math.max(0, this.camera.position.y - groundHeight(this.camera.position.x, this.camera.position.z));
-      // no cockpit o near fica curto: senão ele "come" painel e instrumentos
-      this.camera.near = this.cameraMode === "cockpit" ? 0.8 : THREE.MathUtils.clamp(alt / 50, 0.8, 60);
-      this.camera.far = 46000;
-    }
+    this.applyDynamicNearFar(this.pos, s.length);
     this.camera.updateProjectionMatrix();
     const glbCockpit = Boolean(this.imported?.hasCockpitNodes && this.imported.cockpitEye);
     this.model.group.visible = (!this.crashed || this.wreckFalling) && (this.cameraMode !== "cockpit" || glbCockpit);
