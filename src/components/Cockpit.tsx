@@ -300,6 +300,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("FLAP", `${snap.flaps * 30}°`)}
       {item("SPOIL", `${Math.round(snap.spoiler * 100)}%`, snap.spoiler > 0.05)}
       {item("LEME", snap.rudderCoupled ? "ACOPL" : "INDEP")}
+      {item("ESTADO", snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ", snap.warDeclared)}
       {item("COMB", `${Math.round(snap.fuelPct)}%`, snap.fuelPct < 15)}
       {item("INTEG", `${Math.round((snap.hp / snap.hpMax) * 100)}%`, snap.hp < snap.hpMax * 0.5)}
     </div>
@@ -389,7 +390,7 @@ function LightsPanel({ snap, onToggleLight, onToggleSpoiler, onToggleRudder }: {
 }
 
 export default function Cockpit({
-  snap, spec, panelHidden = false, onToggleLight, onToggleSpoiler, onToggleRudder, onRespawn,
+  snap, spec, panelHidden = false, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
 }: {
   snap: Snapshot;
   spec: AircraftSpec;
@@ -397,6 +398,7 @@ export default function Cockpit({
   onToggleLight?: (key: keyof Snapshot["lights"]) => void;
   onToggleSpoiler?: () => void;
   onToggleRudder?: () => void;
+  onToggleWar?: () => void;
   onRespawn?: () => void;
 }) {
   const armed = spec.loadout.cannon > 0;
@@ -611,6 +613,12 @@ export default function Cockpit({
           {statusOpen
             ? <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{snap.camera.toUpperCase()}</span>
             : <span className="font-mono text-[10px] font-normal text-slate-300">{snap.callsign} · <span className="text-amber-300">🏆 {fmt(snap.score)} pts</span> · <span style={{ color: hpPct > 0.6 ? "#5aff8a" : hpPct > 0.3 ? "#ffb23c" : "#ff4a3a" }}>INTEG {Math.round(hpPct * 100)}%</span></span>}
+          <button title={snap.warDeclared ? "GUERRA DECLARADA — SAMs podem rastrear/disparar. Clique ou tecla W para cessar-fogo" : "PAZ — SAMs não rastreiam nem disparam. Clique ou tecla W para declarar guerra"}
+            onClick={() => onToggleWar?.()}
+            aria-pressed={snap.warDeclared}
+            className={`pointer-events-auto rounded px-1.5 py-0.5 font-mono text-[9px] font-black tracking-wider transition hover:brightness-125 active:scale-95 ${snap.warDeclared ? "animate-pulse bg-red-600/85 text-white" : "bg-emerald-800/70 text-emerald-200"}`}>
+            {snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ"} <span className="opacity-70">W</span>
+          </button>
           <button title={statusOpen ? "Recolher" : "Expandir"}
             onClick={() => { const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
             className="pointer-events-auto ml-auto rounded p-0.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200">

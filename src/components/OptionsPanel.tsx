@@ -176,7 +176,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
 
         <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2 text-[9px] leading-4 text-slate-500">
           <span className="flex items-center gap-1 font-bold text-slate-400"><Sparkles size={10} /> Dica</span>
-          O manche virtual envia exatamente os mesmos comandos do teclado (A/D, W/S), sem interferir na câmera.
+          O manche virtual envia exatamente os mesmos comandos do teclado (setas ↑↓←→), sem interferir na câmera.
           No desktop, tudo continua funcionando pelas teclas.
         </div>
       </div>

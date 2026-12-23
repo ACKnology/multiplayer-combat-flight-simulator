@@ -1405,6 +1405,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onToggleLight={(key) => engineRef.current?.toggleLight(key)}
           onToggleSpoiler={() => engineRef.current?.toggleSpoiler()}
           onToggleRudder={() => engineRef.current?.toggleRudderCoupled()}
+          onToggleWar={() => engineRef.current?.toggleWar()}
           onRespawn={() => engineRef.current?.respawn()}
         />
       )}
@@ -1548,8 +1549,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-slate-300">
             {([
-              ["W·↑ / S·↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["A / D · ← / →", "Rolar esquerda / direita"],
-              ["Q / E · < / >", "Leme independente (guinada)"], ["TAB", "Leme + ailerons: acoplados vs. separados"],
+              ["↑ / ↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["← / →", "Rolar esquerda / direita"],
+              ["Q / E · < / >", "Leme independente (guinada)"], ["W", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
+              ["TAB", "Leme + ailerons: acoplados vs. separados"],
               ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
               ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
               ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO / X", "Disparar arma selecionada"],
@@ -1576,7 +1578,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
             ))}
           </div>
           <p className="mt-3 text-[10px] leading-4 text-slate-500">
-            ✈ <b className="text-slate-300">Decolagem:</b> chame o Solo (táxi) e a Torre (decolagem), solte o freio (B), flaps 15° (F), potência máxima (SHIFT) e cabre (S) a ~{Math.round(spec.stallSpeed * 1.94 * 1.25)} kt.
+            ✈ <b className="text-slate-300">Decolagem:</b> chame o Solo (táxi) e a Torre (decolagem), solte o freio (B), flaps 15° (F), potência máxima (SHIFT) e cabre (↓) a ~{Math.round(spec.stallSpeed * 1.94 * 1.25)} kt.
             🎯 <b className="text-slate-300">Alvos hostis</b> a ~7 km à direita do eixo da pista. Tudo é destrutível — prédios, tanques, aeronaves e a própria torre (fogo amigo tira pontos!).
             🔧 Pare no pátio com freio aplicado para reabastecer, rearmar e reparar.
           </p>

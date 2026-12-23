@@ -62,7 +62,7 @@ export interface PlayerState {
   heat: number;
   onGround: boolean;
   agl: number;
-  /** Proteção inicial (solo/decolagem): SAMs não disparam mísseis contra o jogador. */
+  /** Paz (guerra não declarada, tecla W) ou proteção inicial: SAMs não rastreiam nem disparam. */
   protected?: boolean;
   g: number;
   radius: number;
@@ -476,6 +476,12 @@ export class WeaponSystem {
     this.cb.onThreat(`⚠ ${d.name} lançou um míssil ${type === "ir" ? "IR (calor) — solte FLARES (Z)" : "guiado por RADAR — solte CHAFF (N)"}!`);
   }
 
+  /** Cessar-fogo: SAMs param de rastrear e mísseis já em voo perdem a guiagem. */
+  standDown() {
+    for (const s of this.sams) s.tracking = false;
+    for (const t of this.threats) t.lost = true;
+  }
+
   private removeThreat(i: number) {
     this.scene.remove(this.threats[i].mesh);
     this.threats.splice(i, 1);
@@ -488,7 +494,7 @@ export class WeaponSystem {
       if (!s.d.alive || !player.alive) continue;
       const dist = s.d.center.distanceTo(player.pos);
       s.tracking = dist < 8000 && !player.onGround && player.agl > 25 && !player.protected;
-      s.cd -= dt;
+      if (s.tracking) s.cd -= dt; // em paz/protegido o cooldown congela (sem tiro instantâneo ao declarar guerra)
       if (s.tracking && s.cd <= 0 && dist > 700) {
         s.cd = 13 + Math.random() * 8;
         this.launchThreat(s.d, Math.random() < 0.5 ? "ir" : "radar");

@@ -48,6 +48,8 @@ export interface Snapshot {
   mouse: { on: boolean; x: number; y: number };
   spoiler: number;
   lights: { nav: boolean; beacon: boolean; strobe: boolean; landing: boolean };
+  /** guerra declarada (tecla W); false = paz, SAMs não rastreiam nem disparam */
+  warDeclared: boolean;
   invert: boolean;
   rudderCoupled: boolean;
   massKg: number; fuelKg: number; weaponsKg: number;
@@ -199,6 +201,8 @@ export class FlightEngine {
   rudderCoupled = false;
   /** luzes externas — teclas 5 (nav) 6 (beacon) 7 (strobe) 8 (pouso/táxi) */
   lights = { nav: true, beacon: true, strobe: false, landing: false };
+  /** guerra declarada pelo jogador (tecla W) — nasce/renasce em paz (false) */
+  warDeclared = false;
   /** freio aerodinâmico (spoiler/speedbrake) — tecla / ou 9 */
   spoiler = false;
   spoilerPos = 0;
@@ -483,7 +487,7 @@ export class FlightEngine {
       `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · W/S/↑/↓ profundor · A/D aileron · Q/E ou ,/. leme (TAB acopla) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · O mouse · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · W declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · O mouse · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -610,6 +614,7 @@ export class FlightEngine {
         break;
       case "Digit0": this.syncRealTime(); break;
       case "KeyU": this.toggleLiveTraffic(); break;
+      case "KeyW": this.toggleWar(); break;
       case "Digit5": this.toggleLight("nav"); break;
       case "Digit6": this.toggleLight("beacon"); break;
       case "Digit7": this.toggleLight("strobe"); break;
@@ -844,6 +849,22 @@ export class FlightEngine {
     );
   }
 
+  /** Declarar guerra / cessar-fogo (tecla W ou clique no indicador do HUD).
+   *  Em paz os SAMs não rastreiam nem disparam; em guerra, engajam normalmente
+   *  (ainda sem atirar com o jogador no solo). Renascer volta à paz. */
+  toggleWar() {
+    if (this.crashed) return;
+    this.warDeclared = !this.warDeclared;
+    if (!this.warDeclared) this.weapons?.standDown();
+    this.opts.onRadio(
+      "SISTEMA",
+      this.warDeclared
+        ? "⚔ GUERRA DECLARADA — sítios SAM liberados para rastrear e disparar contra você. (W = cessar-fogo)"
+        : "🕊 CESSAR-FOGO — paz restabelecida: SAMs param de rastrear/disparar e mísseis em voo perdem a guiagem. (W declara guerra de novo)",
+      "system"
+    );
+  }
+
   setSelectedAdsb(hex: string | null) {
     this.selectedHex = hex;
   }
@@ -1029,15 +1050,16 @@ export class FlightEngine {
   private playerState(): PlayerState {
     const gnd = groundHeight(this.pos.x, this.pos.z);
     const agl = this.pos.y - gnd;
-    // Graça inicial contra mísseis: protegido no solo e, após sair do solo,
-    // até cumprir os DOIS critérios (25 s de voo E 150 m sobre o solo) —
-    // ou seja, vale o que vier depois. Depois disso o combate é normal;
-    // pousar de novo não rearma (só o respawn).
+    // SAMs só engajam com guerra declarada (tecla W): em paz, protegido sempre.
+    // Mesmo em guerra vale a graça inicial: protegido no solo e, após sair do
+    // solo, até cumprir os DOIS critérios (25 s de voo E 150 m sobre o solo).
+    // Pousar de novo não rearma a graça (só o respawn, que também volta à paz).
     if (this.onGroundNow) this.leftGroundAt = null;
     else if (this.leftGroundAt === null) this.leftGroundAt = performance.now();
     const airborneMs = this.leftGroundAt === null ? 0 : performance.now() - this.leftGroundAt;
-    const missileProtected = this.missileGrace && (this.onGroundNow || airborneMs < 25000 || agl < 150);
-    if (this.missileGrace && !missileProtected) this.missileGrace = false;
+    const graceProtected = this.missileGrace && (this.onGroundNow || airborneMs < 25000 || agl < 150);
+    if (this.missileGrace && !graceProtected) this.missileGrace = false;
+    const missileProtected = !this.warDeclared || graceProtected;
     return {
       pos: this.pos, vel: this.vel, alive: !this.crashed,
       heat: 0.15 + this.rpm * 0.85 + (this.spec.afterburner && this.eng > 0.9 && this.engineOn ? 0.5 : 0),
@@ -1205,6 +1227,7 @@ export class FlightEngine {
     this.spawnProtectUntil = performance.now() + 4000;
     this.missileGrace = true;
     this.leftGroundAt = null;
+    this.warDeclared = false; // renasce em paz: declarar guerra de novo com W
     this.gear = true;
     this.gearPos = 1;
     this.brake = true;
@@ -1387,10 +1410,11 @@ export class FlightEngine {
     const s = this.spec, k = this.keys, arcade = this.opts.arcade;
     const key = (c: string) => (k.has(c) ? 1 : 0);
 
-    // ---- comandos (teclado + mouse). Setas: ↑ empurra o nariz para baixo, ↓ puxa (padrão de aviação).
+    // ---- comandos (teclado + mouse). Setas voam o avião: ↑ empurra o nariz
+    // para baixo, ↓ puxa (padrão de aviação). W/S/A/D não voam mais (W = guerra).
     const inv = this.invertPitch ? -1 : 1;
-    let pitchIn = key("KeyS") - key("KeyW") + (key("ArrowDown") - key("ArrowUp")) * inv;
-    let rollIn = key("KeyD") + key("ArrowRight") - key("KeyA") - key("ArrowLeft");
+    let pitchIn = (key("ArrowDown") - key("ArrowUp")) * inv;
+    let rollIn = key("ArrowRight") - key("ArrowLeft");
     // leme: Q/E e < / > (Comma / Period) — acoplado aos ailerons se rudderCoupled estiver ligado
     const rawYaw = key("KeyE") + key("Period") - key("KeyQ") - key("Comma");
     if (this.mouseMode) {
@@ -2213,6 +2237,7 @@ export class FlightEngine {
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
       spoiler: this.spoilerPos,
       lights: { ...this.lights },
+      warDeclared: this.warDeclared,
       simMs: this.simMs,
       timeScale: this.timeScale,
       sunEl: this.world.state.elev,
