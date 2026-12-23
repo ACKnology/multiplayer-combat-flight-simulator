@@ -1,7 +1,8 @@
 "use client";
 import type { LiveFollowState } from "@/sim/liveTraffic";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
-import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain, GripVertical, ChevronDown, ChevronUp } from "lucide-react";
 
 const fmt = (n: number) => n.toLocaleString("pt-BR", { maximumFractionDigits: 0 });
 
@@ -20,11 +21,42 @@ export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
   const dest = route?.destination;
   const reg = route?.registration || flight.reg;
   const model = route?.aircraftName || flight.desc || flight.type;
+  // quadro arrastável pela alça e recolhível (posição/estado salvos)
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [open, setOpen] = useState(true);
+  const drag = useRef<{ dx: number; dy: number } | null>(null);
+  useEffect(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem("sbvs-hud-adsb-follow") ?? "null") as { x: number; y: number; open: boolean } | null;
+      if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) { setPos({ x: v.x, y: v.y }); setOpen(v.open !== false); }
+    } catch { /* storage bloqueado */ }
+  }, []);
+  const save = (p: { x: number; y: number } | null, o: boolean) => {
+    try { if (p) localStorage.setItem("sbvs-hud-adsb-follow", JSON.stringify({ ...p, open: o })); } catch { /* idem */ }
+  };
+  const onDown = (ev: React.PointerEvent<HTMLSpanElement>) => {
+    const box = ev.currentTarget.closest("[data-adsb-card]")?.getBoundingClientRect();
+    if (!box) return;
+    drag.current = { dx: ev.clientX - box.left, dy: ev.clientY - box.top };
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+    ev.preventDefault(); ev.stopPropagation();
+  };
+  const onMove = (ev: React.PointerEvent<HTMLSpanElement>) => {
+    const d = drag.current; if (!d) return;
+    setPos({ x: Math.min(Math.max(0, ev.clientX - d.dx), window.innerWidth - 120), y: Math.min(Math.max(0, ev.clientY - d.dy), window.innerHeight - 60) });
+  };
+  const onUp = () => { if (drag.current) { drag.current = null; setPos((p) => { save(p, open); return p; }); } };
 
   return (
-    <div className="pointer-events-auto absolute left-1/2 top-14 z-30 w-[440px] max-w-[94vw] -translate-x-1/2 rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md">
+    <div data-adsb-card style={pos ? { left: pos.x, top: pos.y } : undefined}
+      className={`pointer-events-auto absolute z-30 w-[440px] max-w-[94vw] rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md ${pos ? "" : "left-1/2 top-14 -translate-x-1/2"}`}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
+          <span onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
+            title="Arraste aqui para mover o quadro"
+            className="flex h-6 w-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200 active:cursor-grabbing">
+            <GripVertical size={15} />
+          </span>
           <Plane size={16} className="shrink-0 text-sky-300" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -37,6 +69,10 @@ export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
             </div>
           </div>
         </div>
+        <button onClick={() => { const o = !open; setOpen(o); save(pos, o); }} title={open ? "Recolher" : "Expandir"}
+          className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200">
+          {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
         <button
           onClick={onExit}
           className="flex shrink-0 items-center gap-1.5 rounded bg-sky-500 px-2.5 py-1.5 text-[10px] font-black tracking-wider text-slate-950 transition hover:bg-sky-400"
@@ -45,6 +81,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
         </button>
       </div>
 
+      {open && (<>
       {/* Origem e Destino */}
       <div className="mt-2.5 flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/70 px-3 py-1.5">
         <div className="min-w-0">
@@ -92,6 +129,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
         <span>🖱 Arraste o mouse p/ girar · Roda p/ zoom · Duplo clique centraliza</span>
         <span className="font-mono">{flight.distKm.toFixed(1)} km{flight.squawk ? ` · SQK ${flight.squawk}` : ""}</span>
       </div>
+      </>)}
     </div>
   );
 }
