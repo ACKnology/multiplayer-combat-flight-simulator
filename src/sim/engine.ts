@@ -1751,12 +1751,19 @@ export class FlightEngine {
       spoilerPos: this.spoilerPos, gearPos: this.gearPos, gearDown: this.gearDown(), eng: ab ? 1 : Math.min(this.eng, 0.89),
     });
 
+    // condensação nas pontas das asas: linha branca contínua (sem bolotinhas)
+    {
+      const gStr = THREE.MathUtils.clamp((this.gForce - 3.2) / 4.5, 0, 1);
+      const aStr = Math.abs(alpha) > 0.2 && V > 90 ? 0.7 : 0;
+      const str = contactNow ? 0 : Math.max(gStr, aStr);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(mdl.group.quaternion);
+      mdl.wingtips.forEach((wt, i) => {
+        this.fx.condensation(i, str > 0 ? mdl.group.localToWorld(wt.clone()) : null, up, str);
+      });
+    }
     this.trailT -= dt;
     if (this.trailT <= 0) {
       this.trailT = 0.04;
-      if (!contactNow && (this.gForce > 4.5 || (Math.abs(alpha) > 0.2 && V > 90))) {
-        for (const wt of mdl.wingtips) this.fx.puff(mdl.group.localToWorld(wt.clone()), [2.2, 2.2, 2.3], 0.45, 0.6, 3.5, 1.1);
-      }
       if (hpFrac < 0.6) {
         for (const ex of mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)]) {
           const p = mdl.group.localToWorld(ex.clone());

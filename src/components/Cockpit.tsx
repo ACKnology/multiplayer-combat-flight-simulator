@@ -443,6 +443,22 @@ export default function Cockpit({
       <GunsightHUD snap={snap} spec={spec} />
       <LightsPanel snap={snap} onToggleSpoiler={onToggleSpoiler} onToggleRudder={onToggleRudder} />
       <Warnings snap={snap} />
+      {/* efeito de G: grey-out/blackout (+G) e red-out (-G), bordas primeiro */}
+      {(() => {
+        const g = snap.gForce;
+        const pos = Math.min(1, Math.max(0, (g - 4) / 4.5));
+        const neg = Math.min(1, Math.max(0, (-g - 1.2) / 2.3));
+        if (pos <= 0 && neg <= 0) return null;
+        const clear = 62 - pos * 48;
+        return (
+          <div className="pointer-events-none absolute inset-0 z-10 transition-opacity duration-200" style={{
+            background: pos > 0
+              ? `radial-gradient(ellipse at center, rgba(10,10,12,${pos * pos * 0.55}) 0%, rgba(8,8,10,${pos * 0.45}) ${clear}%, rgba(0,0,0,${0.35 + pos * 0.65}) 100%)`
+              : `radial-gradient(ellipse at center, rgba(160,10,5,${neg * 0.25}) 0%, rgba(150,8,4,${neg * 0.5}) 65%, rgba(120,0,0,${0.3 + neg * 0.6}) 100%)`,
+            backdropFilter: pos > 0 ? `saturate(${1 - pos * 0.85})` : undefined,
+          }} />
+        );
+      })()}
       {snap.hitFlash > 0 && (
         <div className="pointer-events-none absolute inset-0 z-20" style={{ boxShadow: `inset 0 0 180px rgba(255,30,20,${snap.hitFlash * 0.8})` }} />
       )}

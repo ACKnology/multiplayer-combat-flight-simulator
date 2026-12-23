@@ -220,6 +220,64 @@ interface Emitter {
 
 const R = (a: number, b: number) => a + Math.random() * (b - a);
 
+/** Trilha de condensação em fita contínua (linha branca semitransparente, sem bolotinhas). */
+class CondensationRibbon {
+  readonly mesh: THREE.Mesh;
+  private static MAX = 140;
+  private pts: { p: THREE.Vector3; side: THREE.Vector3; age: number; str: number }[] = [];
+  private posAttr: THREE.BufferAttribute;
+  private alphaAttr: THREE.BufferAttribute;
+  private edgeAttr: THREE.BufferAttribute;
+  constructor() {
+    const geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(new Float32Array(CondensationRibbon.MAX * 2 * 3), 3);
+    this.alphaAttr = new THREE.BufferAttribute(new Float32Array(CondensationRibbon.MAX * 2), 1);
+    this.edgeAttr = new THREE.BufferAttribute(new Float32Array(CondensationRibbon.MAX * 2), 1);
+    for (let i = 0; i < CondensationRibbon.MAX; i++) { this.edgeAttr.setX(i * 2, -1); this.edgeAttr.setX(i * 2 + 1, 1); }
+    const idx: number[] = [];
+    for (let i = 0; i < CondensationRibbon.MAX - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+    geo.setIndex(idx);
+    geo.setAttribute("position", this.posAttr);
+    geo.setAttribute("aAlpha", this.alphaAttr);
+    geo.setAttribute("aEdge", this.edgeAttr);
+    geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: "attribute float aAlpha; attribute float aEdge; varying float vA; varying float vE; void main(){ vA=aAlpha; vE=aEdge; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }",
+      fragmentShader: "varying float vA; varying float vE; void main(){ float edge=1.0-abs(vE); gl_FragColor=vec4(1.05,1.06,1.08, vA*edge*edge); }",
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 5;
+  }
+  /** head=null: só envelhece a cauda. side: direção lateral da fita (normalizada). */
+  push(head: THREE.Vector3 | null, side: THREE.Vector3, strength: number) {
+    if (head && strength > 0.02) {
+      const last = this.pts[0];
+      if (!last || last.p.distanceToSquared(head) > 1.44) {
+        this.pts.unshift({ p: head.clone(), side: side.clone(), age: 0, str: strength });
+        if (this.pts.length > CondensationRibbon.MAX) this.pts.pop();
+      } else { last.str = Math.max(last.str, strength); }
+    }
+  }
+  update(dt: number) {
+    const LIFE = 1.7;
+    for (let i = this.pts.length - 1; i >= 0; i--) { this.pts[i].age += dt; if (this.pts[i].age > LIFE) this.pts.splice(i, 1); }
+    const n = this.pts.length;
+    for (let i = 0; i < n; i++) {
+      const q = this.pts[i], k = q.age / LIFE;
+      const w = 0.22 + k * 1.5;
+      const a = q.str * 0.55 * Math.pow(1 - k, 1.4);
+      this.posAttr.setXYZ(i * 2, q.p.x - q.side.x * w, q.p.y - q.side.y * w, q.p.z - q.side.z * w);
+      this.posAttr.setXYZ(i * 2 + 1, q.p.x + q.side.x * w, q.p.y + q.side.y * w, q.p.z + q.side.z * w);
+      this.alphaAttr.setX(i * 2, a); this.alphaAttr.setX(i * 2 + 1, a);
+    }
+    this.mesh.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6));
+    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true;
+    this.mesh.visible = n > 1;
+  }
+}
+
 export class FX {
   readonly fire: ParticleLayer;
   readonly smoke: ParticleLayer;
@@ -232,6 +290,7 @@ export class FX {
   private ringGeo = new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2);
   private rings: { m: THREE.Mesh; t: number; max: number; size: number }[] = [];
   private emitters: Emitter[] = [];
+  private ribbons: CondensationRibbon[] = [];
   private maxDecals: number;
 
   constructor(scene: THREE.Scene, quality: Quality) {
@@ -359,6 +418,12 @@ export class FX {
     this.fire.spawn({ x: p.x, y: p.y, z: p.z, life: 0.07, s0: 1.8, s1: 0.8, c0: [9, 5, 2, 1], c1: [4, 1, 0.2, 0] });
   }
 
+  /** condensação em linha numa ponta de asa (idx 0/1); head=null apaga suave */
+  condensation(idx: number, head: THREE.Vector3 | null, side: THREE.Vector3, strength: number) {
+    while (this.ribbons.length <= idx) { const r = new CondensationRibbon(); this.ribbons.push(r); this.scene.add(r.mesh); }
+    this.ribbons[idx].push(head, side, strength);
+  }
+
   /** fumaça genérica (motor danificado, vórtices, etc.) */
   puff(p: THREE.Vector3, rgb: [number, number, number], alpha: number, s0: number, s1: number, life: number, v?: THREE.Vector3) {
     this.smoke.spawn({ x: p.x, y: p.y, z: p.z, vx: v?.x ?? 0, vy: v?.y ?? 0, vz: v?.z ?? 0, life, s0, s1, c0: [rgb[0], rgb[1], rgb[2], alpha], c1: [rgb[0], rgb[1], rgb[2], 0], drag: 0.8 });
@@ -427,6 +492,7 @@ export class FX {
         this.rings.splice(i, 1);
       }
     }
+    for (const r of this.ribbons) r.update(dt);
     this.fire.update(dt);
     this.smoke.update(dt);
   }
