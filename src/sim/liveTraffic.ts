@@ -78,6 +78,14 @@ interface Entry {
   phase: "live" | "synthetic" | "rollout" | "taxi" | "parked";
   phaseT: number; // início da fase atual (ms)
   taxiDist: number; // metros taxiados na fase taxi
+  /** sequência sintética no solo: velocidade e nível são estado próprio,
+      integrados diretamente (sem o lerp de suavização do feed) */
+  gndSpd: number; // m/s no solo (rollout/taxi/parked)
+  gndY: number; // nível plano do aeroporto capturado no toque
+  gndDirX: number; // sentido de pouso (unitário, XZ)
+  gndDirZ: number;
+  taxiPts: THREE.Vector3[]; // [saída da pista, taxiway, aproximação, vaga no pátio]
+  taxiIdx: number; // waypoint atual do taxi
 }
 
 const MAX_MODELS = 36;
@@ -309,6 +317,7 @@ export class LiveTraffic {
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
           vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
+          gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
         };
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
@@ -364,6 +373,76 @@ export class LiveTraffic {
     }
   }
 
+  /** gira trackRad em direção ao rumo desejado com taxa máxima (rad/s) */
+  private turnToward(e: Entry, desired: number, maxRate: number, dt: number) {
+    let d = desired - e.trackRad;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    e.trackRad += clamp(d, -maxRate * dt, maxRate * dt);
+    return d;
+  }
+
+  /**
+   * Inicia a sequência no solo (toque sintético ou feed que sumiu já no solo):
+   * captura velocidade/nível, escolhe uma saída da pista e monta a rota de
+   * taxi até uma vaga no pátio. Perto do aeroporto ativo o nível é o platô
+   * (y=0); longe dele, congela a altura do toque — nunca segue o relevo.
+   */
+  private beginGround(e: Entry, now: number) {
+    e.phase = "rollout"; e.phaseT = now; e.taxiDist = 0; e.taxiIdx = 1;
+    e.gndSpd = Math.max(e.vel.length(), 8);
+    e.vsT = 0; e.vsMs = 0; e.bank = 0;
+    const L = this.layout;
+    const nearActive = !!L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 3500;
+    e.gndY = nearActive ? 0 : groundHeight(e.pos.x, e.pos.z);
+    e.pos.y = e.gndY + e.model.gearH;
+    if (!L || !nearActive) {
+      // sem layout por perto: freia reto, taxia um trecho curto e estaciona
+      e.gndDirX = Math.sin(e.trackRad); e.gndDirZ = -Math.cos(e.trackRad);
+      const ahead = e.pos.clone(); ahead.y = e.gndY;
+      ahead.x += e.gndDirX * 500; ahead.z += e.gndDirZ * 500;
+      const park = ahead.clone(); park.x += e.gndDirX * 60; park.z += e.gndDirZ * 60;
+      e.taxiPts = [ahead, park, park.clone(), park.clone()];
+      return;
+    }
+    // sentido de pouso = o do eixo da pista mais próximo do rumo atual
+    const sign = e.vel.x * L.dir.x + e.vel.z * L.dir.z >= 0 ? 1 : -1;
+    const dx = L.dir.x * sign, dz = L.dir.z * sign;
+    e.gndDirX = dx; e.gndDirZ = dz;
+    const cx = L.active.cx, cz = L.active.cz, len = L.active.len, wid = L.active.wid;
+    const relX = e.pos.x - cx, relZ = e.pos.z - cz;
+    const along = relX * dx + relZ * dz; // ao longo da pista, no sentido do pouso
+    // saídas (conectores desenhados em -0,45/0/+0,45 do comprimento, em
+    // coordenadas de layout.dir) convertidas para o sentido do pouso;
+    // escolhe a primeira à frente com folga, senão sai perto da cabeceira final
+    const exits = [-0.45, 0, 0.45].map((f) => f * len * sign).sort((a, b) => a - b);
+    const exitAlong = exits.find((x) => x > along + 120) ?? len / 2 - 140;
+    const at = (a: number, o: number) => new THREE.Vector3(
+      cx + dx * a + L.out.x * o, e.gndY, cz + dz * a + L.out.z * o);
+    const taxiwayOut = wid / 2 + 110; // taxiway paralela desenhada no mundo
+    // vaga no pátio com deslocamento determinístico por hex (não empilha)
+    let hash = 0;
+    for (const ch of e.hex) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    const apronAlong = (L.apron.x - cx) * dx + (L.apron.z - cz) * dz + ((hash % 5) - 2) * 55;
+    const apronOut = (L.apron.x - cx) * L.out.x + (L.apron.z - cz) * L.out.z + (hash % 3) * 45;
+    const across = relX * L.out.x + relZ * L.out.z;
+    if (Math.abs(across) > wid / 2 + 20 && e.gndSpd < 20) {
+      // já estava fora da pista (taxiando/pátio) quando o feed sumiu:
+      // vai direto para a vaga, sem voltar para a pista
+      e.phase = "taxi";
+      e.gndSpd = Math.min(e.gndSpd, 8);
+      const here = e.pos.clone(); here.y = e.gndY;
+      e.taxiPts = [here, at(apronAlong, apronOut)];
+      return;
+    }
+    e.taxiPts = [
+      at(exitAlong, 0), // saída, ainda no eixo da pista
+      at(exitAlong, taxiwayOut), // conector até a taxiway paralela
+      at(apronAlong, taxiwayOut), // taxiway paralela até a altura do pátio
+      at(apronAlong, apronOut), // vaga no pátio
+    ];
+  }
+
   update(dt: number, now: number, playerPos: THREE.Vector3, labelsOn: boolean, followHex: string | null = null) {
     this.playerPos.copy(playerPos);
     this.followHex = followHex;
@@ -375,55 +454,117 @@ export class LiveTraffic {
       // desacelera, taxia para o lado do pátio, estaciona e só então some.
       const gy0 = groundHeight(e.pos.x, e.pos.z);
       const agl = e.pos.y - gy0;
-      if (e.phase === "live" && !e.data.onGround && now - e.lastFix > 8000
-        && e.vsT < -1 && agl < 700 && e.vel.length() > 35) {
-        e.phase = "synthetic"; e.phaseT = now;
+      if (e.phase === "live" && now - e.lastFix > 8000) {
+        if (!e.data.onGround && e.vsT < -1 && agl < 700 && e.vel.length() > 35) {
+          e.phase = "synthetic"; e.phaseT = now;
+        } else if (e.data.onGround && e.vel.length() > 5) {
+          // feed sumiu já no solo (pousou e o transponder calou): sem isto o
+          // dead-reckoning seguia reto na velocidade do último fix, subindo
+          // montanha e indo para o oceano até a remoção por idade
+          this.beginGround(e, now);
+        } else if (now - e.lastFix > 25000) {
+          // stale sem sequência sintética (ex.: poll offline, ingest não roda)
+          this.release(e); continue;
+        }
       }
       if (e.phase === "synthetic") {
         if (now - e.phaseT > 180000) { this.release(e); continue; }
-        // alinha gradualmente ao eixo da pista se estiver perto dela
-        if (this.layout && Math.hypot(e.pos.x - this.layout.active.cx, e.pos.z - this.layout.active.cz) < 6000) {
-          const axis = Math.atan2(this.layout.dir.x, -this.layout.dir.z);
-          let dA = axis - e.trackRad;
-          while (dA > Math.PI) dA -= 2 * Math.PI;
-          while (dA < -Math.PI) dA += 2 * Math.PI;
-          e.trackT = e.trackRad + (Math.abs(dA) > Math.PI / 2 ? dA - Math.sign(dA) * Math.PI : dA);
+        // mira um ponto do eixo da pista à frente: alinha o rumo E corrige o
+        // deslocamento lateral, para tocar na pista (não ao lado dela)
+        const L = this.layout;
+        if (L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 6000) {
+          const sign = Math.sin(e.trackRad) * L.dir.x - Math.cos(e.trackRad) * L.dir.z >= 0 ? 1 : -1;
+          const dx = L.dir.x * sign, dz = L.dir.z * sign;
+          const along = (e.pos.x - L.active.cx) * dx + (e.pos.z - L.active.cz) * dz;
+          const aimAlong = clamp(along + 900, -L.active.len / 2 + 250, L.active.len / 2 - 250);
+          const aimX = L.active.cx + dx * aimAlong, aimZ = L.active.cz + dz * aimAlong;
+          e.trackT = Math.atan2(aimX - e.pos.x, -(aimZ - e.pos.z));
         }
         const spd = Math.max(48, e.vel.length());
         e.velT.set(Math.sin(e.trackT) * spd, 0, -Math.cos(e.trackT) * spd);
         // flare: razão de descida amacia perto do solo até tocar
         e.vsT = agl < 30 ? -0.6 : clamp(-agl / 16, -6, -1.2);
         e.bank *= Math.max(0, 1 - dt);
-        if (agl <= e.model.gearH + 0.5) { e.phase = "rollout"; e.phaseT = now; e.vsT = 0; }
-      } else if (e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked") {
-        const spd = e.vel.length();
-        if (e.phase === "rollout") {
-          const ns = Math.max(8, spd - 2.5 * dt);
-          e.velT.set(Math.sin(e.trackRad) * ns, 0, -Math.cos(e.trackRad) * ns);
-          e.trackT = e.trackRad;
-          if (ns <= 8.5) { e.phase = "taxi"; e.phaseT = now; e.taxiDist = 0; }
-        } else if (e.phase === "taxi") {
-          // curva suave para o lado do pátio e anda um trecho curto
-          if (this.layout) e.trackT = Math.atan2(this.layout.out.x, -this.layout.out.z);
-          e.velT.set(Math.sin(e.trackRad) * 8, 0, -Math.cos(e.trackRad) * 8);
-          e.taxiDist += spd * dt;
-          if (e.taxiDist > 65) { e.phase = "parked"; e.phaseT = now; }
-        } else {
-          e.velT.set(0, 0, 0);
-          if (now - e.phaseT > 25000) { this.release(e); continue; }
-        }
-        e.vsT = 0;
-        e.bank = 0;
+        if (agl <= e.model.gearH + 0.5) this.beginGround(e, now);
       }
-      const ground = e.data.onGround || e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
-      // velocidade, razão vertical e rumo transitam suave (sem tranco a cada fix)
-      const kv = 1 - Math.exp(-0.8 * dt);
-      e.vel.lerp(e.velT, kv);
-      e.vsMs += (e.vsT - e.vsMs) * kv;
-      let dTr = e.trackT - e.trackRad;
-      while (dTr > Math.PI) dTr -= 2 * Math.PI;
-      while (dTr < -Math.PI) dTr += 2 * Math.PI;
-      e.trackRad += dTr * (1 - Math.exp(-0.8 * dt));
+      const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
+      if (synthGround) {
+        // Solo sintético integra velocidade/rumo DIRETAMENTE. Antes o rollout
+        // recalculava velT a partir da velocidade atual a cada quadro e o
+        // lerp de suavização (kv≈0,8·dt) só andava essa fração do passo de
+        // frenagem: a desaceleração efetiva era ~2·dt m/s² (≈0,03 a 60 fps),
+        // a aeronave nunca chegava ao limiar do taxi e seguia reta na
+        // velocidade de pouso, com y seguindo o relevo — montanha e oceano.
+        e.vsT = 0; e.vsMs = 0; e.bank = 0;
+        if (e.phase === "rollout") {
+          const exit = e.taxiPts[0];
+          const distExit = (exit.x - e.pos.x) * e.gndDirX + (exit.z - e.pos.z) * e.gndDirZ;
+          // perfil de frenagem: velocidade permitida para chegar à saída a
+          // ~8 m/s freando a 3 m/s², sem atravessar o fim da pista rápido
+          let allowed = Math.sqrt(64 + 6 * Math.max(distExit - 40, 0));
+          const L = this.layout;
+          if (L && Math.hypot(e.pos.x - L.active.cx, e.pos.z - L.active.cz) < 3500) {
+            const along = (e.pos.x - L.active.cx) * e.gndDirX + (e.pos.z - L.active.cz) * e.gndDirZ;
+            allowed = Math.min(allowed, Math.sqrt(64 + 7 * Math.max(L.active.len / 2 - along - 100, 0)));
+          }
+          const desired = Math.min(allowed, 45);
+          if (e.gndSpd > desired) {
+            // acima do perfil freia forte (até 6,5 m/s²); dentro dele, 2,8
+            const brake = e.gndSpd > allowed ? clamp(3 + (e.gndSpd - allowed) * 0.5, 3, 6.5) : 2.8;
+            e.gndSpd = Math.max(desired, e.gndSpd - brake * dt);
+          } else {
+            e.gndSpd = Math.min(desired, e.gndSpd + 1.2 * dt);
+          }
+          // mantém o eixo da pista, corrigindo o deslocamento lateral
+          let hx = e.gndDirX, hz = e.gndDirZ;
+          if (L) {
+            const across = (e.pos.x - L.active.cx) * L.out.x + (e.pos.z - L.active.cz) * L.out.z;
+            const corr = clamp(across / 250, -0.35, 0.35);
+            hx -= L.out.x * corr; hz -= L.out.z * corr;
+          }
+          this.turnToward(e, Math.atan2(hx, -hz), clamp(14 / Math.max(e.gndSpd, 10), 0.07, 0.45), dt);
+          if ((distExit < 55 || distExit < 0) && e.gndSpd < 14) {
+            e.phase = "taxi"; e.phaseT = now; e.taxiIdx = 1;
+          } else if (now - e.phaseT > 120000) {
+            e.phase = "parked"; e.phaseT = now; // trava de segurança
+          }
+        } else if (e.phase === "taxi") {
+          const target = e.taxiPts[Math.min(e.taxiIdx, e.taxiPts.length - 1)];
+          const tdx = target.x - e.pos.x, tdz = target.z - e.pos.z;
+          const dist = Math.hypot(tdx, tdz);
+          const last = e.taxiIdx >= e.taxiPts.length - 1;
+          if (!last && dist < 20) {
+            e.taxiIdx++;
+          } else if (last && dist < 14) {
+            e.phase = "parked"; e.phaseT = now;
+          } else {
+            const angErr = this.turnToward(e, Math.atan2(tdx, -tdz), 0.35, dt);
+            let desired = Math.abs(angErr) > 0.6 ? 4 : 8;
+            if (last) desired = Math.min(desired, Math.max(2.5, dist * 0.15));
+            e.gndSpd += clamp(desired - e.gndSpd, -2.5 * dt, 2.5 * dt);
+            e.taxiDist += e.gndSpd * dt;
+          }
+          if (now - e.phaseT > 180000) { e.phase = "parked"; e.phaseT = now; }
+        } else {
+          // estacionado: para de vez e some após ~35 s (pousou, acabou ali)
+          e.gndSpd = Math.max(0, e.gndSpd - 3 * dt);
+          if (now - e.phaseT > 35000) { this.release(e); continue; }
+        }
+        e.vel.set(Math.sin(e.trackRad) * e.gndSpd, 0, -Math.cos(e.trackRad) * e.gndSpd);
+        e.velT.copy(e.vel);
+        e.trackT = e.trackRad;
+      }
+      const ground = e.data.onGround || synthGround;
+      if (!synthGround) {
+        // velocidade, razão vertical e rumo transitam suave (sem tranco a cada fix)
+        const kv = 1 - Math.exp(-0.8 * dt);
+        e.vel.lerp(e.velT, kv);
+        e.vsMs += (e.vsT - e.vsMs) * kv;
+        let dTr = e.trackT - e.trackRad;
+        while (dTr > Math.PI) dTr -= 2 * Math.PI;
+        while (dTr < -Math.PI) dTr += 2 * Math.PI;
+        e.trackRad += dTr * (1 - Math.exp(-0.8 * dt));
+      }
       // dead-reckoning entre transmissões
       e.target.addScaledVector(e.vel, dt);
       if (!ground) e.target.y += e.vsMs * dt;
@@ -432,7 +573,8 @@ export class LiveTraffic {
       if (e.phase === "live") e.pos.lerp(e.target, 1 - Math.exp(-0.55 * dt));
       else e.target.copy(e.pos);
       const gy = groundHeight(e.pos.x, e.pos.z);
-      if (ground) e.pos.y = gy + e.model.gearH;
+      if (synthGround) e.pos.y = e.gndY + e.model.gearH; // nível plano do aeroporto
+      else if (ground) e.pos.y = gy + e.model.gearH;
       else if (e.phase === "live" && e.pos.y < gy + 8) e.pos.y = gy + 8;
       else if (e.pos.y < gy + e.model.gearH) e.pos.y = gy + e.model.gearH;
 
