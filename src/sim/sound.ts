@@ -11,6 +11,7 @@ export interface AudioParams {
   agl: number; // altura acima do solo (m)
   gearPos: number; // 0..1
   spoilerPos: number; // 0..1
+  gForce?: number; // fator de carga (buffet de alto G)
   inCloud: number; // 0..1 densidade de nuvem ao redor
   cockpit: boolean; // câmera dentro da cabine?
   /** posição da fonte sonora (aeronave própria ou seguida) */
@@ -396,20 +397,22 @@ export class FlightAudio {
     const aoaDrag = clamp(Math.abs(p.alpha) / 0.35, 0, 1) * speedFrac;
     const gearWind = p.gearPos * speedFrac * 0.45;
     const spoilerWind = p.spoilerPos * speedFrac * 0.9;
+    // turbulência do ar na asa em curva fechada: nasce ~3G, forte perto do limite
+    const gBuffet = clamp((Math.abs(p.gForce ?? 1) - 3) / 5.5, 0, 1) * clamp(speedFrac, 0, 1);
     const windAudible = p.cockpit ? 1.0 : distAtt * 0.65;
 
     this.windLowSrc.playbackRate.setTargetAtTime((0.75 + 0.55 * speedFrac) * doppler, t, 0.06);
     this.windLowFilter.frequency.setTargetAtTime(clamp((120 + p.speed * 1.4 + spoilerWind * 200) * doppler, 90, 1200), t, 0.1);
-    this.windLowGain.gain.setTargetAtTime(clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18) * windAudible, 0, 0.48), t, 0.1);
+    this.windLowGain.gain.setTargetAtTime(clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18 + gBuffet * gBuffet * 0.3) * windAudible, 0, 0.55), t, 0.1);
 
     this.windAirSrc.playbackRate.setTargetAtTime((0.8 + 0.6 * speedFrac) * doppler, t, 0.06);
     this.windAirFilter.frequency.setTargetAtTime(clamp((480 + p.speed * 4.5 + p.spoilerPos * 420) * doppler, 300, 3800), t, 0.1);
-    this.windAirGain.gain.setTargetAtTime(clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2) * windAudible, 0, 0.42), t, 0.1);
+    this.windAirGain.gain.setTargetAtTime(clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5), t, 0.1);
 
     // buffet aerodinâmico: dentro de nuvem densa / spoiler aberto / trem baixado em alta / alto AoA
-    const buffetAmt = clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
+    const buffetAmt = clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
     this.buffetGain.gain.setTargetAtTime(buffetAmt, t, 0.12);
-    this.buffetFilter.frequency.setTargetAtTime(160 + p.inCloud * 240 + p.spoilerPos * 180, t, 0.12);
+    this.buffetFilter.frequency.setTargetAtTime(160 + p.inCloud * 240 + p.spoilerPos * 180 + gBuffet * 260, t, 0.12);
   }
 
   /** Som mecânico: trem de pouso abrindo/fechando (bomba hidráulica + fluxo) */
@@ -456,7 +459,7 @@ export class FlightAudio {
   }
 
   /** Impacto das rodas + amortecedores + chiado curto de pneu na pista */
-  playTouchdown(vyImpact: number, massKg: number) {
+  playTouchdown(vyImpact: number, massKg: number, groundSpeed = 60) {
     if (this.disposed) return;
     const t = this.ctx.currentTime;
     const sev = clamp(-vyImpact / 6.5, 0.2, 1.3);
@@ -487,11 +490,44 @@ export class FlightAudio {
     sf.Q.value = 5.5;
     const sg = this.ctx.createGain();
     sg.gain.setValueAtTime(0.001, t);
-    sg.gain.linearRampToValueAtTime(0.18 * clamp(sev, 0.35, 1), t + 0.02);
+    sg.gain.linearRampToValueAtTime(0.26 * clamp(sev, 0.35, 1) * clamp(groundSpeed / 70, 0.4, 1.1), t + 0.02);
     sg.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
     sq.connect(sf).connect(sg).connect(this.master);
     sq.start(t);
     sq.stop(t + 0.26);
+    // segundo chiado, um tiquinho depois (outro trem pegando), mais agudo e
+    // proporcional à velocidade no toque — o "chirp" característico da borracha
+    const chirpVol = 0.16 * clamp(groundSpeed / 75, 0.3, 1.15) * clamp(sev, 0.4, 1);
+    this.noiseBurst(0.3, chirpVol, 2650, "bandpass", 0.07);
+    this.noiseBurst(0.18, chirpVol * 0.6, 3400, "bandpass", 0.16);
+  }
+
+  /**
+   * Canhão do jogador: ronco poderoso em todas as aeronaves (impacto grave +
+   * estalo). No A-10 vira o rosnado contínuo do GAU-8 (brrrt): fundamental
+   * bem grave com harmônicos serrilhados e ruído de baixa frequência.
+   */
+  playCannon(a10: boolean) {
+    if (this.disposed) return;
+    const t = this.ctx.currentTime;
+    // impacto grave (o "baque" no peito)
+    const o = this.ctx.createOscillator();
+    o.type = a10 ? "sawtooth" : "triangle";
+    o.frequency.setValueAtTime(a10 ? 62 : 118, t);
+    o.frequency.exponentialRampToValueAtTime(a10 ? 38 : 52, t + (a10 ? 0.09 : 0.07));
+    const og = this.ctx.createGain();
+    og.gain.setValueAtTime(a10 ? 0.5 : 0.42, t);
+    og.gain.exponentialRampToValueAtTime(0.001, t + (a10 ? 0.11 : 0.09));
+    const of = this.ctx.createBiquadFilter();
+    of.type = "lowpass";
+    of.frequency.value = a10 ? 420 : 700;
+    o.connect(of).connect(og).connect(this.master);
+    o.start(t);
+    o.stop(t + 0.13);
+    // estalo/rajada: ruído grave-médio; no A-10 mais longo e fechado (rosnado)
+    this.noiseBurst(a10 ? 0.1 : 0.07, a10 ? 0.4 : 0.34, a10 ? 300 : 520, "lowpass");
+    this.noiseBurst(0.035, a10 ? 0.12 : 0.2, 1900, "bandpass");
+    if (a10) this.noiseBurst(0.08, 0.22, 150, "lowpass", 0.015); // corpo do brrrt
   }
 
   /** Atuador do spoiler (freio aerodinâmico) */

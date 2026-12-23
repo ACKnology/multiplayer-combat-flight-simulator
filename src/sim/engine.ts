@@ -1480,7 +1480,10 @@ export class FlightEngine {
     if (stalled) eff *= 0.45;
     const gLim = s.gLimit * 9.81 * (arcade ? 1.3 : 1);
     const omegaCap = gLim / Math.max(V, 45);
-    const pitchCmd = this.ctl.pitch * Math.min(s.pitchRate * (arcade ? 1.25 : 1) * eff, omegaCap);
+    // autoridade para comandar até o G limite (o teto antigo + a estabilidade
+    // travavam o F-16 em ~4,5G); o limitador de alfa abaixo protege do estol
+    let pitchCmd = this.ctl.pitch * Math.min(s.pitchRate * (arcade ? 1.25 : 1) * eff, Math.max(omegaCap * 1.35, 0.3));
+    if (!contactNow && pitchCmd > 0 && alpha > aStall * 0.97) pitchCmd *= 0.25; // limitador de alfa (FBW)
     let rollCmd = -this.ctl.roll * s.rollRate * eff * (arcade ? 1.2 : 1);
     let yawCmd = -this.ctl.yaw * s.yawRate * eff;
     let wvP = 0, wvY = 0, levelRate = 0;
@@ -1490,7 +1493,10 @@ export class FlightEngine {
       const trimN = arcade ? 1 / cosB : Math.cos(Math.asin(clamp(vhat.y, -1, 1)));
       const clReq = (trimN * m * 9.81) / (Math.max(q, 50) * S);
       const aTrim = clamp(a0 + (clReq * (aStall - a0)) / clMax, a0, aStall * 0.92);
-      if (alpha <= aStall || arcade) wvP = -s.stab * eff * (alpha - aTrim);
+      // com o manche puxado/empurrado, o comando do piloto vence a tendência
+      // de compensar (fly-by-wire): sem isso o alfa nunca sobe o bastante p/ 9G
+      const fbw = s.gLimit >= 6 ? 1 - 0.92 * Math.min(1, Math.abs(this.ctl.pitch)) : 1;
+      if (alpha <= aStall || arcade) wvP = -s.stab * eff * fbw * (alpha - aTrim);
       else wvP = -(s.stab * eff * (aStall - aTrim) + 1.6 * (alpha - aStall + 0.04));
       wvP = clamp(wvP, -1.2, 1.2);
       wvY = clamp(-1.4 * eff * beta, -0.8, 0.8);
@@ -1550,7 +1556,7 @@ export class FlightEngine {
           if (this.crashed) return;
           // excitação da suspensão + som mecânico de impacto + chiado de pneu
           this.gearCompVel += clamp(-vyImpact * 0.45, 0.35, 3.8);
-          this.audio?.playTouchdown(vyImpact, m);
+          this.audio?.playTouchdown(vyImpact, m, gs);
           // pequeno rebote elástico ao tocar duro sem spoiler — nunca logo após nascer
           if (vyImpact < -3.2 && !this.spoiler && now > this.spawnProtectUntil) {
             this.vel.y = Math.min(1.6, -vyImpact * 0.16);
@@ -1666,7 +1672,7 @@ export class FlightEngine {
           this.ammo.cannon--;
           this.weapons.fireCannon(this.mountWorld("cannon", 0) ?? this.pos.clone().addScaledVector(fwd, s.length * 0.48), fwd, this.vel, a10 ? 0.011 : 0.005, WEAPON_DMG[s.id] ?? 16);
         }
-        this.blip(a10 ? 85 : 140, 0.05, 0.08, "sawtooth");
+        this.audio?.playCannon(a10);
       } else if (this.weapon !== "cannon") this.fireOnce();
     }
     this.dispenseCM(dt);
@@ -1763,6 +1769,7 @@ export class FlightEngine {
           agl: fAgl,
           gearPos: followed.info.onGround ? 1 : 0,
           spoilerPos: 0,
+          gForce: 1,
           inCloud: 0,
           cockpit: false,
           srcPos: followed.pos,
@@ -1782,6 +1789,7 @@ export class FlightEngine {
           agl,
           gearPos: this.gearPos,
           spoilerPos: this.spoilerPos,
+          gForce: contactNow ? 1 : this.gForce,
           inCloud: this.inCloud,
           cockpit: this.cameraMode === "cockpit",
           srcPos: this.pos,
