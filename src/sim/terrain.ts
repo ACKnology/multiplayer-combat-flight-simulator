@@ -89,6 +89,43 @@ export class Terrain {
   height(x: number, z: number): number {
     return this.rawHeight(x, z) + DECK_LEVEL * this.flatWeight(x, z);
   }
+
+  /**
+   * Altura exclusiva da malha visual dos tiles.
+   *
+   * A amostragem física (height/rawHeight/groundHeight) continua usando o
+   * relevo terrestre com elevações negativas limitadas ao nível do mar. Para
+   * renderização, porém, uma célula identificada como água precisa ter o
+   * fundo abaixo da superfície do oceano; caso contrário, duas superfícies
+   * quase coplanares disputam o depth buffer e produzem Z-fighting.
+   *
+   * Valores batimétricos mais profundos que o fallback são preservados.
+   * Em águas rasas (até 0,5 m de elevação), aplica-se um rebaixo visual
+   * progressivo até 30 m nos primeiros 1,5 m abaixo do limiar; isso também
+   * aprofunda dados negativos rasos, cuja resolução não separa bem o fundo
+   * da superfície. A transição é contínua e o valor é exclusivamente visual:
+   * não altera colisões, física, armas, IA nem consultas de altura.
+   *
+   * Se a amostra ainda não existe, mantém-se a altura física temporária; os
+   * tiles pendentes são reconstruídos quando o cache de elevação é atualizado.
+   */
+  private visualHeight(x: number, z: number): number {
+    if (this.mode !== "map") return this.height(x, z);
+
+    const { w, level } = this.flatBlend(x, z);
+    // Aeroportos e demais platôs permanecem idênticos à superfície física.
+    if (w > 0.3) return this.height(x, z);
+
+    const [mx, my] = this.frame.toMerc(x, z);
+    const e = this.elev.sample(mx, my);
+    if (e === null) return this.height(x, z);
+
+    const sinkDepth = 30 * smooth(0, 1, (0.5 - e) / 1.5);
+    const visualElevation = e <= 0.5 ? Math.min(e, -sinkDepth) : e;
+    const base = visualElevation - this.elevM;
+    return base * (1 - w) + level * w + DECK_LEVEL * w;
+  }
+
   /** superfície crua (sem plateau), usada pelo build da grade procedural */
   rawHeight(x: number, z: number): number {
     if (this.mode === "procedural" && this.grid) {
@@ -340,7 +377,9 @@ export class Terrain {
     const n = seg + 1, m = n + 2, step = size / seg;
     const cx = x0 + size / 2, cz = z0 + size / 2;
     const H = new Float32Array(m * m);
-    for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) H[j * m + i] = this.height(x0 + (i - 1) * step, z0 + (j - 1) * step);
+    // A malha renderizada usa o fundo visual submerso; consultas físicas
+    // continuam usando height()/rawHeight() e não recebem essa profundidade.
+    for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) H[j * m + i] = this.visualHeight(x0 + (i - 1) * step, z0 + (j - 1) * step);
     const vCount = n * n + 8 * n;
     const pos = new Float32Array(vCount * 3), nor = new Float32Array(vCount * 3), uv = new Float32Array(vCount * 2);
     for (let j = 0; j < n; j++)
