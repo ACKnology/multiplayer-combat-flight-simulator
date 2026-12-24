@@ -208,7 +208,8 @@ export class FlightEngine {
   spoilerPos = 0;
   /** 0 = sem brilho, 1 = máximo (regulagem do hangar) */
   glare = 0.5;
-  oceanOffset = 0.9;
+  // O oceano parte no nível físico do mar; o offset continua disponível para diagnóstico.
+  oceanOffset = 0;
   waterPolygonOffset = true;
   dynamicNearFar = false;
   /** pausa da simulação (mantém render e HUD vivos) */
