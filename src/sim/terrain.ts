@@ -93,18 +93,14 @@ export class Terrain {
   /**
    * Altura exclusiva da malha visual dos tiles.
    *
-   * A amostragem física (height/rawHeight/groundHeight) continua usando o
-   * relevo terrestre com elevações negativas limitadas ao nível do mar. Para
-   * renderização, porém, uma célula identificada como água precisa ter o
-   * fundo abaixo da superfície do oceano; caso contrário, duas superfícies
-   * quase coplanares disputam o depth buffer e produzem Z-fighting.
+   * A elevação positiva é preservada integralmente: praias, dunas e demais
+   * terrenos acima do nível médio do mar nunca são rebaixados pela correção.
+   * Somente amostras batimétricas (e <= 0) recebem um fundo visual separado
+   * da superfície oceânica: começa 2 m abaixo da costa e desce suavemente até
+   * -40 m quando a profundidade batimétrica chega a 20 m.
    *
-   * Valores batimétricos mais profundos que o fallback são preservados.
-   * Em águas rasas (até 0,5 m de elevação), aplica-se um rebaixo visual
-   * progressivo até 30 m nos primeiros 1,5 m abaixo do limiar; isso também
-   * aprofunda dados negativos rasos, cuja resolução não separa bem o fundo
-   * da superfície. A transição é contínua e o valor é exclusivamente visual:
-   * não altera colisões, física, armas, IA nem consultas de altura.
+   * Essa rampa é apenas visual. height()/rawHeight()/groundHeight() continuam
+   * inalterados para colisões, física, armas e IA.
    *
    * Se a amostra ainda não existe, mantém-se a altura física temporária; os
    * tiles pendentes são reconstruídos quando o cache de elevação é atualizado.
@@ -120,8 +116,10 @@ export class Terrain {
     const e = this.elev.sample(mx, my);
     if (e === null) return this.height(x, z);
 
-    const sinkDepth = 30 * smooth(0, 1, (0.5 - e) / 1.5);
-    const visualElevation = e <= 0.5 ? Math.min(e, -sinkDepth) : e;
+    const bathymetricDepth = Math.max(0, -e);
+    const visualElevation = bathymetricDepth > 0
+      ? -2 - 38 * smooth(0, 20, bathymetricDepth)
+      : e;
     const base = visualElevation - this.elevM;
     return base * (1 - w) + level * w + DECK_LEVEL * w;
   }
