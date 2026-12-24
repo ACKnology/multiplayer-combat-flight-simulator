@@ -99,10 +99,11 @@ export class Terrain {
    * fundo abaixo da superfície do oceano; caso contrário, duas superfícies
    * quase coplanares disputam o depth buffer e produzem Z-fighting.
    *
-   * Quando há batimetria negativa, ela é preservada. Em águas rasas (até
-   * 0,5 m de elevação), aplica-se um rebaixo visual progressivo de até 30 m
-   * nos primeiros 1,5 m abaixo do limiar. Isso evita uma parede abrupta na
-   * costa e garante separação geométrica suficiente. O valor é visual:
+   * Valores batimétricos mais profundos que o fallback são preservados.
+   * Em águas rasas (até 0,5 m de elevação), aplica-se um rebaixo visual
+   * progressivo até 30 m nos primeiros 1,5 m abaixo do limiar; isso também
+   * aprofunda dados negativos rasos, cuja resolução não separa bem o fundo
+   * da superfície. A transição é contínua e o valor é exclusivamente visual:
    * não altera colisões, física, armas, IA nem consultas de altura.
    *
    * Se a amostra ainda não existe, mantém-se a altura física temporária; os
