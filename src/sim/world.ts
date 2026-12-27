@@ -307,11 +307,10 @@ export function buildWorld(c: {
     const m = new THREE.MeshStandardMaterial({
       color: 0x1d4a63, roughness: 0.07, metalness: 0.1, normalMap: waterNormal,
       normalScale: new THREE.Vector2(0.35, 0.35), transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
-      // anti z-fighting com os tiles: o fundo do mar dos tiles fica exatamente
-      // em seaY e a câmera (near 0,8 / far 46000) não resolve ~1 m de separação
-      // a quilômetros de distância; o offset faz a água vencer o empate de
-      // profundidade de forma determinística (mesmo truque dos decks de pista)
-      polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+      // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
+      // mar em rampa a partir de -3 m e terra >= +1,5 m); o offset negativo
+      // fazia a água "invadir" praias. Continua disponível nas Opções.
+      polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
     });
     waterMats.push(m);
     return m;
@@ -319,7 +318,7 @@ export function buildWorld(c: {
   let ocean: THREE.Mesh | null = null;
   if (terrain.mode === "map" && terrain.coastal) {
     ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
-    ocean.position.y = terrain.seaY + 0.9;
+    ocean.position.y = terrain.seaY + 0.3;
     ocean.renderOrder = 1;
     scene.add(ocean);
   }

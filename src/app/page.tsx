@@ -773,7 +773,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   useEffect(() => {
     try {
-      const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "null") as Partial<SimOptions> | null;
+      const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "null") as (Partial<SimOptions> & { coastV?: number }) | null;
+      // costa v2 (máscara de oceano + rampa): nível da água e offset antigos
+      // salvos deixam de valer; volta uma vez para os novos padrões
+      if (o && o.coastV !== 2) {
+        o.oceanOffset = DEFAULT_OPTIONS.oceanOffset;
+        o.waterPolygonOffset = DEFAULT_OPTIONS.waterPolygonOffset;
+        o.coastV = 2;
+        localStorage.setItem("sbvs-options", JSON.stringify(o));
+      }
       let next: SimOptions = { ...DEFAULT_OPTIONS, ...(o ?? {}) };
       // em telas de toque, os manches já vêm habilitados
       if (!o) next = { ...next, showVirtualControls: window.matchMedia("(pointer: coarse)").matches };

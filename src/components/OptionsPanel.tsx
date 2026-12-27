@@ -20,8 +20,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   showVirtualControls: false,
   invertHands: false,
   controlMode: "stick",
-  oceanOffset: 0.9,
-  waterPolygonOffset: true,
+  oceanOffset: 0.3,
+  waterPolygonOffset: false,
   dynamicNearFar: false,
   logDepthBuffer: false,
 };
