@@ -3,6 +3,7 @@ import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M, type Airport } from "./airports";
 import type { GeoFrame } from "./geo";
 import { groundHeight, type FlatZone, type Terrain, type Quality } from "./terrain";
+import { NightLights } from "./nightLights";
 import type { DamageRegistry, Damageable, Team } from "./damage";
 import { type FX } from "./fx";
 import { CloudField } from "./clouds";
@@ -322,6 +323,8 @@ export function buildWorld(c: {
     ocean.renderOrder = 1;
     scene.add(ocean);
   }
+  // luzes noturnas reais (Black Marble) + pontos procedurais nas cidades
+  const nightLights = terrain.mode === "map" ? new NightLights(scene, terrain, quality) : null;
   for (const lk of terrain.lakes) {
     const w = new THREE.Mesh(new THREE.CircleGeometry(lk.r * 1.02, 48).rotateX(-Math.PI / 2), waterMat(0.95, 120));
     w.position.set(lk.x, -3, lk.z);
@@ -857,6 +860,7 @@ export function buildWorld(c: {
     winMat.emissiveIntensity = dark * 0.9;
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
+    nightLights?.setDark(dark * (1 - 0.35 * over));
     for (const m of waterMats) m.color.copy(mixC(0x08141f, 0x1d4a63, daylight));
     scars.setBrightness(0.3 + 0.7 * daylight);
 
@@ -913,6 +917,11 @@ export function buildWorld(c: {
       sky.position.copy(camera.position);
       overDome.position.copy(camera.position);
       nightGroup.position.copy(camera.position);
+      if (nightLights) {
+        const p = playerPos ?? eye;
+        const fov = (camera as THREE.PerspectiveCamera).fov ?? 60;
+        nightLights.update(p.x, p.z, performance.now(), renderer.domElement.height / (2 * Math.tan((fov * Math.PI) / 360)));
+      }
       clouds.update(dt, t / 1000, (playerPos ?? camera.position).x, (playerPos ?? camera.position).z, wind);
       // imersão dentro de nuvens densas / cumulonimbus: visibilidade cai abruptamente
       const fog = scene.fog as THREE.FogExp2;

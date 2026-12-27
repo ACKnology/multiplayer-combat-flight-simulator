@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { blackMarbleUrl } from "@/sim/geo";
 
 export const dynamic = "force-dynamic";
 
@@ -35,6 +36,10 @@ export async function GET(_req: Request, ctx: { params: Promise<{ provider: stri
       break;
     case "terrarium":
       url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${Z}/${X}/${Y}.png`;
+      break;
+    case "blackmarble":
+      if (Z > 8) return new NextResponse(null, { status: 404 });
+      url = blackMarbleUrl(Z, X, Y);
       break;
     case "google": {
       const key = process.env.GOOGLE_MAPS_API_KEY;
