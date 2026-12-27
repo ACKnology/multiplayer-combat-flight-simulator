@@ -58,6 +58,7 @@ export class NightLights {
         attribute vec3 color; attribute float size;
         uniform float scale;
         varying vec3 vCol; varying float vFade;
+        #include <logdepthbuf_pars_vertex>
         void main() {
           vCol = color;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
@@ -65,11 +66,14 @@ export class NightLights {
           vFade = 1.0 - smoothstep(${(PT_RADIUS * 0.7).toFixed(1)}, ${PT_RADIUS.toFixed(1)}, d);
           gl_PointSize = clamp(size * scale / max(d, 1.0), 1.4, 9.0);
           gl_Position = projectionMatrix * mv;
+          #include <logdepthbuf_vertex>
         }`,
       fragmentShader: /* glsl */ `
         uniform sampler2D map; uniform float opacity;
         varying vec3 vCol; varying float vFade;
+        #include <logdepthbuf_pars_fragment>
         void main() {
+          #include <logdepthbuf_fragment>
           float a = texture2D(map, gl_PointCoord).a * opacity * vFade;
           if (a < 0.01) discard;
           gl_FragColor = vec4(vCol * a, a);

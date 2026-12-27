@@ -32,7 +32,7 @@ export function isWater(x: number, z: number): boolean { return active ? active.
 export const LAND_MIN_M = 1.5;
 /** Rampa visual da plataforma continental: -SHELF_TOP na linha da costa até
  *  -SHELF_DEPTH a SHELF_RUN metros mar adentro. */
-const SHELF_TOP = 3, SHELF_DEPTH = 40, SHELF_RUN = 500;
+const SHELF_TOP = 6, SHELF_DEPTH = 40, SHELF_RUN = 400;
 /** Máscara de oceano: grade em torno do jogador. */
 const MASK_CELL = 200, MASK_HALF = 50000, MASK_N = (MASK_HALF * 2) / MASK_CELL;
 /** semente segura de oceano aberto (batimetria claramente negativa) */
@@ -116,8 +116,8 @@ export class Terrain {
    * simplesmente "altitude <= 0,5 m". Assim:
    *  - terra (praia, restinga, baixada, erro do DEM abaixo de 0) nunca fica
    *    abaixo de LAND_MIN_M e não afunda;
-   *  - o fundo do mar desce em rampa a partir da costa (-3 m na linha d'água
-   *    até -40 m em ~500 m), dando separação geométrica real do plano do
+   *  - o fundo do mar desce em rampa a partir da costa (-6 m na linha d'água
+   *    até -40 m em ~400 m), dando separação geométrica real do plano do
    *    oceano e eliminando o Z-fighting.
    * Montanhas e relevo acima de LAND_MIN_M ficam intactos.
    *
@@ -187,8 +187,11 @@ export class Terrain {
     if (fx < 0 || fz < 0 || fx >= MASK_N - 1 || fz >= MASK_N - 1) return e <= 0 ? 1 : 0;
     const ix = Math.floor(fx), iz = Math.floor(fz), ax = fx - ix, az = fz - iz, n = MASK_N;
     const v = (m[iz * n + ix] * (1 - ax) + m[iz * n + ix + 1] * ax) * (1 - az) + (m[(iz + 1) * n + ix] * (1 - ax) + m[(iz + 1) * n + ix + 1] * ax) * az;
-    // borda nítida mas contínua: 0 abaixo de 0,25, 1 acima de 0,75
-    return smooth(0.25, 0.75, v);
+    // borda nítida mas contínua: 0 abaixo de 0,25, 1 acima de 0,75. Além da
+    // máscara (200 m), a própria amostra precisa estar no nível do mar ou
+    // abaixo: praia estreita com elevação > 0 (Charitas, Jurujuba) nunca é
+    // puxada para o fundo do mar só por estar perto da água.
+    return smooth(0.25, 0.75, v) * (1 - smooth(-0.5, 0.5, e));
   }
 
   private shoreDistance(x: number, z: number): number {

@@ -125,6 +125,7 @@ export class ParticleLayer {
         attribute vec3 iPos; attribute float iSize; attribute vec4 iCol; attribute float iRot;
         varying vec2 vUv; varying vec4 vCol;
         #include <fog_pars_vertex>
+        #include <logdepthbuf_pars_vertex>
         void main() {
           vUv = uv; vCol = iCol;
           vec4 mvPosition = modelViewMatrix * vec4(iPos, 1.0);
@@ -132,13 +133,16 @@ export class ParticleLayer {
           vec2 p = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
           mvPosition.xy += p * iSize;
           gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
           #include <fog_vertex>
         }`,
       fragmentShader: /* glsl */ `
         uniform sampler2D map; uniform vec3 tint; uniform float opacity;
         varying vec2 vUv; varying vec4 vCol;
         #include <fog_pars_fragment>
+        #include <logdepthbuf_pars_fragment>
         void main() {
+          #include <logdepthbuf_fragment>
           vec4 t = texture2D(map, vUv);
           gl_FragColor = vec4(vCol.rgb * t.rgb * tint, vCol.a * t.a * opacity);
           if (gl_FragColor.a < 0.004) discard;
@@ -243,8 +247,8 @@ class CondensationRibbon {
     geo.setDrawRange(0, 0);
     const mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
-      vertexShader: "attribute float aAlpha; attribute float aEdge; varying float vA; varying float vE; void main(){ vA=aAlpha; vE=aEdge; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }",
-      fragmentShader: "varying float vA; varying float vE; void main(){ float edge=1.0-abs(vE); gl_FragColor=vec4(1.05,1.06,1.08, vA*edge*edge); }",
+      vertexShader: "attribute float aAlpha; attribute float aEdge; varying float vA; varying float vE;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
+      fragmentShader: "varying float vA; varying float vE;\n#include <logdepthbuf_pars_fragment>\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); gl_FragColor=vec4(1.05,1.06,1.08, vA*edge*edge); }",
     });
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.frustumCulled = false;
