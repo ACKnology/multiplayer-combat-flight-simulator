@@ -5,11 +5,10 @@ import type { Terrain, Quality } from "./terrain";
 /**
  * Luzes noturnas reais (NASA Black Marble / VIIRS, via GIBS).
  *
- * O Black Marble tem ~500 m por pixel (nível 8): borrado demais como mapa de
- * base, então ele entra de dois jeitos por cima das imagens de satélite:
- *  1. brilho emissivo nos tiles do terreno (o "tapete" laranja das cidades);
- *  2. pontos de luz procedurais espalhados onde o Black Marble indica cidade,
- *     com densidade proporcional ao brilho (postes, ruas, bairros).
+ * O Black Marble tem ~500 m por pixel (nível 8): borrado demais como mapa ou
+ * como brilho no terreno (testado: acendia tudo, morros inclusive). Ele serve
+ * só como mapa de densidade: pontos de luz procedurais nascem onde ele indica
+ * cidade, mais densos onde é mais claro, fora d'água e fora de encostas.
  * Tudo some de dia e acende conforme o escuro.
  */
 
@@ -17,37 +16,6 @@ const BM_Z = 8;
 const GRID = 3; // 3x3 tiles nível 8 (~430 km de lado)
 const PT_RADIUS = 30000; // pontos procedurais até 30 km do jogador
 const PT_REGEN_DIST = 8000;
-
-// uniforms compartilhados por todos os materiais de tile
-const shared = {
-  nlMap: { value: null as THREE.Texture | null },
-  nlBounds: { value: new THREE.Vector4(0, 0, 1, 0) }, // x0, z0, 1/tamanho
-  nlIntensity: { value: 0 },
-};
-
-/** injeta o brilho das cidades no material de um tile do terreno */
-export function patchNightMaterial(mat: THREE.MeshStandardMaterial) {
-  mat.onBeforeCompile = (sh) => {
-    sh.uniforms.nlMap = shared.nlMap;
-    sh.uniforms.nlBounds = shared.nlBounds;
-    sh.uniforms.nlIntensity = shared.nlIntensity;
-    sh.vertexShader = sh.vertexShader
-      .replace("#include <common>", "#include <common>\nvarying vec2 vNlXZ;")
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvNlXZ = (modelMatrix * vec4(transformed, 1.0)).xz;");
-    sh.fragmentShader = sh.fragmentShader
-      .replace("#include <common>", "#include <common>\nvarying vec2 vNlXZ;\nuniform sampler2D nlMap;\nuniform vec4 nlBounds;\nuniform float nlIntensity;")
-      .replace(
-        "#include <emissivemap_fragment>",
-        `#include <emissivemap_fragment>
-        if (nlIntensity > 0.001) {
-          vec2 nlUv = (vNlXZ - nlBounds.xy) * nlBounds.z;
-          if (nlUv.x > 0.0 && nlUv.y > 0.0 && nlUv.x < 1.0 && nlUv.y < 1.0)
-            totalEmissiveRadiance += texture2D(nlMap, vec2(nlUv.x, 1.0 - nlUv.y)).rgb * nlIntensity;
-        }`
-      );
-  };
-  mat.customProgramCacheKey = () => "night-lights-v1";
-}
 
 function glowSprite(): THREE.Texture {
   const c = document.createElement("canvas");
@@ -82,9 +50,6 @@ export class NightLights {
   constructor(scene: THREE.Scene, terrain: Terrain, quality: Quality) {
     this.scene = scene;
     this.terrain = terrain;
-    // estado global de um voo anterior (outro lugar) não vale aqui
-    shared.nlIntensity.value = 0;
-    shared.nlMap.value = null;
     this.maxPts = quality === "low" ? 12000 : quality === "medium" ? 25000 : 40000;
     this.ptMat = new THREE.ShaderMaterial({
       uniforms: { map: { value: glowSprite() }, opacity: { value: 0 }, scale: { value: 600 } },
@@ -115,7 +80,6 @@ export class NightLights {
   /** 0 = dia, 1 = noite fechada */
   setDark(d: number) {
     this.dark = d;
-    shared.nlIntensity.value = d * 1.35;
     this.ptMat.uniforms.opacity.value = d;
     if (this.points) this.points.visible = d > 0.03;
   }
@@ -163,27 +127,11 @@ export class NightLights {
         // fundo do Black Marble (terra/mar escuros azulados) fica abaixo de ~0,2
         const l = Math.pow(Math.min(1, Math.max(0, (L - 0.2) / 0.7)), 1.5);
         lum[p] = l;
-        // laranja de vapor de sódio, puxando a branco nos centros mais fortes
-        d[p * 4] = Math.round(255 * l);
-        d[p * 4 + 1] = Math.round(255 * l * (0.55 + 0.3 * l));
-        d[p * 4 + 2] = Math.round(255 * l * (0.22 + 0.45 * l * l));
-        d[p * 4 + 3] = 255;
       }
-      ctx.putImageData(src, 0, 0);
-      const tex = new THREE.CanvasTexture(cv);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.generateMipmaps = true;
-      const old = shared.nlMap.value;
-      shared.nlMap.value = tex;
-      old?.dispose();
-      // limites em coordenadas do mundo (x leste, z sul)
+      // limites em coordenadas do mundo (x leste, z sul; linha 0 = norte)
       const f = this.terrain.frame;
       const o = f.tileOrigin(BM_Z, tx - half, ty - half);
       const size = f.tileSize(BM_Z) * GRID;
-      // a textura é amostrada com v invertido (1 - v): linha 0 do canvas = norte = z menor
-      shared.nlBounds.value.set(o.x, o.z, 1 / size, 0);
       this.lum = lum;
       this.lumX0 = o.x; this.lumZ0 = o.z; this.lumSize = size;
       this.tileKey = key;
@@ -227,13 +175,18 @@ export class NightLights {
           const z = this.lumZ0 + (j + rnd(seed + 1)) * cell;
           if (Math.hypot(x - px, z - pz) > PT_RADIUS) continue;
           if (this.terrain.isWater(x, z)) continue;
-          const y = this.terrain.height(x, z) + 4;
+          const y0 = this.terrain.height(x, z);
+          // nada de luz em encosta de morro (declive > ~18%)
+          const sx = this.terrain.height(x + 40, z) - this.terrain.height(x - 40, z);
+          const sz = this.terrain.height(x, z + 40) - this.terrain.height(x, z - 40);
+          if (Math.hypot(sx, sz) / 80 > 0.18) continue;
+          const y = y0 + 3;
           pos.push(x, y, z);
           const white = rnd(seed + 2) < 0.22 + 0.3 * l;
           const b = 0.7 + 0.6 * rnd(seed + 3);
           if (white) col.push(b, b * 0.95, b * 0.85);
           else col.push(b, b * 0.6, b * 0.25);
-          size.push(10 + 14 * rnd(seed + 4) + 10 * l);
+          size.push(5 + 7 * rnd(seed + 4) + 4 * l);
           if (pos.length / 3 >= this.maxPts) break outer;
         }
       }
@@ -261,6 +214,5 @@ export class NightLights {
       this.points.geometry.dispose();
     }
     this.ptMat.dispose();
-    shared.nlIntensity.value = 0;
   }
 }

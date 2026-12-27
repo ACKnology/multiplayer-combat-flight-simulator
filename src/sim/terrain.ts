@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
-import { patchNightMaterial } from "./nightLights";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -590,7 +589,6 @@ export class Terrain {
     const { geo, pending } = this.tileGeometry(o.x, o.z, size, this.segFor(z), z);
     // albedo levemente reduzido: as imagens de satélite já trazem iluminação "assada"
     const mat = new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 });
-    patchNightMaterial(mat); // luzes das cidades (Black Marble) à noite
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(o.x + size / 2, 0, o.z + size / 2);
     mesh.receiveShadow = z >= 15;
