@@ -1520,6 +1520,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
 
             {tab === "cat" && (
               <CatalogPanel
+                initialAircraftId={selectedId}
                 getRoot={() => (mode === "local" ? engineRef.current?.model ?? null : null)}
                 getLab={() => {
                   const e = engineRef.current;

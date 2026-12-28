@@ -14,7 +14,7 @@ import type { LabConfig } from "@/lib/aircraft/articulation";
 import { manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
-  activateVersionRemote, deleteAircraftRemote, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
+  activateVersionRemote, deleteAircraftRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
   validateVersionRemote, versionRef, type CatalogDto, type CatalogEntryDto, type ImportedModelRef, type VersionSummaryDto,
 } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
@@ -34,6 +34,8 @@ export interface ImportedConfig {
 }
 
 interface Props {
+  /** aeronave selecionada no Inspector (sincroniza o seletor da aba CATÁLOGO) */
+  initialAircraftId?: string;
   /** pontos de luz definidos no Inspector (aba LABORATÓRIO) */
   lights?: ManifestLight[];
   /** configuração importada do disco (aplica orientação/parâmetros) */
@@ -76,7 +78,10 @@ function guessAircraft(name: string | null): string {
 
 export default function CatalogPanel(p: Props) {
   const [catalog, setCatalog] = useState<CatalogDto | null>(null);
-  const [aircraftId, setAircraftId] = useState<string>(() => guessAircraft(p.modelName));
+  const [aircraftId, setAircraftId] = useState<string>(() => p.initialAircraftId || guessAircraft(p.modelName));
+  useEffect(() => {
+    if (p.initialAircraftId) setAircraftId(p.initialAircraftId);
+  }, [p.initialAircraftId]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   // parâmetros da aeronave nova (padrões de caça leve, editáveis)
   const [custom, setCustom] = useState<CustomAircraftParams>(() => {
@@ -188,8 +193,15 @@ export default function CatalogPanel(p: Props) {
   const save = async () => {
     setResult(null);
     const files = p.getSourceFiles();
-    if (!files?.length) return setMsg({ kind: "err", text: "Salvar no catálogo exige um arquivo importado do dispositivo (IMPORTAR AERONAVE)." });
-    const manifest = currentManifest();
+    // Sem arquivo local (aeronave já salva, aberta do banco): mudança só de
+    // configuração — ex.: pontos de luz — salva nova versão reusando o GLB
+    // (e texturas) da versão ativa, com o manifesto atualizado. Não exige
+    // reimportar o GLB nem mexer em outra coisa.
+    const activeBase = !files?.length && entry?.active?.manifest && entry.activeVersion !== null ? entry : null;
+    if (!files?.length && !activeBase) return setMsg({ kind: "err", text: "Salvar no catálogo exige um arquivo importado do dispositivo (IMPORTAR AERONAVE) ou uma versão ativa no catálogo." });
+    const manifest = activeBase
+      ? { ...activeBase.active!.manifest!, id: effectiveId, lights: p.lights ?? activeBase.active!.manifest!.lights }
+      : currentManifest();
     if (!manifest) return;
     if (manifest.id !== effectiveId) manifest.id = effectiveId;
     const local = validateManifest(manifest);
@@ -198,21 +210,34 @@ export default function CatalogPanel(p: Props) {
     try {
       setBusy("Gerando miniatura…");
       const thumb = await p.captureThumbnail().catch(() => null);
-      const glbFile = files.find((f) => /\.glb$/i.test(f.name));
+      const glbFile = files?.find((f) => /\.glb$/i.test(f.name));
       let model: Blob;
       let modelName: string;
-      if (glbFile) {
+      let textures: { name: string; blob: Blob }[] | undefined;
+      if (activeBase) {
+        setBusy("Reusando o GLB da versão ativa…");
+        const v = activeBase.activeVersion!;
+        const mr = await fetch(fileUrl(effectiveId, v, "model.glb"), { cache: "no-store" });
+        if (!mr.ok) throw new Error(`não foi possível ler o GLB ativo (HTTP ${mr.status})`);
+        model = await mr.blob();
+        modelName = "model.glb";
+        textures = [];
+        for (const t of activeBase.active!.textures ?? []) {
+          const tr = await fetch(fileUrl(effectiveId, v, `textures/${t}`), { cache: "no-store" });
+          if (tr.ok) textures.push({ name: t, blob: await tr.blob() });
+        }
+      } else if (glbFile) {
         model = glbFile;
         modelName = glbFile.name;
       } else {
         setBusy("Empacotando GLTF em GLB…");
-        model = await p.packGltf(files);
+        model = await p.packGltf(files!);
         modelName = `${(p.modelName ?? "modelo").replace(/\.[^.]+$/, "")}.glb`;
       }
       setBusy(`Enviando ${mb(model.size)}…`);
       const draft = await uploadVersion(
         effectiveId,
-        { model, modelName, manifest: { ...local.manifest!, thumbnail: thumb ? (thumb.type === "image/png" ? "thumbnail.png" : "thumbnail.webp") : null }, thumbnail: thumb },
+        { model, modelName, manifest: { ...local.manifest!, thumbnail: thumb ? (thumb.type === "image/png" ? "thumbnail.png" : "thumbnail.webp") : null }, thumbnail: thumb, textures },
         {
           onProgress: (pr) =>
             setBusy(
@@ -261,6 +286,8 @@ export default function CatalogPanel(p: Props) {
   };
 
   const hasModel = Boolean(p.getRoot());
+  const hasActive = Boolean(entry?.active?.manifest && entry.activeVersion !== null);
+  const canSave = hasModel || hasActive;
   const canRollback = Boolean(entry?.versions.some((v) => v.status === "validated" && v.activatedAt));
   const storage = catalog?.storage;
   const spec = useMemo(() => AIRCRAFT.find((a) => a.id === aircraftId) ?? byId(effectiveId), [aircraftId, effectiveId]);
@@ -332,10 +359,11 @@ export default function CatalogPanel(p: Props) {
           <span className="mb-0.5 flex items-center gap-1 text-[8px] font-bold tracking-wider text-slate-500"><KeyRound size={9} /> TOKEN DE ADMINISTRAÇÃO (AIRCRAFT_ADMIN_TOKEN)</span>
           <input type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="opcional em desenvolvimento" className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-fuchsia-500" />
         </label>
-        <button data-testid="catalog-save" disabled={!hasModel || Boolean(busy)} onClick={() => void save()} className={`${btn} mt-2 w-full border-fuchsia-500/70 bg-fuchsia-500/15 py-2 text-[10px] text-fuchsia-200 hover:bg-fuchsia-500/25`}>
+        <button data-testid="catalog-save" disabled={!canSave || Boolean(busy)} onClick={() => void save()} className={`${btn} mt-2 w-full border-fuchsia-500/70 bg-fuchsia-500/15 py-2 text-[10px] text-fuchsia-200 hover:bg-fuchsia-500/25`}>
           <Save size={12} /> SALVAR NO CATÁLOGO
         </button>
-        {!hasModel && <p className="mt-1 text-[8px] text-slate-500">Importe um GLB/GLTF para salvar uma nova versão.</p>}
+        {!hasModel && hasActive && <p className="mt-1 text-[8px] text-slate-500">Aeronave já no catálogo: salvar cria nova versão reusando o GLB ativo, com a configuração atual (ex.: só os pontos de luz).</p>}
+        {!canSave && <p className="mt-1 text-[8px] text-slate-500">Importe um GLB/GLTF para salvar uma nova versão.</p>}
         {busy && <div className="mt-2 animate-pulse text-[9px] text-fuchsia-200" data-testid="catalog-busy"><CloudUpload size={10} className="mr-1 inline" />{busy}</div>}
         {msg && (
           <div data-testid="catalog-msg" className={`mt-2 rounded border px-2 py-1.5 text-[9px] leading-4 ${msg.kind === "ok" ? "border-emerald-700/60 bg-emerald-950/40 text-emerald-200" : msg.kind === "err" ? "border-red-700/60 bg-red-950/40 text-red-200" : "border-slate-700 bg-slate-900 text-slate-300"}`}>
