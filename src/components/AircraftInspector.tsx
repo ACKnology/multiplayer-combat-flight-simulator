@@ -181,6 +181,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
   const [nodeFilter, setNodeFilter] = useState("");
+  const [testLights, setTestLights] = useState(false);
+  const [testExhaust, setTestExhaust] = useState(false);
+  /** potência do teste de exaustão: 0,15 marcha lenta · 1 máxima · >1 pós-combustão */
+  const [exhaustPower, setExhaustPower] = useState(1);
   const [stats, setStats] = useState<ModelStats | null>(null);
   const [calib, setCalib] = useState(1);
   /** escala já embutida no visual carregado (manifesto do GLB do banco); a escala salva = baseScale × calib */
@@ -1169,6 +1173,123 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     });
   }, [matOverrides, matInfo]);
 
+  // TESTAR LUZES: acende no display como no voo (nav fixa, beacon/strobe
+  // piscando no ritmo, pouso/táxi com feixe na direção configurada),
+  // escurecendo o ambiente para enxergar posição/cor/direção.
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!testLights || !e?.model) return;
+    const prev = { amb: e.amb.intensity, hemi: e.hemi.intensity, key: e.key.intensity, rim: e.rim.intensity };
+    e.amb.intensity *= 0.18; e.hemi.intensity *= 0.18; e.key.intensity *= 0.22; e.rim.intensity *= 0.3;
+    const group = new THREE.Group();
+    group.name = "__light_test";
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const blinkers: { obj: THREE.Object3D; kind: string }[] = [];
+    for (const l of lights) {
+      const node = l.node ? e.model.getObjectByName(l.node) : null;
+      const pos = node ? node.getWorldPosition(new THREE.Vector3()) : root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2]));
+      const color = new THREE.Color(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"));
+      const bulb = new THREE.Mesh(
+        new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11, 12, 10),
+        new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.98 })
+      );
+      bulb.position.copy(pos);
+      bulb.renderOrder = 1000;
+      group.add(bulb);
+      if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
+      if (l.kind === "landing" || l.kind === "taxi") {
+        const d = lightAimVector(l.direction);
+        const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        const spot = new THREE.SpotLight(color, 900, 220, 0.32, 0.55, 1.4);
+        spot.position.copy(pos);
+        spot.target.position.copy(pos).addScaledVector(dir, 60);
+        group.add(spot, spot.target);
+        // cone translúcido do feixe
+        const coneLen = 14;
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry(coneLen * Math.tan(0.32), coneLen, 20, 1, true),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.10, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
+        );
+        cone.position.copy(pos).addScaledVector(dir, coneLen / 2);
+        cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+        cone.renderOrder = 999;
+        group.add(cone);
+      }
+    }
+    e.scene.add(group);
+    const iv = window.setInterval(() => {
+      const now = performance.now();
+      for (const b of blinkers) {
+        b.obj.visible = b.kind === "beacon" ? now % 1100 < 140 : now % 1500 < 70 || (now % 1500 > 150 && now % 1500 < 220);
+      }
+    }, 40);
+    return () => {
+      window.clearInterval(iv);
+      e.amb.intensity = prev.amb; e.hemi.intensity = prev.hemi; e.key.intensity = prev.key; e.rim.intensity = prev.rim;
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+      });
+    };
+  }, [testLights, lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+
+  // TESTAR EXAUSTÃO: chama/heat haze/rastro a partir dos pontos configurados,
+  // com potência ajustável (marcha lenta → máxima → pós-combustão).
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!testExhaust || !e?.model) return;
+    const group = new THREE.Group();
+    group.name = "__exhaust_test";
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const back = new THREE.Vector3(0, 0, 1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
+    const flames: THREE.Mesh[] = [];
+    const pw = exhaustPower;
+    const ab = pw > 1.02;
+    for (const x of exhausts) {
+      const node = x.node ? e.model.getObjectByName(x.node) : null;
+      const pos = node ? node.getWorldPosition(new THREE.Vector3()) : root.localToWorld(new THREE.Vector3(x.position[0], x.position[1], x.position[2]));
+      const r = 0.32 * (x.scale ?? 1);
+      const mkCone = (radius: number, len: number, color: number, opacity: number, additive = true) => {
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry(radius, len, 18, 1, true),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending })
+        );
+        cone.position.copy(pos).addScaledVector(back, len / 2);
+        cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), back);
+        cone.renderOrder = 998;
+        group.add(cone);
+        return cone;
+      };
+      // chama: curta/translúcida em marcha lenta, longa e azulada na pós-combustão
+      const flameLen = (ab ? 7.5 : 1.2 + pw * 3.2) * (x.scale ?? 1);
+      flames.push(mkCone(r * (ab ? 1 : 0.8), flameLen, ab ? 0xff7a2a : 0xff9a40, ab ? 0.55 : 0.16 + pw * 0.22));
+      flames.push(mkCone(r * 0.55, flameLen * 0.6, ab ? 0x9ad0ff : 0xffd9a0, ab ? 0.8 : 0.25 + pw * 0.3));
+      // heat haze: cone de ar quente atrás da chama (aproximação visual do tremular)
+      mkCone(r * 1.5, 3 + pw * 6, 0xcfe8ff, 0.05 + pw * 0.05);
+      // rastro leve de queima
+      mkCone(r * 0.9, 6 + pw * 16, 0x8a6a4a, 0.05 + pw * 0.07, false);
+      const glow = new THREE.PointLight(0xff9a40, ab ? 260 : 20 + pw * 90, 26, 1.8);
+      glow.position.copy(pos).addScaledVector(back, 0.6);
+      group.add(glow);
+    }
+    e.scene.add(group);
+    const iv = window.setInterval(() => {
+      const f = 0.92 + Math.random() * 0.16;
+      for (const fl of flames) fl.scale.set(1, f, 1);
+    }, 50);
+    return () => {
+      window.clearInterval(iv);
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+      });
+    };
+  }, [testExhaust, exhaustPower, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+
   // marcadores dos pontos de luz no display 3D — posições relativas ao MODELO
   // (referencial do arquivo GLB), transformadas para a cena: pousar na grid ou
   // escalar não desloca as luzes configuradas.
@@ -1792,6 +1913,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                     >+ LUZ</button>
                   </div>
                   <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
+                  <button
+                    onClick={() => setTestLights((v) => !v)}
+                    className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
+                  >{testLights ? "■ DESLIGAR TESTE DE LUZES" : "💡 TESTAR LUZES (como no voo)"}</button>
                   <div className="space-y-1.5">
                     {lights.map((l, i) => (
                       <div key={l.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
@@ -1855,6 +1980,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                     >+ EXAUSTÃO</button>
                   </div>
                   <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Saída de cada turbina: o tremular do ar quente, a chama da pós-combustão e o rastro começam atrás deste ponto. Marcador laranja no display; posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada ponto para escolher o nó (tem busca). Sem pontos, usa a estimativa automática.</p>
+                  <button
+                    onClick={() => setTestExhaust((v) => !v)}
+                    className={`mb-1 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testExhaust ? "border-orange-400 bg-orange-500/20 text-orange-200" : "border-slate-700 text-slate-300 hover:border-orange-400"}`}
+                  >{testExhaust ? "■ DESLIGAR TESTE DE EXAUSTÃO" : "🔥 TESTAR EXAUSTÃO (chama/heat haze/rastro)"}</button>
+                  {testExhaust && (
+                    <label className="mb-1.5 flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="shrink-0">potência</span>
+                      <input type="range" min={0.15} max={1.3} step={0.01} value={exhaustPower} onChange={(e) => setExhaustPower(Number(e.target.value))} className="min-w-0 flex-1 accent-orange-500" />
+                      <span className="shrink-0 font-bold text-orange-200">{exhaustPower > 1.02 ? "PÓS-COMBUSTÃO" : exhaustPower < 0.35 ? "marcha lenta" : `${Math.round(exhaustPower * 100)}%`}</span>
+                    </label>
+                  )}
                   <div className="space-y-1.5">
                     {exhausts.map((x, i) => (
                       <div key={x.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
