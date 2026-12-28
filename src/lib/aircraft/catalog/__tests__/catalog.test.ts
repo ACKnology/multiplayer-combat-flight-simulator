@@ -805,3 +805,25 @@ test("excluir UMA versão: apaga só ela; ativa com outras bloqueia; única excl
   assert.ok(cat.customSpec, "parâmetros NÃO apagados ao excluir a única versão");
   await assert.rejects(() => deleteVersionCatalog("custom-gripen", 9, d), /inexistente/);
 });
+
+test("intensidade por luz: persiste, clamp com aviso, inválida/antiga = 100%", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "furtiva", kind: "nav", position: [5, 0, 0], node: null, intensity: 0.1 },
+    { id: "comercial", kind: "strobe", position: [-5, 0, 0], node: null, intensity: 2.5 },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, intensity: 99 },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].intensity, 0.1);
+  assert.equal(r.manifest!.lights[1].intensity, 2.5);
+  assert.equal(r.manifest!.lights[2].intensity, 3, "acima de 300% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].intensity, undefined, "manifesto antigo sem intensidade continua igual (=100%)");
+  assert.ok(r.warnings.some((w) => w.path.includes("intensity")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, intensity: "forte" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "intensidade inválida não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].intensity, undefined);
+});

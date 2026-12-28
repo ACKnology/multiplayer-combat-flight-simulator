@@ -386,19 +386,19 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         { id: "landing-nose", kind: "landing" as const, color: "#fff4e0", ...at(c.x, b.min.y + (b.max.y - b.min.y) * 0.25, b.min.z) },
       ];
     })();
-    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean }[] = [];
+    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number }[] = [];
     for (const l of manifestLights) {
       // MESMA lente HDR + halo do procedural (antes: esferinha cor ≤1 sem halo,
       // abaixo do limiar do bloom — strobe piscava invisível)
       const color = l.color ?? (l.kind === "nav" && /left|esq/i.test(l.id) ? "#ff2a2a" : l.kind === "nav" && /right|dir/i.test(l.id) ? "#22ff55" : undefined);
-      const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb });
+      const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, intensity: (l as { intensity?: number }).intensity });
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
       (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
-        landingAim.push({ position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi" });
+        landingAim.push({ position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1 });
       }
     }
     // pouso primeiro (feixe principal), táxi depois

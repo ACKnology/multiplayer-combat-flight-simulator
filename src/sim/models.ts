@@ -44,7 +44,7 @@ export interface AircraftModel {
   exhausts: THREE.Vector3[];
   landingLight: THREE.Mesh | null;
   /** feixes de pouso/táxi configurados (posição/direção no referencial da aeronave) */
-  landingAim?: { position: THREE.Vector3; direction: THREE.Vector3 }[];
+  landingAim?: { position: THREE.Vector3; direction: THREE.Vector3; intensity?: number }[];
 }
 
 // ---------------- materiais ----------------
@@ -291,9 +291,15 @@ export function getLightBrightness(): number { return currentLightBrightness; }
 export function setLightBrightness(v: number): number { return (currentLightBrightness = clampLightBrightness(v)); }
 
 type LightMat = THREE.MeshBasicMaterial | THREE.SpriteMaterial;
-function tagLightMaterial(mat: LightMat, base: [number, number, number], brightness: number): void {
+/** intensidade própria da luz (Inspector): 0..3, ausente/inválida = 1 (100%) */
+export function clampLightIntensity(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(3, Math.max(0, v as number)) : 1;
+}
+function tagLightMaterial(mat: LightMat, base: [number, number, number], brightness: number, intensity = 1): void {
   mat.userData.lightBase = base;
-  mat.color.setRGB(base[0] * brightness, base[1] * brightness, base[2] * brightness);
+  mat.userData.lightIntensity = intensity;
+  const k = brightness * intensity;
+  mat.color.setRGB(base[0] * k, base[1] * k, base[2] * k);
 }
 /** reaplica o brilho às luzes já existentes sob `root` (cena do voo: jogador/NPC/remotos) e às futuras */
 export function applyLightBrightness(root: THREE.Object3D, v: number): number {
@@ -303,20 +309,24 @@ export function applyLightBrightness(root: THREE.Object3D, v: number): number {
     const mats = m.isMesh || (o as THREE.Sprite).isSprite ? (Array.isArray(m.material) ? m.material : [m.material]) : [];
     for (const mat of mats as LightMat[]) {
       const base = mat?.userData?.lightBase as [number, number, number] | undefined;
-      if (base) mat.color.setRGB(base[0] * b, base[1] * b, base[2] * b);
+      if (base) {
+        // intensidade própria da luz multiplica o brilho global das Opções
+        const k = b * clampLightIntensity(mat.userData.lightIntensity as number | undefined);
+        mat.color.setRGB(base[0] * k, base[1] * k, base[2] * k);
+      }
     }
   });
   return b;
 }
 
-function haloSprite(c: [number, number, number], size: number, depthTest = true, brightness = currentLightBrightness): THREE.Sprite {
+function haloSprite(c: [number, number, number], size: number, depthTest = true, brightness = currentLightBrightness, intensity = 1): THREE.Sprite {
   const halo = new THREE.Sprite(
     new THREE.SpriteMaterial({
       map: haloTexture(), color: new THREE.Color(c[0], c[1], c[2]), transparent: true,
       blending: THREE.AdditiveBlending, depthWrite: false, depthTest, fog: false, opacity: 0.95,
     })
   );
-  tagLightMaterial(halo.material, c, brightness);
+  tagLightMaterial(halo.material, c, brightness, intensity);
   halo.scale.setScalar(size);
   halo.name = "__light_halo";
   halo.raycast = () => undefined;
@@ -336,6 +346,8 @@ export interface AircraftLightOptions {
   renderOrder?: number;
   /** multiplicador de brilho; ausente = valor vigente das Opções */
   brightness?: number;
+  /** intensidade própria desta luz (0..3, padrão 1) — multiplica o brilho global */
+  intensity?: number;
 }
 
 /** lente HDR + halo aditivo — o halo é o que torna a luz visível a quilômetros */
@@ -344,13 +356,14 @@ export function aircraftLightGroup(o: AircraftLightOptions): THREE.Group {
   const g = new THREE.Group();
   const r = o.bulbRadius ?? (o.kind === "beacon" ? 0.14 : o.kind === "strobe" || o.kind === "landing" || o.kind === "taxi" ? 0.12 : 0.1);
   const brightness = o.brightness === undefined ? currentLightBrightness : clampLightBrightness(o.brightness);
+  const intensity = clampLightIntensity(o.intensity);
   const lens = light(0, 0, 0, glowMat(...c), r);
-  tagLightMaterial(lens.material as THREE.MeshBasicMaterial, c, brightness);
+  tagLightMaterial(lens.material as THREE.MeshBasicMaterial, c, brightness, intensity);
   if (o.depthTest === false) {
     (lens.material as THREE.MeshBasicMaterial).depthTest = false;
     (lens.material as THREE.MeshBasicMaterial).transparent = true;
   }
-  const halo = haloSprite(c, o.haloSize ?? lightHaloSize(o.kind, o.span ?? 10), o.depthTest !== false, brightness);
+  const halo = haloSprite(c, o.haloSize ?? lightHaloSize(o.kind, o.span ?? 10), o.depthTest !== false, brightness, intensity);
   if (o.renderOrder !== undefined) { lens.renderOrder = o.renderOrder; halo.renderOrder = o.renderOrder; }
   g.add(lens, halo);
   return g;

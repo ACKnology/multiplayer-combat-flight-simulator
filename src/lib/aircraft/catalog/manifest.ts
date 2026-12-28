@@ -95,6 +95,20 @@ export interface ManifestLight {
    * (frente e levemente para baixo), como nos manifestos antigos.
    */
   direction?: { yaw: number; pitch: number };
+  /**
+   * Intensidade própria desta luz (1 = 100%, padrão dos manifestos antigos).
+   * Furtiva pode usar ~0,1 (bem fraca); comercial, 2–3 (precisa aparecer).
+   * No voo multiplica o brilho global das Opções.
+   */
+  intensity?: number;
+}
+
+/** Faixa da intensidade por luz: 0% (apagada) a 300%. */
+export const LIGHT_INTENSITY = { min: 0, max: 3, default: 1 } as const;
+export function clampLightIntensity(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_INTENSITY.max, Math.max(LIGHT_INTENSITY.min, v))
+    : LIGHT_INTENSITY.default;
 }
 
 /** Direção padrão do feixe de pouso/táxi: frente, ~7° para baixo. */
@@ -553,6 +567,15 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
         li.direction = { yaw: cy, pitch: cp };
       } else {
         v.warn(`lights[${i}].direction`, "direção inválida — ignorada, vale o padrão (frente e levemente para baixo)");
+      }
+    }
+    if (r.intensity !== undefined && r.intensity !== null) {
+      if (typeof r.intensity === "number" && Number.isFinite(r.intensity)) {
+        const ci = clampLightIntensity(r.intensity);
+        if (ci !== r.intensity) v.warn(`lights[${i}].intensity`, "intensidade fora de 0..3 (0%..300%) — ajustada ao limite");
+        li.intensity = ci;
+      } else {
+        v.warn(`lights[${i}].intensity`, "intensidade inválida — ignorada, vale 100%");
       }
     }
     return li;

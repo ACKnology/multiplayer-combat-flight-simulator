@@ -430,6 +430,7 @@ export class FlightEngine {
       : [{ position: new THREE.Vector3(0, -0.6, -this.spec.length * 0.35), direction: new THREE.Vector3(0, -0.12, -1).normalize() }];
     for (const a of aims) {
       const sp = new THREE.SpotLight(0xfff4e0, 0, 1400, 0.32, 0.5, 1.2);
+      sp.userData.lightIntensity = Math.min(3, Math.max(0, a.intensity ?? 1));
       sp.position.copy(a.position);
       sp.target.position.copy(a.position).addScaledVector(a.direction, 500);
       model.group.add(sp, sp.target);
@@ -2333,7 +2334,7 @@ export class FlightEngine {
       && !this.lostParts.has("gearL") && !this.lostParts.has("gearR") && !this.lostParts.has("gearNose");
     mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
     for (const spPanel of mdl.spoilers) spPanel.rotation.x = this.spoilerPos * 1.02;
-    for (const sp of this.landLights) sp.intensity = this.lights.landing ? 2600 : 0;
+    for (const sp of this.landLights) sp.intensity = this.lights.landing ? 2600 * this.lightBrightness * ((sp.userData.lightIntensity as number | undefined) ?? 1) : 0;
     for (const g of mdl.ab) {
       g.visible = ab;
       if (ab) g.scale.set(1, 1, 0.75 + Math.random() * 0.45);

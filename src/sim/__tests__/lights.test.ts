@@ -82,3 +82,34 @@ test("brilho: padrão 1 (forte atual), clamp e reaplicação às luzes existente
   applyLightBrightness(scene, 1); // restaura p/ não vazar p/ outros testes
   assert.equal(Math.max(lensColor().r, lensColor().g, lensColor().b), 7);
 });
+
+test("intensidade por luz multiplica o brilho global (furtiva fraca x comercial forte)", async () => {
+  const { clampLightIntensity } = await import("../models");
+  assert.equal(clampLightIntensity(undefined), 1);
+  assert.equal(clampLightIntensity(Number.NaN), 1);
+  assert.equal(clampLightIntensity(-1), 0);
+  assert.equal(clampLightIntensity(99), 3);
+  setLightBrightness(1);
+  const scene = new THREE.Group();
+  const fraca = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, intensity: 0.1 });
+  const forte = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, intensity: 2.5 });
+  const padrao = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10 });
+  scene.add(fraca, forte, padrao);
+  const pico = (g: THREE.Group) => {
+    const c = ((g.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color;
+    return Math.max(c.r, c.g, c.b);
+  };
+  assert.ok(Math.abs(pico(fraca) - 0.7) < 1e-6, `furtiva 10% de 7 = 0,7, veio ${pico(fraca)}`);
+  assert.ok(Math.abs(pico(forte) - 17.5) < 1e-6, `comercial 250% de 7 = 17,5, veio ${pico(forte)}`);
+  assert.equal(pico(padrao), 7); // sem intensidade = 100%, comportamento atual
+  // halo acompanha a mesma intensidade
+  const hc = ((fraca.children[1] as THREE.Sprite).material as THREE.SpriteMaterial).color;
+  const haloPico = Math.max(hc.r, hc.g, hc.b);
+  assert.ok(Math.abs(haloPico - 0.7) < 1e-6);
+  // mexer no brilho global mantém a proporção de cada luz
+  applyLightBrightness(scene, 0.5);
+  assert.ok(Math.abs(pico(fraca) - 0.35) < 1e-6);
+  assert.ok(Math.abs(pico(forte) - 8.75) < 1e-6);
+  assert.equal(pico(padrao), 3.5);
+  applyLightBrightness(scene, 1); // restaura p/ não vazar p/ outros testes
+});

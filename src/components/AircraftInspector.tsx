@@ -34,7 +34,7 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, clampLightIntensity, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
@@ -165,6 +165,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const hdrInputRef = useRef<HTMLInputElement | null>(null);
+  // barrinha de ações: arrastar com o botão esquerdo desliza (drag-to-scroll);
+  // arrasto além do limiar suprime o clique do botão ao soltar
+  const actionBarRef = useRef<HTMLDivElement | null>(null);
+  const actionDragRef = useRef<{ startX: number; startScroll: number; moved: boolean } | null>(null);
 
   type Engine = {
     renderer: THREE.WebGLRenderer;
@@ -1326,7 +1330,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const bulb = aircraftLightGroup({
         kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
         span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-        depthTest: false, renderOrder: 1000, brightness,
+        depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity),
       });
       bulb.position.copy(pos);
       group.add(bulb);
@@ -1334,7 +1338,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector(l.direction);
         const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
-        const spot = new THREE.SpotLight(color, 900 * brightness, 220, 0.32, 0.55, 1.4);
+        const spot = new THREE.SpotLight(color, 900 * brightness * clampLightIntensity(l.intensity), 220, 0.32, 0.55, 1.4);
         spot.position.copy(pos);
         spot.target.position.copy(pos).addScaledVector(dir, 60);
         group.add(spot, spot.target);
@@ -1342,7 +1346,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         const coneLen = 14;
         const cone = new THREE.Mesh(
           new THREE.ConeGeometry(coneLen * Math.tan(0.32), coneLen, 20, 1, true),
-          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.10, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: Math.min(0.35, 0.10 * clampLightIntensity(l.intensity)), depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
         );
         cone.position.copy(pos).addScaledVector(dir, coneLen / 2);
         cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
@@ -1854,7 +1858,28 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         >
           {/* barrinha fina de ações globais: uma linha só, botões pequenininhos,
               para a área de edição/rolagem ficar com todo o espaço abaixo */}
-          <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-800 px-2 py-1 [scrollbar-width:none]">
+          <div
+            ref={actionBarRef}
+            title="Arraste para o lado para ver todos os botões"
+            className="flex shrink-0 cursor-grab items-center gap-1 overflow-x-auto border-b border-slate-800 px-2 py-1 [scrollbar-width:none] active:cursor-grabbing [&::-webkit-scrollbar]:hidden"
+            onPointerDown={(e) => {
+              if (e.pointerType !== "mouse" || e.button !== 0) return; // toque/rodinha: rolagem nativa
+              actionDragRef.current = { startX: e.clientX, startScroll: actionBarRef.current?.scrollLeft ?? 0, moved: false };
+            }}
+            onPointerMove={(e) => {
+              const d = actionDragRef.current;
+              if (!d || !actionBarRef.current) return;
+              const dx = e.clientX - d.startX;
+              if (Math.abs(dx) > 4) d.moved = true;
+              if (d.moved) actionBarRef.current.scrollLeft = d.startScroll - dx;
+            }}
+            onPointerUp={() => { /* mantém moved p/ suprimir o clique; se soltou fora, limpa logo depois */ window.setTimeout(() => { actionDragRef.current = null; }, 80); }}
+            onPointerLeave={() => { if (actionDragRef.current && !actionDragRef.current.moved) actionDragRef.current = null; }}
+            onClickCapture={(e) => {
+              if (actionDragRef.current?.moved) { e.preventDefault(); e.stopPropagation(); }
+              actionDragRef.current = null;
+            }}
+          >
             <button onClick={rerunDiscovery} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-emerald-700 text-white hover:bg-emerald-600" title="Re-analisar o modelo"><RefreshCw size={9} /> RE-ANALISAR</button>
             <button onClick={exportJson} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-sky-700 text-white hover:bg-sky-600" title="Exportar análise em JSON"><Download size={9} /> EXPORTAR</button>
             <button onClick={exportConfig} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-violet-700 text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
@@ -2093,7 +2118,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Cada luz tem intensidade própria (0–300%): furtiva bem fraca, comercial bem forte — ajuste com TESTAR LUZES ligado e veja na hora. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
                   <button
                     onClick={() => setTestLights((v) => !v)}
                     className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
@@ -2130,6 +2155,25 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               />
                             </label>
                           ))}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Intensidade só desta luz: furtiva bem fraca, comercial bem forte. Multiplica o brilho global das Opções; com TESTAR LUZES ligado, muda na hora.">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">INTENSIDADE</span>
+                          <input
+                            type="range" min={0} max={300} step={5}
+                            value={Math.round(clampLightIntensity(l.intensity) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, intensity: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-amber-400"
+                            aria-label={`Intensidade da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={0} max={300} step={5}
+                              value={Math.round(clampLightIntensity(l.intensity) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, intensity: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
+                              className="w-12 rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                              aria-label={`Intensidade da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
                         </div>
                         {(l.kind === "landing" || l.kind === "taxi") && (
                           <div className="mt-1 grid grid-cols-2 gap-1">
