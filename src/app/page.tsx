@@ -123,23 +123,34 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [visualDiag, setVisualDiag] = useState<{ d: VisualDiagnostics | null; loading: boolean }>({ d: null, loading: false });
   const [customSpecs, setCustomSpecs] = useState<AircraftSpec[]>([]);
   const [deleteMsg, setDeleteMsg] = useState<string | null>(null);
-  const reloadCatalog = useCallback(async (force = false) => {
+  const reloadCatalog = useCallback(async (force = true) => {
     const c = await loadCatalog(force);
-    setCustomSpecs(registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! }))));
+    // Aeronaves novas (custom-*) entram na lista do hangar mesmo se o campo
+    // customSpec vier ausente: cai p/ o customSpec do manifesto ativo ou,
+    // em último caso, monta spec mínima com o nome da entrada do catálogo.
+    const customs = c.aircraft
+      .filter((a) => a.aircraftId.startsWith("custom-"))
+      .map((a) => ({
+        id: a.aircraftId,
+        params: a.customSpec ?? a.active?.manifest?.customSpec ?? { name: a.name || a.aircraftId, short: a.name || a.aircraftId },
+      }));
+    setCustomSpecs(registerCustomSpecs(customs));
     setCatalog(c);
     return c;
   }, []);
   useEffect(() => {
-    let alive = true;
-    void loadCatalog().then((c) => {
-      if (!alive) return;
-      setCustomSpecs(registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! }))));
-      setCatalog(c);
-    });
+    // relê o catálogo ao abrir o hangar e ao voltar p/ a aba/janela (ex.:
+    // depois de criar uma aeronave nova no Inspector) — sem cache velho
+    void Promise.resolve().then(() => reloadCatalog(true));
+    const onFocus = () => void reloadCatalog(true);
+    const onVis = () => { if (document.visibilityState === "visible") void reloadCatalog(true); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
     return () => {
-      alive = false;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
     };
-  }, []);
+  }, [reloadCatalog]);
   const hangarAircraft = [...AIRCRAFT, ...customSpecs];
   const deleteFromCatalog = async (a: AircraftSpec) => {
     const isCustom = a.id.startsWith("custom-");
@@ -1608,7 +1619,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
-              ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["O / I", "Controle aviônico por mouse / Inverter profundor"],
+              ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
               ["Z / N (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["Backspace · CTRL parado", "Freios das rodas (pouso)"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],

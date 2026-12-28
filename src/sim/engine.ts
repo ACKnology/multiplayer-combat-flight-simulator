@@ -3,6 +3,7 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { byId, computeMassKg, type AircraftSpec, type WeaponKind } from "./aircraft";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
@@ -237,7 +238,15 @@ export class FlightEngine {
 
   private mouse = { x: 0, y: 0 };
   private mouseFire = false;
-  private mouseFlare = false;
+  /** posição do cursor na tela e zero do manche (onde o mouse-controle foi acionado) */
+  private cursor = { x: 0, y: 0 };
+  private mouseZero = { x: 0, y: 0 };
+  /** cabeça do piloto no cockpit (A/D): guinada atual da câmera, rad (+ = esquerda) */
+  private headYaw = 0;
+  /** estado do heat haze das exaustões p/ o passe de pós-processamento */
+  private heat = { strength: 0, length: 8, radius: 0.5 };
+  private heatPass: ShaderPass | null = null;
+  private dustAcc = 0;
   private camOrbit = { yaw: 0, pitch: 0.2, distMul: 1, dragging: false, lx: 0, ly: 0 };
   private gearCompression = 0;
   private gearCompVel = 0;
@@ -467,11 +476,64 @@ export class FlightEngine {
     this.registry.destroyListeners.push((d, w, byPlayer) => this.onDestroyed(d, w, byPlayer));
     this.registry.explosionListeners.push((c, r, dmg) => this.nearExplosion(c, r, dmg));
 
-    if (this.opts.quality === "high") {
+    {
+      // Composer em todas as qualidades: o passe de heat haze (refração do ar
+      // quente atrás da turbina) distorce a imagem já renderizada. Bloom só no high.
       const el = this.renderer.domElement;
-      this.composer = new EffectComposer(this.renderer);
+      const rt = new THREE.WebGLRenderTarget(el.clientWidth, el.clientHeight, {
+        type: THREE.HalfFloatType,
+        samples: this.opts.quality === "low" ? 0 : 4,
+      });
+      this.composer = new EffectComposer(this.renderer, rt);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.composer.addPass(new UnrealBloomPass(new THREE.Vector2(el.clientWidth, el.clientHeight), 0.55, 0.5, 3.4));
+      if (this.opts.quality === "high") {
+        this.composer.addPass(new UnrealBloomPass(new THREE.Vector2(el.clientWidth, el.clientHeight), 0.55, 0.5, 3.4));
+      }
+      this.heatPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uTime: { value: 0 },
+          uAspect: { value: 1 },
+          uCount: { value: 0 },
+          uCones: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+          uParams: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+        },
+        vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
+        fragmentShader: /* glsl */ `
+          uniform sampler2D tDiffuse; uniform float uTime; uniform float uAspect; uniform int uCount;
+          uniform vec4 uCones[4];   // xy = início (uv), zw = fim (uv)
+          uniform vec4 uParams[4];  // raio inicial, raio final (uv vertical), força, semente
+          varying vec2 vUv;
+          float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float noise(vec2 p){
+            vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+          }
+          void main(){
+            vec2 uv = vUv;
+            vec2 p = vec2(uv.x * uAspect, uv.y);
+            vec2 off = vec2(0.0);
+            for (int i = 0; i < 4; i++) {
+              if (i >= uCount) break;
+              vec2 a = vec2(uCones[i].x * uAspect, uCones[i].y);
+              vec2 b = vec2(uCones[i].z * uAspect, uCones[i].w);
+              vec2 ab = b - a;
+              float len2 = max(dot(ab, ab), 1e-6);
+              float t = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
+              float d = length(p - (a + ab * t));
+              float radius = mix(uParams[i].x, uParams[i].y, t);
+              float fall = smoothstep(radius, radius * 0.25, d) * pow(1.0 - t, 1.35);
+              if (fall <= 0.001) continue;
+              float seed = uParams[i].w;
+              vec2 np = p * 90.0 + seed * 17.0;
+              float n1 = noise(np + vec2(0.0, -uTime * 7.0)) - 0.5;
+              float n2 = noise(np * 1.7 + vec2(uTime * 5.0, -uTime * 11.0)) - 0.5;
+              off += vec2(n1, n2) * fall * uParams[i].z * 0.011;
+            }
+            gl_FragColor = texture2D(tDiffuse, clamp(uv + off, 0.001, 0.999));
+          }`,
+      });
+      this.composer.addPass(this.heatPass);
       this.composer.addPass(new OutputPass());
     }
     this.buildSpawnSlots();
@@ -488,7 +550,7 @@ export class FlightEngine {
       `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · W declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · O mouse · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · W declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · botão direito/O mouse-controle · A/D olhar lados (cabine) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -596,13 +658,7 @@ export class FlightEngine {
       case "Digit4": if (this.spec.loadout.missileRAD) this.weapon = "missileRAD"; break;
       case "KeyX": this.fireOnce(); break;
       case "KeyO":
-        this.mouseMode = !this.mouseMode;
-        this.mouse.x = 0;
-        this.mouse.y = 0;
-        this.mouseFire = false;
-        this.mouseFlare = false;
-        this.camOrbit.dragging = false;
-        say(this.mouseMode ? "🖱 Controle aviônico por MOUSE ativado — mova o mouse para comandar profundor/aileron; roda = potência; esquerdo = disparar; direito = flares. (O desativa)" : "Controle aviônico por mouse desativado — arraste no fundo para orbitar a câmera externa e use a roda para zoom.");
+        this.setMouseMode(!this.mouseMode);
         break;
       case "KeyI":
         this.invertPitch = !this.invertPitch;
@@ -628,8 +684,26 @@ export class FlightEngine {
       }
     }
   };
+  /**
+   * Alterna mouse-controle / mouse normal (tecla O ou botão direito).
+   * Ao acionar, a posição ATUAL do cursor vira o zero dos eixos do manche —
+   * onde quer que ele esteja, sem guinada/tranco. Contramedidas seguem nas
+   * teclas Z (flares) e N (chaff).
+   */
+  private setMouseMode(on: boolean) {
+    this.mouseMode = on;
+    this.mouse.x = 0;
+    this.mouse.y = 0;
+    this.mouseFire = false;
+    this.camOrbit.dragging = false;
+    if (on) this.mouseZero = { ...this.cursor };
+    this.opts.onRadio("SISTEMA", on
+      ? "🖱 Mouse como CONTROLE ativado (zero do manche onde o cursor está) — mova para profundor/aileron; roda = potência; esquerdo = disparar; botão direito ou O volta ao mouse normal. Flares/chaff: Z/N."
+      : "🖱 Mouse normal — clique nos painéis, arraste no fundo para orbitar a câmera externa, roda = zoom. Botão direito ou O reativa o mouse-controle.", "system");
+  }
   private onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
   private onMouseMove = (e: MouseEvent) => {
+    this.cursor = { x: e.clientX, y: e.clientY };
     if (this.mouseMode) {
       const sc = window.innerHeight * 0.4;
       const curve = (v: number) => {
@@ -637,8 +711,9 @@ export class FlightEngine {
         const d = a < 0.05 ? 0 : (a - 0.05) / 0.95;
         return Math.sign(v) * Math.min(1, Math.pow(d, 1.25));
       };
-      this.mouse.x = curve(clamp((e.clientX - window.innerWidth / 2) / sc, -1, 1));
-      this.mouse.y = curve(clamp((e.clientY - window.innerHeight / 2) / sc, -1, 1));
+      // eixos relativos ao zero capturado ao acionar (não ao centro da tela)
+      this.mouse.x = curve(clamp((e.clientX - this.mouseZero.x) / sc, -1, 1));
+      this.mouse.y = curve(clamp((e.clientY - this.mouseZero.y) / sc, -1, 1));
       return;
     }
     if (this.camOrbit.dragging) {
@@ -652,14 +727,20 @@ export class FlightEngine {
   };
   private onPointerDown = (e: PointerEvent) => {
     this.initAudio();
+    this.cursor = { x: e.clientX, y: e.clientY };
+    // botão direito alterna mouse-controle / mouse normal (não lança mais contramedida)
+    if (e.button === 2) {
+      e.preventDefault();
+      this.setMouseMode(!this.mouseMode);
+      return;
+    }
     if (this.mouseMode) {
       if (e.button === 0) this.mouseFire = true;
-      if (e.button === 2) this.mouseFlare = true;
       e.preventDefault();
       return;
     }
     // câmera externa livre com o mouse (chase, orbit ou acompanhando ADS-B)
-    if (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit") {
+    if (e.button === 0 && (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
       this.camOrbit.dragging = true;
       this.camOrbit.lx = e.clientX;
       this.camOrbit.ly = e.clientY;
@@ -667,7 +748,6 @@ export class FlightEngine {
   };
   private onPointerUp = (e: PointerEvent) => {
     if (e.button === 0) this.mouseFire = false;
-    if (e.button === 2) this.mouseFlare = false;
     this.camOrbit.dragging = false;
   };
   private onDblClick = () => {
@@ -988,7 +1068,7 @@ export class FlightEngine {
     this.chaffT -= dt;
     const k = this.keys;
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
-    if ((k.has("KeyZ") || this.mouseFlare || this.virtualFlares) && this.cm.flare > 0 && this.cmT <= 0) {
+    if ((k.has("KeyZ") || this.virtualFlares) && this.cm.flare > 0 && this.cmT <= 0) {
       this.cmT = 0.3;
       const n = Math.min(2, this.cm.flare);
       this.cm.flare -= n;
@@ -1661,6 +1741,17 @@ export class FlightEngine {
           // excitação da suspensão + som mecânico de impacto + chiado de pneu
           this.gearCompVel += clamp(-vyImpact * 0.45, 0.35, 3.8);
           this.audio?.playTouchdown(vyImpact, m, gs);
+          // vaporzinho branco leve dos pneus, conforme intensidade do toque e velocidade
+          {
+            const inten = clamp((-vyImpact) / 5.5, 0.12, 1) * clamp(gs / 55, 0.15, 1);
+            const back = new THREE.Vector3(-fwd.x, 0, -fwd.z).normalize();
+            const rgt = new THREE.Vector3(-back.z, 0, back.x);
+            for (const gx of [-1, 1]) {
+              const tp = this.pos.clone().addScaledVector(rgt, gx * Math.max(0.9, s.span * 0.09));
+              tp.y = gNow + 0.25;
+              this.fx.tireSmoke(tp, inten, back);
+            }
+          }
           // pequeno rebote elástico ao tocar duro sem spoiler — nunca logo após nascer
           if (vyImpact < -3.2 && !this.spoiler && now > this.spawnProtectUntil) {
             this.vel.y = Math.min(1.6, -vyImpact * 0.16);
@@ -1729,9 +1820,35 @@ export class FlightEngine {
           if ((eff <= 0.01 || Math.abs(pitchIn) < 0.05) && nFrac > 0.35) {
             eu.x -= Math.sign(eu.x) * Math.min(Math.abs(eu.x), 0.35 * dt);
           }
-          eu.x = clamp(eu.x, -0.025, s.tailStrike);
+          // limite sólido de rotação no solo: a cauda (len/2 atrás do CG) não
+          // pode atravessar o chão — teto geométrico além do tailStrike da spec
+          const solidPitch = Math.asin(clamp((gh * 0.86) / Math.max(1, s.length * 0.5), 0.05, 0.6));
+          eu.x = clamp(eu.x, -0.025, Math.min(s.tailStrike, solidPitch));
           this.quat.setFromEuler(eu);
         }
+      }
+    }
+    // ---- solo sólido: nenhum ponto da fuselagem/asa/cauda abaixo do chão.
+    // Ao puxar p/ decolar sem sustentação, a aeronave apoia e NÃO afunda:
+    // o CG sobe o necessário p/ o ponto mais baixo ficar sobre o solo
+    // (rotação em torno do trem), em vez de a cauda atravessar o terreno.
+    if (this.pos.y - gNow < gh + 2.5 && this.gearPos > 0.4) {
+      const compY = this.gearCompression * s.gearHeight * 0.32;
+      const pts: [number, number, number][] = [
+        [0, -gh, 0], [0, -gh * 0.55, -s.length * 0.5], [0, -gh * 0.55, s.length * 0.5],
+        [-s.span * 0.5, -gh * 0.35, 0], [s.span * 0.5, -gh * 0.35, 0],
+        [0, -gh * 0.8, s.length * 0.28], [0, -gh * 0.8, -s.length * 0.28],
+      ];
+      let minRel = 0;
+      const tmp = new THREE.Vector3();
+      for (const q of pts) {
+        tmp.set(q[0], q[1], q[2]).applyQuaternion(this.quat);
+        if (tmp.y < minRel) minRel = tmp.y;
+      }
+      const minPosY = gNow - minRel + compY + 0.02;
+      if (this.pos.y < minPosY) {
+        this.pos.y = minPosY;
+        if (this.vel.y < 0) this.vel.y = 0;
       }
     }
     if (!touching) {
@@ -1849,6 +1966,56 @@ export class FlightEngine {
         this.fx.condensation(i, str > 0 ? mdl.group.localToWorld(wt.clone()) : null, up, str);
       });
     }
+    // ---- exaustão: rastro marrom contínuo de queima + estado do heat haze.
+    // Potência 0..~1.3 (marcha lenta já tremula/deixa rastro leve; pós-combustão reforça).
+    {
+      const power = clamp((this.rpm - 0.04) / 0.96, 0, 1) * (0.3 + 0.7 * Math.max(this.eng, this.rpm > 0.1 ? 0.12 : 0)) + (ab ? 0.35 : 0);
+      const thrustF = clamp(s.thrust / 110000, 0.2, 1.7); // turbina maior = rastro maior/mais denso
+      const exList = (mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)]).slice(0, 4);
+      const upV = new THREE.Vector3(0, 1, 0).applyQuaternion(mdl.group.quaternion);
+      const rightV = new THREE.Vector3(1, 0, 0).applyQuaternion(mdl.group.quaternion);
+      const spacing = clamp(V * 0.07, 1.6, 16);
+      const str = this.engineOn && this.rpm > 0.05 ? clamp(power, 0, 1.25) * thrustF : 0;
+      exList.forEach((ex, i) => {
+        const head = str > 0.02 ? mdl.group.localToWorld(ex.clone()) : null;
+        this.fx.exhaustTrail(i * 2, head, upV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
+        this.fx.exhaustTrail(i * 2 + 1, head, rightV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
+      });
+      this.heat.strength = this.engineOn && this.rpm > 0.05 ? clamp(0.25 + power, 0, 1.45) : 0;
+      this.heat.length = (5 + 9 * clamp(power, 0, 1) + (ab ? 7 : 0)) * (0.75 + thrustF * 0.3);
+      this.heat.radius = 0.32 + s.span * 0.018 + thrustF * 0.12;
+
+      // ---- poeira do solo: jato da turbina + pressão aerodinâmica das asas
+      // perto da superfície. Sem tipo de superfície no código: heurística —
+      // sobre pista/pátio (flatWeight alto ou dentro da pista) = pavimentado
+      // (pouca poeira); fora = terra/grama (muita poeira p/ trás).
+      const aglGear = this.pos.y - gh - groundY;
+      if (aglGear < 26 && this.rpm > 0.05 && !isWater(this.pos.x, this.pos.z)) {
+        const paved = Boolean(insideRunway(this.layout, this.pos.x, this.pos.z, 14)) || this.terrain.flatWeight(this.pos.x, this.pos.z) > 0.9;
+        const surfF = paved ? 0.16 : 1;
+        const liftF = clamp(Ln / Math.max(1, m * 9.81), 0, 1.4);
+        const wingF = liftF * clamp(V / 65, 0, 1);
+        const prox = Math.pow(clamp(1 - Math.max(0, aglGear) / 26, 0, 1), 1.4);
+        const inten = surfF * prox * clamp(power * 0.95 + wingF * 0.65, 0, 1.5);
+        if (inten > 0.035) {
+          this.dustAcc += dt * inten * 26;
+          const back = fwd.clone().multiplyScalar(-1); back.y = 0; back.normalize();
+          while (this.dustAcc >= 1) {
+            this.dustAcc -= 1;
+            const lat = (Math.random() - 0.5) * s.span * 0.85;
+            const px = this.pos.x + right.x * lat + back.x * (s.length * 0.3 + Math.random() * 6);
+            const pz = this.pos.z + right.z * lat + back.z * (s.length * 0.3 + Math.random() * 6);
+            const gy = groundHeight(px, pz);
+            const jet = 5 + 20 * clamp(power, 0, 1.2);
+            this.fx.groundDust(
+              new THREE.Vector3(px, gy + 0.4 + Math.random() * 0.8, pz),
+              new THREE.Vector3(back.x * jet + right.x * Math.sign(lat || 1) * (2 + wingF * 5), 0, back.z * jet + right.z * Math.sign(lat || 1) * (2 + wingF * 5)),
+              clamp(inten, 0, 1.2)
+            );
+          }
+        } else this.dustAcc = 0;
+      } else this.dustAcc = 0;
+    }
     this.trailT -= dt;
     if (this.trailT <= 0) {
       this.trailT = 0.04;
@@ -1859,12 +2026,7 @@ export class FlightEngine {
           if (hpFrac < 0.3) this.fx.flame(p, 1.6);
         }
       }
-      // fumaça dos pneus no toque
-      if (touching && !this.wasTouchingSmoke && this.vel.length() > 25) {
-        for (const gx of [-1.2, 1.2]) this.fx.dust(mdl.group.localToWorld(new THREE.Vector3(gx, -s.gearHeight, 0.5)), false);
-      }
     }
-    this.wasTouchingSmoke = touching;
 
     // ---- áudio realista (atualizado também quando acompanhando voo ADS-B)
     if (this.audio) {
@@ -1912,7 +2074,6 @@ export class FlightEngine {
       }
     }
   }
-  private wasTouchingSmoke = true;
 
   private collisions(now: number) {
     const r = this.spec.span * 0.38;
@@ -1993,6 +2154,7 @@ export class FlightEngine {
 
     const s = this.spec;
     const fwd = this.forward(), up = this.up();
+    if (this.cameraMode !== "cockpit") this.headYaw *= Math.exp(-7 * dt);
     if (this.cameraMode === "chase") {
       const dist = (s.length * 1.55 + 10) * this.camOrbit.distMul;
       const offset = new THREE.Vector3(0, 0, 1)
@@ -2017,6 +2179,16 @@ export class FlightEngine {
       this.camera.position.copy(this.pos).add((eye ? eye.clone().setY(eye.y + compOffset) : new THREE.Vector3(0, s.cockpit[0] + compOffset, s.cockpit[1])).applyQuaternion(this.quat));
       this.camera.quaternion.copy(this.quat);
       if (eye) this.camera.quaternion.multiply(this.imported!.cockpitRotation);
+      // cabeça do piloto: A olha p/ esquerda, D p/ direita; ao soltar volta
+      // ao centro gradual e rápido (suavização exponencial, não instantânea)
+      {
+        const tgt = (this.keys.has("KeyA") ? 1.12 : 0) + (this.keys.has("KeyD") ? -1.12 : 0);
+        const rate = tgt !== 0 ? 9 : 7; // vira e volta em <1 s, suave, sem teleporte
+        this.headYaw += (tgt - this.headYaw) * (1 - Math.exp(-rate * dt));
+        if (Math.abs(this.headYaw) > 0.0005) {
+          this.camera.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(UP, this.headYaw));
+        }
+      }
       this.camera.up.copy(up);
       this.camera.fov = this.imported?.cockpitFov ?? 74;
     } else if (this.cameraMode === "tower") {
@@ -2142,6 +2314,7 @@ export class FlightEngine {
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB);
     this.terrain.update(this.pos.x, this.pos.z, t);
     this.world.updateShadow(this.pos);
+    this.updateHeatHaze(t);
 
     if (this.composer) this.composer.render();
     else this.renderer.render(this.scene, this.camera);
@@ -2156,6 +2329,41 @@ export class FlightEngine {
   /** mantém a precipitação coerente com o vento atual */
   private applyWeather0() {
     this.precip.set(this.precip.mode, this.precip.intensity, this.windVec);
+  }
+
+  /** Projeta os cones de exaustão p/ a tela e alimenta o passe de refração. */
+  private updateHeatHaze(now: number) {
+    const hp = this.heatPass;
+    if (!hp) return;
+    const u = hp.uniforms;
+    u.uTime.value = now / 1000;
+    u.uAspect.value = this.camera.aspect;
+    let count = 0;
+    if (this.heat.strength > 0.01 && !this.crashed && !this.followHex) {
+      const back = new THREE.Vector3(0, 0, 1).applyQuaternion(this.model.group.quaternion);
+      const exList = (this.model.exhausts.length ? this.model.exhausts : [new THREE.Vector3(0, 0, this.spec.length * 0.5)]).slice(0, 4);
+      const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+      for (const ex of exList) {
+        const start = this.model.group.localToWorld(ex.clone());
+        let end = start.clone().addScaledVector(back, this.heat.length);
+        // se o fim do cone cruza p/ trás da câmera (chase colada), encurta o
+        // segmento até 2 m à frente dela p/ a projeção não inverter
+        const camZ = (v: THREE.Vector3) => v.clone().applyMatrix4(this.camera.matrixWorldInverse).z;
+        const z0 = camZ(start), z1 = camZ(end);
+        if (z0 > -1.5) continue;
+        if (z1 > -2) end = start.clone().lerp(end, clamp((-2 - z0) / Math.max(0.001, z1 - z0), 0.05, 1));
+        const dist = this.camera.position.distanceTo(start);
+        if (dist > 900) continue;
+        const a = start.clone().project(this.camera);
+        const b = end.clone().project(this.camera);
+        if (a.z > 1 || a.z < -1 || b.z > 1) continue; // atrás da câmera (ex.: cockpit olhando p/ frente)
+        const r0 = this.heat.radius / Math.max(1, 2 * dist * tanHalf);
+        (u.uCones.value as THREE.Vector4[])[count].set(a.x * 0.5 + 0.5, a.y * 0.5 + 0.5, b.x * 0.5 + 0.5, b.y * 0.5 + 0.5);
+        (u.uParams.value as THREE.Vector4[])[count].set(r0, r0 * 3.2, this.heat.strength, count * 1.37 + 0.5);
+        count++;
+      }
+    }
+    u.uCount.value = count;
   }
 
   private snapshot(now: number): Snapshot {
