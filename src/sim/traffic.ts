@@ -35,6 +35,7 @@ export interface TrafficPlane {
   respawnAt: number;
   spin: number;
   dmg: Damageable;
+  shedStage: number;
 }
 
 export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean }
@@ -84,7 +85,7 @@ export class TrafficSystem {
       const plane: TrafficPlane = {
         id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: new THREE.Quaternion(), bank: 0, prevHdg: 0,
         wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
-        dmg: null as unknown as Damageable,
+        dmg: null as unknown as Damageable, shedStage: 0,
       };
       plane.dmg = registry.add({
         id: plane.id, name: callsign, kind: "aircraft", team: "friendly", center: pos.clone(), radius: spec.span * 0.42,
@@ -278,6 +279,16 @@ export class TrafficSystem {
       p.dmg.vel = p.vel;
       p.dmg.onHit = () => {
         if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+        // acerto de arma arranca peça do NPC (fragmento caindo, sem fogo)
+        const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
+        if (stage > p.shedStage && p.dmg.hp > 0 && p.state === "ok") {
+          p.shedStage = stage;
+          this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
+          this.fx.dropWreck({
+            obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9),
+            quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+          });
+        }
       };
     }
   }

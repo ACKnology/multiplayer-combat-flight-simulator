@@ -683,6 +683,43 @@ export class FlightAudio {
    * estalo). No A-10 vira o rosnado contínuo do GAU-8 (brrrt): fundamental
    * bem grave com harmônicos serrilhados e ruído de baixa frequência.
    */
+  /** batida estrutural (colisão/pouso forte): baque grave + metal amassando */
+  playImpact(severity: number) {
+    if (this.disposed) return;
+    const sev = clamp(severity, 0.1, 1);
+    this.noiseBurst(0.35 + sev * 0.4, 0.25 + sev * 0.45, 190, "lowpass");
+    this.noiseBurst(0.22, 0.12 + sev * 0.25, 750, "bandpass", 0.02);
+    this.noiseBurst(0.5, 0.08 + sev * 0.16, 320, "bandpass", 0.09);
+  }
+
+  /** metal quebrando / peça se desprendendo: estalo + rangido descendente */
+  playBreak() {
+    if (this.disposed) return;
+    const t = this.ctx.currentTime;
+    this.noiseBurst(0.14, 0.34, 2100, "bandpass");
+    this.noiseBurst(0.3, 0.2, 620, "bandpass", 0.05);
+    const o = this.ctx.createOscillator();
+    o.type = "sawtooth";
+    o.frequency.setValueAtTime(420, t);
+    o.frequency.exponentialRampToValueAtTime(95, t + 0.42);
+    const f = this.ctx.createBiquadFilter();
+    f.type = "bandpass"; f.frequency.value = 900; f.Q.value = 3;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.16, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    o.connect(f).connect(g).connect(this.master);
+    o.start(t); o.stop(t + 0.48);
+  }
+
+  /** splash de amerissagem/queda na água: jorro de ruído filtrado descendo */
+  playSplash(intensity: number) {
+    if (this.disposed) return;
+    const k = clamp(intensity, 0.1, 1);
+    this.noiseBurst(0.9 + k * 0.9, 0.3 + k * 0.45, 1400, "bandpass");
+    this.noiseBurst(1.4 + k, 0.2 + k * 0.3, 520, "lowpass", 0.12);
+    this.noiseBurst(0.5, 0.18 + k * 0.2, 2600, "highpass", 0.03);
+  }
+
   playCannon(a10: boolean) {
     if (this.disposed) return;
     const t = this.ctx.currentTime;

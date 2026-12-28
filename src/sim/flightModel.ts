@@ -135,6 +135,8 @@ export interface FlightInput {
   offroad: boolean; // fora de pista/pátio: mais resistência de rolamento
   controlEff: number; // 0..1 (dano estrutural reduz autoridade)
   arcade: boolean;
+  /** peças perdidas (damageModel.aeroDamage): sustentação/autoridade por superfície */
+  dmg?: { liftL: number; liftR: number; elevEff: number; rudEff: number; flapL: number; flapR: number };
 }
 
 export interface FlightEnv {
@@ -257,12 +259,14 @@ export function stepFlight(
       const sp2 = uu * uu + vb.y * vb.y;
       const qp = 0.5 * env.rho * sp2;
       // aileron: roll>0 (direita p/ baixo) tira sustentação da asa direita
-      const dAil = -side * inp.roll * p.ailMax * auth;
+      const liftFac = side < 0 ? (inp.dmg?.liftL ?? 1) : (inp.dmg?.liftR ?? 1);
+      const flapFac = side < 0 ? (inp.dmg?.flapL ?? 1) : (inp.dmg?.flapR ?? 1);
+      const dAil = -side * inp.roll * p.ailMax * auth * Math.min(1, liftFac + 0.25);
       // diedro: vento lateral levanta a asa do lado do vento
       const dDihedral = side * s.rollStab * 0.55 * beta;
-      const aLoc = Math.atan2(-vb.y, uu) + dAil + dDihedral + 0.09 * inp.flaps;
+      const aLoc = Math.atan2(-vb.y, uu) + dAil + dDihedral + 0.09 * inp.flaps * flapFac;
       let cl = clCurve(aLoc, clmax, aStall, a0, aWing);
-      cl *= (1 - 0.55 * inp.spoiler) * groundEffect * (env.liftFactor ?? 1);
+      cl *= (1 - 0.55 * inp.spoiler) * groundEffect * (env.liftFactor ?? 1) * liftFac;
       const cd = cdCurve(cl, aLoc, aStall, p.kInd * (2 - groundEffect)) + 0.1 * inp.spoiler;
       const L = qp * (s.wingArea / 2) * cl;
       const D = qp * (s.wingArea / 2) * cd;
@@ -287,13 +291,13 @@ export function stepFlight(
       const sp2 = uu * uu + vb.y * vb.y;
       const qp = 0.5 * env.rho * sp2;
       // limitador de alfa tipo FBW nos caças (não impede o estol nos demais)
-      let dElev = inp.pitch * p.elevMax * auth;
+      let dElev = inp.pitch * p.elevMax * auth * (inp.dmg?.elevEff ?? 1);
       if (s.gLimit >= 7.5 && inp.pitch > 0 && !inp.arcade) {
         dElev *= clamp((1.06 * aStall - alpha) / (0.16 * aStall), 0.12, 1);
       }
       const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim - dElev * 0.78;
       const aT = 3.2; // inclinação do estabilizador (menor alongamento que a asa)
-      const clT = clamp(aT * aTail, -1.3, 1.3);
+      const clT = clamp(aT * aTail, -1.3, 1.3) * (0.25 + 0.75 * (inp.dmg?.elevEff ?? 1));
       const L = qp * p.tailArea * clT;
       const D = qp * p.tailArea * (0.01 + 0.09 * clT * clT);
       const spd = Math.max(1e-6, Math.sqrt(sp2));
@@ -312,7 +316,7 @@ export function stepFlight(
       const qp = 0.5 * env.rho * (uu * uu + vb.x * vb.x);
       const betaLoc = Math.atan2(vb.x, Math.max(1, uu));
       const dRud = inp.yaw * p.rudMax * auth;
-      const fx = -qp * p.finArea * 3.0 * (betaLoc + dRud * 0.55);
+      const fx = -qp * p.finArea * 3.0 * (betaLoc * (0.3 + 0.7 * (inp.dmg?.rudEff ?? 1)) + dRud * 0.55 * (inp.dmg?.rudEff ?? 1));
       const dz = qp * p.finArea * 0.012;
       addForceBody(r, v3(fx, 0, dz));
     }

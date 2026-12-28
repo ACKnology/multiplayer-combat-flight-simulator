@@ -297,12 +297,14 @@ export interface WreckOpts {
   /** explosão de impacto já disparada pelo FX; aqui entra dano em área etc. */
   onImpact?: (at: THREE.Vector3, groundY: number, water: boolean) => void;
   onDone?: () => void;
+  /** peça desprendida: cai girando SEM fogo/explosão (só splash/poeira no impacto) */
+  quiet?: boolean;
 }
 
 interface WreckBody {
   obj: THREE.Object3D; own: boolean; pos: THREE.Vector3; vel: THREE.Vector3;
   quat: THREE.Quaternion; axis: THREE.Vector3; spin: number; span: number;
-  acc: number; age: number; minor: boolean;
+  acc: number; age: number; minor: boolean; quiet?: boolean;
   onImpact?: WreckOpts["onImpact"]; onDone?: () => void;
 }
 
@@ -459,6 +461,48 @@ export class FX {
     }
   }
 
+  /**
+   * SPLASH de água (queda/amerissagem): coluna branca enorme proporcional
+   * à intensidade (0..1), sem fogo — cair na água não explode.
+   */
+  splash(p: THREE.Vector3, size: number, intensity: number) {
+    const n = Math.round(18 + intensity * 46);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, rr = Math.random() * size * 0.45;
+      this.smoke.spawn({
+        x: p.x + Math.cos(a) * rr, y: p.y, z: p.z + Math.sin(a) * rr,
+        vx: Math.cos(a) * R(1, 6) * (0.4 + intensity) + R(-2, 2),
+        vy: R(6, 15) * (0.45 + intensity * 1.15),
+        vz: Math.sin(a) * R(1, 6) * (0.4 + intensity) + R(-2, 2),
+        life: R(1.2, 2.6), s0: size * R(0.16, 0.34), s1: size * R(0.55, 1.05),
+        c0: [2.3, 2.4, 2.5, 0.92], c1: [1.65, 1.75, 1.85, 0], grav: 9.8, drag: 0.32,
+      });
+    }
+    // névoa baixa espalhando
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      this.smoke.spawn({
+        x: p.x, y: p.y + 0.6, z: p.z,
+        vx: Math.cos(a) * size * (0.7 + intensity), vy: R(0.5, 2), vz: Math.sin(a) * size * (0.7 + intensity),
+        life: R(1.6, 2.8), s0: size * 0.35, s1: size * 1.25,
+        c0: [1.9, 2.0, 2.1, 0.55], c1: [1.6, 1.7, 1.8, 0], drag: 1.5,
+      });
+    }
+  }
+
+  /** estilhaços/fragmentos de quebra estrutural (sem fogo) */
+  breakBurst(p: THREE.Vector3, size: number, vel: THREE.Vector3) {
+    for (let i = 0; i < 14; i++) {
+      this.smoke.spawn({
+        x: p.x, y: p.y, z: p.z,
+        vx: vel.x * 0.7 + R(-9, 9), vy: vel.y * 0.5 + R(-2, 7), vz: vel.z * 0.7 + R(-9, 9),
+        life: R(0.9, 2.0), s0: R(0.35, 1.1) * size * 0.14, s1: R(0.3, 0.8),
+        c0: [0.32, 0.33, 0.35, 1], c1: [0.2, 0.2, 0.2, 0.85], grav: 9.8, drag: 0.25, rotV: R(-9, 9),
+      });
+    }
+    this.spark(p);
+  }
+
   /** rastro de míssil */
   trail(p: THREE.Vector3) {
     this.smoke.spawn({ x: p.x, y: p.y, z: p.z, vx: R(-0.5, 0.5), vy: R(0, 1), vz: R(-0.5, 0.5), life: R(2.2, 3.4), s0: 1.4, s1: R(6, 9), c0: [2.0, 2.0, 2.0, 0.55], c1: [1.4, 1.4, 1.45, 0], drag: 0.5 });
@@ -563,8 +607,9 @@ export class FX {
       obj, own, pos: o.pos, vel: o.vel.clone(), quat,
       axis: new THREE.Vector3().randomDirection(),
       spin: R(0.7, 1.9) * (Math.random() < 0.5 ? -1 : 1),
-      span: o.span, acc: 0, age: 0, minor: false, onImpact: o.onImpact, onDone: o.onDone,
+      span: o.span, acc: 0, age: 0, minor: !!o.quiet, quiet: o.quiet, onImpact: o.onImpact, onDone: o.onDone,
     });
+    if (o.quiet) return; // peça solta: sem pedaços extras nem rastro de fogo
     // pedaços menores se soltando (asa/motor) com rastro próprio
     for (let i = 0; i < 4; i++) {
       const chunk = new THREE.Mesh(chunkGeo, wreckMat);
@@ -596,7 +641,11 @@ export class FX {
       const gy = groundHeight(w.pos.x, w.pos.z);
       const water = isWater(w.pos.x, w.pos.z);
       const at = w.pos.clone().setY(gy + Math.max(1.5, w.span * 0.1));
-      if (w.minor) {
+      if (w.quiet) {
+        // peça que caiu: splash se for água, poeira se for terra — sem explosão
+        if (water) this.splash(at, Math.max(3, w.span * 0.8), 0.4);
+        else this.dust(at, false);
+      } else if (w.minor) {
         this.explosion(at, Math.max(4, w.span * 0.7), water ? { water: true } : { groundY: gy });
       } else {
         // explosão bem grande + muita fumaça
@@ -625,7 +674,7 @@ export class FX {
       w.obj.position.copy(w.pos);
       w.obj.quaternion.copy(w.quat);
       // fogo + rastro de fumaça bem longo (partículas de vida longa, por distância)
-      w.acc += w.vel.length() * dt;
+      if (!w.quiet) w.acc += w.vel.length() * dt;
       const step = w.minor ? 7 : Math.max(2.6, w.span * 0.11);
       while (w.acc >= step) {
         w.acc -= step;
