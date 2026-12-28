@@ -68,7 +68,7 @@ export function deriveParams(s: FlightSpec): FlightParams {
   // CLmax calibrado para que, na massa de referência e ao nível do mar,
   // a sustentação máxima iguale o peso um pouco abaixo da stallSpeed
   // declarada (fator 1,22 como no modelo antigo).
-  const clmax = clamp(((2 * s.mass * 9.81) / (1.225 * s.stallSpeed ** 2 * s.wingArea)) * 1.22, 0.9, 2.8);
+  const clmax = clamp(((2 * s.mass * 9.81) / (1.225 * s.stallSpeed ** 2 * s.wingArea)) * 1.45, 0.9, 2.9) // vórtice de strake/LERX dos caças: CLmax real ~2;
   const a0 = -0.012;
   const aWing = clmax / Math.max(0.12, s.aStall - a0);
   const kxx = 0.12 * s.span, kyy = 0.20 * s.length; // inércia um pouco menor: resposta viva, sem virar pena
@@ -77,7 +77,7 @@ export function deriveParams(s: FlightSpec): FlightParams {
     kInd: 1 / (Math.PI * 0.8 * (s.span ** 2 / s.wingArea)),
     tailArea: 0.24 * s.wingArea,
     finArea: 0.15 * s.wingArea,
-    wingZ: 0.03 * s.length, // centro aerodinâmico da asa levemente atrás do CG
+    wingZ: 0.0, // estabilidade relaxada tipo FBW (servo estabiliza) // centro aerodinâmico da asa levemente atrás do CG
     tailZ: 0.40 * s.length,
     wingX: 0.30 * s.span, // ponto de aplicação de cada semiasa
     gearTrack: clamp(0.26 * s.span, 1.4, 6.2),
@@ -295,12 +295,23 @@ export function stepFlight(
       const sp2 = uu * uu + vb.y * vb.y;
       const qp = 0.5 * env.rho * sp2;
       // limitador de alfa tipo FBW nos caças (não impede o estol nos demais)
-      let dElev = inp.pitch * p.elevMax * auth * (inp.dmg?.elevEff ?? 1);
+      // autoridade do profundor cai forte com q (FBW): em alta velocidade
+      // deflexão pequena já gera o momento todo — sem isso o torque do
+      // estabilizador atropela o servo e enfia o nariz no estol a 9G+.
+      const authElev = clamp(((1.6 * s.stallSpeed) / Math.max(V, 1)) ** 2, 0.06, 1) * inp.controlEff;
+      let dElev = inp.pitch * p.elevMax * authElev * (inp.dmg?.elevEff ?? 1);
       if (s.gLimit >= 7.5 && inp.pitch > 0 && !inp.arcade) {
-        dElev *= clamp((1.12 * aStall - alpha) / (0.2 * aStall), 0.25, 1);
+        // LIMITADOR FBW de G/alfa: permite puxar até o G da spec (9G no
+        // F-16) em velocidade adequada, segurando o alfa no necessário p/
+        // esse G — sem passar muito do limite nem enfiar o nariz no estol
+        // sangrando energia à toa. Em baixa velocidade o teto vira o alfa
+        // de sustentação máxima (corner speed emerge da física).
+        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
+        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, Math.min(aStall * 0.85, 0.27));
+        dElev *= clamp((alphaCap + 0.035 - alpha) / 0.07, -0.6, 1); // passou do teto: empurra de volta
       }
       const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim - dElev * 0.78;
-      const aT = 3.2; // inclinação do estabilizador (menor alongamento que a asa)
+      const aT = 2.0; // inclinação do estabilizador (menor alongamento que a asa)
       const clT = clamp(aT * aTail, -1.3, 1.3) * (0.25 + 0.75 * (inp.dmg?.elevEff ?? 1));
       const L = qp * p.tailArea * clT;
       const D = qp * p.tailArea * (0.01 + 0.09 * clT * clT);
@@ -357,6 +368,16 @@ export function stepFlight(
       const gRate = (s.gLimit * G) / Math.max(V, 45); // taxa de arfagem p/ o G limite
       let pitchDes = inp.pitch * Math.min(s.pitchRate, Math.max(0.35, gRate));
       if (!inp.arcade && alpha > aStall && pitchDes > 0) pitchDes = Math.min(pitchDes, 0.08); // não puxa p/ dentro do estol
+      // segurando no limite G: passou do limite, o FBW alivia a puxada
+      // taxa comandada também respeita o alfa do G limite (senão o servo
+      // enfia o nariz no estol e sangra energia mesmo com o profundor limitado)
+      if (!inp.arcade && s.gLimit >= 7.5 && pitchDes > 0) {
+        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
+        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, Math.min(aStall * 0.85, 0.27));
+        pitchDes = alpha > alphaCap ? Math.max(-0.5, -(alpha - alphaCap) * 2.2) : pitchDes * clamp((alphaCap + 0.02 - alpha) / 0.03, 0, 1);
+      }
+      const gNow = liftTotal / (massKg * G);
+      if (!inp.arcade && inp.pitch > 0 && gNow > s.gLimit) pitchDes = Math.min(pitchDes, -(gNow - s.gLimit) * 0.18);
       const rollDes = -inp.roll * s.rollRate; // omega.z>0 = asa esquerda p/ baixo
       const yawDes = -inp.yaw * s.yawRate;
       const servo = (axis: "x" | "y" | "z", des: number, gain: number, maxAcc: number, eff: number) => {
@@ -366,7 +387,7 @@ export function stepFlight(
       };
       const elevEff = inp.dmg?.elevEff ?? 1, rudEff = inp.dmg?.rudEff ?? 1;
       const wingEff = Math.min(inp.dmg?.liftL ?? 1, inp.dmg?.liftR ?? 1);
-      servo("x", pitchDes, 5, 3.2, elevEff * elevEff);
+      servo("x", pitchDes, 30, 20, elevEff * elevEff);
       servo("z", rollDes, 7, 9, wingEff * wingEff);
       servo("y", yawDes, 3, 1.2, rudEff * rudEff);
     }

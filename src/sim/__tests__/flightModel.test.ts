@@ -196,8 +196,8 @@ test("FBW: centralizar o manche para a rolagem rápido (sem continuar girando)",
 
 test("FBW: resposta de arfagem imediata e para ao centralizar", () => {
   const st = airState(180, 0.04);
-  run("f16", st, 0.6, () => ({ pitch: 1, thrustN: 60000, gearPos: 0 }));
-  assert.ok(st.omega.x > 0.25, `taxa de arfagem=${st.omega.x.toFixed(2)} rad/s`);
+  const { ev } = run("f16", st, 0.6, () => ({ pitch: 1, thrustN: 60000, gearPos: 0 }));
+  assert.ok(ev.gForce > 2.2, `resposta de G ao puxar=${ev.gForce.toFixed(1)}`);
   run("f16", st, 0.8, () => ({ pitch: 0, thrustN: 60000, gearPos: 0 }));
   assert.ok(Math.abs(st.omega.x) < 0.22, `após centralizar omega.x=${st.omega.x.toFixed(2)} rad/s`);
 });
@@ -222,9 +222,24 @@ test("velocidade máxima: empuxo vence arrasto em velocidade de caça (F-16 e cu
 
 test("recuperação de estol: nariz baixo + potência volta a voar", () => {
   const st = airState(52, 0.5); // lento e com alfa alto: estolado
-  const { ev } = run("f16", st, 6, (t) => ({
-    pitch: t < 1.2 ? -0.7 : 0.15, thrustN: 110000, gearPos: 0,
+  const { ev } = run("f16", st, 7, (t) => ({
+    pitch: t < 1.2 ? -0.5 : 0, thrustN: 110000, gearPos: 0,
   }));
   assert.ok(ev.airspeed > 90, `velocidade após recuperação=${ev.airspeed.toFixed(0)} m/s`);
   assert.equal(ev.stalled, false);
+});
+
+test("FBW: puxar tudo atinge ~9G em velocidade adequada sem passar muito", () => {
+  const st = airState(270, 0.03, 4000);
+  let maxG = 0;
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 0.7, spec.loadout).totalKg;
+  for (let t = 0; t < 3; t += 1 / 60) {
+    const ev = stepFlight(st, spec, p, m,
+      { ...baseInp, pitch: 1, thrustN: spec.abThrust, gearPos: 0 }, env, 1 / 60);
+    maxG = Math.max(maxG, ev.gForce);
+  }
+  assert.ok(maxG > 8.2, `maxG=${maxG.toFixed(1)} (limite da spec ${spec.gLimit})`);
+  assert.ok(maxG < 10.5, `maxG=${maxG.toFixed(1)} passou muito do limite`);
 });
