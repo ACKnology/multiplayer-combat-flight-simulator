@@ -291,6 +291,9 @@ export class FlightEngine {
   private disposed = false;
   private prevPos = new THREE.Vector3();
   private wasTouching = true;
+  /** só arma o toque (vapor+som) após voo de verdade (>0,6 m acima do solo);
+   *  evita disparar em oscilações da corrida de decolagem/táxi/rebote. */
+  private touchdownArmed = false;
   private onGroundNow = true;
   /** Proteção contra mísseis no solo/decolagem (rearmada a cada respawn). */
   private missileGrace = true;
@@ -522,13 +525,14 @@ export class FlightEngine {
               float t = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
               float d = length(p - (a + ab * t));
               float radius = mix(uParams[i].x, uParams[i].y, t);
-              float fall = smoothstep(radius, radius * 0.25, d) * pow(1.0 - t, 1.35);
+              float along = smoothstep(0.0, 0.38, t) * pow(1.0 - t, 1.6) * 1.9; // zero colado na saída, pico discreto alguns metros atrás, some no fim
+              float fall = smoothstep(radius, radius * 0.2, d) * along;
               if (fall <= 0.001) continue;
               float seed = uParams[i].w;
-              vec2 np = p * 90.0 + seed * 17.0;
+              vec2 np = p * 150.0 + seed * 17.0;
               float n1 = noise(np + vec2(0.0, -uTime * 7.0)) - 0.5;
               float n2 = noise(np * 1.7 + vec2(uTime * 5.0, -uTime * 11.0)) - 0.5;
-              off += vec2(n1, n2) * fall * uParams[i].z * 0.011;
+              off += vec2(n1, n2) * fall * uParams[i].z * 0.0028; // tremulação fina de calor, bem sutil
             }
             gl_FragColor = texture2D(tDiffuse, clamp(uv + off, 0.001, 0.999));
           }`,
@@ -1740,9 +1744,12 @@ export class FlightEngine {
           if (this.crashed) return;
           // excitação da suspensão + som mecânico de impacto + chiado de pneu
           this.gearCompVel += clamp(-vyImpact * 0.45, 0.35, 3.8);
-          this.audio?.playTouchdown(vyImpact, m, gs);
-          // vaporzinho branco leve dos pneus, conforme intensidade do toque e velocidade
-          {
+          // vapor e som SÓ no toque de um pouso de verdade (armado em voo) e
+          // com velocidade no solo relevante — nada rolando/decolando/taxiando
+          const realTouchdown = this.touchdownArmed && gs > 16;
+          this.touchdownArmed = false;
+          if (realTouchdown) this.audio?.playTouchdown(vyImpact, m, gs);
+          if (realTouchdown) {
             const inten = clamp((-vyImpact) / 5.5, 0.12, 1) * clamp(gs / 55, 0.15, 1);
             const back = new THREE.Vector3(-fwd.x, 0, -fwd.z).normalize();
             const rgt = new THREE.Vector3(-back.z, 0, back.x);
@@ -1858,6 +1865,7 @@ export class FlightEngine {
       this.gearCompression = clamp(this.gearCompression + this.gearCompVel * dt, 0, 1);
     }
     this.wasTouching = touching;
+    if (this.pos.y > gNow + gh + 0.6) this.touchdownArmed = true;
 
     // ---- colisões com aeronaves, prédios e veículos
     this.collisions(now);
@@ -1981,9 +1989,9 @@ export class FlightEngine {
         this.fx.exhaustTrail(i * 2, head, upV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
         this.fx.exhaustTrail(i * 2 + 1, head, rightV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
       });
-      this.heat.strength = this.engineOn && this.rpm > 0.05 ? clamp(0.25 + power, 0, 1.45) : 0;
-      this.heat.length = (5 + 9 * clamp(power, 0, 1) + (ab ? 7 : 0)) * (0.75 + thrustF * 0.3);
-      this.heat.radius = 0.32 + s.span * 0.018 + thrustF * 0.12;
+      this.heat.strength = this.engineOn && this.rpm > 0.05 ? clamp(0.1 + power * 0.5, 0, 0.72) : 0;
+      this.heat.length = (2.0 + 2.4 * clamp(power, 0, 1) + (ab ? 1.8 : 0)) * (0.8 + thrustF * 0.18);
+      this.heat.radius = 0.16 + s.span * 0.008 + thrustF * 0.05;
 
       // ---- poeira do solo: jato da turbina + pressão aerodinâmica das asas
       // perto da superfície. Sem tipo de superfície no código: heurística —
@@ -1992,7 +2000,7 @@ export class FlightEngine {
       const aglGear = this.pos.y - gh - groundY;
       if (aglGear < 26 && this.rpm > 0.05 && !isWater(this.pos.x, this.pos.z)) {
         const paved = Boolean(insideRunway(this.layout, this.pos.x, this.pos.z, 14)) || this.terrain.flatWeight(this.pos.x, this.pos.z) > 0.9;
-        const surfF = paved ? 0.16 : 1;
+        const surfF = paved ? 0.03 : 1; // pavimentado: quase nada (não parecer fumaça)
         const liftF = clamp(Ln / Math.max(1, m * 9.81), 0, 1.4);
         const wingF = liftF * clamp(V / 65, 0, 1);
         const prox = Math.pow(clamp(1 - Math.max(0, aglGear) / 26, 0, 1), 1.4);
@@ -2344,7 +2352,7 @@ export class FlightEngine {
       const exList = (this.model.exhausts.length ? this.model.exhausts : [new THREE.Vector3(0, 0, this.spec.length * 0.5)]).slice(0, 4);
       const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
       for (const ex of exList) {
-        const start = this.model.group.localToWorld(ex.clone());
+        const start = this.model.group.localToWorld(ex.clone()).addScaledVector(back, 0.8); // começa ATRÁS da saída/fogo, sem cobrir a turbina
         let end = start.clone().addScaledVector(back, this.heat.length);
         // se o fim do cone cruza p/ trás da câmera (chase colada), encurta o
         // segmento até 2 m à frente dela p/ a projeção não inverter
@@ -2359,7 +2367,7 @@ export class FlightEngine {
         if (a.z > 1 || a.z < -1 || b.z > 1) continue; // atrás da câmera (ex.: cockpit olhando p/ frente)
         const r0 = this.heat.radius / Math.max(1, 2 * dist * tanHalf);
         (u.uCones.value as THREE.Vector4[])[count].set(a.x * 0.5 + 0.5, a.y * 0.5 + 0.5, b.x * 0.5 + 0.5, b.y * 0.5 + 0.5);
-        (u.uParams.value as THREE.Vector4[])[count].set(r0, r0 * 3.2, this.heat.strength, count * 1.37 + 0.5);
+        (u.uParams.value as THREE.Vector4[])[count].set(r0, r0 * 1.8, this.heat.strength, count * 1.37 + 0.5);
         count++;
       }
     }

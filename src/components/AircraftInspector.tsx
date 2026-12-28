@@ -34,7 +34,7 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
+import { validateManifest, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
@@ -207,6 +207,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
   const [dbSource, setDbSource] = useState<"procedural" | "imported">("imported");
   const [lights, setLights] = useState<ManifestLight[]>([]);
+  const [exhausts, setExhausts] = useState<ManifestEmitter[]>([]);
   const [importedConfig, setImportedConfig] = useState<ImportedConfig | null>(null);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
   const configInputRef = useRef<HTMLInputElement | null>(null);
@@ -508,6 +509,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         visual = await createAircraftVisual({ specId: selectedId, imported: ref });
         setAssetAvailable(true);
         setLights(ref.manifest.lights ?? []);
+        setExhausts((ref.manifest.emitters ?? []).filter((e) => e.kind === "afterburner"));
       } else if (selected) {
         const available = await checkAvailability(selected);
         setAssetAvailable(available);
@@ -515,6 +517,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         else if (selected.origin === "glb") visual = buildProceduralVisual(selected.config?.manifest?.aircraftId === "c172" ? "c172" : "b737");
         else visual = buildProceduralVisual(selected.specId ?? selected.id);
         setLights([]);
+        setExhausts([]);
       } else {
         throw new Error("Aeronave nova sem GLB ativo no banco — importe o GLB e salve/ative na aba CATÁLOGO.");
       }
@@ -618,7 +621,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setReport(rep);
         setChannels(rep.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
         setupLab(e, `imported:${res.name}`, res.root);
-        setLights(detectManifestPoints(res.root, []).lights);
+        { const det = detectManifestPoints(res.root, []); setLights(det.lights);
+          setExhausts(det.engines.map((e, i) => ({ id: `exaustao${i}`, kind: "afterburner" as const, position: e.position, node: e.node ?? null }))); }
         reindex(e);
         applyDisplay(display);
       } catch (err) {
@@ -1025,16 +1029,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
       lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
       lights,
+      exhausts,
       scale: baseScale * calib,
       orientation: importedConfig?.orientation,
       customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
     };
-  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, calib, baseScale, importedConfig]);
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, calib, baseScale, importedConfig]);
 
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
     downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
-    setConfigMsg("Configuração exportada (articulações, luzes, escala e parâmetros).");
+    setConfigMsg("Configuração exportada (articulações, luzes, exaustão, escala e parâmetros).");
   }, [currentConfig]);
 
   /** GLB + configuração juntos: baixa o modelo e o arquivo de configuração. */
@@ -1066,7 +1071,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         const v = validateManifest(raw);
         if (!v.ok || !v.manifest) throw new Error(v.errors.slice(0, 3).map((x) => `${x.path}: ${x.message}`).join(" · "));
         const m = v.manifest;
-        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
+        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
       } else if (Array.isArray(raw.articulations)) {
         cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
       } else {
@@ -1077,9 +1082,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
       }
       if (cfg.lights) setLights(cfg.lights);
+      if (cfg.exhausts) setExhausts(cfg.exhausts);
       if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
       setImportedConfig(cfg);
-      setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
+      setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes, ${cfg.exhausts?.length ?? 0} exaustões${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
       setTab("lab");
     } catch (err) {
       setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
@@ -1096,10 +1102,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     group.name = "__light_markers";
     e.model.updateMatrixWorld(true);
     const root = glbRootOf(e.model);
-    for (const l of lights) {
+    for (const l of [...lights.map((x) => ({ ...x, color: x.color ?? "#ffffff", r: 0.09 })), ...exhausts.map((x) => ({ ...x, color: "#ff7a2a", r: 0.16 }))]) {
       const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(0.09, 10, 8),
-        new THREE.MeshBasicMaterial({ color: l.color ?? "#ffffff", depthTest: false, transparent: true, opacity: 0.95 })
+        new THREE.SphereGeometry(l.r, 10, 8),
+        new THREE.MeshBasicMaterial({ color: l.color, depthTest: false, transparent: true, opacity: 0.95 })
       );
       mesh.renderOrder = 999;
       const node = l.node ? e.model.getObjectByName(l.node) : null;
@@ -1115,7 +1121,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
       });
     };
-  }, [lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+  }, [lights, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
@@ -1644,6 +1650,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 clips={clips.map((c) => c.name)}
                 materials={matInfo.map((m) => m.name)}
                 lights={lights}
+                exhausts={exhausts}
                 labDefs={lab}
                 labPreset={labPreset}
                 importedConfig={importedConfig}
@@ -1719,6 +1726,62 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                       </div>
                     ))}
                     {lights.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, luzes padrão são geradas pela caixa do modelo. Adicione pontos para posicionar com precisão.</p>}
+                  </div>
+                </section>
+                <section className="mb-2 rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-orange-300">
+                    <span>PONTOS DE EXAUSTÃO / HEAT HAZE ({exhausts.length})</span>
+                    <button
+                      onClick={() => setExhausts((xs) => [...xs, { id: `exaustao${xs.length}`, kind: "afterburner" as const, position: [0, 0, 0], node: null }])}
+                      className="rounded border border-orange-700 bg-orange-950/40 px-1.5 py-0.5 text-[8px] text-orange-300 hover:border-orange-400"
+                    >+ EXAUSTÃO</button>
+                  </div>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Saída de cada turbina: o tremular do ar quente, a chama da pós-combustão e o rastro começam atrás deste ponto. Marcador laranja no display; posição no referencial do arquivo. Selecione um nó na HIERARQUIA e use “usar nó” para prender o ponto nele. Sem pontos, usa a estimativa automática.</p>
+                  <div className="space-y-1.5">
+                    {exhausts.map((x, i) => (
+                      <div key={x.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
+                        <div className="flex items-center gap-1">
+                          <span className="h-3 w-3 shrink-0 rounded-full bg-orange-500" />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500">{x.node ? `nó: ${x.node}` : "posição livre"}</span>
+                          <button
+                            disabled={!selNode}
+                            onClick={() => {
+                              if (!selNode) return;
+                              const e = engineRef.current;
+                              const obj = e?.scene.getObjectByProperty("uuid", selNode.uuid);
+                              let pos: [number, number, number] | null = null;
+                              if (e?.model && obj) {
+                                e.model.updateMatrixWorld(true);
+                                const wp = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
+                                pos = [+wp.x.toFixed(4), +wp.y.toFixed(4), +wp.z.toFixed(4)];
+                              }
+                              setExhausts((xs) => xs.map((y, j) => (j === i ? { ...y, node: selNode.name, ...(pos ? { position: pos } : {}) } : y)));
+                            }}
+                            className="rounded border border-slate-700 px-1 py-0.5 text-[8px] font-bold text-sky-300 disabled:opacity-40"
+                            title="Prender este ponto ao nó selecionado na hierarquia"
+                          >USAR NÓ</button>
+                          <button onClick={() => setExhausts((xs) => xs.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                        </div>
+                        <div className="mt-1 grid grid-cols-3 gap-1">
+                          {(["X", "Y", "Z"] as const).map((axis, ai) => (
+                            <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
+                              {axis}
+                              <input
+                                type="number" step={0.1} value={x.position[ai]}
+                                onChange={(e) => setExhausts((xs) => xs.map((y, j) => {
+                                  if (j !== i) return y;
+                                  const pos = [...y.position] as [number, number, number];
+                                  pos[ai] = Number(e.target.value) || 0;
+                                  return { ...y, position: pos, node: null };
+                                }))}
+                                className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {exhausts.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, a exaustão é estimada pela caixa do modelo. Adicione um ponto por turbina para posicionar com precisão.</p>}
                   </div>
                 </section>
                 <AnimationLab

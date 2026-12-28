@@ -402,7 +402,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     // pontos de efeitos: fumaça/chamas de dano saem dos emissores (ou dos motores)
     const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => toAircraft(e.position));
     const box = new THREE.Box3().setFromObject(align);
-    const exhausts = fxPts.length ? fxPts : engPts.length ? engPts.map((e) => e.p.clone()) : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    // âncora de exaustão (heat haze, chama, rastro): pontos configurados no
+    // Inspector (emitters "afterburner") > motores detectados > fumaça > caixa
+    const exhausts = abPts.length ? abPts.map((e) => e.p.clone()) : engPts.length ? engPts.map((e) => e.p.clone()) : fxPts.length ? fxPts : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
     const wingtips = [new THREE.Vector3(box.min.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2), new THREE.Vector3(box.max.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2)];
 
     // trem: o motor anima o `gear` procedural por escala — aqui é um grupo neutro

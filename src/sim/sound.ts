@@ -497,9 +497,26 @@ export class FlightAudio {
     sq.stop(t + 0.26);
     // segundo chiado, um tiquinho depois (outro trem pegando), mais agudo e
     // proporcional à velocidade no toque — o "chirp" característico da borracha
-    const chirpVol = 0.16 * clamp(groundSpeed / 75, 0.3, 1.15) * clamp(sev, 0.4, 1);
-    this.noiseBurst(0.3, chirpVol, 2650, "bandpass", 0.07);
-    this.noiseBurst(0.18, chirpVol * 0.6, 3400, "bandpass", 0.16);
+    const chirpVol = 0.1 * clamp(groundSpeed / 75, 0.3, 1.15) * clamp(sev, 0.4, 1);
+    this.noiseBurst(0.22, chirpVol, 2650, "bandpass", 0.07);
+    // barulhinho agudo e fininho do pneu tocando o solo (chirp tonal curto):
+    // varredura aguda descendente, volume conforme intensidade/velocidade
+    const squeal = (delay: number, f0: number, f1: number, vol: number) => {
+      const so = this.ctx.createOscillator();
+      so.type = "sine";
+      so.frequency.setValueAtTime(f0, t + delay);
+      so.frequency.exponentialRampToValueAtTime(f1, t + delay + 0.13);
+      const sg2 = this.ctx.createGain();
+      sg2.gain.setValueAtTime(0.001, t + delay);
+      sg2.gain.linearRampToValueAtTime(vol, t + delay + 0.015);
+      sg2.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.15);
+      so.connect(sg2).connect(this.master);
+      so.start(t + delay);
+      so.stop(t + delay + 0.17);
+    };
+    const squealVol = 0.11 * clamp(groundSpeed / 70, 0.35, 1.1) * clamp(sev, 0.45, 1);
+    squeal(0, 3450, 2350, squealVol);
+    squeal(0.055, 3950, 2750, squealVol * 0.55);
   }
 
   /**

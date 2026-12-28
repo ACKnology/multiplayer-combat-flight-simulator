@@ -11,7 +11,7 @@ import type * as THREE from "three";
 import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2 } from "lucide-react";
 import { AIRCRAFT, byId, type CustomAircraftParams } from "@/sim/aircraft";
 import type { LabConfig } from "@/lib/aircraft/articulation";
-import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
+import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestEmitter, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
   activateVersionRemote, deleteAircraftRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
@@ -28,6 +28,8 @@ export interface ImportedConfig {
   name?: string;
   lab?: AircraftAssetManifest["lab"];
   lights?: ManifestLight[];
+  /** pontos de exaustão/heat haze (emitters "afterburner" do manifesto) */
+  exhausts?: ManifestEmitter[];
   scale?: number;
   orientation?: { x: number; y: number; z: number };
   customSpec?: CustomAircraftParams;
@@ -38,6 +40,8 @@ interface Props {
   initialAircraftId?: string;
   /** pontos de luz definidos no Inspector (aba LABORATÓRIO) */
   lights?: ManifestLight[];
+  /** pontos de exaustão/heat haze definidos no Inspector */
+  exhausts?: ManifestEmitter[];
   /** articulações atuais do laboratório (p/ detectar alteração) */
   labDefs?: unknown;
   labPreset?: string;
@@ -174,6 +178,8 @@ export default function CatalogPanel(p: Props) {
     const points = detectManifestPoints(root, p.materials);
     // pontos de luz definidos no Inspector prevalecem sobre os detectados por nome
     if (p.lights?.length) points.lights = p.lights;
+    // pontos de exaustão do Inspector prevalecem (heat haze/chama/rastro)
+    if (p.exhausts?.length) points.emitters = [...points.emitters.filter((e) => e.kind !== "afterburner"), ...p.exhausts];
     const specName = isNew ? custom.name || p.modelName || "Aeronave nova" : `${AIRCRAFT.find((a) => a.id === aircraftId)?.short ?? aircraftId} — ${p.modelName ?? "modelo importado"}`;
     return manifestFromLab({
       aircraftId: effectiveId,
@@ -228,6 +234,7 @@ export default function CatalogPanel(p: Props) {
             id: effectiveId,
             name: isNew && (custom.name || custom.short) ? custom.name || custom.short : base.name,
             lights: p.lights ?? base.lights,
+            emitters: p.exhausts?.length ? [...base.emitters.filter((e) => e.kind !== "afterburner"), ...p.exhausts] : base.emitters,
             scale: +p.scale.toFixed(6),
             dimensions: (() => {
               const size = p.stats?.size;
@@ -331,7 +338,7 @@ export default function CatalogPanel(p: Props) {
   const hasModel = Boolean(p.getRoot());
   // Detecção geral de alteração: luzes, descrição/parâmetros/nome (custom),
   // articulações, orientação ou manifesto editado — qualquer um habilita salvar.
-  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], custom: isNew ? custom : null, yaw, pitch, roll, scale: p.scale, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
+  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], exhausts: p.exhausts ?? [], custom: isNew ? custom : null, yaw, pitch, roll, scale: p.scale, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
   useEffect(() => {
     if (baseline === null && entry && loadedFor === entry.aircraftId) setBaseline(dirtySnapshot);
     // eslint-disable-next-line react-hooks/exhaustive-deps

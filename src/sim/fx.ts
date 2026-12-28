@@ -488,13 +488,13 @@ export class FX {
 
   /** vaporzinho branco leve do pneu no toque do pouso (intensity 0..1) */
   tireSmoke(p: THREE.Vector3, intensity: number, back: THREE.Vector3) {
-    const n = Math.round(3 + intensity * 9);
+    const n = Math.round(2 + intensity * 6);
     for (let i = 0; i < n; i++) {
       this.smoke.spawn({
         x: p.x + R(-0.5, 0.5), y: p.y + R(0, 0.35), z: p.z + R(-0.5, 0.5),
         vx: back.x * R(2, 7) + R(-1.5, 1.5), vy: R(0.6, 2.2), vz: back.z * R(2, 7) + R(-1.5, 1.5),
-        life: R(0.9, 1.9), s0: R(0.7, 1.3), s1: R(2.6, 4.6) * (0.6 + intensity * 0.7),
-        c0: [1.85, 1.85, 1.85, 0.34 + intensity * 0.4], c1: [1.5, 1.5, 1.5, 0], drag: 1.1,
+        life: R(0.55, 1.1), s0: R(0.5, 0.9), s1: R(1.6, 2.8) * (0.6 + intensity * 0.6),
+        c0: [1.6, 1.6, 1.6, 0.2 + intensity * 0.3], c1: [1.35, 1.35, 1.35, 0], drag: 1.1,
       });
     }
   }
@@ -505,8 +505,8 @@ export class FX {
     this.smoke.spawn({
       x: p.x, y: p.y, z: p.z,
       vx: vel.x + R(-2, 2), vy: R(0.4, 2.4) * (0.5 + intensity), vz: vel.z + R(-2, 2),
-      life: R(2.2, 4.6), s0: R(1.6, 3.2), s1: R(7, 13) * (0.6 + intensity * 0.8),
-      c0: [0.52 * g, 0.42 * g, 0.3 * g, 0.16 + intensity * 0.42], c1: [0.58 * g, 0.5 * g, 0.4 * g, 0],
+      life: R(1.8, 3.6), s0: R(1.2, 2.4), s1: R(5, 9) * (0.6 + intensity * 0.7),
+      c0: [0.34 * g, 0.26 * g, 0.17 * g, 0.1 + intensity * 0.3], c1: [0.4 * g, 0.32 * g, 0.22 * g, 0],
       drag: 0.85,
     });
   }
