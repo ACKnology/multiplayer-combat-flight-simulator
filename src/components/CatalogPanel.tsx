@@ -54,7 +54,10 @@ interface Props {
   packGltf: (files: File[]) => Promise<Blob>;
   captureThumbnail: () => Promise<Blob | null>;
   modelName: string | null;
+  /** escala efetiva do manifesto (base do GLB × calibração/medida real) */
   scale: number;
+  /** fator de calibração sobre o tamanho exibido (p/ dimensões) */
+  calibFactor?: number;
   stats: ModelStats | null;
   clips: string[];
   materials: string[];
@@ -167,7 +170,7 @@ export default function CatalogPanel(p: Props) {
     const lab = p.getLab();
     if (!root || !lab) return null;
     const size = p.stats?.size ?? [0, 0, 0];
-    const sorted = [...size].map((x) => x * p.scale).sort((a, b) => b - a);
+    const sorted = [...size].map((x) => x * (p.calibFactor ?? p.scale)).sort((a, b) => b - a);
     const points = detectManifestPoints(root, p.materials);
     // pontos de luz definidos no Inspector prevalecem sobre os detectados por nome
     if (p.lights?.length) points.lights = p.lights;
@@ -225,6 +228,17 @@ export default function CatalogPanel(p: Props) {
             id: effectiveId,
             name: isNew && (custom.name || custom.short) ? custom.name || custom.short : base.name,
             lights: p.lights ?? base.lights,
+            scale: +p.scale.toFixed(6),
+            dimensions: (() => {
+              const size = p.stats?.size;
+              if (!size) return base.dimensions;
+              const sorted = [...size].map((x) => x * (p.calibFactor ?? 1)).sort((a, b) => b - a);
+              return {
+                length: +(isNew && custom.length ? custom.length : sorted[0]).toFixed(2),
+                wingspan: +(isNew && custom.span ? custom.span : sorted[1]).toFixed(2),
+                height: +sorted[2].toFixed(2),
+              };
+            })(),
             orientation: { x: pitch, y: yaw, z: roll },
             ...(arts ? { lab: { preset: lab!.preset, articulations: arts, clip: { ...lab!.clip } }, components: componentsFromArticulations(arts) } : {}),
             ...(isNew ? { customSpec: { ...custom, name: custom.name || base.name, short: custom.short || custom.name || base.name } } : {}),
@@ -317,7 +331,7 @@ export default function CatalogPanel(p: Props) {
   const hasModel = Boolean(p.getRoot());
   // Detecção geral de alteração: luzes, descrição/parâmetros/nome (custom),
   // articulações, orientação ou manifesto editado — qualquer um habilita salvar.
-  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], custom: isNew ? custom : null, yaw, pitch, roll, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
+  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], custom: isNew ? custom : null, yaw, pitch, roll, scale: p.scale, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
   useEffect(() => {
     if (baseline === null && entry && loadedFor === entry.aircraftId) setBaseline(dirtySnapshot);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -367,7 +381,7 @@ export default function CatalogPanel(p: Props) {
             </label>
           ))}
         </div>
-        <p className="mt-1 text-[8px] leading-3 text-slate-500">Orientação aplicada ao GLB para o nariz apontar para −Z (convenção glTF: frente em +Z → guinada 180°). Escala ×{p.scale.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} vem da calibração. Confira em TESTAR VERSÃO.</p>
+        <p className="mt-1 text-[8px] leading-3 text-slate-500">Orientação aplicada ao GLB para o nariz apontar para −Z (convenção glTF: frente em +Z → guinada 180°). Escala ×{p.scale.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} vem da calibração/medida real do Inspector e é gravada no manifesto. Confira em TESTAR VERSÃO.</p>
       </section>
 
       <section className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">

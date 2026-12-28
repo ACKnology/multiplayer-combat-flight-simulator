@@ -84,8 +84,65 @@ export default function HangarPreview({
     ring.position.y = -4 * spec.scale;
     scene.add(ring);
 
-    let raf = 0;
+    // órbita manual (arrastar) + zoom (roda/pinça); a rotação automática de
+    // exibição pausa ao interagir e retoma após alguns segundos parado.
+    const baseR = 30 * spec.scale;
     let ang = 0.6;
+    let polar = Math.acos(Math.min(0.95, (7 * spec.scale) / baseR)); // altura inicial
+    let radius = baseR;
+    let dragging = false;
+    let lastInteract = -Infinity;
+    const pointers = new Map<number, { x: number; y: number }>();
+    let pinchDist = 0;
+    const dom = renderer.domElement;
+    dom.style.cursor = "grab";
+    dom.style.touchAction = "none";
+    const onPointerDown = (ev: PointerEvent) => {
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      dragging = true;
+      lastInteract = performance.now();
+      dom.setPointerCapture(ev.pointerId);
+      dom.style.cursor = "grabbing";
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      }
+    };
+    const onPointerMove = (ev: PointerEvent) => {
+      const prev = pointers.get(ev.pointerId);
+      if (!prev) return;
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      lastInteract = performance.now();
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (pinchDist > 0 && d > 0) radius = THREE.MathUtils.clamp(radius * (pinchDist / d), baseR * 0.25, baseR * 2.5);
+        pinchDist = d;
+        return;
+      }
+      ang -= (ev.clientX - prev.x) * 0.008;
+      polar = THREE.MathUtils.clamp(polar - (ev.clientY - prev.y) * 0.008, 0.12, Math.PI - 0.12);
+    };
+    const onPointerUp = (ev: PointerEvent) => {
+      pointers.delete(ev.pointerId);
+      if (!pointers.size) {
+        dragging = false;
+        dom.style.cursor = "grab";
+      }
+      lastInteract = performance.now();
+    };
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault(); // zoom sem rolar a página por trás
+      lastInteract = performance.now();
+      radius = THREE.MathUtils.clamp(radius * Math.exp(ev.deltaY * 0.0012), baseR * 0.25, baseR * 2.5);
+    };
+    dom.addEventListener("pointerdown", onPointerDown);
+    dom.addEventListener("pointermove", onPointerMove);
+    dom.addEventListener("pointerup", onPointerUp);
+    dom.addEventListener("pointercancel", onPointerUp);
+    dom.addEventListener("wheel", onWheel, { passive: false });
+
+    let raf = 0;
     let last = performance.now();
     let t = 0;
     const loop = () => {
@@ -94,9 +151,12 @@ export default function HangarPreview({
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       t += dt;
-      ang += 0.004;
-      const r = 30 * spec.scale;
-      camera.position.set(Math.cos(ang) * r, 7 * spec.scale, Math.sin(ang) * r);
+      if (!dragging && now - lastInteract > 3000) ang += dt * 0.24; // exibição girando
+      camera.position.set(
+        Math.sin(polar) * Math.cos(ang) * radius,
+        Math.cos(polar) * radius,
+        Math.sin(polar) * Math.sin(ang) * radius
+      );
       camera.lookAt(0, 0, 0);
       const target = glb ? glb.group : model.group;
       target.rotation.z = Math.sin(ang * 2) * 0.06;
@@ -123,6 +183,11 @@ export default function HangarPreview({
       disposed = true;
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", onResize);
+      dom.removeEventListener("pointerdown", onPointerDown);
+      dom.removeEventListener("pointermove", onPointerMove);
+      dom.removeEventListener("pointerup", onPointerUp);
+      dom.removeEventListener("pointercancel", onPointerUp);
+      dom.removeEventListener("wheel", onWheel);
       (glb as FactoryVisual | null)?.dispose();
       renderer.dispose();
       renderer.domElement.remove();
@@ -131,5 +196,5 @@ export default function HangarPreview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aircraftId, importedKey, demo]);
 
-  return <div ref={ref} className="h-full w-full" />;
+  return <div ref={ref} className="h-full w-full" title="Arraste para girar a aeronave · roda do mouse para zoom" />;
 }

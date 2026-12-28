@@ -36,6 +36,7 @@ import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import { validateManifest, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
+import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 
 interface Props {
@@ -181,6 +182,11 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
   const [stats, setStats] = useState<ModelStats | null>(null);
   const [calib, setCalib] = useState(1);
+  /** escala já embutida no visual carregado (manifesto do GLB do banco); a escala salva = baseScale × calib */
+  const [baseScale, setBaseScale] = useState(1);
+  const [measure, setMeasure] = useState<Record<MeasureAxis, string>>({ height: "", length: "", span: "" });
+  const [groundTick, setGroundTick] = useState(0);
+  const pendingFrameRef = useRef(false);
   const [unitNote, setUnitNote] = useState("");
 
   const [display, setDisplay] = useState<DisplayMode>("original");
@@ -389,6 +395,64 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     e.controls.update();
   }, []);
 
+  /** Raiz no referencial do arquivo GLB (luzes/articulações são relativas a ela, não ao plano). */
+  const glbRootOf = useCallback((model: THREE.Object3D): THREE.Object3D => {
+    const orient = model.getObjectByName("__orient");
+    return orient?.children[0] ?? model;
+  }, []);
+
+  /**
+   * Pousa a aeronave sobre o plano da grid (y=0): a roda do trem (quando
+   * identificável) ou o ponto mais baixo encosta no plano. Só desloca a
+   * exibição — coordenadas de configuração continuam relativas ao modelo.
+   */
+  const groundModel = useCallback((): boolean => {
+    const e = engineRef.current;
+    if (!e?.model) return false;
+    e.model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(e.model);
+    if (box.isEmpty()) return false;
+    const size = box.getSize(new THREE.Vector3());
+    // trem identificável por nome (rodas/pernas), visível, sem portas
+    const gearBox = new THREE.Box3();
+    let gearFound = false;
+    e.model.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh || !o.name || o.name.startsWith("__")) return;
+      if (!/(wheel|tyre|tire|roda|pneu|gear|trem)/i.test(o.name)) return;
+      if (/(door|porta)/i.test(o.name)) return;
+      let vis = true;
+      for (let n: THREE.Object3D | null = o; n && n !== e.model; n = n.parent) if (!n.visible) { vis = false; break; }
+      if (!vis) return;
+      gearBox.expandByObject(o);
+      gearFound = true;
+    });
+    e.model.position.y += groundOffsetY(box.min.y, size.y, gearFound && !gearBox.isEmpty() ? gearBox.min.y : null);
+    e.model.updateMatrixWorld(true);
+    const grounded = new THREE.Box3().setFromObject(e.model);
+    e.box = grounded;
+    e.shadowPlane.position.y = 0;
+    const c = grounded.getCenter(new THREE.Vector3());
+    setStats((st) => (st ? { ...st, center: [c.x / Math.max(1e-6, calib), c.y / Math.max(1e-6, calib), c.z / Math.max(1e-6, calib)] } : st));
+    setGroundTick((t) => t + 1);
+    return true;
+  }, [calib]);
+
+  /** Aplica a medida real informada (m) escalando o modelo proporcionalmente. */
+  const applyMeasure = useCallback((axis: MeasureAxis) => {
+    const target = Number(measure[axis].replace(",", "."));
+    if (!stats) return;
+    const current = stats.size[MEASURE_AXIS_INDEX[axis]] * calib;
+    const f = scaleFactorForMeasure(current, target);
+    if (!f) {
+      setConfigMsg("Informe uma medida real válida em metros (ex.: 6 para 6 m de altura).");
+      return;
+    }
+    setCalib((c) => c * f);
+    setMeasure((m) => ({ ...m, [axis]: "" }));
+    setConfigMsg(`Escala ajustada pela medida real: ${axis === "height" ? "altura" : axis === "length" ? "comprimento" : "envergadura"} = ${fmt(target, 2)} m (×${fmt(f, 3)}). Salve no catálogo ou em SALVAR CONFIG para guardar.`);
+  }, [measure, stats, calib]);
+
   // ---------------- display modes ----------------
   const applyDisplay = useCallback((m: DisplayMode) => {
     const e = engineRef.current;
@@ -469,9 +533,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         e.scene.remove(visual.group);
       };
       e.scene.add(visual.group);
-      const box = new THREE.Box3().setFromObject(visual.group);
-      e.box = box;
-      e.shadowPlane.position.y = box.min.y - 0.02;
+      setBaseScale(ref && dbSource === "imported" ? ref.manifest.scale || 1 : 1);
+      pendingFrameRef.current = true;
+      groundModel(); // abre POUSADA sobre a grid, não no meio dela
       frame("persp");
       const res = inspectionOf(visual.group, [], selectedId);
       setReport(res);
@@ -482,6 +546,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       const au = autoUnitFactor(st);
       setCalib(1);
       setUnitNote(au.guessed);
+      groundModel();
+      frame("persp");
       setMatInfo(collectMats(visual.group));
       setupLab(e, selectedId, visual.group);
       setClips([]);
@@ -529,9 +595,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           disposeImported(res.root);
           res.urls.length = 0;
         };
-        const box = new THREE.Box3().setFromObject(res.root);
-        e.box = box;
-        e.shadowPlane.position.y = box.min.y - 0.02;
+        setBaseScale(1);
+        pendingFrameRef.current = true;
+        groundModel(); // GLB importado também pousa no plano da grid
         frame("persp");
         setLocalName(res.name);
         sourceFilesRef.current = files;
@@ -541,6 +607,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         const au = autoUnitFactor(st);
         setCalib(au.factor);
         setUnitNote(au.guessed);
+        groundModel();
         setMatInfo(collectMats(res.root));
         setClips(res.clips.map((c) => ({ name: c.name || "(sem nome)", duration: c.duration })));
         e.clips = res.clips;
@@ -797,10 +864,13 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   useEffect(() => {
     const e = engineRef.current;
     if (!e || !e.model) return;
-    e.model.scale.setScalar(Math.max(0.05, calib));
-    const box = new THREE.Box3().setFromObject(e.model);
-    e.box = box;
-    e.shadowPlane.position.y = box.min.y - 0.02;
+    e.model.scale.setScalar(Math.max(0.0001, calib));
+    groundModel(); // escalar mantém a aeronave pousada no plano
+    if (pendingFrameRef.current) {
+      pendingFrameRef.current = false;
+      frame("persp");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [calib]);
 
   // ---------------- clip player ----------------
@@ -955,11 +1025,11 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
       lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
       lights,
-      scale: calib,
+      scale: baseScale * calib,
       orientation: importedConfig?.orientation,
       customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
     };
-  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, calib, importedConfig]);
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, calib, baseScale, importedConfig]);
 
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
@@ -1007,21 +1077,25 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
       }
       if (cfg.lights) setLights(cfg.lights);
-      if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale);
+      if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
       setImportedConfig(cfg);
       setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
       setTab("lab");
     } catch (err) {
       setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, []);
+  }, [baseScale]);
 
-  // marcadores dos pontos de luz no display 3D
+  // marcadores dos pontos de luz no display 3D — posições relativas ao MODELO
+  // (referencial do arquivo GLB), transformadas para a cena: pousar na grid ou
+  // escalar não desloca as luzes configuradas.
   useEffect(() => {
     const e = engineRef.current;
     if (!e?.model) return;
     const group = new THREE.Group();
     group.name = "__light_markers";
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
     for (const l of lights) {
       const mesh = new THREE.Mesh(
         new THREE.SphereGeometry(0.09, 10, 8),
@@ -1029,13 +1103,11 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       );
       mesh.renderOrder = 999;
       const node = l.node ? e.model.getObjectByName(l.node) : null;
-      if (node) {
-        e.model.updateMatrixWorld(true);
-        mesh.position.copy(e.model.worldToLocal(node.getWorldPosition(new THREE.Vector3())));
-      } else mesh.position.set(l.position[0], l.position[1], l.position[2]);
+      if (node) mesh.position.copy(node.getWorldPosition(new THREE.Vector3()));
+      else mesh.position.copy(root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2])));
       group.add(mesh);
     }
-    e.model.add(group);
+    e.scene.add(group);
     return () => {
       group.removeFromParent();
       group.traverse((o) => {
@@ -1043,7 +1115,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
       });
     };
-  }, [lights, localName, selectedId, dbSource]);
+  }, [lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
@@ -1316,7 +1388,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             </button>
             <div className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950/85 px-2 py-1 text-slate-300 backdrop-blur" title="Calibração da escala de visualização (não altera o arquivo)">
               <Gauge size={9} />
-              <input type="range" min={0.1} max={5} step={0.05} value={calib} onChange={(e) => setCalib(Number(e.target.value))} className="w-16 accent-amber-400" />
+              <input type="range" min={0.01} max={10} step={0.01} value={Math.min(10, Math.max(0.01, calib))} onChange={(e) => setCalib(Number(e.target.value))} className="w-16 accent-amber-400" />
               <span className="font-mono text-[8px] text-amber-300">×{fmt(calib, 2)}</span>
             </div>
           </div>
@@ -1394,6 +1466,41 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             <button onClick={exportConfig} className="flex h-7 items-center gap-1 rounded bg-violet-700 px-2 text-[9px] font-bold text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
             <button onClick={() => configInputRef.current?.click()} className="flex h-7 items-center gap-1 rounded bg-violet-900 px-2 text-[9px] font-bold text-violet-200 hover:bg-violet-800" title="Ler uma configuração do disco e aplicar no GLB atual">LER CONFIG</button>
             <button onClick={() => void exportGlbWithConfig()} className="flex h-7 items-center gap-1 rounded bg-fuchsia-800 px-2 text-[9px] font-bold text-fuchsia-100 hover:bg-fuchsia-700" title="Exportar o GLB junto com a configuração">GLB+CONFIG</button>
+          </div>
+
+          {/* plano da grid + medida real */}
+          <div className="shrink-0 border-b border-slate-800 bg-slate-900/40 px-3 py-2">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => { if (groundModel()) setConfigMsg("Aeronave pousada no plano da grid (roda/ponto mais baixo encostado no plano)."); }}
+                className="flex h-7 items-center gap-1.5 rounded bg-emerald-700 px-2.5 text-[10px] font-black tracking-wider text-white hover:bg-emerald-600"
+                title="Encosta a aeronave no plano da grid: a roda do trem de pouso fica certinha sobre o plano"
+              >
+                POUSAR NO PLANO
+              </button>
+              {stats && (
+                <span className="font-mono text-[9px] leading-3 text-slate-400">
+                  altura {fmt(stats.size[1] * calib, 2)} m · comprimento {fmt(stats.size[2] * calib, 2)} m · envergadura {fmt(stats.size[0] * calib, 2)} m
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+              {([["height", "ALTURA real (m)"], ["length", "COMPRIM. real (m)"], ["span", "ENVERG. real (m)"]] as [MeasureAxis, string][]).map(([axis, label]) => (
+                <label key={axis} className="block">
+                  <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{label}</span>
+                  <span className="flex gap-1">
+                    <input
+                      type="number" min={0} step={0.1} value={measure[axis]} placeholder={stats ? fmt(stats.size[MEASURE_AXIS_INDEX[axis]] * calib, 2) : ""}
+                      onChange={(e) => setMeasure((m) => ({ ...m, [axis]: e.target.value }))}
+                      onKeyDown={(e) => { if (e.key === "Enter") applyMeasure(axis); }}
+                      className="w-full min-w-0 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200 outline-none focus:border-amber-400"
+                    />
+                    <button onClick={() => applyMeasure(axis)} className="shrink-0 rounded border border-amber-700 bg-amber-950/50 px-1.5 text-[9px] font-bold text-amber-300 hover:border-amber-400" title="Escalar o modelo proporcionalmente para esta medida real">OK</button>
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p className="mt-1 text-[8px] leading-3 text-slate-500">Informe UMA medida real (ex.: altura do chão ao topo do leme) e o modelo escala proporcional ao mundo, já pousado no plano. A escala entra na configuração salva (catálogo e SALVAR CONFIG); luzes e articulações acompanham, pois são relativas ao modelo.</p>
           </div>
 
           {/* abas */}
@@ -1531,7 +1638,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 packGltf={packGltf}
                 captureThumbnail={captureThumbnail}
                 modelName={mode === "local" ? localName : null}
-                scale={calib}
+                scale={baseScale * calib}
+                calibFactor={calib}
                 stats={stats}
                 clips={clips.map((c) => c.name)}
                 materials={matInfo.map((m) => m.name)}
@@ -1574,7 +1682,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                           <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500">{l.node ? `nó: ${l.node}` : "posição livre"}</span>
                           <button
                             disabled={!selNode}
-                            onClick={() => selNode && setLights((ls) => ls.map((x, j) => (j === i ? { ...x, node: selNode.name } : x)))}
+                            onClick={() => {
+                              if (!selNode) return;
+                              const e = engineRef.current;
+                              const obj = e?.scene.getObjectByProperty("uuid", selNode.uuid);
+                              let pos: [number, number, number] | null = null;
+                              if (e?.model && obj) {
+                                e.model.updateMatrixWorld(true);
+                                const p = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
+                                pos = [+p.x.toFixed(4), +p.y.toFixed(4), +p.z.toFixed(4)];
+                              }
+                              setLights((ls) => ls.map((x, j) => (j === i ? { ...x, node: selNode.name, ...(pos ? { position: pos } : {}) } : x)));
+                            }}
                             className="rounded border border-slate-700 px-1 py-0.5 text-[8px] font-bold text-sky-300 disabled:opacity-40"
                             title="Prender esta luz ao nó selecionado na hierarquia"
                           >USAR NÓ</button>
