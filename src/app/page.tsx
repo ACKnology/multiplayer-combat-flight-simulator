@@ -18,6 +18,7 @@ import ClockWeather from "@/components/ClockWeather";
 import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
+import { BUILD_INFO } from "@/lib/buildInfo";
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
 import type { Quality } from "@/sim/terrain";
@@ -357,7 +358,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
             <TowerControl size={18} className="text-amber-300" />
           </div>
           <div>
-            <div className="font-display text-lg font-bold leading-5 tracking-[0.2em] text-slate-100">SBVS <span className="text-amber-300">FLIGHT</span> OPS</div>
+            <div className="font-display text-lg font-bold leading-5 tracking-[0.2em] text-slate-100">SBVS <span className="text-amber-300">FLIGHT</span> OPS <span title={BUILD_INFO.title} className="align-middle font-mono text-[11px] font-normal tracking-normal text-slate-400">{BUILD_INFO.label}</span></div>
             <div className="text-[10px] tracking-[0.3em] text-slate-500">SIMULADOR TÁTICO · AEROPORTOS REAIS · MULTIPLAYER</div>
           </div>
         </div>
