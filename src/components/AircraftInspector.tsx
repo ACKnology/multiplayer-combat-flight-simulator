@@ -1536,6 +1536,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 clips={clips.map((c) => c.name)}
                 materials={matInfo.map((m) => m.name)}
                 lights={lights}
+                labDefs={lab}
+                labPreset={labPreset}
                 importedConfig={importedConfig}
                 onCatalogChanged={() => void refreshDbCatalog()}
               />

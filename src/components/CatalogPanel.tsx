@@ -11,7 +11,7 @@ import type * as THREE from "three";
 import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2 } from "lucide-react";
 import { AIRCRAFT, byId, type CustomAircraftParams } from "@/sim/aircraft";
 import type { LabConfig } from "@/lib/aircraft/articulation";
-import { manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
+import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
   activateVersionRemote, deleteAircraftRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
@@ -38,6 +38,9 @@ interface Props {
   initialAircraftId?: string;
   /** pontos de luz definidos no Inspector (aba LABORATÓRIO) */
   lights?: ManifestLight[];
+  /** articulações atuais do laboratório (p/ detectar alteração) */
+  labDefs?: unknown;
+  labPreset?: string;
   /** configuração importada do disco (aplica orientação/parâmetros) */
   importedConfig?: ImportedConfig | null;
   onCatalogChanged?: () => void;
@@ -126,6 +129,19 @@ export default function CatalogPanel(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.importedConfig]);
+  // Ao abrir uma aeronave já salva, o formulário nasce com os valores do
+  // catálogo (nome, descrição, parâmetros, orientação) — editar qualquer
+  // campo conta como alteração salvável.
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const [baseline, setBaseline] = useState<string | null>(null);
+  useEffect(() => {
+    if (!entry || loadedFor === entry.aircraftId) return;
+    setLoadedFor(entry.aircraftId);
+    if (entry.customSpec) setCustom((c) => ({ ...c, ...entry.customSpec }));
+    const o = entry.active?.manifest?.orientation;
+    if (o) { setYaw(o.y); setPitch(o.x); setRoll(o.z); }
+    setBaseline(null); // recaptura após aplicar os valores acima
+  }, [entry, loadedFor]);
   const refreshEntry = useCallback(
     (id: string) =>
       getEntry(id).then(setEntry, (e: unknown) => {
@@ -200,7 +216,20 @@ export default function CatalogPanel(p: Props) {
     const activeBase = !files?.length && entry?.active?.manifest && entry.activeVersion !== null ? entry : null;
     if (!files?.length && !activeBase) return setMsg({ kind: "err", text: "Salvar no catálogo exige um arquivo importado do dispositivo (IMPORTAR AERONAVE) ou uma versão ativa no catálogo." });
     const manifest = activeBase
-      ? { ...activeBase.active!.manifest!, id: effectiveId, lights: p.lights ?? activeBase.active!.manifest!.lights }
+      ? (() => {
+          const base = activeBase.active!.manifest!;
+          const lab = p.getLab();
+          const arts = lab?.articulations?.length ? lab.articulations.map((a) => ({ ...a, manual: null })) : null;
+          return {
+            ...base,
+            id: effectiveId,
+            name: isNew && (custom.name || custom.short) ? custom.name || custom.short : base.name,
+            lights: p.lights ?? base.lights,
+            orientation: { x: pitch, y: yaw, z: roll },
+            ...(arts ? { lab: { preset: lab!.preset, articulations: arts, clip: { ...lab!.clip } }, components: componentsFromArticulations(arts) } : {}),
+            ...(isNew ? { customSpec: { ...custom, name: custom.name || base.name, short: custom.short || custom.name || base.name } } : {}),
+          };
+        })()
       : currentManifest();
     if (!manifest) return;
     if (manifest.id !== effectiveId) manifest.id = effectiveId;
@@ -286,6 +315,14 @@ export default function CatalogPanel(p: Props) {
   };
 
   const hasModel = Boolean(p.getRoot());
+  // Detecção geral de alteração: luzes, descrição/parâmetros/nome (custom),
+  // articulações, orientação ou manifesto editado — qualquer um habilita salvar.
+  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], custom: isNew ? custom : null, yaw, pitch, roll, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
+  useEffect(() => {
+    if (baseline === null && entry && loadedFor === entry.aircraftId) setBaseline(dirtySnapshot);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseline, entry, loadedFor]);
+  const dirty = hasModel || manifestEdited || (baseline !== null && dirtySnapshot !== baseline);
   const hasActive = Boolean(entry?.active?.manifest && entry.activeVersion !== null);
   const canSave = hasModel || hasActive;
   const canRollback = Boolean(entry?.versions.some((v) => v.status === "validated" && v.activatedAt));
@@ -360,9 +397,9 @@ export default function CatalogPanel(p: Props) {
           <input type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="opcional em desenvolvimento" className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-fuchsia-500" />
         </label>
         <button data-testid="catalog-save" disabled={!canSave || Boolean(busy)} onClick={() => void save()} className={`${btn} mt-2 w-full border-fuchsia-500/70 bg-fuchsia-500/15 py-2 text-[10px] text-fuchsia-200 hover:bg-fuchsia-500/25`}>
-          <Save size={12} /> SALVAR NO CATÁLOGO
+          <Save size={12} /> SALVAR NO CATÁLOGO{dirty && hasActive && !hasModel ? " ● alterações" : ""}
         </button>
-        {!hasModel && hasActive && <p className="mt-1 text-[8px] text-slate-500">Aeronave já no catálogo: salvar cria nova versão reusando o GLB ativo, com a configuração atual (ex.: só os pontos de luz).</p>}
+        {!hasModel && hasActive && <p className="mt-1 text-[8px] text-slate-500">Aeronave já no catálogo: qualquer alteração (luzes, descrição, parâmetros, nome, articulações, orientação) pode ser salva — cria nova versão reusando o GLB ativo, sem reimportar.</p>}
         {!canSave && <p className="mt-1 text-[8px] text-slate-500">Importe um GLB/GLTF para salvar uma nova versão.</p>}
         {busy && <div className="mt-2 animate-pulse text-[9px] text-fuchsia-200" data-testid="catalog-busy"><CloudUpload size={10} className="mr-1 inline" />{busy}</div>}
         {msg && (
