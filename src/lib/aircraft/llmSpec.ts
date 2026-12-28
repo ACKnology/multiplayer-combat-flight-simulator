@@ -142,6 +142,10 @@ export interface LlmImportResult {
   warnings: string[];
   /** erro fatal de leitura (JSON inválido) — nada foi aplicado */
   error?: string;
+  /** JSON limpo pelo filtro (p/ substituir o texto colado); ausente se já veio limpo */
+  cleanedText?: string;
+  /** o que o filtro de limpeza removeu/corrigiu, em PT */
+  cleaningNotes: string[];
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -155,23 +159,208 @@ function unwrap(raw: unknown): Record<string, unknown> | null {
   return raw;
 }
 
-/** Aceita JSON puro, cercado em markdown ou embutido em texto. */
-export function parseLlmSpecText(text: string): { data: Record<string, unknown> } | { error: string } {
-  const t = (text ?? "").trim();
-  if (!t) return { error: "texto vazio" };
-  const candidates = [t];
-  const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) candidates.unshift(fence[1].trim());
-  const first = t.indexOf("{");
-  const last = t.lastIndexOf("}");
-  if (first >= 0 && last > first) candidates.push(t.slice(first, last + 1));
-  for (const c of candidates) {
-    try {
-      const data = unwrap(JSON.parse(c));
-      if (data) return { data };
-    } catch { /* tenta o próximo candidato */ }
+/**
+ * FILTRO DE LIMPEZA da resposta colada da LLM.
+ *
+ * A resposta copiada costuma vir com lixo que invalida o JSON: conversa
+ * antes/depois, cercas markdown, BOM, caracteres invisíveis/de controle,
+ * mojibake (UTF-8 lido como Latin-1), aspas curvas, entidades HTML,
+ * comentários, vírgulas finais e chaves sem aspas. O filtro saneia tudo
+ * isso antes da validação campo a campo e conta o que fez, em PT.
+ * JSON que já vem limpo passa intacto (sem notas).
+ */
+
+const MOJIBAKE: [string, string][] = [
+  ["Ã¡", "á"], ["Ã©", "é"], ["Ã­", "í"], ["Ã³", "ó"], ["Ãº", "ú"],
+  ["Ã£", "ã"], ["Ãµ", "õ"], ["Ã§", "ç"], ["Ã¢", "â"], ["Ãª", "ê"],
+  ["Ã´", "ô"], ["Ã ", "à"], ["Ã€", "À"], ["Ã‰", "É"], ["Ã‡", "Ç"],
+  ["Ãƒ", "Ã"], ["Ã•", "Õ"], ["â€œ", "“"], ["â€�", "”"], ["â€™", "’"],
+  ["â€“", "–"], ["â€”", "—"], ["Âº", "º"], ["Âª", "ª"], ["Â ", " "],
+];
+
+/** Varre o texto fora de strings JSON, aplicando fn só nos trechos de fora. */
+function mapOutsideStrings(text: string, fn: (chunk: string) => string): string {
+  let out = "";
+  let buf = "";
+  let inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\") { out += text[i + 1] ?? ""; i++; }
+      else if (ch === '"') inStr = false;
+    } else if (ch === '"') {
+      out += fn(buf); buf = "";
+      out += ch; inStr = true;
+    } else buf += ch;
   }
-  return { error: "não foi possível ler um JSON válido do texto" };
+  out += fn(buf);
+  return out;
+}
+
+/** Extrai o maior objeto {...} balanceado (respeitando strings). */
+function extractBalancedObject(text: string): string | null {
+  let best: string | null = null;
+  for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
+    let depth = 0, inStr = false;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (ch === "\\") i++;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          const cand = text.slice(start, i + 1);
+          if (!best || cand.length > best.length) best = cand;
+          break;
+        }
+      }
+    }
+    if (best && start > 0 && best.length >= text.length - start) break;
+  }
+  return best;
+}
+
+export interface LlmCleanResult {
+  /** texto saneado (JSON extraído/limpo, ou o original se nada mudou) */
+  text: string;
+  /** o que foi removido/corrigido, em PT; vazio se já veio limpo */
+  notes: string[];
+  changed: boolean;
+}
+
+export function cleanLlmSpecText(raw: string): LlmCleanResult {
+  const original = raw ?? "";
+  const notes: string[] = [];
+  let t = original;
+
+  const count = (re: RegExp) => (t.match(re) ?? []).length;
+
+  // entidades HTML de cópia de página/chat
+  if (/&(?:quot|#34|#x22);/i.test(t)) {
+    t = t.replace(/&(?:quot|#34|#x22);/gi, '"').replace(/&(?:#39|#x27|apos);/gi, "'")
+      .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&amp;/gi, "&");
+    notes.push("entidades HTML (&quot; etc.) convertidas");
+  }
+  // BOM, invisíveis, controle, caractere de substituição
+  const invis = count(/[\uFEFF\u200B-\u200F\u202A-\u202E\u2060\u00AD\uFFFD]/g);
+  if (invis) { t = t.replace(/[\uFEFF\u200B-\u200F\u202A-\u202E\u2060\u00AD\uFFFD]/g, ""); notes.push(`${invis} caractere(s) invisível(is)/BOM removido(s)`); }
+  const ctrl = count(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g);
+  if (ctrl) { t = t.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ""); notes.push(`${ctrl} caractere(s) de controle removido(s)`); }
+  if (/[\u00A0\u2000-\u200A\u202F]/.test(t)) { t = t.replace(/[\u00A0\u2000-\u200A\u202F]/g, " "); notes.push("espaços especiais normalizados"); }
+  // mojibake comum (UTF-8 lido como Latin-1)
+  let moji = 0;
+  for (const [bad, good] of MOJIBAKE) {
+    const parts = t.split(bad);
+    if (parts.length > 1) { moji += parts.length - 1; t = parts.join(good); }
+  }
+  if (moji) notes.push(`${moji} trecho(s) de texto corrompido (mojibake) corrigido(s)`);
+  // aspas curvas/inteligentes e pontuação fullwidth -> ASCII
+  if (/[“”„«»＂]/.test(t)) { t = t.replace(/[“”„«»＂]/g, '"'); notes.push("aspas curvas convertidas para aspas retas"); }
+  if (/[‘’‚]/.test(t)) { t = t.replace(/[‘’‚]/g, "'"); notes.push("apóstrofos curvos normalizados"); }
+  if (/[：，｛｝［］]/.test(t)) {
+    t = t.replace(/：/g, ":").replace(/，/g, ",").replace(/｛/g, "{").replace(/｝/g, "}")
+      .replace(/［/g, "[").replace(/］/g, "]");
+    notes.push("pontuação fullwidth normalizada");
+  }
+  // cercas markdown
+  const fence = t.match(/```(?:json|javascript|js)?\s*([\s\S]*?)(?:```|$)/i);
+  if (fence && t.includes("```")) {
+    t = fence[1];
+    notes.push("cerca de código markdown removida");
+  }
+  // extrair o objeto JSON de dentro da conversa
+  const extracted = extractBalancedObject(t);
+  if (extracted && extracted.trim() !== t.trim()) {
+    const removed = t.trim().length - extracted.trim().length;
+    if (removed > 0) notes.push("texto fora do JSON (conversa antes/depois) removido");
+    t = extracted;
+  }
+  // comentários // e /* */ fora de strings
+  let hadComment = false;
+  t = mapOutsideStrings(t, (chunk) => {
+    const cleaned = chunk.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+    if (cleaned !== chunk) hadComment = true;
+    return cleaned;
+  });
+  if (hadComment) notes.push("comentários removidos");
+  // strings com aspas simples -> aspas duplas (só onde uma string é esperada)
+  let singleQuoted = false;
+  t = t.replace(/([:[{,]\s*)'((?:[^'\\]|\\.)*)'/g, (_m, pre: string, body: string) => {
+    singleQuoted = true;
+    return `${pre}"${body.replace(/\\'/g, "'").replace(/"/g, '\\"')}"`;
+  });
+  if (singleQuoted) notes.push("strings com aspas simples convertidas");
+  // chaves sem aspas: { nome: ... } -> { "nome": ... } (fora de strings)
+  let unquoted = false;
+  t = mapOutsideStrings(t, (chunk) => chunk.replace(/([{,]\s*)([A-Za-z_$][\w$]*)(\s*:)/g, (_m, pre, key, colon) => {
+    unquoted = true;
+    return `${pre}"${key}"${colon}`;
+  }));
+  if (unquoted) notes.push("chaves sem aspas corrigidas");
+  // vírgulas finais antes de } ou ]
+  let trailing = false;
+  t = mapOutsideStrings(t, (chunk) => chunk.replace(/,(\s*[}\]])/g, (_m, tail) => { trailing = true; return tail; }));
+  if (trailing) notes.push("vírgulas finais removidas");
+  // valores Python/JS comuns
+  let literals = false;
+  t = mapOutsideStrings(t, (chunk) => chunk
+    .replace(/\bTrue\b/g, () => { literals = true; return "true"; })
+    .replace(/\bFalse\b/g, () => { literals = true; return "false"; })
+    .replace(/\bNone\b/g, () => { literals = true; return "null"; })
+    .replace(/\bNaN\b|\bInfinity\b/g, () => { literals = true; return "null"; }));
+  if (literals) notes.push("valores True/False/None/NaN convertidos para JSON");
+
+  const text = t.trim();
+  return { text, notes, changed: text !== original.trim() };
+}
+
+/**
+ * Aceita JSON puro, cercado em markdown ou embutido em texto sujo.
+ * JSON limpo passa intacto; sujo passa pelo filtro de limpeza.
+ */
+export function parseLlmSpecText(
+  text: string,
+): { data: Record<string, unknown>; cleanedText?: string; cleaningNotes: string[] } | { error: string; cleanedText?: string; cleaningNotes: string[] } {
+  const t = (text ?? "").trim();
+  if (!t) return { error: "texto vazio", cleaningNotes: [] };
+  try {
+    const data = unwrap(JSON.parse(t));
+    if (data) return { data, cleaningNotes: [] };
+  } catch { /* cai para o filtro de limpeza */ }
+
+  const clean = cleanLlmSpecText(text);
+  try {
+    const data = unwrap(JSON.parse(clean.text));
+    if (data) {
+      return {
+        data,
+        cleanedText: clean.changed ? clean.text : undefined,
+        cleaningNotes: clean.notes,
+      };
+    }
+    return {
+      error: "o JSON lido não é um objeto de dados da aeronave (esperado { ... } com os campos)",
+      cleanedText: clean.changed ? clean.text : undefined,
+      cleaningNotes: clean.notes,
+    };
+  } catch {
+    const opens = (clean.text.match(/\{/g) ?? []).length;
+    const closes = (clean.text.match(/\}/g) ?? []).length;
+    const hint = opens === 0
+      ? "não encontrei nenhum objeto JSON { ... } no texto colado"
+      : opens > closes
+        ? "o JSON parece cortado/incompleto (faltam chaves de fechamento) — copie a resposta inteira"
+        : "mesmo após a limpeza o JSON continua inválido — confira se a resposta foi copiada inteira, sem cortes no meio";
+    return {
+      error: hint,
+      cleanedText: clean.changed && opens > 0 ? clean.text : undefined,
+      cleaningNotes: clean.notes,
+    };
+  }
 }
 
 function parseNumber(v: unknown): number | null {
@@ -200,7 +389,13 @@ function parseBool(v: unknown): boolean | null {
 export function applyLlmSpec(current: CustomAircraftParams, text: string): LlmImportResult {
   const parsed = parseLlmSpecText(text);
   if ("error" in parsed) {
-    return { custom: current, applied: [], ignored: [], warnings: [], error: parsed.error };
+    return {
+      custom: current, applied: [], ignored: [],
+      warnings: parsed.cleaningNotes.map((n) => `Limpeza: ${n}.`),
+      error: parsed.error,
+      cleanedText: parsed.cleanedText,
+      cleaningNotes: parsed.cleaningNotes,
+    };
   }
   const data = parsed.data;
   const next: CustomAircraftParams = {
@@ -211,7 +406,7 @@ export function applyLlmSpec(current: CustomAircraftParams, text: string): LlmIm
   const out = next as unknown as Record<string, unknown>;
   const applied: string[] = [];
   const ignored: LlmImportResult["ignored"] = [];
-  const warnings: string[] = [];
+  const warnings: string[] = parsed.cleaningNotes.map((n) => `Limpeza: ${n}.`);
   const known = new Set<string>();
 
   const ignore = (field: string, label: string, reason: string) => ignored.push({ field, label, reason });
@@ -297,5 +492,9 @@ export function applyLlmSpec(current: CustomAircraftParams, text: string): LlmIm
     warnings.push("massa seca + tanque bem acima da massa de decolagem — confira os valores.");
   }
 
-  return { custom: next, applied, ignored, warnings };
+  return {
+    custom: next, applied, ignored, warnings,
+    cleanedText: parsed.cleanedText,
+    cleaningNotes: parsed.cleaningNotes,
+  };
 }

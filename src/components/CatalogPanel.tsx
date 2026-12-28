@@ -20,7 +20,7 @@ import {
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import type { ModelStats } from "@/lib/aircraft/glbImport";
 import type { Orientation } from "@/lib/aircraft/inspectorUi";
-import { buildLlmSpecExport, applyLlmSpec, type LlmImportResult } from "@/lib/aircraft/llmSpec";
+import { buildLlmSpecExport, applyLlmSpec, cleanLlmSpecText, type LlmImportResult } from "@/lib/aircraft/llmSpec";
 
 const HangarPreview = dynamic(() => import("./HangarPreview"), { ssr: false });
 
@@ -714,6 +714,8 @@ function LlmSpecBox({ custom, setCustom }: { custom: CustomAircraftParams; setCu
   };
   const apply = (raw: string) => {
     const r = applyLlmSpec(custom, raw);
+    // o texto colado é substituído pelo JSON limpo na própria caixa
+    if (r.cleanedText) setText(r.cleanedText);
     setResult(r);
     setNote(null);
     if (!r.error && r.applied.length) setCustom(r.custom);
@@ -743,12 +745,23 @@ function LlmSpecBox({ custom, setCustom }: { custom: CustomAircraftParams; setCu
           onChange={(e) => {
             const file = e.target.files?.[0];
             e.target.value = "";
-            if (file) void file.text().then(apply, () => setResult({ custom, applied: [], ignored: [], warnings: [], error: "não foi possível ler o arquivo" }));
+            if (file) void file.text().then(apply, () => setResult({ custom, applied: [], ignored: [], warnings: [], cleaningNotes: [], error: "não foi possível ler o arquivo" }));
           }}
         />
       </div>
       <textarea
         value={text} onChange={(e) => setText(e.target.value)} rows={3} spellCheck={false}
+        onPaste={(e) => {
+          // colou resposta suja da LLM: a caixa mostra direto o JSON limpo
+          const pasted = e.clipboardData.getData("text");
+          if (!pasted) return;
+          const clean = cleanLlmSpecText(pasted);
+          if (clean.changed && clean.text.includes("{")) {
+            e.preventDefault();
+            setText(clean.text);
+            setNote(`Resposta limpa ao colar: ${clean.notes.join("; ")}. Confira e aplique.`);
+          }
+        }}
         placeholder="…ou cole aqui a resposta da LLM (JSON) e aplique"
         className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[9px] leading-3 text-slate-200 outline-none focus:border-sky-500"
         data-testid="llm-import-text"

@@ -148,3 +148,80 @@ test("importar: avisos de coerência sem bloquear", () => {
   assert.ok(r.warnings.some((w) => /massa seca/.test(w)));
   assert.ok(r.warnings.some((w) => /estol/.test(w)));
 });
+
+// ---------------- LLM: filtro de limpeza ----------------
+
+import { cleanLlmSpecText } from "../llmSpec";
+
+test("limpeza: JSON já limpo passa intacto, sem notas nem cleanedText", () => {
+  const cur = baseCustom();
+  const clean = JSON.stringify({ name: "F-15 Eagle", mass: 30845, desc: "Caça — superioridade aérea." });
+  const c = cleanLlmSpecText(clean);
+  assert.equal(c.changed, false);
+  assert.deepEqual(c.notes, []);
+  const r = applyLlmSpec(cur, clean);
+  assert.equal(r.error, undefined);
+  assert.equal(r.cleanedText, undefined);
+  assert.deepEqual(r.cleaningNotes, []);
+  assert.equal(r.custom.mass, 30845);
+});
+
+test("limpeza: conversa + markdown + aspas curvas + vírgula final", () => {
+  const cur = baseCustom();
+  const dirty = "Claro! Aqui estão os dados reais:\n```json\n{“name”: “Su-35”, “mass”: 34500, “nation”: “Rússia”,}\n```\nEspero ter ajudado 😊";
+  const r = applyLlmSpec(cur, dirty);
+  assert.equal(r.error, undefined);
+  assert.equal(r.custom.name, "Su-35");
+  assert.equal(r.custom.mass, 34500);
+  assert.equal(r.custom.nation, "Rússia");
+  assert.ok(r.cleanedText && r.cleanedText.startsWith("{") && !r.cleanedText.includes("```"));
+  assert.ok(r.cleaningNotes.some((n) => /markdown/.test(n)));
+  assert.ok(r.cleaningNotes.some((n) => /aspas curvas/.test(n)));
+  assert.ok(r.warnings.some((w) => /^Limpeza:/.test(w)));
+  // o JSON limpo relê sem nova limpeza
+  assert.equal(cleanLlmSpecText(r.cleanedText!).changed, false);
+});
+
+test("limpeza: BOM, zero-width, controle e mojibake", () => {
+  const cur = baseCustom();
+  const dirty = "\uFEFF{\u200B\"name\": \"F-15\", \"nation\": \"Estados Unidos\", \"desc\": \"CaÃ§a de superioridade aÃ©rea.\u0007\", \"mass\": 30845}";
+  const r = applyLlmSpec(cur, dirty);
+  assert.equal(r.error, undefined);
+  assert.equal(r.custom.desc, "Caça de superioridade aérea.");
+  assert.equal(r.custom.mass, 30845);
+  assert.ok(r.cleaningNotes.some((n) => /invisível|BOM/.test(n)));
+  assert.ok(r.cleaningNotes.some((n) => /mojibake/.test(n)));
+});
+
+test("limpeza: comentários, chaves sem aspas, aspas simples e True/None", () => {
+  const cur = baseCustom();
+  const dirty = "{ // dados\n name: 'MiG-29', mass: 18100, /* nota */ afterburner: True, fuelKg: None, stats: { speed: 90, }, }";
+  const r = applyLlmSpec(cur, dirty);
+  assert.equal(r.error, undefined);
+  assert.equal(r.custom.name, "MiG-29");
+  assert.equal(r.custom.mass, 18100);
+  assert.equal(r.custom.afterburner, true);
+  assert.equal(r.custom.stats?.speed, 90);
+  assert.ok(r.ignored.some((i) => i.field === "fuelKg")); // None -> null -> ignorado com aviso
+});
+
+test("limpeza: entidades HTML e texto ao redor sem cerca", () => {
+  const cur = baseCustom();
+  const dirty = "Segue o JSON:\n{&quot;name&quot;: &quot;Rafale&quot;, &quot;topKmh&quot;: 2222}\nQualquer dúvida, avise!";
+  const r = applyLlmSpec(cur, dirty);
+  assert.equal(r.error, undefined);
+  assert.equal(r.custom.name, "Rafale");
+  assert.equal(r.custom.topKmh, 2222);
+  assert.ok(r.cleaningNotes.some((n) => /entidades HTML/.test(n)));
+  assert.ok(r.cleaningNotes.some((n) => /fora do JSON/.test(n)));
+});
+
+test("limpeza: irrecuperável explica em PT e não aplica nada", () => {
+  const cur = baseCustom();
+  const cortado = applyLlmSpec(cur, "{\"name\": \"F-15\", \"mass\": 308");
+  assert.ok(cortado.error && /cortado|incompleto/.test(cortado.error));
+  assert.equal(cortado.custom, cur);
+  const semJson = applyLlmSpec(cur, "desculpe, não encontrei os dados dessa aeronave.");
+  assert.ok(semJson.error && /não encontrei/.test(semJson.error));
+  assert.equal(semJson.cleanedText, undefined); // não apaga a caixa à toa
+});
