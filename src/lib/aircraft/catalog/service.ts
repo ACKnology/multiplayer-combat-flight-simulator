@@ -355,6 +355,31 @@ export async function deleteAircraftCatalog(aircraftId: string, deps: CatalogDep
   return { aircraftId, deleted: Boolean(asset) || custom, custom };
 }
 
+/**
+ * Exclui UMA versão do catálogo: apaga só os arquivos dela (GLB, manifesto,
+ * miniatura e texturas) e a linha da versão. Outras versões e os parâmetros
+ * custom-* ficam intactos.
+ * Segurança: versão ATIVA com outras versões disponíveis é BLOQUEADA — ative
+ * outra antes, para o hangar nunca ficar sem modelo em silêncio. Se for a
+ * única versão (ativa ou não), exclui e a aeronave fica sem GLB: nas
+ * existentes o procedural continua; nas custom-* ela sai do hangar até
+ * salvar/ativar de novo, mas os parâmetros NÃO são apagados.
+ */
+export async function deleteVersionCatalog(aircraftId: string, version: number, deps: CatalogDeps): Promise<{ aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number }> {
+  const { asset, row } = await loadVersion(aircraftId, version, deps);
+  const versions = await deps.repo.listVersions(asset.id);
+  const wasActive = asset.activeVersion === version || row.status === "active";
+  if (wasActive && versions.length > 1) {
+    throw new CatalogError(409, `a versão ${version} está ATIVA — ative outra versão antes de excluí-la, para a aeronave não ficar sem modelo no hangar`);
+  }
+  const keys = new Set<string>([row.storageKey, row.manifestKey]);
+  if (row.thumbnailKey) keys.add(row.thumbnailKey);
+  for (const t of row.textures) keys.add(assetKey(aircraftId, version, `textures/${t}`));
+  for (const k of keys) await deps.storage.delete(k).catch(() => undefined);
+  await deps.repo.deleteVersion(asset.id, version);
+  return { aircraftId, version, deleted: true, wasActive, remainingVersions: versions.length - 1 };
+}
+
 /** Manifesto de uma versão específica (para "TESTAR VERSÃO"). */
 export async function getVersionManifest(aircraftId: string, version: number, deps: CatalogDeps) {
   const { row } = await loadVersion(aircraftId, version, deps);

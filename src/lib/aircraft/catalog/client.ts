@@ -253,6 +253,11 @@ export async function versionRef(aircraftId: string, version: number): Promise<I
   };
 }
 
+/** Exclui UMA versão do catálogo (admin). Ativa com outras disponíveis: bloqueada no servidor. */
+export async function deleteVersionRemote(aircraftId: string, version: number): Promise<{ aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number }> {
+  return (await fetchJson<{ result: { aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number } }>(`${API}/${aircraftId}/versions/${version}`, { method: "DELETE", headers: adminHeaders(), timeoutMs: 120000 })).result;
+}
+
 /** Exclui a aeronave do catálogo/banco (admin). Nas existentes remove só o GLB. */
 export async function deleteAircraftRemote(aircraftId: string): Promise<{ aircraftId: string; deleted: boolean; custom: boolean }> {
   return (await fetchJson<{ result: { aircraftId: string; deleted: boolean; custom: boolean } }>(`${API}/${aircraftId}`, { method: "DELETE", headers: adminHeaders(), timeoutMs: 120000 })).result;

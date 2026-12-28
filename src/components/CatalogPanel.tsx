@@ -14,7 +14,7 @@ import type { LabConfig } from "@/lib/aircraft/articulation";
 import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestEmitter, type ManifestLight, type ManifestMaterialRef } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
-  activateVersionRemote, deleteAircraftRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
+  activateVersionRemote, deleteAircraftRemote, deleteVersionRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
   validateVersionRemote, versionRef, type CatalogDto, type CatalogEntryDto, type ImportedModelRef, type VersionSummaryDto,
 } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
@@ -97,6 +97,7 @@ export default function CatalogPanel(p: Props) {
     if (p.initialAircraftId) setAircraftId(p.initialAircraftId);
   }, [p.initialAircraftId]);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<number | null>(null);
   // parâmetros da aeronave nova (padrões de caça leve, editáveis)
   const [custom, setCustom] = useState<CustomAircraftParams>(() => {
     const b = byId("f16");
@@ -462,9 +463,45 @@ export default function CatalogPanel(p: Props) {
               {v.status === "validated" && (
                 <button onClick={() => void act(`Ativando v${v.version}…`, () => activateVersionRemote(effectiveId, v.version), `Versão ${v.version} ATIVA — o hangar e o voo passam a usá-la.`)} disabled={Boolean(busy)} className={`${btn} border-emerald-700 bg-emerald-950/50 px-1.5 py-1 text-emerald-300 hover:border-emerald-400`}><Power size={10} /> ATIVAR</button>
               )}
+              <button data-testid={`catalog-delete-version-${v.version}`} onClick={() => setConfirmDeleteVersion(confirmDeleteVersion === v.version ? null : v.version)} disabled={Boolean(busy)} className={`${btn} border-red-900/70 bg-red-950/30 px-1.5 py-1 text-red-300 hover:border-red-500`} title={`Excluir somente a versão ${v.version}`}><Trash2 size={10} /></button>
             </div>
           ))}
         </div>
+        {confirmDeleteVersion !== null && entry?.versions.some((v) => v.version === confirmDeleteVersion) && (() => {
+          const v = entry.versions.find((x) => x.version === confirmDeleteVersion)!;
+          const isActive = entry.activeVersion === v.version || v.status === "active";
+          const only = entry.versions.length === 1;
+          const blocked = isActive && !only;
+          return (
+            <div className="mt-1.5 rounded border border-red-700/70 bg-red-950/40 p-2" data-testid="catalog-delete-version-confirm">
+              <p className="text-[9px] leading-4 text-red-200">
+                {blocked
+                  ? <>A <b>versão {v.version}</b> está <b>ATIVA</b> e há outras versões: ative outra versão antes de excluir esta, para a aeronave não ficar sem modelo no hangar.</>
+                  : <>Excluir <b>somente a versão {v.version}</b> ({STATUS[v.status][0].toLowerCase()}, {mb(v.fileSize)})? O GLB, as texturas e o manifesto dela serão apagados do banco; as outras versões{isCustomAircraftId(effectiveId) ? " e os parâmetros da aeronave" : ""} ficam intactos.
+                    {only && (isCustomAircraftId(effectiveId)
+                      ? " É a ÚNICA versão: a aeronave fica sem GLB e sai do hangar até salvar/ativar de novo — os parâmetros NÃO são apagados."
+                      : " É a ÚNICA versão: a aeronave fica sem GLB e o hangar volta ao modelo procedural.")}</>}
+              </p>
+              <div className="mt-1.5 flex gap-1.5">
+                {!blocked && (
+                  <button
+                    data-testid="catalog-delete-version-yes"
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      setAdminToken(token.trim());
+                      void act(`Excluindo versão ${v.version}…`, async () => {
+                        await deleteVersionRemote(effectiveId, v.version);
+                        setConfirmDeleteVersion(null);
+                      }, `Versão ${v.version} excluída do catálogo.`);
+                    }}
+                    className={`${btn} flex-1 border-red-500 bg-red-700 text-white hover:bg-red-600`}
+                  >SIM, EXCLUIR v{v.version}</button>
+                )}
+                <button onClick={() => setConfirmDeleteVersion(null)} className={`${btn} flex-1 border-slate-700 bg-slate-900 text-slate-300`}>{blocked ? "ENTENDI" : "CANCELAR"}</button>
+              </div>
+            </div>
+          );
+        })()}
         <button
           data-testid="catalog-rollback"
           onClick={() => void act("Voltando à versão anterior…", () => rollbackRemote(effectiveId), "Versão anterior reativada.")}

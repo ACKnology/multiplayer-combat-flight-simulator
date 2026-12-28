@@ -14,7 +14,7 @@ import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
 import { canActivate, planActivation, pickRollbackTarget, applyChanges, statusAfterValidation, type VersionLike } from "../versioning";
 import { MemoryCatalogRepository } from "../repository";
 import {
-  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog, deleteAircraftCatalog,
+  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog, deleteAircraftCatalog, deleteVersionCatalog,
   readVersionFile, listCatalog, sha256Hex, CatalogError, type CatalogDeps,
 } from "../service";
 import { syntheticAircraftGlb, syntheticF16Manifest, SYNTHETIC_LAB, SYNTHETIC_NODES } from "../testModel";
@@ -773,4 +773,34 @@ test("ajustes de material: roughness/metalness/alpha persistem, clamp, antigo in
   assert.equal(r.manifest!.materials[1].roughness, 1);
   assert.equal(r.manifest!.materials[1].opacity, 0);
   assert.equal(r.manifest!.materials[2].opacity, undefined);
+});
+
+test("excluir UMA versão: apaga só ela; ativa com outras bloqueia; única exclui sem apagar parâmetros", async () => {
+  const d = deps();
+  const manifest = { ...f16Manifest(), id: "custom-gripen", name: "Gripen E", customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400 } };
+  for (const tag of ["v1", "v2"] as const) {
+    await createDraftVersion({ aircraftId: "custom-gripen", model: { name: "g.glb", bytes: syntheticAircraftGlb(tag) }, manifest: enc(manifest), thumbnail: { name: "t.webp", bytes: WEBP } }, d);
+  }
+  await validateVersion("custom-gripen", 1, d);
+  await validateVersion("custom-gripen", 2, d);
+  await activateVersion("custom-gripen", 2, d);
+  // ativa com outra disponível: bloqueia
+  await assert.rejects(() => deleteVersionCatalog("custom-gripen", 2, d), /ATIVA/);
+  // exclui a v1 (não ativa): só ela some
+  const r = await deleteVersionCatalog("custom-gripen", 1, d);
+  assert.deepEqual(r, { aircraftId: "custom-gripen", version: 1, deleted: true, wasActive: false, remainingVersions: 1 });
+  assert.equal(await d.storage.get("aircraft/custom-gripen/v1/model.glb"), null);
+  assert.ok(await d.storage.get("aircraft/custom-gripen/v2/model.glb"), "v2 intacta");
+  let cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, 2);
+  assert.ok(cat.customSpec, "parâmetros preservados");
+  // agora v2 é a única (e ativa): exclui, fica sem GLB, parâmetros ficam
+  const r2 = await deleteVersionCatalog("custom-gripen", 2, d);
+  assert.equal(r2.wasActive, true);
+  assert.equal(r2.remainingVersions, 0);
+  cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, null);
+  assert.equal(cat.versions.length, 0);
+  assert.ok(cat.customSpec, "parâmetros NÃO apagados ao excluir a única versão");
+  await assert.rejects(() => deleteVersionCatalog("custom-gripen", 9, d), /inexistente/);
 });

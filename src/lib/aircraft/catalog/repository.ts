@@ -55,6 +55,8 @@ export interface CatalogRepository {
   applyActivation(assetId: number, changes: StatusChange[], active: VersionRow | null): Promise<void>;
   /** exclui o registro do catálogo e todas as versões (arquivos são apagados pelo serviço) */
   deleteAsset(aircraftId: string): Promise<void>;
+  /** exclui UMA versão (arquivos são apagados pelo serviço); se era a ativa, limpa o ponteiro */
+  deleteVersion(assetId: number, version: number): Promise<void>;
   listCustomSpecs(): Promise<CustomSpecRow[]>;
   upsertCustomSpec(id: string, params: CustomAircraftParams): Promise<void>;
   deleteCustomSpec(id: string): Promise<void>;
@@ -113,6 +115,13 @@ export class MemoryCatalogRepository implements CatalogRepository {
     a.thumbnailKey = active?.thumbnailKey ?? null;
     a.fileSize = active?.fileSize ?? 0;
     a.updatedAt = new Date();
+  }
+  async deleteVersion(assetId: number, version: number) {
+    this.versions = this.versions.filter((v) => !(v.assetId === assetId && v.version === version));
+    const a = this.assets.find((x) => x.id === assetId);
+    if (a && a.activeVersion === version) {
+      a.activeVersion = null; a.storageKey = null; a.manifestKey = null; a.thumbnailKey = null; a.fileSize = 0; a.updatedAt = new Date();
+    }
   }
   async deleteAsset(aircraftId: string) {
     const a = this.assets.find((x) => x.aircraftId === aircraftId);

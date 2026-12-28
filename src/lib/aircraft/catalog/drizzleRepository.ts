@@ -82,6 +82,15 @@ export class DrizzleCatalogRepository implements CatalogRepository {
         .where(eq(aircraftAssets.id, assetId));
     });
   }
+  async deleteVersion(assetId: number, version: number) {
+    await this.db.transaction(async (tx) => {
+      await tx.delete(aircraftAssetVersions).where(and(eq(aircraftAssetVersions.assetId, assetId), eq(aircraftAssetVersions.version, version)));
+      // se era a ativa, limpa o ponteiro (nunca aponta para versão apagada)
+      await tx.update(aircraftAssets)
+        .set({ activeVersion: null, storageKey: null, manifestKey: null, thumbnailKey: null, fileSize: 0, updatedAt: new Date() })
+        .where(and(eq(aircraftAssets.id, assetId), eq(aircraftAssets.activeVersion, version)));
+    });
+  }
   async deleteAsset(aircraftId: string) {
     // versões caem por cascade (FK onDelete cascade)
     await this.db.delete(aircraftAssets).where(eq(aircraftAssets.aircraftId, aircraftId));
