@@ -2060,6 +2060,8 @@ export class FlightEngine {
           camVel: this.camVel,
           followingExternal: true,
           isJetOverride: followed.isJet,
+          rollSpeed: followed.info.onGround ? Math.hypot(followed.vel.x, followed.vel.z) : 0,
+          rollPaved: Boolean(insideRunway(this.layout, followed.pos.x, followed.pos.z, 14)) || this.terrain.flatWeight(followed.pos.x, followed.pos.z) > 0.9,
         });
       } else {
         this.audio.update({
@@ -2078,6 +2080,10 @@ export class FlightEngine {
           srcFwd: fwd,
           camPos: this.camera.position,
           camVel: this.camVel,
+          // rolagem do pneu: só apoiado no solo com trem baixado; pavimento
+          // pela mesma heurística da poeira (pista/pátio x terra/grama)
+          rollSpeed: contactNow && this.gearPos > 0.5 && !this.crashed ? Math.hypot(this.vel.x, this.vel.z) : 0,
+          rollPaved: Boolean(insideRunway(this.layout, this.pos.x, this.pos.z, 14)) || this.terrain.flatWeight(this.pos.x, this.pos.z) > 0.9,
         });
       }
     }

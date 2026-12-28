@@ -24,6 +24,10 @@ export interface AudioParams {
   /** quando true (acompanhando voo ADS-B), modula com base no modelo seguido */
   followingExternal?: boolean;
   isJetOverride?: boolean;
+  /** velocidade no solo (m/s) com rodas apoiadas; 0 = sem rolagem (voo/parado) */
+  rollSpeed?: number;
+  /** true = asfalto/pista pavimentada; false = terra/areia/grama */
+  rollPaved?: boolean;
 }
 
 /**
@@ -81,6 +85,16 @@ export class FlightAudio {
 
   private avionicsOsc: OscillatorNode;
   private avionicsGain: GainNode;
+
+  // rolagem do pneu no solo (duas camadas com crossfade por pavimento)
+  private rollPavedSrc: AudioBufferSourceNode;
+  private rollPavedFilter: BiquadFilterNode;
+  private rollPavedGain: GainNode;
+  private rollRoughSrc: AudioBufferSourceNode;
+  private rollRoughFilter: BiquadFilterNode;
+  private rollRoughGain: GainNode;
+  private rollJointDist = 0; // metros desde a última junta do pavimento
+  private lastUpdateT = 0;
 
   private pinkBuf: AudioBuffer;
   private brownBuf: AudioBuffer;
@@ -248,6 +262,27 @@ export class FlightAudio {
     this.avionicsGain.gain.value = 0;
     this.avionicsOsc.connect(this.avionicsGain).connect(master);
     this.avionicsOsc.start();
+
+    // ---- 9. Rolagem do pneu: asfalto liso (ruído rosa médio-agudo, contínuo)
+    //         x terra/areia (ruído marrom grave, áspero e irregular).
+    //         As duas camadas rodam sempre; o crossfade é só nos ganhos.
+    this.rollPavedSrc = this.loopSrc(this.pinkBuf);
+    this.rollPavedFilter = ctx.createBiquadFilter();
+    this.rollPavedFilter.type = "bandpass";
+    this.rollPavedFilter.frequency.value = 800;
+    this.rollPavedFilter.Q.value = 0.65;
+    this.rollPavedGain = ctx.createGain();
+    this.rollPavedGain.gain.value = 0;
+    this.rollPavedSrc.connect(this.rollPavedFilter).connect(this.rollPavedGain).connect(master);
+
+    this.rollRoughSrc = this.loopSrc(this.brownBuf);
+    this.rollRoughFilter = ctx.createBiquadFilter();
+    this.rollRoughFilter.type = "lowpass";
+    this.rollRoughFilter.frequency.value = 260;
+    this.rollRoughFilter.Q.value = 0.9;
+    this.rollRoughGain = ctx.createGain();
+    this.rollRoughGain.gain.value = 0;
+    this.rollRoughSrc.connect(this.rollRoughFilter).connect(this.rollRoughGain).connect(master);
   }
 
   private loopSrc(buf: AudioBuffer): AudioBufferSourceNode {
@@ -413,6 +448,49 @@ export class FlightAudio {
     const buffetAmt = clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
     this.buffetGain.gain.setTargetAtTime(buffetAmt, t, 0.12);
     this.buffetFilter.frequency.setTargetAtTime(160 + p.inCloud * 240 + p.spoilerPos * 180 + gBuffet * 260, t, 0.12);
+
+    // 6. Rolagem do pneu no solo: só com rodas apoiadas e rolando; o timbre
+    //    denuncia a superfície pelo ouvido (asfalto liso x terra/areia áspera)
+    const rollDt = this.lastUpdateT > 0 ? clamp(t - this.lastUpdateT, 0, 0.1) : 0;
+    this.lastUpdateT = t;
+    const gs = Math.max(0, p.rollSpeed ?? 0);
+    const rollFrac = clamp((gs - 1.2) / 52, 0, 1); // devagar quase nada; corrida de decolagem presente
+    const rollVol = Math.pow(rollFrac, 1.35) * (p.cockpit ? 0.17 : 0.13 * distAtt);
+    const paved = p.rollPaved !== false;
+    // crossfade curto ao trocar de superfície / sair do solo / parar (sem clique)
+    this.rollPavedGain.gain.setTargetAtTime(paved ? rollVol : 0, t, 0.09);
+    // terra/areia: intensidade irregular (terreno), sorteada a cada frame e suavizada
+    const roughJitter = 0.72 + Math.random() * 0.55;
+    this.rollRoughGain.gain.setTargetAtTime(paved ? 0 : rollVol * 1.25 * roughJitter, t, 0.05);
+    // timbre acompanha a velocidade
+    this.rollPavedFilter.frequency.setTargetAtTime(clamp(520 + gs * 16, 520, 2400), t, 0.08);
+    this.rollPavedSrc.playbackRate.setTargetAtTime(clamp(0.8 + gs / 90, 0.8, 1.7) * doppler, t, 0.08);
+    this.rollRoughFilter.frequency.setTargetAtTime(clamp(150 + gs * 4.5, 150, 460), t, 0.08);
+    this.rollRoughSrc.playbackRate.setTargetAtTime(clamp(0.65 + gs / 70, 0.65, 1.8) * doppler, t, 0.05);
+    // batidinhas das juntas do pavimento, ritmadas pela distância percorrida
+    if (paved && gs > 7 && rollDt > 0) {
+      this.rollJointDist += gs * rollDt;
+      if (this.rollJointDist >= 15) {
+        this.rollJointDist = 0;
+        this.jointThump(rollVol * 0.85);
+      }
+    } else if (!paved) this.rollJointDist = 0;
+  }
+
+  /** Batidinha surda de junta de pavimento (tum... tum... na corrida) */
+  private jointThump(vol: number) {
+    if (this.disposed || vol <= 0.004) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    o.type = "sine";
+    o.frequency.setValueAtTime(96, t);
+    o.frequency.exponentialRampToValueAtTime(48, t + 0.07);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    o.connect(g).connect(this.master);
+    o.start(t);
+    o.stop(t + 0.1);
   }
 
   /** Som mecânico: trem de pouso abrindo/fechando (bomba hidráulica + fluxo) */
