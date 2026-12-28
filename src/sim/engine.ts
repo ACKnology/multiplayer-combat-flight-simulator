@@ -5,7 +5,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { byId, computeMassKg, type AircraftSpec, type WeaponKind } from "./aircraft";
-import { buildAircraft, makeLabel, type AircraftModel } from "./models";
+import { applyLightBrightness, beaconOnAt, buildAircraft, makeLabel, strobeOnAt, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
 import { GeoFrame, type MapProvider } from "./geo";
@@ -17,9 +17,10 @@ import { TrafficSystem } from "./traffic";
 import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic";
 import { Precip } from "./precip";
 import { FlightAudio, type RollSurface } from "./sound";
-import { deriveParams, stepFlight, collisionDamage, type FlightParams, type FlightState } from "./flightModel";
+import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
-  classifyImpact, aeroDamage, stepOverspeed, PART_LABEL,
+  classifyImpact, aeroDamage, stepOverspeed, PART_LABEL, BREAKUP_PARTS,
+  explosionSize, explosionThreshold, fireIntensity,
   type PartId, type ImpactResult, type ContactKind, type OverspeedState,
 } from "./damageModel";
 import type { WeatherRadarCell } from "./clouds";
@@ -27,6 +28,7 @@ import { createAircraftVisual, defaultMaxTextureSize, type VisualDiagnostics } f
 import type { ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { tzOf, type Airport } from "./airports";
+import { headLookTarget, stepHeadLook, HEAD_LEAN_MAX_M, type HeadLookState } from "./headLook";
 import { DEFAULT_WX, airDensity, fetchWeather, startEpoch, windKt, windText, type Weather } from "./weather";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
@@ -263,8 +265,8 @@ export class FlightEngine {
   /** posição do cursor na tela e zero do manche (onde o mouse-controle foi acionado) */
   private cursor = { x: 0, y: 0 };
   private mouseZero = { x: 0, y: 0 };
-  /** cabeça do piloto no cockpit (A/D): guinada atual da câmera, rad (+ = esquerda) */
-  private headYaw = 0;
+  /** cabeça do piloto no cockpit (W cima · S lean p/ frente · A/D lados) */
+  private head: HeadLookState = { yaw: 0, pitch: 0, lean: 0 };
   /** estado do heat haze das exaustões p/ o passe de pós-processamento */
   private heat = { strength: 0, length: 8, radius: 0.5 };
   private heatPass: ShaderPass | null = null;
@@ -385,6 +387,8 @@ export class FlightEngine {
     // crateras sobre pista se recompõem no prazo dos prédios (150 s);
     // fora da pista ficam no cenário (pedido do Chris, 28/12/2026)
     this.scars.runwayTest = (x, z) => !!insideRunway(this.layout, x, z, 6);
+    // recuperação do cenário num relógio só: guerra pausa prédios E crateras
+    this.scars.recovery = this.registry.recovery;
     this.fx.scars = this.scars;
     this.precip = new Precip(this.scene);
     this.model = buildAircraft(this.spec, opts.callsign);
@@ -401,6 +405,7 @@ export class FlightEngine {
 
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
+    window.addEventListener("blur", this.onBlur);
     window.addEventListener("resize", this.onResize);
     window.addEventListener("mousemove", this.onMouseMove);
     window.addEventListener("pointerup", this.onPointerUp);
@@ -607,7 +612,7 @@ export class FlightEngine {
       `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · N freio aerodinâmico · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/X flares/chaff · botão direito/O mouse-controle · A/D olhar lados (cabine) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · N freio aerodinâmico · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/X flares/chaff · botão direito/O mouse-controle · W/S/A/D cabeça na cabine (W cima · S chegar frente/painel · A/D lados) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -650,8 +655,10 @@ export class FlightEngine {
 
   // ------------------------------------------------------------ input
   private onKeyDown = (e: KeyboardEvent) => {
-    const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const el = e.target as HTMLElement;
+    const tag = el?.tagName;
+    // digitando no chat/inputs (incl. contentEditable) nenhuma tecla voa nem vira a cabeça
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
     this.initAudio();
     const c = e.code;
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab", "Backspace"].includes(c)) e.preventDefault();
@@ -761,6 +768,8 @@ export class FlightEngine {
       : "🖱 Mouse normal — clique nos painéis, arraste no fundo para orbitar a câmera externa, roda = zoom. Botão direito ou O reativa o mouse-controle.", "system");
   }
   private onKeyUp = (e: KeyboardEvent) => { this.keys.delete(e.code); if (e.code === this.brakeKeyCode) this.brakeKeyCode = null; };
+  /** perder o foco da janela solta tudo (senão W/A/D etc. ficam "presos" sem keyup) */
+  private onBlur = () => { this.keys.clear(); this.brakeKeyCode = null; };
   private onMouseMove = (e: MouseEvent) => {
     this.cursor = { x: e.clientX, y: e.clientY };
     if (this.mouseMode) {
@@ -873,6 +882,18 @@ export class FlightEngine {
     if (open) this.blip(1180, 0.07, 0.07, "square");
     else this.blip(760, 0.06, 0.05, "square");
     this.noiseBurst(0.1, 0.05, 2400, "bandpass");
+  }
+
+  /** dados p/ a torre do simulador controlar o ADS-B em aproximação (item 16) */
+  adsbTowerData() {
+    const r = this.layout.active;
+    const dx = this.pos.x - r.cx, dz = this.pos.z - r.cz;
+    const along = dx * r.ux + dz * r.uz;
+    const across = -dx * r.uz + dz * r.ux;
+    return {
+      contacts: this.live.approachContacts(),
+      playerOnRunway: this.onGroundNow && Math.abs(across) <= r.wid / 2 + 25 && Math.abs(along) <= r.len / 2,
+    };
   }
 
   /** tráfego real ADS-B — tecla U */
@@ -1004,12 +1025,16 @@ export class FlightEngine {
   toggleWar() {
     if (this.crashed) return;
     this.warDeclared = !this.warDeclared;
+    // em guerra NENHUM dano do cenário se recupera (prédios, pista,
+    // crateras, SAMs, reparo no pátio): o relógio de recuperação pausa
+    // e, no cessar-fogo, retoma de onde parou
+    this.registry.recovery.setWar(this.warDeclared, performance.now());
     if (!this.warDeclared) this.weapons?.standDown();
     this.opts.onRadio(
       "SISTEMA",
       this.warDeclared
-        ? "⚔ GUERRA DECLARADA — sítios SAM liberados para rastrear e disparar contra você. (W = cessar-fogo)"
-        : "🕊 CESSAR-FOGO — paz restabelecida: SAMs param de rastrear/disparar e mísseis em voo perdem a guiagem. (* declara guerra de novo)",
+        ? "⚔ GUERRA DECLARADA — sítios SAM liberados para rastrear e disparar contra você. Nada do cenário se recupera enquanto durar a guerra. (* = cessar-fogo)"
+        : "🕊 CESSAR-FOGO — paz restabelecida: SAMs param de rastrear/disparar, mísseis em voo perdem a guiagem e a recuperação do cenário retoma de onde parou. (* declara guerra de novo)",
       "system"
     );
   }
@@ -1045,6 +1070,13 @@ export class FlightEngine {
   setOceanOffset(m: number) {
     this.oceanOffset = Math.min(100, Math.max(-100, m));
     if (this.ready) this.world.setOceanOffset(this.oceanOffset);
+  }
+
+  /** brilho das luzes das aeronaves (Opções): 1 = forte atual; vale p/ jogador
+      (procedural/GLB/custom), NPCs, tráfego ao vivo e remotos, atuais e futuros */
+  lightBrightness = 1;
+  setLightBrightness(v: number) {
+    this.lightBrightness = applyLightBrightness(this.scene, v);
   }
 
   setDepthOptions(o: { waterPolygonOffset: boolean; dynamicNearFar: boolean }) {
@@ -1235,6 +1267,19 @@ export class FlightEngine {
   // ------------------------------------------------------------ queda / renascimento
 
   // ------------------------------------------------ dano realista
+  /** combustível atual a bordo (kg) — qualquer aeronave, não só caça */
+  private fuelKgNow(): number {
+    return Math.max(0, this.fuel) * this.spec.fuelKg;
+  }
+
+  /** explosão ao bater no solo caindo como destroço: velocidade de
+   *  impacto × combustível atual; 0 = despedaça com fogo, sem bola */
+  private wreckBlastSize(speed: number): number {
+    const fuelKg = this.fuelKgNow();
+    return speed >= explosionThreshold(fuelKg, "nose")
+      ? explosionSize(this.spec.span, fuelKg, speed) : 0;
+  }
+
   /** posição aproximada da peça no referencial da aeronave (p/ efeito/origem do destroço) */
   private partLocalPos(part: PartId): THREE.Vector3 {
     const s = this.spec;
@@ -1245,6 +1290,11 @@ export class FlightEngine {
       case "flapR": return new THREE.Vector3(s.span * 0.18, 0, s.length * 0.1);
       case "elevator": return new THREE.Vector3(0, s.length * 0.02, s.length * 0.42);
       case "rudder": return new THREE.Vector3(0, s.length * 0.14, s.length * 0.42);
+      case "cockpit": return new THREE.Vector3(0, s.cockpit[0] * 0.8, s.cockpit[1]);
+      case "gearL": return new THREE.Vector3(-s.span * 0.11, -s.gearHeight * 0.8, s.length * 0.04);
+      case "gearR": return new THREE.Vector3(s.span * 0.11, -s.gearHeight * 0.8, s.length * 0.04);
+      case "gearNose": return new THREE.Vector3(0, -s.gearHeight * 0.8, -s.length * 0.3);
+      case "fuselage": return new THREE.Vector3(0, 0, s.length * 0.18);
     }
   }
 
@@ -1262,6 +1312,9 @@ export class FlightEngine {
       const piv = this.model.spoilers[side < 0 ? 0 : 1];
       if (piv && piv.parent === this.model.group) return piv;
     }
+    // trem/fuselagem: sem nó único separável no procedural/GLB típico —
+    // o chamador gera fragmento independente e esconde o trem inteiro
+    if (part === "gearL" || part === "gearR" || part === "gearNose" || part === "fuselage") return null;
     const nameRe: Record<PartId, RegExp> = {
       wingL: /(wing|asa|aileron).*(left|_l\b|-l\b|esq)/i,
       wingR: /(wing|asa|aileron).*(right|_r\b|-r\b|dir)/i,
@@ -1269,6 +1322,8 @@ export class FlightEngine {
       flapR: /flap.*(right|_r\b|-r\b|dir)/i,
       elevator: /(elevator|profundor|stabil|hstab|tailplane)/i,
       rudder: /(rudder|leme|vstab|fin\b|deriva)/i,
+      cockpit: /(canopy|cockpit|cabine)/i,
+      gearL: /$^/, gearR: /$^/, gearNose: /$^/, fuselage: /$^/,
     };
     let named: THREE.Object3D | null = null;
     this.model.group.traverse((o) => {
@@ -1299,6 +1354,11 @@ export class FlightEngine {
       } else if (part === "rudder") {
         if (c.z < s.length * 0.24 || sz.y < s.length * 0.08 || sz.y < sz.x) return;
         score = sz.y;
+      } else if (part === "cockpit") {
+        // canopy procedural: bolha de vidro sobre a cabine, à frente do CG
+        if (Math.abs(c.x) > s.span * 0.12 || c.y < 0.1 || Math.abs(c.z - s.cockpit[1]) > s.length * 0.22) return;
+        if (sz.x > s.span * 0.3 || sz.z > s.length * 0.4) return;
+        score = sz.z;
       } else return;
       if (score > bestScore) { bestScore = score; best = o; }
     });
@@ -1307,16 +1367,26 @@ export class FlightEngine {
 
   /** Desprende a peça: ela sai voando e cai independente (gravidade+rotação,
    *  sem fogo), e a aeronave perde aquela superfície no modelo por pontos. */
-  private detachPart(part: PartId, cause: string) {
+  private detachPart(part: PartId, cause: string, quiet = false) {
     if (this.lostParts.has(part) || this.crashed) return;
     this.lostParts.add(part);
     const at = this.model.group.localToWorld(this.partLocalPos(part));
     this.fx.breakBurst(at, this.spec.span, this.vel);
-    this.audio?.playBreak();
-    this.opts.onRadio("SISTEMA", `⚠ ${PART_LABEL[part].toUpperCase()} SE DESPRENDEU — ${cause}!`, "system");
+    if (!quiet) {
+      this.audio?.playBreak();
+      this.opts.onRadio("SISTEMA", `⚠ ${PART_LABEL[part].toUpperCase()} SE DESPRENDEU — ${cause}!`, "system");
+    }
+    // trem arrancado some do modelo (fragmentos voam p/ os lados abaixo)
+    if (part === "gearL" || part === "gearR" || part === "gearNose") this.model.gear.visible = false;
     const node = this.findPartNode(part);
-    const sep = new THREE.Vector3(part.endsWith("L") ? -4 : part.endsWith("R") ? 4 : 0, 2.5, 3)
-      .applyQuaternion(this.quat);
+    const sepLocal =
+      part === "gearL" ? new THREE.Vector3(-9, 3.5, 1)
+      : part === "gearR" ? new THREE.Vector3(9, 3.5, 1)
+      : part === "gearNose" ? new THREE.Vector3(2, 3, -6)
+      : part === "cockpit" ? new THREE.Vector3(1.5, 6, -5)
+      : part === "fuselage" ? new THREE.Vector3(-5, 4, 6)
+      : new THREE.Vector3(part.endsWith("L") ? -5 : part.endsWith("R") ? 5 : 0, 3, 3.5);
+    const sep = sepLocal.applyQuaternion(this.quat);
     if (node && node.parent) {
       this.detachedNodes.push({
         node, parent: node.parent, pos: node.position.clone(),
@@ -1331,8 +1401,10 @@ export class FlightEngine {
     } else {
       // sem nó identificável: fragmento genérico (perda aerodinâmica igual)
       this.fx.dropWreck({
-        obj: null, pos: at, vel: this.vel.clone().multiplyScalar(0.9).add(sep),
-        quat: this.quat.clone(), span: this.spec.span * 0.22, quiet: true,
+        obj: null, pos: at, vel: this.vel.clone().multiplyScalar(0.88).add(sep),
+        quat: this.quat.clone(),
+        span: this.spec.span * (part === "fuselage" ? 0.4 : part === "cockpit" ? 0.18 : 0.22),
+        quiet: true,
       });
     }
   }
@@ -1349,8 +1421,15 @@ export class FlightEngine {
     }
     this.detachedNodes = [];
     this.lostParts.clear();
+    this.model.gear.visible = true;
     this.overspeedSt = { stress: 0, warning: 0 };
     this.weaponShedStage = 0;
+  }
+
+  /** desmontagem completa silenciosa (impacto duro/explosão/dano fatal):
+   *  asa cai, cabine sai, trem voa p/ os lados — peças independentes */
+  private breakup(cause: string) {
+    for (const part of BREAKUP_PARTS) this.detachPart(part, cause, true);
   }
 
   /**
@@ -1360,11 +1439,12 @@ export class FlightEngine {
    * catastrófico em terra) explosão. Devolve true se a aeronave acabou.
    */
   private applyImpact(r: ImpactResult, cause: string, by: string | null = null): boolean {
-    for (const p of r.parts) this.detachPart(p, cause);
-    if (r.explode) { this.crash(cause, by); return true; }
+    // despedaçamento em lote é silencioso (um aviso só, no desfecho)
+    for (const p of r.parts) this.detachPart(p, cause, r.wrecked);
+    if (r.explode) { this.crash(cause, by, r); return true; }
     if (r.wrecked) {
       const water = r.splash > 0;
-      this.crashWreck(cause, by, water, Math.max(r.severity, r.splash));
+      this.crashWreck(cause, by, water, Math.max(r.severity, r.splash), r);
       return true;
     }
     this.hp -= r.hpFrac * this.hpMax;
@@ -1382,8 +1462,10 @@ export class FlightEngine {
 
   /** Destroço sem explosão: amassou/despedaçou e ficou inutilizável (ou
    *  amerissou: splash enorme, boia um pouco e afunda devagar, sem fogo). */
-  private crashWreck(cause: string, by: string | null, water: boolean, severity: number) {
+  private crashWreck(cause: string, by: string | null, water: boolean, severity: number, impact?: ImpactResult) {
     if (this.crashed) return;
+    // dano fatal sem classificação (tiro no solo etc.) também despedaça
+    if (!water && !impact) this.breakup(cause);
     this.crashed = true;
     this.crashKind = water ? "water" : "wreck";
     this.crashTimer = 10;
@@ -1401,27 +1483,34 @@ export class FlightEngine {
     } else {
       this.audio?.playImpact(Math.max(0.5, severity));
       this.fx.dust(this.pos.clone().setY(gy + 1), false);
-      this.fx.breakBurst(this.pos.clone(), this.spec.span, this.vel);
-      // fumaça do destroço, sem bola de fogo
-      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.16, 30000, undefined, true);
-      this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(7, this.spec.span * 0.45), 30000);
+      this.fx.breakBurst(this.pos.clone(), this.spec.span * 1.3, this.vel);
+      // MUITO fogo e fumaça proporcionais a combustível × impacto,
+      // sem bola de fogo: caça cheio arde enorme, Cessna seco bem menos
+      const fire = impact?.fire ?? fireIntensity(this.fuelKgNow(), 30 + severity * 40);
+      const burnMs = 30000 + fire * 40000;
+      const base = this.pos.clone().setY(gy + 1);
+      if (fire > 0.08) {
+        this.fx.burn(base, this.spec.span * (0.16 + fire * 0.34), burnMs);
+        const side = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
+        this.fx.burn(base.clone().addScaledVector(side, this.spec.span * 0.22), this.spec.span * (0.1 + fire * 0.2), burnMs * 0.8);
+        this.fx.burn(base.clone().addScaledVector(side, -this.spec.span * 0.22), this.spec.span * (0.1 + fire * 0.2), burnMs * 0.8);
+      }
+      this.fx.smokeColumn(base, Math.max(8, this.spec.span * (0.5 + fire * 0.9)), burnMs);
       this.vel.set(0, 0, 0);
     }
     this.opts.onRadio("SISTEMA",
       water
         ? `🌊 ${this.opts.callsign}: ${cause}. Aeronave na água, sem explosão. Renascendo na pista ${this.layout.activeIdent}… (R)`
-        : `🛩 ${this.opts.callsign}: ${cause}. Aeronave destruída no solo, sem explosão. Renascendo na pista ${this.layout.activeIdent}… (R)`,
+        : `🛩 ${this.opts.callsign}: ${cause}. Aeronave despedaçada no solo, sem explosão. Renascendo na pista ${this.layout.activeIdent}… (R)`,
       "system");
     this.opts.onKilled(by, cause);
   }
 
-  private crash(cause: string, by: string | null = null) {
+  private crash(cause: string, by: string | null = null, impact?: ImpactResult) {
     if (this.crashed) return;
-    // Explosão de verdade DESPEDEÇA: peças saem voando e caem independentes
-    // (nunca só uma bolinha de fogo sem destroços).
-    for (const part of ["wingR", "elevator", "rudder"] as PartId[]) {
-      if (!this.lostParts.has(part)) this.detachPart(part, cause);
-    }
+    // Explosão de verdade DESPEDEÇA por completo: asa, cabine, trem e
+    // cauda saem voando e caem independentes (nunca só uma bolinha).
+    this.breakup(cause);
     this.crashed = true;
     this.crashKind = "explosion";
     this.crashTimer = 8; // 3 s vendo a explosão + splash semitransparente (ENTER renasce antes)
@@ -1436,7 +1525,16 @@ export class FlightEngine {
       this.crashWreck(cause, by, true, 0.7);
       return;
     }
-    this.fx.explosion(boomAt, Math.max(30, this.spec.span * 2.1), { groundY: gy, water });
+    // bola de fogo proporcional a combustível × velocidade, em qualquer
+    // aeronave: impacto classificado traz o tamanho; míssil/arma usa o
+    // combustível atual e a velocidade do momento (caça cheio rápido =
+    // explosãozona; Cessna seco lento = bem menor)
+    const blast = impact?.blastSize
+      || explosionSize(this.spec.span, this.fuelKgNow(), Math.max(38, this.vel.length()));
+    this.fx.explosion(boomAt, blast, { groundY: gy, water });
+    if (blast > 42) {
+      this.fx.explosion(boomAt.clone().add(new THREE.Vector3(0, this.spec.span * 0.4, 0)), blast * 0.6, { groundY: gy, water });
+    }
     this.boomSound(0, 40);
     if (this.pos.y - gy > 25) {
       // destruído no céu: o modelo cai pegando fogo com rastro longo e
@@ -1445,15 +1543,22 @@ export class FlightEngine {
       this.model.group.visible = true;
       this.fx.dropWreck({
         obj: this.model.group, pos: this.pos.clone(), vel: this.vel, quat: this.quat, span: this.spec.span,
-        onImpact: (at) => {
-          this.registry.explode(at, Math.max(35, this.spec.span * 1.4), 180, "blast", false, performance.now());
-          this.boomSound(this.camera.position.distanceTo(at), 40);
+        // ao bater no solo: explode só se velocidade × combustível
+        // condizentes; senão despedaça com fogo/fumaça (água: splash)
+        impactBlast: (speed) => this.wreckBlastSize(speed),
+        fire: fireIntensity(this.fuelKgNow(), 55),
+        onImpact: (at, _gy, _water, speed) => {
+          const b = this.wreckBlastSize(speed);
+          if (b > 0) {
+            this.registry.explode(at, Math.max(35, b * 0.9), 180, "blast", false, performance.now());
+            this.boomSound(this.camera.position.distanceTo(at), 40);
+          }
         },
         onDone: () => { this.wreckFalling = false; },
       });
     } else {
-      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.3, 45000);
-      if (!water) this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(16, this.spec.span * 1.1), 60000);
+      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.42, 60000);
+      if (!water) this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(18, this.spec.span * 1.5), 75000);
       this.fx.breakBurst(this.pos.clone(), this.spec.span * 1.4, this.vel);
       // destroço VISÍVEL no solo queimando — nunca some virando só fogo
       this.model.group.visible = true;
@@ -1592,6 +1697,7 @@ export class FlightEngine {
     this.missileGrace = true;
     this.leftGroundAt = null;
     this.warDeclared = false; // renasce em paz: declarar guerra de novo com *
+    this.registry.recovery.setWar(false, performance.now()); // recuperação retoma
     this.gear = true;
     this.gearPos = 1;
     this.brake = true;
@@ -1652,12 +1758,24 @@ export class FlightEngine {
         if (isWater(g.position.x, g.position.z) && g.position.y - gyR <= 25) {
           this.fx.splash(g.position.clone().setY(gyR + 0.4), Math.max(10, e.spec.span * 0.9), 0.8);
           g.visible = false;
-        } else this.fx.explosion(g.position.clone(), Math.max(18, e.spec.span));
+        } else {
+          // remoto despedaça igual: explosão pelo combustível da spec
+          const spd = Math.hypot(r.vx, r.vy, r.vz);
+          this.fx.explosion(g.position.clone(), Math.max(12, explosionSize(e.spec.span, e.spec.fuelKg, Math.max(38, spd)) * 0.6));
+          this.fx.breakBurst(g.position.clone(), e.spec.span * 1.2, new THREE.Vector3(r.vx, r.vy, r.vz));
+        }
         if (g.position.y - groundHeight(g.position.x, g.position.z) > 25) {
           this.fx.dropWreck({
             obj: g, pos: g.position.clone(), vel: new THREE.Vector3(r.vx, r.vy, r.vz),
             quat: g.quaternion, span: e.spec.span,
-            onImpact: (at) => this.registry.explode(at, Math.max(35, e.spec.span * 1.4), 180, "blast", false, performance.now()),
+            impactBlast: (speed) => speed >= explosionThreshold(e.spec.fuelKg, "nose")
+              ? explosionSize(e.spec.span, e.spec.fuelKg, speed) : 0,
+            fire: fireIntensity(e.spec.fuelKg, 55),
+            onImpact: (at, _gy, _water, speed) => {
+              if (speed >= explosionThreshold(e.spec.fuelKg, "nose")) {
+                this.registry.explode(at, Math.max(35, explosionSize(e.spec.span, e.spec.fuelKg, speed) * 0.9), 180, "blast", false, performance.now());
+              }
+            },
           });
         } else g.visible = false;
         if (now - e.lastHitByMe < 15000) {
@@ -1798,7 +1916,8 @@ export class FlightEngine {
     const key = (c: string) => (k.has(c) ? 1 : 0);
 
     // ---- comandos (teclado + mouse). Setas voam o avião: ↑ empurra o nariz
-    // para baixo, ↓ puxa (padrão de aviação). W/S/A/D não voam mais (* = guerra).
+    // para baixo, ↓ puxa (padrão de aviação). W/S/A/D não voam: são a cabeça
+    // do piloto na cabine (ver updateCamera; * = guerra).
     const inv = this.invertPitch ? -1 : 1;
     let pitchIn = (key("ArrowDown") - key("ArrowUp")) * inv;
     let rollIn = key("ArrowRight") - key("ArrowLeft");
@@ -1919,7 +2038,7 @@ export class FlightEngine {
     const e = this.eng;
     let T = s.thrust * (0.02 + (0.98 * Math.min(e, 0.9)) / 0.9) + (ab ? ((s.abThrust - s.thrust) * (e - 0.9)) / 0.1 : 0);
     if (s.propeller) T *= Math.max(0.22, 1 - V / (1.35 * s.maxSpeed)) * Math.pow(sigma, 0.9);
-    else T *= Math.pow(sigma, 0.8);
+    else T *= jetThrustFactor(sigma, mach); // rarefação + ram do Mach (teto de serviço atingível)
     if (hpFrac < 0.3) T *= 0.55;
     // sem empuxo com motor desligado/parando (some conforme o RPM cai)
     T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
@@ -2004,26 +2123,55 @@ export class FlightEngine {
     const gNow = groundHeight(this.pos.x, this.pos.z);
     const gs = Math.hypot(this.vel.x, this.vel.z);
     if (ev.touchdown) {
-      const { vy: vyImpact, lat } = ev.touchdown;
-      const euT = new THREE.Euler().setFromQuaternion(this.quat, "YXZ");
+      // velocidades PRÉ-contato (flightModel captura antes dos subpassos
+      // amortecerem): é isto que classifica a queda — nariz/cauda/barriga
+      // e queda vertical com gs baixo entram igual, sem "fincar" inteiro
+      const td = ev.touchdown;
+      const { vy: vyImpact, lat } = td;
+      const tdGs = td.gs;
       const surf = onRunwayNow || onFieldNow ? "paved" as const : "dirt" as const;
+      const fuelKg = this.fuelKgNow();
+      const soften = arcade ? 0.72 : 1; // arcade perdoa mais o toque
       if (isWater(this.pos.x, this.pos.z) && !onRunwayNow) {
         // água: splash enorme, sem explosão — suave boia e afunda devagar
-        const r = classifyImpact({ normalSpeed: -vyImpact, tangentialSpeed: gs, surface: "water", contact: this.gearPos > 0.7 ? "gear" : "belly", belly: this.gearPos <= 0.7 });
+        const r = classifyImpact({ normalSpeed: -vyImpact, tangentialSpeed: tdGs, surface: "water", contact: this.gearPos > 0.7 ? "gear" : "belly", belly: this.gearPos <= 0.7, fuelKg, span: s.span });
         this.applyImpact(r, r.cls === "leve" || r.cls === "moderado" ? "amerissagem forçada" : "queda na água");
         return;
       }
-      if (!s.fixedGear && this.gearPos < 0.7 && gs > 12) {
-        const r = classifyImpact({ normalSpeed: Math.max(-vyImpact, 2), tangentialSpeed: gs, surface: surf, contact: "belly", belly: true });
-        if (this.applyImpact(r, "pouso de barriga — trem recolhido")) return;
-        this.opts.onRadio("SISTEMA", "⚠ Pouso de barriga! Estrutura danificada.", "system");
-      } else if (ev.wingtipContact && Math.abs(euT.z) > 0.5) {
-        const side: ContactKind = euT.z > 0 ? "wingtipL" : "wingtipR";
-        const r = classifyImpact({ normalSpeed: -vyImpact + gs * 0.12, tangentialSpeed: gs, surface: surf, contact: side });
-        if (this.applyImpact(r, "asa tocou o solo")) return;
+      const bellyLanding = !s.fixedGear && this.gearPos < 0.7;
+      if (td.kind === "nose" || td.kind === "tail") {
+        // queda de nariz/cauda (inclusive vertical, gs~0): a velocidade
+        // total é o impacto frontal — despedaça/explode conforme energia
+        const contact: ContactKind = td.kind;
+        const r = classifyImpact({
+          normalSpeed: td.speed * 0.92 * soften, tangentialSpeed: tdGs * 0.3,
+          surface: surf, contact, fuelKg, span: s.span,
+        });
+        if (r.cls !== "leve" && this.applyImpact(r, td.kind === "nose" ? "impacto de nariz no solo" : "impacto de cauda no solo")) return;
+        if (r.cls === "leve") this.applyDamage(4 + td.speed * 1.2, null, "toque de nariz/cauda no solo");
+        if (this.crashed) return;
+      } else if (bellyLanding || td.kind === "belly") {
+        // barriga: vale em qualquer gs (queda vertical de barriga também)
+        const r = classifyImpact({
+          normalSpeed: Math.max(-vyImpact, tdGs > 12 ? 2 : 0) * soften, tangentialSpeed: tdGs,
+          surface: surf, contact: "belly", belly: true, fuelKg, span: s.span,
+        });
+        if (this.applyImpact(r, bellyLanding ? "pouso de barriga — trem recolhido" : "impacto de barriga no solo")) return;
+        if (bellyLanding && tdGs > 12) this.opts.onRadio("SISTEMA", "⚠ Pouso de barriga! Estrutura danificada.", "system");
+      } else if (td.kind === "wingtip") {
+        const side: ContactKind = td.side < 0 ? "wingtipL" : "wingtipR";
+        const r = classifyImpact({
+          normalSpeed: (-vyImpact + tdGs * 0.12) * soften, tangentialSpeed: tdGs,
+          surface: surf, contact: side, fuelKg, span: s.span,
+        });
+        if (r.cls !== "leve" && this.applyImpact(r, "asa tocou o solo")) return;
+        if (this.crashed) return;
       } else if (vyImpact < -(arcade ? 12 : 8.5) || lat > (arcade ? 18 : 13)) {
         const contact: ContactKind = lat > 13 ? (Math.random() < 0.5 ? "sideL" : "sideR") : "gear";
-        const r = classifyImpact({ normalSpeed: Math.max(-vyImpact, lat * 0.7), tangentialSpeed: gs * 0.4, surface: surf, contact });
+        const r = classifyImpact({
+          normalSpeed: Math.max(-vyImpact, lat * 0.7) * soften, tangentialSpeed: tdGs * 0.4,
+          surface: surf, contact, fuelKg, span: s.span,
+        });
         if (this.applyImpact(r, vyImpact < -(arcade ? 12 : 8.5)
           ? `pouso duro (${Math.round(-vyImpact * 196.85)} fpm)`
           : "trem de pouso arrancado por derrapagem lateral")) return;
@@ -2053,11 +2201,13 @@ export class FlightEngine {
     }
     if (touching) {
       if (!s.fixedGear && this.gearPos < 0.7 && gs > 12 && Math.abs(this.vel.y) > 1.5) {
-        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y), tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: "belly", belly: true });
+        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y), tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: "belly", belly: true, fuelKg: this.fuelKgNow(), span: s.span });
         if (this.applyImpact(r, "pouso de barriga — trem recolhido")) return;
       }
       if (!onFieldNow && !onRunwayNow && gs > 45) {
-        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y) + gs * 0.12, tangentialSpeed: gs, surface: "dirt", contact: "belly", belly: true });
+        // rolando no mato despedaça; voando contra o terreno (gs muito
+        // alto) o termo frontal entra e pode explodir conforme combustível
+        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y) + gs * 0.12 + Math.max(0, gs - 90) * 0.5, tangentialSpeed: gs, surface: "dirt", contact: "belly", belly: true, fuelKg: this.fuelKgNow(), span: s.span });
         if (this.applyImpact(r, "colisão com o terreno")) return;
       }
       // arrastar barriga/ponta de asa/cauda no solo machuca (e faísca na prática)
@@ -2068,7 +2218,7 @@ export class FlightEngine {
       }
       if (ev.wingtipContact && gs > 26) {
         const euS = new THREE.Euler().setFromQuaternion(this.quat, "YXZ");
-        const r = classifyImpact({ normalSpeed: gs * 0.18, tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: euS.z > 0 ? "wingtipL" : "wingtipR" });
+        const r = classifyImpact({ normalSpeed: gs * 0.18, tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: euS.z > 0 ? "wingtipL" : "wingtipR", fuelKg: this.fuelKgNow(), span: s.span });
         if (this.applyImpact(r, "asa tocou o solo")) return;
       }
       // crateras de bomba na pista são obstáculos reais
@@ -2080,7 +2230,7 @@ export class FlightEngine {
         // (Antes: gs>75 classificava catastrófico e virava bola de fogo —
         // inclusive renascendo sobre cratera antiga e tentando decolar.)
         if (gs > 55) {
-          const r = classifyImpact({ normalSpeed: Math.min(gs * 0.16, 16), tangentialSpeed: gs, surface: "paved", contact: "gear" });
+          const r = classifyImpact({ normalSpeed: Math.min(gs * 0.16, 16), tangentialSpeed: gs, surface: "paved", contact: "gear", fuelKg: this.fuelKgNow(), span: s.span });
           if (this.applyImpact(r, "trem destruído em cratera na pista")) return;
           this.gearPos = Math.min(this.gearPos, 0.35); // trem colapsado: arrasta
         } else {
@@ -2158,7 +2308,9 @@ export class FlightEngine {
     }
 
     // ---- reabastecer / rearmar / reparar no pátio
-    if (contactNow && this.vel.length() < 1 && this.brake && this.pos.distanceTo(this.layout.apron) < 420) {
+    // em guerra declarada nem a equipe de solo recompõe a aeronave:
+    // nenhum dano se recupera até o cessar-fogo (*)
+    if (!this.warDeclared && contactNow && this.vel.length() < 1 && this.brake && this.pos.distanceTo(this.layout.apron) < 420) {
       this.repairT += dt;
       if (this.repairT >= 4) {
         this.repairT = 0;
@@ -2177,7 +2329,8 @@ export class FlightEngine {
     const mdl = this.model;
     mdl.group.position.copy(this.pos); // compressão já está na física (CG afunda)
     mdl.group.quaternion.copy(this.quat);
-    mdl.gear.visible = this.gearPos > 0.03;
+    mdl.gear.visible = this.gearPos > 0.03
+      && !this.lostParts.has("gearL") && !this.lostParts.has("gearR") && !this.lostParts.has("gearNose");
     mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
     for (const spPanel of mdl.spoilers) spPanel.rotation.x = this.spoilerPos * 1.02;
     for (const sp of this.landLights) sp.intensity = this.lights.landing ? 2600 : 0;
@@ -2191,10 +2344,8 @@ export class FlightEngine {
     if (mdl.propDisc) (mdl.propDisc.material as THREE.MeshBasicMaterial).opacity = this.rpm > 0.3 ? 0.13 : 0;
     // ---- luzes externas (nav / beacon / strobe / pouso-táxi)
     for (const n of mdl.nav) n.visible = this.lights.nav;
-    const beaconPhase = now % 1100;
-    for (const b of mdl.beacons) b.visible = this.lights.beacon && beaconPhase < 140;
-    const strobePhase = now % 1500;
-    const strobeOn = this.lights.strobe && (strobePhase < 70 || (strobePhase > 150 && strobePhase < 220));
+    for (const b of mdl.beacons) b.visible = this.lights.beacon && beaconOnAt(now);
+    const strobeOn = this.lights.strobe && strobeOnAt(now);
     for (const st of mdl.strobes) st.visible = strobeOn;
     for (const l of mdl.landing) l.visible = this.lights.landing;
     mdl.stores.bomb.forEach((o, j) => (o.visible = j < this.ammo.bomb));
@@ -2387,7 +2538,7 @@ export class FlightEngine {
           const local = relNow.clone().applyQuaternion(this.quat.clone().invert());
           const contact: ContactKind = Math.abs(local.x) > Math.abs(local.z) * 0.7
             ? (local.x < 0 ? "sideL" : "sideR") : local.z > 0 ? "tail" : "nose";
-          const r = classifyImpact({ normalSpeed: relSpeed * 0.8, tangentialSpeed: relSpeed * 0.45, surface: "aircraft", contact });
+          const r = classifyImpact({ normalSpeed: relSpeed * 0.8, tangentialSpeed: relSpeed * 0.45, surface: "aircraft", contact, fuelKg: this.fuelKgNow(), span: this.spec.span });
           if (r.cls === "leve" || r.cls === "moderado") {
             // encostão/batida moderada: quebra peça do lado, empurra p/ não atravessar
             const n = relNow.lengthSq() > 0.01 ? relNow.normalize() : new THREE.Vector3(1, 0, 0);
@@ -2399,7 +2550,7 @@ export class FlightEngine {
           } else if (r.cls === "forte" && !this.onGroundNow) {
             // forte no ar: despedaça (peças fora, hp crítico) e cai — o
             // desfecho no solo/água é classificado pelo impacto final
-            for (const p of r.parts) this.detachPart(p, `colisão com ${name}`);
+            for (const p of r.parts) this.detachPart(p, `colisão com ${name}`, true);
             this.hp = Math.min(this.hp, this.hpMax * 0.15);
             this.audio?.playImpact(0.9);
             this.opts.onRadio("SISTEMA", `💥 COLISÃO GRAVE com ${name} — aeronave despedaçando!`, "system");
@@ -2411,14 +2562,14 @@ export class FlightEngine {
       } else if (this.registry.distanceTo(d, this.pos) < r * 0.3) {
         const name = d.name;
         const speed = this.vel.length();
-        const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose" });
+        const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose", fuelKg: this.fuelKgNow(), span: this.spec.span });
         this.registry.damage(d, rI.cls === "leve" ? 40 : 600, this.pos.clone(), "collision", true, now);
         if (rI.cls === "leve" || rI.cls === "moderado") {
           // bateu devagar: amassa, quebra peça e rebate — sem explodir
           this.vel.multiplyScalar(-0.25);
           this.applyImpact(rI, `colidiu com ${name}`);
         } else if (rI.cls === "forte" && !this.onGroundNow) {
-          for (const p of rI.parts) this.detachPart(p, `colidiu com ${name}`);
+          for (const p of rI.parts) this.detachPart(p, `colidiu com ${name}`, true);
           this.hp = Math.min(this.hp, this.hpMax * 0.15);
           this.audio?.playImpact(0.9);
         } else {
@@ -2439,8 +2590,11 @@ export class FlightEngine {
    * vistas distantes (tower/flyby). Cockpit mantém near curto p/ os instrumentos.
    */
   private applyDynamicNearFar(target: THREE.Vector3, targetLength: number) {
-    if (!this.dynamicNearFar) return;
     if (this.cameraMode === "cockpit" && !this.followHex) {
+      // lean (S) chega a cabeça p/ o painel: o near encolhe junto
+      // (0,8 → 0,3 m) p/ os instrumentos não cliparem ao aproximar
+      this.camera.near = 0.8 - 0.5 * this.head.lean;
+    } else if (!this.dynamicNearFar) {
       this.camera.near = 0.8;
     } else {
       const alt = Math.max(0, this.camera.position.y - groundHeight(this.camera.position.x, this.camera.position.z));
@@ -2483,7 +2637,12 @@ export class FlightEngine {
 
     const s = this.spec;
     const fwd = this.forward(), up = this.up();
-    if (this.cameraMode !== "cockpit") this.headYaw *= Math.exp(-7 * dt);
+    if (this.cameraMode !== "cockpit") {
+      const decay = Math.exp(-7 * dt);
+      this.head.yaw *= decay;
+      this.head.pitch *= decay;
+      this.head.lean *= decay;
+    }
     if (this.cameraMode === "chase") {
       const dist = (s.length * 1.55 + 10) * this.camOrbit.distMul;
       const offset = new THREE.Vector3(0, 0, 1)
@@ -2508,14 +2667,30 @@ export class FlightEngine {
       this.camera.position.copy(this.pos).add((eye ? eye.clone().setY(eye.y + compOffset) : new THREE.Vector3(0, s.cockpit[0] + compOffset, s.cockpit[1])).applyQuaternion(this.quat));
       this.camera.quaternion.copy(this.quat);
       if (eye) this.camera.quaternion.multiply(this.imported!.cockpitRotation);
-      // cabeça do piloto: A olha p/ esquerda, D p/ direita; ao soltar volta
-      // ao centro gradual e rápido (suavização exponencial, não instantânea)
+      // cabeça do piloto: W olha p/ cima, A p/ esquerda, D p/ direita e
+      // S chega a cabeça p/ FRENTE (lean, aproximar do painel — não é
+      // olhar p/ baixo); combinações compõem (S+W/A/D, diagonal W+A).
+      // Ao soltar volta ao centro/posição normal gradual e rápido
+      // (suavização exponencial, não instantânea). Só a câmera se move,
+      // a aeronave não. Lógica pura/limites em headLook.ts.
       {
-        const tgt = (this.keys.has("KeyA") ? 1.12 : 0) + (this.keys.has("KeyD") ? -1.12 : 0);
-        const rate = tgt !== 0 ? 9 : 7; // vira e volta em <1 s, suave, sem teleporte
-        this.headYaw += (tgt - this.headYaw) * (1 - Math.exp(-rate * dt));
-        if (Math.abs(this.headYaw) > 0.0005) {
-          this.camera.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(UP, this.headYaw));
+        const tgt = headLookTarget({
+          left: this.keys.has("KeyA"), right: this.keys.has("KeyD"),
+          up: this.keys.has("KeyW"), lean: this.keys.has("KeyS"),
+        });
+        this.head = stepHeadLook(this.head, tgt, dt);
+        if (this.head.lean > 0.0005) {
+          // lean translada o olho p/ frente da AERONAVE (rumo ao painel),
+          // independente de p/ onde a cabeça está olhando (S+A não empurra
+          // p/ a lateral); teto modesto p/ não atravessar o glareshield
+          this.camera.position.addScaledVector(fwd, HEAD_LEAN_MAX_M * this.head.lean);
+        }
+        if (Math.abs(this.head.yaw) > 0.0005) {
+          this.camera.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(UP, this.head.yaw));
+        }
+        if (Math.abs(this.head.pitch) > 0.0005) {
+          // eixo X local (direita da cabeça já guinada): +pitch olha p/ cima
+          this.camera.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), this.head.pitch));
         }
       }
       this.camera.up.copy(up);
@@ -2628,7 +2803,7 @@ export class FlightEngine {
       g.quaternion.slerp(new THREE.Quaternion(r.st.qx, r.st.qy, r.st.qz, r.st.qw), 1 - Math.exp(-8 * dt));
       r.model.gear.visible = r.st.gear;
       if (r.model.prop) r.model.prop.rotation.z += dt * 40;
-      for (const st of r.model.strobes) st.visible = t % 1300 < 70;
+      for (const st of r.model.strobes) st.visible = strobeOnAt(t);
       r.dmg.center.copy(g.position);
       r.dmg.vel = r.dmg.vel ?? new THREE.Vector3();
       r.dmg.vel.set(r.st.vx, r.st.vy, r.st.vz);
@@ -2800,6 +2975,7 @@ export class FlightEngine {
     clearInterval(this.wxTimer);
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("keyup", this.onKeyUp);
+    window.removeEventListener("blur", this.onBlur);
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("pointerup", this.onPointerUp);

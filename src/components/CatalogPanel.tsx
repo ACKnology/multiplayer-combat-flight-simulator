@@ -5,11 +5,11 @@
  * Reaproveita o estado do Inspector (PRD 01) e o LabConfig do Laboratório (PRD 02):
  * o manifesto é gerado a partir deles, sem formato paralelo.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import type * as THREE from "three";
-import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2 } from "lucide-react";
-import { AIRCRAFT, byId, type CustomAircraftParams } from "@/sim/aircraft";
+import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2, Copy, Download, Upload, Bot } from "lucide-react";
+import { AIRCRAFT, byId, specFromCustom, type CustomAircraftParams } from "@/sim/aircraft";
 import type { LabConfig } from "@/lib/aircraft/articulation";
 import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestEmitter, type ManifestLight, type ManifestMaterialRef } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
@@ -19,6 +19,8 @@ import {
 } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import type { ModelStats } from "@/lib/aircraft/glbImport";
+import type { Orientation } from "@/lib/aircraft/inspectorUi";
+import { buildLlmSpecExport, applyLlmSpec, type LlmImportResult } from "@/lib/aircraft/llmSpec";
 
 const HangarPreview = dynamic(() => import("./HangarPreview"), { ssr: false });
 
@@ -51,6 +53,10 @@ interface Props {
   labPreset?: string;
   /** configuração importada do disco (aplica orientação/parâmetros) */
   importedConfig?: ImportedConfig | null;
+  /** orientação atual (estado do Inspector: slider gira o display em tempo real) */
+  orientation: Orientation;
+  /** manual = slider/preset do usuário; catalog-load = valor salvo carregado */
+  onOrientationChange: (o: Orientation, source: "manual" | "catalog-load") => void;
   onCatalogChanged?: () => void;
   /** modelo carregado no Inspector (raiz importada) */
   getRoot: () => THREE.Object3D | null;
@@ -114,9 +120,12 @@ export default function CatalogPanel(p: Props) {
   });
   const isNew = aircraftId === "__new__" || isCustomAircraftId(aircraftId);
   const effectiveId = aircraftId === "__new__" ? customIdFromName(custom.short || custom.name || p.modelName || "aeronave") : aircraftId;
-  const [yaw, setYaw] = useState(180);
-  const [pitch, setPitch] = useState(0);
-  const [roll, setRoll] = useState(0);
+  // orientação vive no Inspector (slider + display 3D); aqui só os presets
+  const { x: pitch, y: yaw, z: roll } = p.orientation;
+  const onOrientationChange = p.onOrientationChange;
+  const setYaw = (v: number) => onOrientationChange({ ...p.orientation, y: v }, "manual");
+  const setPitch = (v: number) => onOrientationChange({ ...p.orientation, x: v }, "manual");
+  const setRoll = (v: number) => onOrientationChange({ ...p.orientation, z: v }, "manual");
   const [token, setToken] = useState(() => getAdminToken());
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
@@ -134,7 +143,7 @@ export default function CatalogPanel(p: Props) {
   useEffect(() => {
     const cfg = p.importedConfig;
     if (!cfg) return;
-    if (cfg.orientation) { setYaw(cfg.orientation.y); setPitch(cfg.orientation.x); setRoll(cfg.orientation.z); }
+    if (cfg.orientation) onOrientationChange(cfg.orientation, "catalog-load");
     if (cfg.customSpec) {
       setCustom((c) => ({ ...c, ...cfg.customSpec }));
       setAircraftId(cfg.aircraftId && isCustomAircraftId(cfg.aircraftId) ? cfg.aircraftId : "__new__");
@@ -151,9 +160,9 @@ export default function CatalogPanel(p: Props) {
     setLoadedFor(entry.aircraftId);
     if (entry.customSpec) setCustom((c) => ({ ...c, ...entry.customSpec }));
     const o = entry.active?.manifest?.orientation;
-    if (o) { setYaw(o.y); setPitch(o.x); setRoll(o.z); }
+    if (o) onOrientationChange(o, "catalog-load");
     setBaseline(null); // recaptura após aplicar os valores acima
-  }, [entry, loadedFor]);
+  }, [entry, loadedFor, onOrientationChange]);
   const refreshEntry = useCallback(
     (id: string) =>
       getEntry(id).then(setEntry, (e: unknown) => {
@@ -395,11 +404,12 @@ export default function CatalogPanel(p: Props) {
               <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{l}</span>
               <select value={v} onChange={(e) => set(Number(e.target.value))} className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-1 text-[10px] text-slate-200">
                 {opts.map((o) => <option key={o} value={o}>{o}°</option>)}
+                {!opts.includes(v as never) && <option value={v}>{v}° (slider)</option>}
               </select>
             </label>
           ))}
         </div>
-        <p className="mt-1 text-[8px] leading-3 text-slate-500">Orientação aplicada ao GLB para o nariz apontar para −Z (convenção glTF: frente em +Z → guinada 180°). Escala ×{p.scale.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} vem da calibração/medida real do Inspector e é gravada no manifesto. Confira em TESTAR VERSÃO.</p>
+        <p className="mt-1 text-[8px] leading-3 text-slate-500">Orientação aplicada ao GLB para o nariz apontar para −Z (convenção glTF: frente em +Z → guinada 180°). A guinada também gira pelo slider ROTAÇÃO junto da escala, girando o display em tempo real; presets e slider são o mesmo valor. Escala ×{p.scale.toLocaleString("pt-BR", { maximumFractionDigits: 4 })} vem da calibração/medida real do Inspector e é gravada no manifesto. Confira em TESTAR VERSÃO.</p>
       </section>
 
       <section className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
@@ -519,12 +529,12 @@ export default function CatalogPanel(p: Props) {
                 disabled={Boolean(busy)}
                 className={`${btn} w-full border-red-800/70 bg-red-950/30 text-red-300 hover:border-red-500`}
               >
-                <Trash2 size={10} /> EXCLUIR DO CATÁLOGO
+                <Trash2 size={10} /> EXCLUIR A AERONAVE DO CATÁLOGO
               </button>
             ) : (
               <div className="rounded border border-red-700/70 bg-red-950/40 p-2">
                 <p className="text-[9px] leading-4 text-red-200">
-                  Excluir <b>{isNew ? custom.name || effectiveId : spec.name}</b> do catálogo/banco?
+                  Excluir a aeronave <b>{isNew ? custom.name || effectiveId : spec.name}</b> do catálogo/banco?
                   {isCustomAircraftId(aircraftId)
                     ? " A aeronave nova, o GLB e os parâmetros serão apagados e ela sai do hangar."
                     : " Todas as versões do GLB serão apagadas; a aeronave procedural continua no simulador."}
@@ -535,7 +545,7 @@ export default function CatalogPanel(p: Props) {
                     disabled={Boolean(busy)}
                     onClick={() => {
                       setAdminToken(token.trim());
-                      void act("Excluindo do catálogo…", async () => {
+                      void act("Excluindo a aeronave do catálogo…", async () => {
                         await deleteAircraftRemote(effectiveId);
                         setConfirmDelete(false);
                         setEntry(null);
@@ -543,7 +553,7 @@ export default function CatalogPanel(p: Props) {
                       }, "Aeronave excluída do catálogo.");
                     }}
                     className={`${btn} flex-1 border-red-500 bg-red-700 text-white hover:bg-red-600`}
-                  >SIM, EXCLUIR</button>
+                  >SIM, EXCLUIR A AERONAVE</button>
                   <button onClick={() => setConfirmDelete(false)} className={`${btn} flex-1 border-slate-700 bg-slate-900 text-slate-300`}>CANCELAR</button>
                 </div>
               </div>
@@ -599,6 +609,10 @@ function CustomSpecForm({ custom, setCustom, effectiveId }: { custom: CustomAirc
   return (
     <div className="mt-2 space-y-2 rounded border border-fuchsia-800/50 bg-fuchsia-950/20 p-2" data-testid="custom-spec-form">
       <div className="text-[9px] font-bold tracking-widest text-fuchsia-300">AERONAVE NOVA — <span className="font-mono normal-case">{effectiveId}</span></div>
+      {(() => { const ef = specFromCustom(effectiveId, custom); return (
+        <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1 text-[9px] leading-relaxed text-slate-400" data-testid="custom-effective">
+          Efetivo em voo: área alar <b className="text-slate-200">{ef.wingArea.toFixed(1)} m²</b>{custom.wingArea !== undefined && Math.abs(ef.wingArea - custom.wingArea) > 0.05 ? ` (declarada ${custom.wingArea}, ajustada pela massa/estol)` : ""} · massa ref. <b className="text-slate-200">{Math.round(ef.mass).toLocaleString("pt-BR")} kg</b> · limite <b className="text-slate-200">{ef.gLimit}G</b> · arfagem <b className="text-slate-200">{ef.pitchRate.toFixed(2)} rad/s</b> · teto <b className="text-slate-200">{ef.ceilingFt.toLocaleString("pt-BR")} ft</b>{custom.ceilingFt !== undefined && ef.ceilingFt !== custom.ceilingFt ? ` (declarado ${custom.ceilingFt.toLocaleString("pt-BR")})` : ""}
+        </div> ); })()}
       <div className="grid grid-cols-2 gap-1.5">
         {txt("NOME", "name")}
         {txt("MODELO (curto)", "short")}
@@ -660,7 +674,109 @@ function CustomSpecForm({ custom, setCustom, effectiveId }: { custom: CustomAirc
         <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">DESCRIÇÃO (hangar)</span>
         <textarea value={custom.desc ?? ""} onChange={(e) => set({ desc: e.target.value })} rows={2} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" />
       </label>
+      <LlmSpecBox custom={custom} setCustom={setCustom} />
       <p className="text-[8px] leading-3 text-slate-500">Salvar no catálogo grava o GLB e estes parâmetros; depois de ATIVAR, a aeronave aparece no hangar e pode voar. Dá para salvar/ler tudo em arquivo com SALVAR CONFIG / LER CONFIG.</p>
+    </div>
+  );
+}
+
+/**
+ * DADOS PARA LLM: exporta o formulário (JSON legível com instruções embutidas)
+ * p/ colar numa LLM e pedir os dados reais; importa a resposta (arquivo ou
+ * texto colado) validando campo a campo. Só preenche o formulário p/ revisão —
+ * salvar continua sendo o botão SALVAR NO CATÁLOGO.
+ */
+function LlmSpecBox({ custom, setCustom }: { custom: CustomAircraftParams; setCustom: React.Dispatch<React.SetStateAction<CustomAircraftParams>> }) {
+  const [text, setText] = useState("");
+  const [result, setResult] = useState<LlmImportResult | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const exportText = () => JSON.stringify(buildLlmSpecExport(custom), null, 2);
+  const fileName = () => `dados-llm-${(custom.short || custom.name || "aeronave").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "aeronave"}.json`;
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([exportText()], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName();
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setNote("Arquivo exportado: cole o conteúdo numa LLM, peça os dados reais e importe a resposta aqui.");
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(exportText());
+      setNote("Copiado: cole numa LLM, peça os dados reais e importe a resposta aqui.");
+    } catch {
+      setText(exportText());
+      setNote("Não deu para copiar automaticamente — o texto está na caixa abaixo, copie manualmente.");
+    }
+  };
+  const apply = (raw: string) => {
+    const r = applyLlmSpec(custom, raw);
+    setResult(r);
+    setNote(null);
+    if (!r.error && r.applied.length) setCustom(r.custom);
+  };
+
+  return (
+    <div className="space-y-1.5 rounded border border-sky-800/50 bg-sky-950/20 p-2" data-testid="llm-spec-box">
+      <div className="flex items-center gap-1.5 text-[9px] font-bold tracking-widest text-sky-300">
+        <Bot size={11} /> DADOS PARA LLM
+      </div>
+      <p className="text-[8px] leading-3 text-slate-400">
+        Exporte/copie, cole numa LLM para ela pesquisar os dados reais e preencher o JSON, depois importe a
+        resposta (arquivo ou texto colado). Importar só preenche o formulário para revisão — não salva nada.
+      </p>
+      <div className="flex flex-wrap gap-1.5">
+        <button onClick={download} className={`${btn} border-sky-700 bg-sky-950/50 text-sky-200 hover:border-sky-400`} data-testid="llm-export">
+          <Download size={10} /> EXPORTAR P/ LLM
+        </button>
+        <button onClick={() => void copy()} className={`${btn} border-sky-700 bg-sky-950/50 text-sky-200 hover:border-sky-400`} data-testid="llm-copy">
+          <Copy size={10} /> COPIAR P/ LLM
+        </button>
+        <button onClick={() => fileRef.current?.click()} className={`${btn} border-emerald-700 bg-emerald-950/50 text-emerald-200 hover:border-emerald-400`} data-testid="llm-import-file">
+          <Upload size={10} /> IMPORTAR ARQUIVO DA LLM
+        </button>
+        <input
+          ref={fileRef} type="file" accept=".json,application/json,text/plain" className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void file.text().then(apply, () => setResult({ custom, applied: [], ignored: [], warnings: [], error: "não foi possível ler o arquivo" }));
+          }}
+        />
+      </div>
+      <textarea
+        value={text} onChange={(e) => setText(e.target.value)} rows={3} spellCheck={false}
+        placeholder="…ou cole aqui a resposta da LLM (JSON) e aplique"
+        className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[9px] leading-3 text-slate-200 outline-none focus:border-sky-500"
+        data-testid="llm-import-text"
+      />
+      <button onClick={() => apply(text)} disabled={!text.trim()} className={`${btn} w-full border-emerald-700 bg-emerald-950/50 text-emerald-200 hover:border-emerald-400`} data-testid="llm-import-apply">
+        <Upload size={10} /> IMPORTAR TEXTO COLADO DA LLM
+      </button>
+      {note && <p className="text-[8px] leading-3 text-sky-200">{note}</p>}
+      {result?.error && (
+        <p className="rounded border border-red-700/60 bg-red-950/40 px-2 py-1 text-[8px] leading-3 text-red-200" data-testid="llm-result">
+          Não importou: {result.error}. Confira se colou o JSON completo da resposta.
+        </p>
+      )}
+      {result && !result.error && (
+        <div className="space-y-0.5 rounded border border-slate-700 bg-slate-950/60 px-2 py-1.5 text-[8px] leading-3" data-testid="llm-result">
+          <p className={result.applied.length ? "text-emerald-300" : "text-amber-300"}>
+            {result.applied.length
+              ? `Aplicados ${result.applied.length} campo(s) no formulário: ${result.applied.join(", ")}. Revise e salve no catálogo quando estiver certo.`
+              : "Nenhum campo aplicado — o formulário ficou como estava."}
+          </p>
+          {result.ignored.map((i) => (
+            <p key={i.field} className="text-amber-300">Ignorado — {i.label} ({i.field}): {i.reason}.</p>
+          ))}
+          {result.warnings.map((w) => (
+            <p key={w} className="text-amber-300">Aviso: {w}</p>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

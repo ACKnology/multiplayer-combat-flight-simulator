@@ -325,8 +325,8 @@ export class RadioAudioProcessor {
         el.addEventListener("error", fail, { once: true });
         const ready = () => {
           el.removeEventListener("error", fail);
-          const real = Number.isFinite(el.duration) && el.duration > 0.1 ? el.duration : est;
-          const rate = Math.min(2.4, Math.max(1, real / Math.max(0.9, est)));
+          void est;
+          const rate = 2.0; // velocidade das vozes ATC sempre 2.0 (pedido do Chris)
           try {
             el.preservesPitch = true;
           } catch {
@@ -360,7 +360,7 @@ export class RadioAudioProcessor {
     };
 
     const runBuffer = async (buf: AudioBuffer, est: number) => {
-      const rate = Math.min(2.4, Math.max(1, buf.duration / Math.max(0.9, est)));
+      void est; const rate = 2.0; // velocidade das vozes ATC sempre 2.0 (pedido do Chris)
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = rate;
@@ -398,7 +398,7 @@ export class RadioAudioProcessor {
 
     // agenda interferências pela duração estimada da fala (antes de tocar)
     const estTotal = items.reduce((acc, _it, i) => acc + estimateSpeechSeconds(chunks[Math.min(i, chunks.length - 1)] ?? opts.text), 0);
-    scheduleInterference(estTotal);
+    scheduleInterference(estTotal / 2); // fala toca em rate 2.0
 
     this.onStatus?.("transmitting");
     // guarda de segurança: nunca deixa a transmissão presa

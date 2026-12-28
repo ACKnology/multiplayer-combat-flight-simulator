@@ -23,7 +23,7 @@ import {
 } from "@/lib/aircraft/glbImport";
 import {
   X, Play, Square, RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Crosshair, Boxes, Wrench,
-  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen,
+  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen, RotateCw, GripVertical,
 } from "lucide-react";
 import {
   ArticulationEngine, suggestArticulations, loadLabSession, saveLabSession, toArticulationState,
@@ -37,10 +37,16 @@ import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
+import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
 
 interface Props {
   entry?: RegistryEntry | null;
+  /** id inicial no catálogo (ex.: custom-* sem entrada no Registry, vindo de /aircraft) */
+  initialAircraftId?: string;
+  /** fonte inicial no display (item Procedural abre procedural mesmo com GLB ativo) */
+  initialSource?: "procedural" | "imported";
   /** abre direto no importador local (botão "Importar aeronave") */
   startLocal?: boolean;
   onClose: () => void;
@@ -105,7 +111,55 @@ function Thumb({ tex }: { tex: THREE.Texture }) {
   return <canvas ref={ref} className={`h-16 w-16 rounded border border-slate-700 bg-slate-900 ${has ? "" : "opacity-30"}`} />;
 }
 
-export default function AircraftInspector({ entry, startLocal, onClose }: Props) {
+/**
+ * ROTAÇÃO (guinada Y): slider 0–360 + caixa de valor exato, junto da escala.
+ * Gira o display em tempo real e é o mesmo orientation.y dos presets do
+ * CATÁLOGO, do manifesto salvo e do voo. Arfagem/rolagem ficam nos presets.
+ */
+function RotationControl({ orientation, onChange }: {
+  orientation: Orientation;
+  onChange: (o: Orientation, source: "manual" | "catalog-load") => void;
+}) {
+  const [text, setText] = useState(String(orientation.y));
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setText(String(orientation.y));
+  }, [orientation.y]);
+  const setYaw = (y: number) => onChange({ ...orientation, y }, "manual");
+  return (
+    <div
+      className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950/85 px-2 py-1 text-slate-300 backdrop-blur"
+      title="Rotação do modelo (guinada Y, graus): gira o display e grava no catálogo/configuração. 180° = nariz para −Z (padrão glTF)"
+      data-testid="rotation-control"
+    >
+      <RotateCw size={9} />
+      <span className="font-bold">ROTAÇÃO</span>
+      <input
+        type="range" min={0} max={360} step={0.5} value={yawSliderValue(orientation.y)}
+        onChange={(e) => setYaw(Number(e.target.value))}
+        className="w-24 accent-amber-400"
+        aria-label="Rotação (guinada) em graus"
+        data-testid="rotation-slider"
+      />
+      <input
+        type="number" min={-360} max={360} step={0.1} value={text}
+        onFocus={() => { focusedRef.current = true; }}
+        onBlur={() => { focusedRef.current = false; setText(String(orientation.y)); }}
+        onChange={(e) => {
+          setText(e.target.value);
+          const v = Number(e.target.value.replace(",", "."));
+          if (e.target.value.trim() && Number.isFinite(v)) setYaw(Math.max(-360, Math.min(360, v)));
+        }}
+        className="w-14 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 font-mono text-[9px] text-amber-200 outline-none focus:border-amber-400"
+        aria-label="Rotação exata em graus"
+        data-testid="rotation-value"
+      />
+      <span className="font-mono text-[8px] text-slate-500">°</span>
+    </div>
+  );
+}
+
+export default function AircraftInspector({ entry, initialAircraftId, initialSource, startLocal, onClose }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -157,7 +211,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const sourceFilesRef = useRef<File[] | null>(null);
 
   const [catalog] = useState<RegistryEntry[]>(() => safeListAircraft());
-  const [selectedId, setSelectedId] = useState<string>(entry?.id ?? catalog[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState<string>(entry?.id ?? initialAircraftId ?? catalog[0]?.id ?? "");
   const selected = useMemo(() => catalog.find((c) => c.id === selectedId) ?? null, [catalog, selectedId]);
   const [mode, setMode] = useState<"registry" | "local">(startLocal && (entry === null || entry === undefined) ? "local" : "registry");
   useEffect(() => {
@@ -192,6 +246,23 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [measureOpen, setMeasureOpen] = useState(false);
   const [measure, setMeasure] = useState<Record<MeasureAxis, string>>({ height: "", length: "", span: "" });
   const [groundTick, setGroundTick] = useState(0);
+  // orientação do GLB (graus; y=guinada do slider): estado único p/ display,
+  // presets do CATÁLOGO, SALVAR CONFIG/GLB+CONFIG e manifesto/voo
+  const [orientation, setOrientation] = useState<Orientation>(DEFAULT_ORIENTATION);
+  const orientationRef = useRef(orientation);
+  orientationRef.current = orientation;
+  /** usuário mexeu no slider/preset: carregamento do catálogo não sobrescreve */
+  const orientationDirtyRef = useRef(false);
+  /** o que está no display: só GLB local/importado gira; procedural já é orientado */
+  const modelKindRef = useRef<"local" | "imported" | "procedural">("procedural");
+  // largura do painel lateral (divisória arrastável, persistida)
+  const [panelW, setPanelW] = useState(PANEL_DEFAULT_W);
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY));
+      if (saved > 0) setPanelW(clampPanelWidth(saved, window.innerWidth));
+    } catch { /* sem localStorage: fica o padrão */ }
+  }, []);
   const pendingFrameRef = useRef(false);
   const [unitNote, setUnitNote] = useState("");
 
@@ -211,7 +282,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat">("hier");
   // catálogo persistente (GLB do banco + aeronaves novas) e fonte do display
   const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
-  const [dbSource, setDbSource] = useState<"procedural" | "imported">("imported");
+  const [dbSource, setDbSource] = useState<"procedural" | "imported">(initialSource ?? "imported");
   const [lights, setLights] = useState<ManifestLight[]>([]);
   /** ajustes de material por nome (roughness/metalness/alpha) */
   const [matOverrides, setMatOverrides] = useState<Record<string, { roughness?: number; metalness?: number; opacity?: number }>>({});
@@ -223,14 +294,20 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const loadTokenRef = useRef(0);
   const refreshDbCatalog = useCallback(async () => {
     const c = await loadCatalog(true);
-    registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! })));
+    // custom-* mesmo sem customSpec (fallback igual ao do hangar): sem isto a
+    // spec não registra e o factory cai no procedural errado
+    registerCustomSpecs(
+      c.aircraft
+        .filter((a) => a.aircraftId.startsWith("custom-"))
+        .map((a) => ({ id: a.aircraftId, params: a.customSpec ?? a.active?.manifest?.customSpec ?? { name: a.name || a.aircraftId, short: a.name || a.aircraftId } }))
+    );
     setDbCatalog(c.aircraft);
     return c.aircraft;
   }, []);
   useEffect(() => { void refreshDbCatalog(); }, [refreshDbCatalog]);
   const dbEntry = dbCatalog.find((a) => a.aircraftId === selectedId) ?? null;
   const dbRef = refFromEntry(dbEntry);
-  const customEntries = dbCatalog.filter((a) => a.customSpec);
+  const customEntries = dbCatalog.filter((a) => a.aircraftId.startsWith("custom-"));
 
   // ---------------- laboratório de animações / articulações (PRD 02) ----------------
   const [lab, setLab] = useState<ArticulationDef[]>([]);
@@ -321,6 +398,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       ortho.updateProjectionMatrix();
     };
     resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(hostEl);
     e.hostW = () => hostEl.clientWidth || 1;
     e.hostH = () => hostEl.clientHeight || 1;
     window.addEventListener("resize", resize);
@@ -356,6 +435,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     loop();
 
     return () => {
+      ro.disconnect();
       window.removeEventListener("resize", resize);
       cancelAnimationFrame(e.raf);
       if (e.testIv) window.clearInterval(e.testIv);
@@ -413,8 +493,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
 
   /**
    * Pousa a aeronave sobre o plano da grid (y=0): a roda do trem (quando
-   * identificável) ou o ponto mais baixo encosta no plano. Só desloca a
-   * exibição — coordenadas de configuração continuam relativas ao modelo.
+   * identificável) ou o ponto mais baixo encosta no plano, e recentra X/Z
+   * na origem (girar/escalar não faz o modelo orbitar nem sair da grid).
+   * Só desloca a exibição — coordenadas de configuração continuam
+   * relativas ao modelo.
    */
   const groundModel = useCallback((): boolean => {
     const e = engineRef.current;
@@ -438,6 +520,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       gearFound = true;
     });
     e.model.position.y += groundOffsetY(box.min.y, size.y, gearFound && !gearBox.isEmpty() ? gearBox.min.y : null);
+    const bc = box.getCenter(new THREE.Vector3());
+    e.model.position.x -= bc.x;
+    e.model.position.z -= bc.z;
     e.model.updateMatrixWorld(true);
     const grounded = new THREE.Box3().setFromObject(e.model);
     e.box = grounded;
@@ -462,6 +547,35 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     setMeasure((m) => ({ ...m, [axis]: "" }));
     setConfigMsg(`Escala ajustada pela medida real: ${axis === "height" ? "altura" : axis === "length" ? "comprimento" : "envergadura"} = ${fmt(target, 2)} m (×${fmt(f, 3)}). Salve no catálogo ou em SALVAR CONFIG para guardar.`);
   }, [measure, stats, calib]);
+
+  /**
+   * Gira o modelo no display conforme a orientação persistida (YXZ, igual ao
+   * voo em importedVisual): GLB do banco gira no nó __orient (absoluto, sem
+   * duplicar a rotação do manifesto); GLB local gira na raiz importada —
+   * mesmo referencial que detectManifestPoints/luzes usam (coordenadas
+   * relativas ao GLB não mudam). Recentra X/Z e repousa no plano, p/ o
+   * modelo não orbitar nem afundar ao girar. Procedural não gira.
+   */
+  const applyOrientationToModel = useCallback((o: Orientation) => {
+    const e = engineRef.current;
+    if (!e?.model || modelKindRef.current === "procedural") return;
+    const DEG = Math.PI / 180;
+    const orientNode = modelKindRef.current === "imported" ? e.model.getObjectByName("__orient") : null;
+    (orientNode ?? e.model).rotation.set(o.x * DEG, o.y * DEG, o.z * DEG, "YXZ");
+    groundModel(); // recentra X/Z e repousa no plano
+  }, [groundModel]);
+
+  /** Slider/presets (manual) e valor salvo carregado (catalog-load). */
+  const onOrientationChange = useCallback((o: Orientation, source: "manual" | "catalog-load") => {
+    if (source === "catalog-load" && orientationDirtyRef.current) return;
+    if (source === "manual") orientationDirtyRef.current = true;
+    setOrientation(clampOrientation(o));
+  }, []);
+  const applyOrientationRef = useRef(applyOrientationToModel);
+  applyOrientationRef.current = applyOrientationToModel;
+  useEffect(() => {
+    applyOrientationRef.current(orientation);
+  }, [orientation]);
 
   // ---------------- display modes ----------------
   const applyDisplay = useCallback((m: DisplayMode) => {
@@ -547,6 +661,13 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         e.scene.remove(visual.group);
       };
       e.scene.add(visual.group);
+      modelKindRef.current = ref && dbSource === "imported" ? "imported" : "procedural";
+      if (modelKindRef.current === "imported" && ref) {
+        // display nasce com a orientação salva (slider/presets sincronizados)
+        orientationDirtyRef.current = false;
+        setOrientation(clampOrientation(ref.manifest.orientation));
+        applyOrientationToModel(clampOrientation(ref.manifest.orientation));
+      }
       setBaseScale(ref && dbSource === "imported" ? ref.manifest.scale || 1 : 1);
       pendingFrameRef.current = true;
       groundModel(); // abre POUSADA sobre a grid, não no meio dela
@@ -604,7 +725,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setSelNode(null);
         e.visual = null;
         e.model = res.root;
+        modelKindRef.current = "local";
         e.scene.add(res.root);
+        applyOrientationToModel(orientationRef.current);
         e.disposeModel = () => {
           disposeImported(res.root);
           res.urls.length = 0;
@@ -643,7 +766,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setLoadStage("");
       }
     },
-    [frame, applyDisplay, display]
+    [frame, applyDisplay, display, applyOrientationToModel]
   );
 
   // reindexa materiais originais após troca de modelo
@@ -1085,15 +1208,15 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       exhausts,
       materials: Object.entries(matOverrides).map(([name, v]) => ({ name, texture: null, ...v })),
       scale: baseScale * calib,
-      orientation: importedConfig?.orientation,
+      orientation,
       customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
     };
-  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, matOverrides, calib, baseScale, importedConfig]);
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, matOverrides, calib, baseScale, importedConfig, orientation]);
 
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
     downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
-    setConfigMsg("Configuração exportada (articulações, luzes, exaustão, escala e parâmetros).");
+    setConfigMsg("Configuração exportada (articulações, luzes, exaustão, escala, orientação e parâmetros).");
   }, [currentConfig]);
 
   /** GLB + configuração juntos: baixa o modelo e o arquivo de configuração. */
@@ -1139,13 +1262,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       if (cfg.exhausts) setExhausts(cfg.exhausts);
       if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
       if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
+      if (cfg.orientation) {
+        orientationDirtyRef.current = false;
+        setOrientation(clampOrientation(cfg.orientation));
+        applyOrientationToModel(clampOrientation(cfg.orientation));
+      }
       setImportedConfig(cfg);
       setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes, ${cfg.exhausts?.length ?? 0} exaustões${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
       setTab("lab");
     } catch (err) {
       setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [baseScale]);
+  }, [baseScale, applyOrientationToModel]);
 
   // prévia imediata dos ajustes de material no display 3D
   useEffect(() => {
@@ -1186,22 +1314,27 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     e.model.updateMatrixWorld(true);
     const root = glbRootOf(e.model);
     const blinkers: { obj: THREE.Object3D; kind: string }[] = [];
+    // mesmo brilho das Opções do voo (sbvs-options.lightBrightness, padrão 100%)
+    const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
+    const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
     for (const l of lights) {
       const node = l.node ? e.model.getObjectByName(l.node) : null;
       const pos = node ? node.getWorldPosition(new THREE.Vector3()) : root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2]));
       const color = new THREE.Color(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"));
-      const bulb = new THREE.Mesh(
-        new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11, 12, 10),
-        new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.98 })
-      );
+      // lente HDR + halo iguais ao voo/procedural (antes: esferinha cor <=1
+      // sem halo, abaixo do bloom — TESTAR LUZES parecia fraco)
+      const bulb = aircraftLightGroup({
+        kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+        span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+        depthTest: false, renderOrder: 1000, brightness,
+      });
       bulb.position.copy(pos);
-      bulb.renderOrder = 1000;
       group.add(bulb);
       if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector(l.direction);
         const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
-        const spot = new THREE.SpotLight(color, 900, 220, 0.32, 0.55, 1.4);
+        const spot = new THREE.SpotLight(color, 900 * brightness, 220, 0.32, 0.55, 1.4);
         spot.position.copy(pos);
         spot.target.position.copy(pos).addScaledVector(dir, 60);
         group.add(spot, spot.target);
@@ -1221,7 +1354,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     const iv = window.setInterval(() => {
       const now = performance.now();
       for (const b of blinkers) {
-        b.obj.visible = b.kind === "beacon" ? now % 1100 < 140 : now % 1500 < 70 || (now % 1500 > 150 && now % 1500 < 220);
+        b.obj.visible = b.kind === "beacon" ? beaconOnAt(now) : strobeOnAt(now);
       }
     }, 40);
     return () => {
@@ -1231,6 +1364,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       group.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) (sp.material as THREE.Material).dispose();
       });
     };
   }, [testLights, lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
@@ -1516,7 +1651,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 selectedId === a.aircraftId ? "border-amber-400/70 bg-amber-400/10 text-amber-300" : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200"
               }`}
             >
-              {a.customSpec?.short ?? a.name}
+              {a.customSpec?.short ?? a.active?.manifest?.customSpec?.short ?? a.name}
               <span className="ml-1.5 rounded bg-fuchsia-900/60 px-1 text-[8px] text-fuchsia-300">NOVA</span>
             </button>
           ))}
@@ -1604,6 +1739,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
               <input type="range" min={0.01} max={10} step={0.01} value={Math.min(10, Math.max(0.01, calib))} onChange={(e) => setCalib(Number(e.target.value))} className="w-16 accent-amber-400" />
               <span className="font-mono text-[8px] text-amber-300">×{fmt(calib, 2)}</span>
             </div>
+            <RotationControl orientation={orientation} onChange={onOrientationChange} />
           </div>
 
           {/* dimensões */}
@@ -1671,8 +1807,51 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           )}
         </div>
 
+        {/* divisória display/painel: arrastar (mouse/toque), setas do teclado, duplo clique restaura */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Largura do painel lateral"
+          aria-valuenow={panelW}
+          tabIndex={0}
+          data-testid="inspector-divider"
+          title="Arraste para ajustar a largura do painel (duplo clique restaura)"
+          className="group z-20 flex w-[7px] shrink-0 cursor-col-resize touch-none items-center justify-center bg-slate-900 outline-none hover:bg-amber-500/30 focus:bg-amber-500/30"
+          onDoubleClick={() => {
+            setPanelW(PANEL_DEFAULT_W);
+            try { localStorage.setItem(PANEL_WIDTH_KEY, String(PANEL_DEFAULT_W)); } catch { /* noop */ }
+          }}
+          onKeyDown={(ev) => {
+            if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+            ev.preventDefault();
+            const next = clampPanelWidth(panelW + (ev.key === "ArrowLeft" ? 16 : -16), window.innerWidth);
+            setPanelW(next);
+            try { localStorage.setItem(PANEL_WIDTH_KEY, String(next)); } catch { /* noop */ }
+          }}
+          onPointerDown={(ev) => {
+            ev.preventDefault();
+            const startX = ev.clientX;
+            const startW = panelW;
+            const move = (mv: PointerEvent) => setPanelW(clampPanelWidth(startW - (mv.clientX - startX), window.innerWidth));
+            const up = (uv: PointerEvent) => {
+              window.removeEventListener("pointermove", move);
+              window.removeEventListener("pointerup", up);
+              const next = clampPanelWidth(startW - (uv.clientX - startX), window.innerWidth);
+              setPanelW(next);
+              try { localStorage.setItem(PANEL_WIDTH_KEY, String(next)); } catch { /* noop */ }
+            };
+            window.addEventListener("pointermove", move);
+            window.addEventListener("pointerup", up);
+          }}
+        >
+          <GripVertical size={12} className="text-slate-600 group-hover:text-amber-300" />
+        </div>
+
         {/* ------- painel lateral ------- */}
-        <div className="flex w-[440px] max-w-[48vw] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95">
+        <div
+          className="flex max-w-[55vw] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95 md:max-w-[72vw]"
+          style={{ width: panelW }}
+        >
           {/* barrinha fina de ações globais: uma linha só, botões pequenininhos,
               para a área de edição/rolagem ficar com todo o espaço abaixo */}
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-800 px-2 py-1 [scrollbar-width:none]">
@@ -1893,6 +2072,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 labDefs={lab}
                 labPreset={labPreset}
                 importedConfig={importedConfig}
+                orientation={orientation}
+                onOrientationChange={onOrientationChange}
                 onCatalogChanged={() => void refreshDbCatalog()}
               />
             )}

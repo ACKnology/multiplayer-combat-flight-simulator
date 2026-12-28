@@ -16,11 +16,11 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { clone as skeletonClone } from "three/examples/jsm/utils/SkeletonUtils.js";
-import type { AircraftModel } from "@/sim/models";
+import { aircraftLightGroup, attachLightHalo, type AircraftLightKind, type AircraftModel } from "@/sim/models";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
 import { inspectGlb } from "./catalog/files";
-import { fetchInParts } from "./catalog/transfer";
+import { fetchCatalogFileCached, onGlbCacheInvalidate, parseCatalogFileUrl } from "./catalog/glbCache";
 import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector } from "./catalog/manifest";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
@@ -36,7 +36,7 @@ async function externalTextureUrls(glb: ArrayBuffer, base: string): Promise<Map<
   for (const uri of uris) {
     const full = base + uri;
     if (out.has(full)) continue;
-    const bytes = await fetchInParts(full);
+    const bytes = await fetchCatalogFileCached(full);
     out.set(full, URL.createObjectURL(new Blob([bytes])));
   }
   return out;
@@ -56,7 +56,9 @@ function fetchBytes(url: string, onProgress?: (p: number) => void, signal?: Abor
   const p = (async () => {
     // arquivos do catálogo passam por Function: na Vercel a resposta é limitada a
     // 4,5 MB → baixa em partes de 3,5 MiB (`?part=n`) e concatena
-    if (isCatalogUrl(url)) return fetchInParts(url, { onProgress, signal });
+    // catálogo: Cache Storage persistente por aeronave+versão+checksum;
+    // na falta, download em partes de 3,5 MiB (glbCache.ts)
+    if (isCatalogUrl(url)) return fetchCatalogFileCached(url, { onProgress, signal });
     const r = await fetch(url, { signal });
     if (!r.ok) throw new Error(`HTTP ${r.status} ao baixar o modelo`);
     const total = Number(r.headers.get("content-length") ?? 0);
@@ -92,6 +94,28 @@ interface ParsedEntry {
   downscaled: number;
 }
 const parsed = new Map<string, Promise<ParsedEntry>>();
+/** cenas removidas do mapa por invalidação mas ainda em uso: descartadas no release */
+const orphanedParsed = new Map<string, Promise<ParsedEntry>>();
+
+// Salvar/ativar/excluir no catálogo invalida também a memória desta sessão:
+// sem isto, bytes/cena da versão antiga (ou de número reaproveitado) seriam
+// servidos sem passar pelo cache persistente.
+onGlbCacheInvalidate((aircraftId, scope) => {
+  const hit = (url: string) => {
+    const ref = parseCatalogFileUrl(url);
+    if (!ref || ref.aircraftId !== aircraftId) return false;
+    if (scope.version !== undefined && ref.version !== scope.version) return false;
+    if (scope.keepVersion !== undefined && ref.version === scope.keepVersion) return false;
+    return true;
+  };
+  for (const url of [...bytesCache.keys()]) if (hit(url)) bytesCache.delete(url);
+  for (const key of [...parsed.keys()]) {
+    if (hit(key.replace(/#\d+$/, ""))) {
+      orphanedParsed.set(key, parsed.get(key)!);
+      parsed.delete(key);
+    }
+  }
+});
 
 function disposeDeep(root: THREE.Object3D) {
   const geos = new Set<THREE.BufferGeometry>();
@@ -164,12 +188,15 @@ async function acquire(url: string, maxTex: number, onProgress?: (p: number) => 
 
 function release(url: string, maxTex: number) {
   const key = `${url}#${maxTex}`;
-  const p = parsed.get(key);
+  // órfã primeiro: é a instância mais antiga daquele URL
+  const orphan = orphanedParsed.get(key);
+  const p = orphan ?? parsed.get(key);
   if (!p) return;
   void p.then((e) => {
     e.refs--;
     if (e.refs <= 0) {
-      parsed.delete(key);
+      if (orphan) orphanedParsed.delete(key);
+      else parsed.delete(key);
       disposeDeep(e.scene);
     }
   });
@@ -343,8 +370,10 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     // Sem pontos de luz no manifesto: luzes procedurais padrão pela caixa do
     // modelo (pontas de asa, cauda, dorso, nariz) — nunca ficam escondidas.
     // O usuário pode reposicionar cada ponto no Inspector (aba LABORATÓRIO).
+    const lightBox = new THREE.Box3().setFromObject(align);
+    const lightSpan = lightBox.getSize(new THREE.Vector3()).x || spec.span;
     const manifestLights = m.lights.length ? m.lights : (() => {
-      const b = new THREE.Box3().setFromObject(align);
+      const b = lightBox;
       const c = b.getCenter(new THREE.Vector3());
       const at = (x: number, y: number, z: number) => ({ position: [x, y, z] as [number, number, number], node: null });
       return [
@@ -359,7 +388,10 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     })();
     const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean }[] = [];
     for (const l of manifestLights) {
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, 10, 8), glowMat(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : "#ffffff")));
+      // MESMA lente HDR + halo do procedural (antes: esferinha cor ≤1 sem halo,
+      // abaixo do limiar do bloom — strobe piscava invisível)
+      const color = l.color ?? (l.kind === "nav" && /left|esq/i.test(l.id) ? "#ff2a2a" : l.kind === "nav" && /right|dir/i.test(l.id) ? "#22ff55" : undefined);
+      const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb });
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
@@ -374,14 +406,21 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     // nós de luz do próprio GLB (nomes padronizados do Blender) obedecem aos
     // mesmos interruptores das procedurais: Luz_Navegacao_*, Luz_Cauda_Branca,
     // Beacon_*, Strobe_* (e pouso/táxi quando houver)
+    const namedLights: { ob: THREE.Object3D; kind: AircraftLightKind; color?: string }[] = [];
     scene.traverse((ob) => {
       const n = ob.name;
       if (!n || n.startsWith("__")) return;
-      if (/^(luz_)?navegacao_|^luz_cauda|^nav[_-]/i.test(n)) lights.nav.push(ob);
-      else if (/^beacon[_-]/i.test(n)) lights.beacons.push(ob);
-      else if (/^strobe[_-]/i.test(n)) lights.strobes.push(ob);
-      else if (/^(luz_)?(pouso|taxi|landing)[_-]/i.test(n)) lights.landing.push(ob);
+      if (/^(luz_)?navegacao_|^luz_cauda|^nav[_-]/i.test(n)) {
+        lights.nav.push(ob);
+        namedLights.push({ ob, kind: "nav", color: /esq|left/i.test(n) ? "#ff2a2a" : /dir|right/i.test(n) ? "#22ff55" : "#ffffff" });
+      } else if (/^beacon[_-]/i.test(n)) { lights.beacons.push(ob); namedLights.push({ ob, kind: "beacon" }); }
+      else if (/^strobe[_-]/i.test(n)) { lights.strobes.push(ob); namedLights.push({ ob, kind: "strobe" }); }
+      else if (/^(luz_)?(pouso|taxi|landing)[_-]/i.test(n)) { lights.landing.push(ob); namedLights.push({ ob, kind: /taxi/i.test(n) ? "taxi" : "landing" }); }
     });
+    // halo procedural nos nós do GLB (a lente do arquivo sozinha não passa do bloom);
+    // registrado em `created` p/ o dispose liberar o material do sprite
+    root.updateMatrixWorld(true);
+    for (const { ob, kind, color } of namedLights) created.push(attachLightHalo(ob, kind, color, lightSpan));
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
     const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
@@ -562,7 +601,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
             if (mm.isMesh) {
               mm.geometry.dispose();
               (mm.material as THREE.Material).dispose();
-            }
+            } else if ((x as THREE.Sprite).isSprite) ((x as THREE.Sprite).material as THREE.Material).dispose();
           });
         }
         storeMat.dispose();

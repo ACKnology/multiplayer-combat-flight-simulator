@@ -10,7 +10,9 @@ import { loadCatalog, refFromEntry, visualSourceFor, type ImportedModelRef } fro
 import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
+import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
+import type { AdsbTowerContact } from "@/lib/atc/adsbTower";
 
 export interface LiveFlightInfo {
   hex: string; cs: string; type: string; reg: string; desc: string; squawk: string;
@@ -223,6 +225,7 @@ export class LiveTraffic {
   private disposed = false;
   /** aeroportos do catálogo no raio (ativo + vizinhos com pista procedural) */
   private groundCtxs: GroundCtx[] = [];
+  private activeIcao = "";
   /** GLBs ativos do catálogo por spec (b737/c172/caças), p/ tráfego próximo */
   private glbRefs = new Map<string, ImportedModelRef>();
   private glbCount = 0;
@@ -244,6 +247,7 @@ export class LiveTraffic {
     for (const ap of AIRPORTS) {
       const c = frame.toWorld(ap.lat, ap.lon);
       const isActive = Math.abs(ap.lat - lat) < 0.01 && Math.abs(ap.lon - lon) < 0.01;
+      if (isActive) this.activeIcao = ap.icao;
       if (!isActive && Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
       const runways: GroundRunway[] = ap.runways.map((r) => {
         const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
@@ -457,9 +461,32 @@ export class LiveTraffic {
         };
         dmg.onDestroyed = (_w, at) => {
           this.downed.add(a.hex);
-          this.fx.explosion(at, Math.max(16, model.span * 0.9));
-          const ent = this.entries.get(a.hex);
+          const ent0 = this.entries.get(a.hex);
+          // combustível da spec resolvida (qualquer aeronave): explosão
+          // proporcional, despedaçamento com peças independentes
+          const fuelKg = byId(ent0?.specId ?? identity.proceduralSpec).fuelKg;
+          const spd = ent0 ? Math.hypot(ent0.vel.x, ent0.vsMs, ent0.vel.z) : 60;
+          this.fx.explosion(at, Math.max(12, explosionSize(model.span, fuelKg, Math.max(38, spd)) * 0.55));
+          this.fx.breakBurst(at, model.span * 1.2, ent0?.vel ?? new THREE.Vector3());
+          const ent = ent0;
           if (!ent) return;
+          {
+            const right = new THREE.Vector3(1, 0, 0).applyQuaternion(ent.model.group.quaternion);
+            const up = new THREE.Vector3(0, 1, 0).applyQuaternion(ent.model.group.quaternion);
+            for (const sep of [
+              right.clone().multiplyScalar(-8).addScaledVector(up, 3),
+              right.clone().multiplyScalar(8).addScaledVector(up, 3),
+              up.clone().multiplyScalar(6),
+              right.clone().multiplyScalar(-10),
+              right.clone().multiplyScalar(10),
+            ]) {
+              this.fx.dropWreck({
+                obj: null, pos: ent.pos.clone(),
+                vel: ent.vel.clone().setY(ent.vsMs).multiplyScalar(0.88).add(sep),
+                quat: ent.model.group.quaternion.clone(), span: ent.model.span * 0.24, quiet: true,
+              });
+            }
+          }
           // sai do feed/registry, mas o modelo vira destroço em chamas até o chão
           this.entries.delete(ent.hex);
           this.registry.remove(ent.dmg);
@@ -469,7 +496,14 @@ export class LiveTraffic {
           this.fx.dropWreck({
             obj: ent.model.group, pos: ent.pos.clone(), vel,
             quat: ent.model.group.quaternion, span: ent.model.span,
-            onImpact: (hit) => this.registry.explode(hit, Math.max(30, ent.model.span), 140, "blast", false, performance.now()),
+            impactBlast: (speed) => speed >= explosionThreshold(fuelKg, "nose")
+              ? explosionSize(ent.model.span, fuelKg, speed) : 0,
+            fire: fireIntensity(fuelKg, 55),
+            onImpact: (hit, _gy, _water, speed) => {
+              if (speed >= explosionThreshold(fuelKg, "nose")) {
+                this.registry.explode(hit, Math.max(30, explosionSize(ent.model.span, fuelKg, speed) * 0.9), 140, "blast", false, performance.now());
+              }
+            },
             onDone: () => {
               this.scene.remove(ent.model.group);
               if (ent.model.imported) {
@@ -929,6 +963,40 @@ export class LiveTraffic {
       isJet: e.poolKey !== "c172" && e.poolKey !== "heli",
       info: this.toInfo(e),
     };
+  }
+
+  /**
+   * Contatos normalizados p/ a torre do simulador controlar o tráfego ADS-B
+   * em aproximação do aeroporto ATIVO (alt, razão vertical, distância e rumo
+   * ao aeroporto, solo efetivo incl. sequência sintética de pouso/táxi).
+   */
+  approachContacts(): AdsbTowerContact[] {
+    if (!this.enabled) return [];
+    const now = performance.now();
+    const rwyHeading = this.layout
+      ? ((Math.atan2(this.layout.dir.x, -this.layout.dir.z) * 180) / Math.PI + 360) % 360
+      : undefined;
+    return [...this.entries.values()].map((e) => {
+      const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
+      const onGround = e.data.onGround || synthGround;
+      const near = this.nearestCtx(e.pos.x, e.pos.z, 90);
+      return {
+        hex: e.hex,
+        callsign: e.data.flight || e.data.reg || e.hex.toUpperCase(),
+        altFt: onGround ? this.elevM * FT : e.data.altFt,
+        gsKt: synthGround ? e.gndSpd * 1.94384 : e.data.gsKt,
+        vsFpm: onGround ? 0 : e.data.vsFpm,
+        trackDeg: e.data.trackDeg,
+        onGround,
+        distAirportKm: Math.hypot(e.pos.x, e.pos.z) / 1000,
+        bearingToAirportDeg: ((Math.atan2(-e.pos.x, e.pos.z) * 180) / Math.PI + 360) % 360,
+        onRunway: Boolean(near && near.ctx.icao === this.activeIcao && Math.abs(near.across) <= near.rwy.wid / 2 + 25 && Math.abs(near.along) <= near.rwy.len / 2),
+        runwayHeadingDeg: rwyHeading,
+        wasAirborne: e.wasAirborne,
+        ageSec: Math.max(0, (now - e.lastFix) / 1000),
+        synthetic: e.phase !== "live",
+      };
+    });
   }
 
   info(): LiveInfo {

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { RecoveryClock } from "./recovery";
 
 export type DmgKind = "building" | "vehicle" | "ship" | "aircraft" | "drone" | "remote" | "structure";
 export type Team = "hostile" | "friendly" | "neutral";
@@ -88,6 +89,10 @@ export function segSphere(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, 
 
 export class DamageRegistry {
   items: Damageable[] = [];
+  /** relógio de recuperação do cenário: em guerra declarada ele PAUSA e
+   *  nenhum prédio/estrutura/SAM/aeronave estacionada se recompõe;
+   *  no cessar-fogo a contagem retoma de onde parou (recovery.ts) */
+  readonly recovery = new RecoveryClock();
   explosionListeners: ((c: THREE.Vector3, r: number, dmg: number, w: WeaponType) => void)[] = [];
   destroyListeners: ((d: Damageable, w: WeaponType, byPlayer: boolean) => void)[] = [];
   remoteHit: ((owner: string, dmg: number, w: WeaponType) => void) | null = null;
@@ -163,7 +168,8 @@ export class DamageRegistry {
     if (d.hp <= 0) {
       d.alive = false;
       d.hp = 0;
-      d.deadUntil = d.respawnMs > 0 ? now + d.respawnMs : Infinity;
+      // prazo no tempo EFETIVO de recuperação (congelado em guerra)
+      d.deadUntil = d.respawnMs > 0 ? this.recovery.effectiveNow(now) + d.respawnMs : Infinity;
       d.onDestroyed?.(w, at);
       for (const l of this.destroyListeners) l(d, w, byPlayer);
       return true;
@@ -183,8 +189,9 @@ export class DamageRegistry {
   }
 
   update(now: number) {
+    const effNow = this.recovery.effectiveNow(now);
     for (const d of this.items) {
-      if (!d.alive && d.kind !== "remote" && now >= d.deadUntil) {
+      if (!d.alive && d.kind !== "remote" && effNow >= d.deadUntil) {
         d.alive = true;
         d.hp = d.maxHp;
         d.onRespawn?.();

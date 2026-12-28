@@ -1,6 +1,7 @@
 import "./articulation.test.ts";
 import "./import.test.ts";
 import "./grounding.test.ts";
+import "./inspectorUi-llmSpec.test.ts";
 // Testes do sistema universal de aeronaves. Executar: node scripts/test-aircraft.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";

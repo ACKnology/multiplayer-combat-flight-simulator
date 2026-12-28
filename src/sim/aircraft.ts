@@ -214,7 +214,24 @@ export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpe
   // ~260 m/s), área alar coerente com as dimensões e cd0 sem exagero.
   const afterburner = c.afterburner ?? abThrust > thrust * 1.15;
   const supersonic = c.supersonic ?? (maxSpeed > 340 || afterburner);
-  const wingArea = Math.max(c.wingArea ?? 30, length * span * 0.11);
+  // COERÊNCIA massa × área alar × estol: custom pesado herdando área/
+  // massa de referência de caça leve (ex.: F-15 de 22 t com os 28 m² e
+  // 9,5 t do F-16) voava com carga alar absurda e o profundor "travava"
+  // em ~2G — não era articulação do Inspector, era sustentação que não
+  // existia. A área efetiva sobe até a que o estol DECLARADO exige p/ a
+  // massa real (CL~1,9), com teto de 2,5× a declarada; quem declara
+  // estol alto (carga alar alta de propósito) mantém a área dele.
+  const dryMass = c.dryMass ?? 8000;
+  const fuelKg = c.fuelKg ?? 3000;
+  const stallSpeed = c.stallSpeed ?? 55;
+  const loadout = c.loadout ?? { cannon: 300, bomb: 4, missileIR: 4, missileRAD: 2 };
+  const weaponsKg = loadout.bomb * 230 + loadout.missileIR * 88 + loadout.missileRAD * 155 + loadout.cannon * 0.28;
+  const totalKg = dryMass + fuelKg + weaponsKg;
+  const areaForStall = (2 * totalKg * 9.81) / (1.225 * stallSpeed ** 2 * 1.9);
+  const declaredArea = Math.max(c.wingArea ?? 30, length * span * 0.11);
+  const wingArea = Math.max(declaredArea, Math.min(areaForStall, declaredArea * 2.5));
+  // massa de referência (calibra o CLmax) coerente com a massa real
+  const mass = Math.max(c.mass ?? 10000, dryMass + fuelKg * 0.5);
   return {
     id,
     name: c.name || id,
@@ -229,20 +246,20 @@ export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpe
     gearHeight: c.gearHeight ?? 1.8,
     cockpit: c.cockpit ?? [1, -length / 4],
     hp: c.hp ?? 120,
-    mass: c.mass ?? 10000,
-    dryMass: c.dryMass ?? 8000,
-    fuelKg: c.fuelKg ?? 3000,
+    mass,
+    dryMass,
+    fuelKg,
     wingArea,
     thrust,
     abThrust,
     maxSpeed,
-    stallSpeed: c.stallSpeed ?? 55,
-    pitchRate: c.pitchRate ?? 1.0,
+    stallSpeed,
+    pitchRate: c.pitchRate ?? (afterburner || supersonic ? 1.1 : 1.0),
     rollRate: c.rollRate ?? 3.0,
     yawRate: c.yawRate ?? 0.55,
     turnCoupling: c.turnCoupling ?? 2.2,
-    gLimit: c.gLimit ?? 8,
-    loadout: c.loadout ?? { cannon: 300, bomb: 4, missileIR: 4, missileRAD: 2 },
+    gLimit: c.gLimit ?? (afterburner || supersonic ? 9 : 8),
+    loadout,
     gunsight: c.gunsight ?? true,
     cd0: Math.min(c.cd0 ?? 0.024, 0.034),
     aStall: c.aStall ?? 0.42,
@@ -253,7 +270,13 @@ export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpe
     supersonic,
     cm: c.cm ?? { flare: 60, chaff: 60 },
     topKmh: c.topKmh ?? Math.round((c.maxSpeed ?? 500) * 3.6),
-    ceilingFt: c.ceilingFt ?? 45000,
+    // teto coerente com o desempenho declarado: caça com pós-combustão,
+    // supersônico e empuxo/peso alto não nasce com teto de 45-50 mil ft
+    // herdado de outra ficha (F-15C: 65.000 ft); teto salvo alto é mantido
+    ceilingFt: Math.max(
+      c.ceilingFt ?? 45000,
+      afterburner && supersonic && maxSpeed >= 480 && abThrust / (totalKg * 9.81) > 0.75 ? 60000 : 0,
+    ),
     stats: c.stats ?? { speed: 70, agility: 70, firepower: 60, armor: 50 },
     colors: c.colors ?? { body: 0x8d99a6, accent: 0x4a5663, canopy: 0xd9b64a },
     desc: c.desc ?? "Aeronave personalizada criada no Inspector.",

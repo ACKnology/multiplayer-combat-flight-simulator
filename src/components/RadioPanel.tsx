@@ -14,6 +14,10 @@ export interface RadioMsg {
   text: string;
   kind: "pilot" | "atc" | "system";
   playerId?: string;
+  /** prioridade na fila de rádio: jogador > torre do jogador > ADS-B */
+  prio?: "player" | "tower" | "adsb";
+  /** tráfego ADS-B: piloto com voz masculina própria / torre rate 2.0 */
+  adsbHex?: string;
 }
 
 export interface VoiceSettings {
@@ -30,7 +34,7 @@ export interface VoiceSettings {
 }
 
 export const DEFAULT_VOICE: VoiceSettings = {
-  rate: 1.1,
+  rate: 2.0, // Chris: velocidade máxima consistente (torre e pilotos)
   pitch: 0.92,
   volume: 1,
   voiceURI: "",

@@ -243,3 +243,163 @@ test("FBW: puxar tudo atinge ~9G em velocidade adequada sem passar muito", () =>
   assert.ok(maxG > 8.2, `maxG=${maxG.toFixed(1)} (limite da spec ${spec.gLimit})`);
   assert.ok(maxG < 10.5, `maxG=${maxG.toFixed(1)} passou muito do limite`);
 });
+
+test("touchdown captura velocidade PRÉ-contato e o ponto que tocou (nariz/barriga)", () => {
+  // queda vertical de nariz, gs~0: antes vy era lido após os subpassos
+  // amortecerem e o engine nem classificava — a aeronave fincava inteira
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const drop = (quat: FlightState["quat"], vy: number, y: number) => {
+    const st: FlightState = {
+      pos: { x: 0, y, z: 0 }, vel: { x: 0, y: vy, z: 0 },
+      quat, omega: { x: 0, y: 0, z: 0 }, trim: -0.085,
+    };
+    for (let t = 0; t < 2; t += 1 / 60) {
+      const ev = stepFlight(st, spec, p, m, { ...baseInp, gearPos: 0 }, env, 1 / 60);
+      if (ev.touchdown) return ev.touchdown;
+    }
+    return null;
+  };
+  // nariz p/ baixo (pitch -80°): primeiro contato é a ponta do nariz
+  const nose = drop(quatPitch(-1.4), -35, 14);
+  assert.ok(nose, "sem touchdown de nariz");
+  assert.equal(nose!.kind, "nose");
+  assert.ok(nose!.vy < -28, `vy de impacto subestimado: ${nose!.vy}`);
+  assert.ok(nose!.speed > 28 && nose!.gs < 6);
+  // barriga nivelada caindo a -22 m/s, gs baixo
+  const belly = drop({ x: 0, y: 0, z: 0, w: 1 }, -22, 6);
+  assert.ok(belly, "sem touchdown de barriga");
+  assert.ok(belly!.vy < -17, `vy de barriga subestimado: ${belly!.vy}`);
+  assert.ok(belly!.kind === "belly" || belly!.kind === "wingtip");
+});
+
+// ------------------------------------------------ item 11: manobrabilidade de combate
+function maxGPull(spec: ReturnType<typeof byId>, V: number, fuelFrac = 1) {
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, fuelFrac, spec.loadout).totalKg;
+  const st = airState(V, 0.04, 4000);
+  let maxG = 0;
+  for (let t = 0; t < 3; t += 1 / 60) {
+    const ev = stepFlight(st, spec, p, m, { ...baseInp, pitch: 1, thrustN: spec.abThrust, gearPos: 0 }, env, 1 / 60);
+    maxG = Math.max(maxG, ev.gForce);
+  }
+  return maxG;
+}
+
+test("caça puxa G de combate em velocidade adequada (limitador de alfa não trava em ~2G)", () => {
+  // antes o teto de alfa era 0,27 rad (15°) e o F-16 só fazia 3,5G a 180 m/s
+  assert.ok(maxGPull(byId("f16"), 180) > 6, `F-16@180 maxG=${maxGPull(byId("f16"), 180).toFixed(1)}`);
+  assert.ok(maxGPull(byId("f16"), 240) > 8.2);
+  assert.ok(maxGPull(byId("f16"), 300) < 10.5, "não passa muito do limite de 9G");
+  // Cessna continua limitado realista
+  assert.ok(maxGPull(byId("c172"), 60) < 4.3, `C172 maxG=${maxGPull(byId("c172"), 60).toFixed(1)}`);
+});
+
+test("custom F-15 pesado com área/massa herdadas de caça leve ganha coerência e puxa G", () => {
+  // cenário do relato: F-15 de 22 t salvo com os 28 m²/9,5 t do F-16
+  const spec = specFromCustom("custom-f15-herdado", {
+    name: "F-15", short: "F-15", length: 19.4, span: 13, mass: 9500, dryMass: 14300,
+    fuelKg: 6100, wingArea: 28, thrust: 130000, abThrust: 210000, stallSpeed: 62,
+    pitchRate: 1.15, gLimit: 9, afterburner: true,
+  });
+  assert.ok(spec.wingArea > 42, `área efetiva=${spec.wingArea.toFixed(1)} m² (declarada 28)`);
+  assert.ok(spec.mass >= 14300, `massa de referência=${spec.mass}`);
+  assert.ok(maxGPull(spec, 150) > 4.8, `F-15@150 maxG=${maxGPull(spec, 150).toFixed(1)} (antes ~2,5)`);
+  assert.ok(maxGPull(spec, 180) > 6.5, `F-15@180 maxG=${maxGPull(spec, 180).toFixed(1)} (antes ~3,5)`);
+  assert.ok(maxGPull(spec, 240) > 8.2, "atinge o limite da spec em velocidade");
+});
+
+test("guinada/derrapada de caça: beta controlado com leme e recuperação ao centralizar", () => {
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 0.7, spec.loadout).totalKg;
+  for (const [V, minBeta, maxBeta] of [[120, 0.14, 0.34], [180, 0.12, 0.3], [240, 0.09, 0.24]] as const) {
+    const st = airState(V, 0.06, 4000);
+    let beta = 0, peak = 0;
+    for (let t = 0; t < 2.5; t += 1 / 60) {
+      const ev = stepFlight(st, spec, p, m, { ...baseInp, yaw: 1, thrustN: spec.thrust, gearPos: 0 }, env, 1 / 60);
+      beta = ev.beta; peak = Math.max(peak, Math.abs(ev.beta));
+    }
+    assert.ok(Math.abs(beta) > minBeta, `V=${V} derrapada fraca: beta=${(beta * 57.3).toFixed(1)}°`);
+    assert.ok(peak < maxBeta, `V=${V} beta descontrolado: ${(peak * 57.3).toFixed(1)}°`);
+    // centralizou: beta volta p/ perto de zero em 1 s, sem girar sozinho
+    for (let t = 0; t < 1; t += 1 / 60) {
+      const ev = stepFlight(st, spec, p, m, { ...baseInp, thrustN: spec.thrust, gearPos: 0 }, env, 1 / 60);
+      beta = ev.beta;
+    }
+    assert.ok(Math.abs(beta) < 0.09, `V=${V} não recuperou: beta=${(beta * 57.3).toFixed(1)}°`);
+    assert.ok(Math.abs(st.omega.y) < 0.2, `V=${V} omega.y=${st.omega.y.toFixed(2)}`);
+  }
+  // glissada (leme + aileron contrário) também segura beta sem despencar
+  const st = airState(150, 0.06, 4000);
+  let beta = 0;
+  for (let t = 0; t < 2.5; t += 1 / 60) {
+    const ev = stepFlight(st, spec, p, m, { ...baseInp, yaw: 1, roll: -0.5, thrustN: spec.thrust, gearPos: 0 }, env, 1 / 60);
+    beta = ev.beta;
+  }
+  assert.ok(Math.abs(beta) > 0.1 && Math.abs(beta) < 0.32, `glissada beta=${(beta * 57.3).toFixed(1)}°`);
+});
+
+// ------------------------------------------------ item 13: teto de serviço atingível
+import { jetThrustFactor } from "../flightModel";
+import { airDensity, DEFAULT_WX } from "../weather";
+
+test("F-15 custom sustenta voo perto do teto de 65.000 ft, sem parede invisível", () => {
+  const spec = specFromCustom("custom-f15-teto", {
+    name: "F-15", short: "F-15", length: 19.4, span: 13, mass: 20000, dryMass: 14300,
+    fuelKg: 6100, wingArea: 56.5, thrust: 130000, abThrust: 210000, maxSpeed: 740,
+    stallSpeed: 58, pitchRate: 1.1, gLimit: 9, ceilingFt: 65000, afterburner: true,
+  });
+  assert.equal(spec.ceilingFt, 65000);
+  const p = deriveParams(spec);
+  // excesso de empuxo (subida sustentada) na melhor velocidade, meio tanque
+  const bestRoc = (alt: number, fuel: number) => {
+    const atm = airDensity(alt, 0, DEFAULT_WX);
+    const m = computeMassKg(spec, fuel, spec.loadout).totalKg, W = m * 9.81;
+    let best = -99;
+    for (let V = 150; V <= 620; V += 10) {
+      const q = 0.5 * atm.rho * V * V, CL = W / (q * spec.wingArea);
+      if (CL > p.clmax * 0.92) continue;
+      const mach = V / atm.a;
+      const CD = spec.cd0 + 0.012 + 0.002 + p.kInd * CL * CL;
+      const D = q * spec.wingArea * CD;
+      const T = spec.abThrust * jetThrustFactor(atm.sigma, mach);
+      best = Math.max(best, ((T - D) * V) / W);
+    }
+    return best;
+  };
+  assert.ok(bestRoc(15000, 0.5) > 15, `subida@15km=${bestRoc(15000, 0.5).toFixed(1)} m/s`);
+  assert.ok(bestRoc(18000, 0.5) > 5, `subida@18km=${bestRoc(18000, 0.5).toFixed(1)} m/s`);
+  assert.ok(bestRoc(19812, 0.5) > 0.5, `subida@19,8km (65k ft)=${bestRoc(19812, 0.5).toFixed(1)} m/s`);
+  // rarefação coerente: densidade cai com altitude, sem congelar/desabar
+  const r10 = airDensity(10000, 0, DEFAULT_WX).rho;
+  const r20 = airDensity(19812, 0, DEFAULT_WX).rho;
+  const r30 = airDensity(30000, 0, DEFAULT_WX).rho;
+  assert.ok(r10 > r20 && r20 > r30 && r20 > 0.07 && r20 < 0.11, `rho20km=${r20.toFixed(3)}`);
+  // controle no teto: puxar gera G de verdade (não perde o profundor)
+  const atm = airDensity(19812, 0, DEFAULT_WX);
+  const m = computeMassKg(spec, 0.5, spec.loadout).totalKg;
+  const st = airState(460, 0.1, 19812);
+  const T = spec.abThrust * jetThrustFactor(atm.sigma, 460 / atm.a);
+  let maxG = 0;
+  for (let t = 0; t < 3; t += 1 / 60) {
+    const ev = stepFlight(st, spec, p, m, { ...baseInp, pitch: 0.6, thrustN: T, gearPos: 0 },
+      { rho: atm.rho, wind: { x: 0, y: 0, z: 0 }, groundHeight: () => 0 }, 1 / 60);
+    maxG = Math.max(maxG, ev.gForce);
+  }
+  assert.ok(maxG > 2.5, `maxG no teto=${maxG.toFixed(1)}`);
+});
+
+test("custom caça com teto herdado baixo ganha teto coerente com o desempenho", () => {
+  const spec = specFromCustom("custom-f15-teto-baixo", {
+    name: "F-15", short: "F-15", length: 19.4, span: 13, dryMass: 14300, fuelKg: 6100,
+    thrust: 130000, abThrust: 210000, maxSpeed: 740, ceilingFt: 50000, afterburner: true,
+  });
+  assert.ok(spec.ceilingFt >= 60000, `teto efetivo=${spec.ceilingFt}`);
+  // avião lento sem pós-combustão mantém o teto dele
+  const lento = specFromCustom("custom-lento", {
+    name: "Lento", short: "Lento", thrust: 3000, abThrust: 3000, maxSpeed: 80, ceilingFt: 12000,
+  });
+  assert.equal(lento.ceilingFt, 12000);
+});

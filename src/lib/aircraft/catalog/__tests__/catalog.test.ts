@@ -1,4 +1,5 @@
 // Testes do catálogo persistente (PRD 03). Executar: node scripts/test-catalog.mjs
+import "./listing-cache.test";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";

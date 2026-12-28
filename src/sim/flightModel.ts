@@ -91,6 +91,19 @@ export function deriveParams(s: FlightSpec): FlightParams {
   };
 }
 
+/**
+ * Fator de empuxo de jato em altitude: cai com a densidade (sigma), mas
+ * a pressão de impacto do Mach (ram recovery) devolve parte do empuxo —
+ * sem isso o caça batia numa parede invisível muito abaixo do teto de
+ * serviço da ficha. Ao nível do mar o fator é ~1 em qualquer Mach.
+ */
+export function jetThrustFactor(sigma: number, mach: number): number {
+  const sig = Math.max(0.01, Math.min(1.2, sigma));
+  const m2 = Math.max(0, mach) ** 2;
+  const ram = 1 + 0.55 * (m2 / (1 + m2)) * (1 - Math.min(1, sig));
+  return Math.pow(sig, 0.85) * ram;
+}
+
 /** Velocidade de estol (m/s) para uma massa, flap e densidade dados. */
 export function stallSpeedAt(s: FlightSpec, p: FlightParams, massKg: number, flaps = 0, rho = 1.225): number {
   const cl = p.clmax * (1 + 0.28 * flaps);
@@ -162,8 +175,16 @@ export interface FlightEvents {
   wingtipContact: boolean;
   tailContact: boolean;
   noseContact: boolean;
-  /** transição ar→solo neste passo (toque): velocidades do impacto */
-  touchdown: { vy: number; lat: number; gs: number } | null;
+  /** transição ar→solo neste passo (toque): velocidades do impacto
+   *  capturadas ANTES dos subpassos de contato amortecerem a queda
+   *  (ler no fim do passo subestimava o impacto e a aeronave "fincava"
+   *  inteira no solo). `kind` = primeiro ponto que tocou; `side` = lado
+   *  da ponta de asa (-1 esq, +1 dir, 0 outro); `speed` = módulo total. */
+  touchdown: {
+    vy: number; lat: number; gs: number; speed: number;
+    kind: "gear" | "belly" | "wingtip" | "tail" | "nose";
+    side: -1 | 0 | 1;
+  } | null;
   normalFrac: number; // fração do peso sobre as rodas (0 voando, 1 parado)
   compression: number; // compressão do trem 0..1 (visual/som)
   liftN: number; alpha: number; beta: number; airspeed: number;
@@ -211,6 +232,11 @@ export function stepFlight(
   const h = dt / n;
   const wasContact = contactProbe(st, s, p, inp, env);
   let maxPen = 0, normalSum = 0;
+  // velocidade no início do subpasso em que o primeiro contato acontece
+  // (antes da mola/amortecedor do contato comer a velocidade de queda)
+  let impactVel: Vec3 | null = null;
+  let impactKind: "gear" | "belly" | "wingtip" | "tail" | "nose" = "gear";
+  let impactSide: -1 | 0 | 1 = 0;
 
   // temporários reutilizados
   const F = v3(), Tq = v3(), tmp = v3(), tmp2 = v3(), tmp3 = v3(), rW = v3(), vPt = v3(), vB = v3(), fB = v3();
@@ -307,7 +333,7 @@ export function stepFlight(
         // sangrando energia à toa. Em baixa velocidade o teto vira o alfa
         // de sustentação máxima (corner speed emerge da física).
         const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
-        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, Math.min(aStall * 0.85, 0.27));
+        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, aStall * 0.92);
         dElev *= clamp((alphaCap + 0.035 - alpha) / 0.07, -0.6, 1); // passou do teto: empurra de volta
       }
       const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim - dElev * 0.78;
@@ -373,13 +399,25 @@ export function stepFlight(
       // enfia o nariz no estol e sangra energia mesmo com o profundor limitado)
       if (!inp.arcade && s.gLimit >= 7.5 && pitchDes > 0) {
         const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
-        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, Math.min(aStall * 0.85, 0.27));
+        const alphaCap = clamp(a0 + clNeed / aWing, 0.1, aStall * 0.92);
         pitchDes = alpha > alphaCap ? Math.max(-0.5, -(alpha - alphaCap) * 2.2) : pitchDes * clamp((alphaCap + 0.02 - alpha) / 0.03, 0, 1);
       }
       const gNow = liftTotal / (massKg * G);
       if (!inp.arcade && inp.pitch > 0 && gNow > s.gLimit) pitchDes = Math.min(pitchDes, -(gNow - s.gLimit) * 0.18);
       const rollDes = -inp.roll * s.rollRate; // omega.z>0 = asa esquerda p/ baixo
-      const yawDes = -inp.yaw * s.yawRate;
+      // GUINADA de combate: leme com autoridade de verdade e derrapada
+      // (sideslip) controlada — o FBW segura o beta num teto que cai com
+      // a velocidade (muito beta devagar p/ apontar o nariz, pouco em
+      // alta velocidade), sem virar analógico ingovernável: centralizou
+      // o leme, o servo + cata-vento trazem o beta de volta a zero.
+      let yawDes = -inp.yaw * s.yawRate;
+      if (!inp.arcade && s.gLimit >= 7.5 && inp.yaw !== 0) {
+        const betaCap = clamp(0.34 - V * 0.0005, 0.2, 0.32); // ~19°→11°
+        // beta cresce no sinal oposto ao comando de leme
+        if (Math.sign(beta) === -Math.sign(inp.yaw) && Math.abs(beta) > betaCap - 0.08) {
+          yawDes *= clamp((betaCap - Math.abs(beta)) / 0.08, -0.35, 1);
+        }
+      }
       const servo = (axis: "x" | "y" | "z", des: number, gain: number, maxAcc: number, eff: number) => {
         const I = p.inertia[axis] * massKg;
         const acc = clamp(gain * (des - st.omega[axis]), -maxAcc, maxAcc) * fbw * eff;
@@ -389,7 +427,10 @@ export function stepFlight(
       const wingEff = Math.min(inp.dmg?.liftL ?? 1, inp.dmg?.liftR ?? 1);
       servo("x", pitchDes, 30, 20, elevEff * elevEff);
       servo("z", rollDes, 7, 9, wingEff * wingEff);
-      servo("y", yawDes, 3, 1.2, rudEff * rudEff);
+      // servo de guinada mais firme nos caças (segura a taxa comandada
+      // contra o cata-vento da deriva); demais aeronaves como estavam
+      if (s.gLimit >= 7.5) servo("y", yawDes, 5, 2.2, rudEff * rudEff);
+      else servo("y", yawDes, 3, 1.2, rudEff * rudEff);
     }
 
     // ---- contato com o solo por pontos
@@ -416,6 +457,7 @@ export function stepFlight(
     const rightFlat = { x: -fwdFlat.z, z: fwdFlat.x };
 
     let normalNow = 0;
+    const subVel = { x: st.vel.x, y: st.vel.y, z: st.vel.z };
     for (const c of contacts) {
       rotQ(st.quat, c.r, rW);
       const px = st.pos.x + rW.x, py = st.pos.y + rW.y, pz = st.pos.z + rW.z;
@@ -428,6 +470,12 @@ export function stepFlight(
       if (c.kind === "wingtip") ev.wingtipContact = true;
       if (c.kind === "tail") ev.tailContact = true;
       if (c.kind === "noseTip") ev.noseContact = true;
+      if (!wasContact && !impactVel) {
+        impactVel = subVel;
+        impactKind = c.kind === "nose" || c.kind === "main" ? "gear"
+          : c.kind === "noseTip" ? "nose" : c.kind;
+        impactSide = c.kind === "wingtip" ? (c.r.x < 0 ? -1 : 1) : 0;
+      }
 
       // velocidade do ponto (mundo)
       cross(st.omega, c.r, tmp);
@@ -522,11 +570,16 @@ export function stepFlight(
   ev.compression = clamp(maxPen / 0.4, 0, 1);
   ev.gForce = ev.contact ? 1 + ev.compression * 0.8 : clamp(ev.liftN / (massKg * G), -3, 12);
   if (ev.contact && !wasContact) {
-    // velocidades do impacto = estado no fim do passo (aprox. do toque)
+    // velocidades do impacto = início do subpasso do primeiro contato,
+    // NÃO o fim do passo (o contato já amortizou a queda até lá)
+    const iv = impactVel ?? st.vel;
     const fwd = rotQ(st.quat, v3(0, 0, -1), v3());
     const fl = Math.hypot(fwd.x, fwd.z) || 1;
-    const lat = Math.abs(st.vel.x * (-fwd.z / fl) + st.vel.z * (fwd.x / fl));
-    ev.touchdown = { vy: Math.min(0, st.vel.y), lat, gs: Math.hypot(st.vel.x, st.vel.z) };
+    const lat = Math.abs(iv.x * (-fwd.z / fl) + iv.z * (fwd.x / fl));
+    ev.touchdown = {
+      vy: Math.min(0, iv.y), lat, gs: Math.hypot(iv.x, iv.z),
+      speed: Math.hypot(iv.x, iv.y, iv.z), kind: impactKind, side: impactSide,
+    };
   }
   return ev;
 }
@@ -534,11 +587,16 @@ export function stepFlight(
 /** Algum ponto de contato já está no solo? (p/ detectar o toque) */
 function contactProbe(st: FlightState, s: FlightSpec, p: FlightParams, inp: FlightInput, env: FlightEnv): boolean {
   const gh = s.gearHeight * (0.42 + 0.58 * inp.gearPos);
-  const pts: Vec3[] = inp.gearPos > 0.7
-    ? [v3(0, -gh, p.noseGearZ), v3(-p.gearTrack / 2, -gh, p.mainGearZ), v3(p.gearTrack / 2, -gh, p.mainGearZ),
-       v3(0, -gh * 0.55, 0.34 * s.length), v3(-s.span / 2, -gh * 0.3, 0), v3(s.span / 2, -gh * 0.3, 0)]
-    : [v3(0, -gh * 0.55, -0.34 * s.length), v3(0, -gh * 0.55, 0.34 * s.length),
-       v3(-s.span / 2, -gh * 0.3, 0), v3(s.span / 2, -gh * 0.3, 0)];
+  // mesmos pontos do contato (inclui ponta do nariz e cauda: sem eles,
+  // queda de nariz/cauda não era detectada como toque)
+  const pts: Vec3[] = [
+    ...(inp.gearPos > 0.7
+      ? [v3(0, -gh, p.noseGearZ), v3(-p.gearTrack / 2, -gh, p.mainGearZ), v3(p.gearTrack / 2, -gh, p.mainGearZ)]
+      : []),
+    v3(0, -gh * 0.55, -0.34 * s.length), v3(0, -gh * 0.4, 0.3 * s.length),
+    v3(-s.span / 2, -gh * 0.3, 0.02 * s.length), v3(s.span / 2, -gh * 0.3, 0.02 * s.length),
+    v3(0, -gh * 0.28, 0.42 * s.length), v3(0, -gh * 0.42, -0.48 * s.length),
+  ];
   const tmp = v3();
   for (const r of pts) {
     rotQ(st.quat, r, tmp);

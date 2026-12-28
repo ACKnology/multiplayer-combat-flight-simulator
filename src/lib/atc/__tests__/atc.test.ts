@@ -1,4 +1,5 @@
 import "./phonetic.test.ts";
+import "./adsbTower.test.ts";
 // Testes unitários do subsystema Live ATC (node:test).
 // Executar: node scripts/test-atc.mjs
 import { test } from "node:test";

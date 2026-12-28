@@ -295,10 +295,16 @@ export interface WreckOpts {
   quat?: THREE.Quaternion;
   span: number;
   /** explosão de impacto já disparada pelo FX; aqui entra dano em área etc. */
-  onImpact?: (at: THREE.Vector3, groundY: number, water: boolean) => void;
+  onImpact?: (at: THREE.Vector3, groundY: number, water: boolean, speed: number) => void;
   onDone?: () => void;
   /** peça desprendida: cai girando SEM fogo/explosão (só splash/poeira no impacto) */
   quiet?: boolean;
+  /** tamanho da explosão ao bater no solo, pela velocidade de impacto e
+   *  pelo combustível (damageModel.explosionSize); 0 = NÃO explode —
+   *  despedaça com fogo/fumaça (ou splash, na água). Omitido = legado. */
+  impactBlast?: (speed: number, water: boolean) => number;
+  /** intensidade do incêndio do destroço 0..1 quando não explode */
+  fire?: number;
 }
 
 interface WreckBody {
@@ -306,6 +312,7 @@ interface WreckBody {
   quat: THREE.Quaternion; axis: THREE.Vector3; spin: number; span: number;
   acc: number; age: number; minor: boolean; quiet?: boolean;
   onImpact?: WreckOpts["onImpact"]; onDone?: () => void;
+  impactBlast?: WreckOpts["impactBlast"]; fire?: number;
 }
 
 const MAX_WRECKS = 6; // destroços principais simultâneos (performance)
@@ -379,10 +386,11 @@ export class FX {
 
   explosion(p: THREE.Vector3, size: number, o: { groundY?: number; water?: boolean } = {}) {
     this.flash(p, size);
+    const nS = size > 70 ? 1.9 : size > 42 ? 1.45 : 1; // explosãozona: mais partículas, não só maiores
     // núcleo
     this.fire.spawn({ x: p.x, y: p.y, z: p.z, life: 0.2, s0: size * 1.1, s1: size * 2.4, c0: [9, 7, 5, 1], c1: [3, 1.5, 0.6, 0] });
     // bola de fogo
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < 32 * nS; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.2, 1.0) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) * 0.8 + size * 0.15, vz: v.z,
@@ -391,7 +399,7 @@ export class FX {
       });
     }
     // brasas
-    for (let i = 0; i < 34; i++) {
+    for (let i = 0; i < 34 * nS; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.6, 1.6) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.4, vz: v.z, life: R(0.9, 2.0),
@@ -399,7 +407,7 @@ export class FX {
       });
     }
     // fumaça
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < 32 * nS; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.1, 0.5) * size);
       const g = R(0.08, 0.16);
       this.smoke.spawn({
@@ -409,7 +417,7 @@ export class FX {
       });
     }
     // destroços
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 40 * nS; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.5, 1.7) * size);
       this.smoke.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.5, vz: v.z, life: R(1.4, 2.6),
@@ -608,6 +616,7 @@ export class FX {
       axis: new THREE.Vector3().randomDirection(),
       spin: R(0.7, 1.9) * (Math.random() < 0.5 ? -1 : 1),
       span: o.span, acc: 0, age: 0, minor: !!o.quiet, quiet: o.quiet, onImpact: o.onImpact, onDone: o.onDone,
+      impactBlast: o.impactBlast, fire: o.fire,
     });
     if (o.quiet) return; // peça solta: sem pedaços extras nem rastro de fogo
     // pedaços menores se soltando (asa/motor) com rastro próprio
@@ -647,14 +656,33 @@ export class FX {
         else this.dust(at, false);
       } else if (w.minor) {
         this.explosion(at, Math.max(4, w.span * 0.7), water ? { water: true } : { groundY: gy });
+      } else if (w.impactBlast) {
+        // desfecho proporcional a velocidade × combustível (damageModel):
+        // explosãozona quando condizente; senão despedaça com fogo/fumaça;
+        // na água, splash — nunca explode
+        const blast = water ? 0 : w.impactBlast(w.vel.length(), water);
+        if (blast > 0) {
+          this.explosion(at, blast, { groundY: gy });
+          this.explosion(at.clone().add(new THREE.Vector3(R(-6, 6), w.span * 0.25, R(-6, 6))), blast * 0.55, { groundY: gy });
+          this.smokeColumn(at, Math.max(12, blast * 0.7), 65000);
+          this.burn(at, Math.max(4, w.span * 0.35), 55000);
+        } else if (water) {
+          this.splash(at, Math.max(10, w.span * 0.9), 0.85);
+        } else {
+          const fire = w.fire ?? 0.7;
+          this.dust(at, false);
+          this.breakBurst(at, w.span * 1.2, w.vel);
+          if (fire > 0.08) this.burn(at, Math.max(2.5, w.span * (0.14 + fire * 0.3)), 30000 + fire * 35000);
+          this.smokeColumn(at, Math.max(7, w.span * (0.4 + fire * 0.7)), 30000 + fire * 35000);
+        }
       } else {
-        // explosão bem grande + muita fumaça
+        // legado (sem classificação): explosão bem grande + muita fumaça
         this.explosion(at, Math.max(20, w.span * 1.5), water ? { water: true } : { groundY: gy });
         this.explosion(at.clone().add(new THREE.Vector3(R(-6, 6), w.span * 0.25, R(-6, 6))), Math.max(14, w.span * 1.0), water ? { water: true } : { groundY: gy });
         if (!water) this.smokeColumn(at, Math.max(10, w.span * 0.8), 55000);
         else this.burn(at, 5, 25000);
       }
-      w.onImpact?.(at, gy, water);
+      w.onImpact?.(at, gy, water, w.vel.length());
     }
     if (w.own) this.scene.remove(w.obj);
     else w.obj.visible = false;

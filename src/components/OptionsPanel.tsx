@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
-import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves } from "lucide-react";
+import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb } from "lucide-react";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -16,6 +16,9 @@ export interface SimOptions {
   /** ATC ao vivo de torre real (Broadcastify): serviço externo, exige chave de API
       e cobre pouquíssimas torres; desligado por padrão, sem chamadas nem áudio. */
   liveAtc: boolean;
+  /** brilho das luzes das aeronaves (nav/beacon/strobe/pouso): 1 = forte atual
+      das procedurais/NPCs; vale procedural, GLB/custom e NPCs no voo */
+  lightBrightness: number;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -28,6 +31,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   dynamicNearFar: false,
   logDepthBuffer: false,
   liveAtc: false,
+  lightBrightness: 1,
 };
 
 interface Props {
@@ -123,6 +127,16 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             <span className="font-mono text-[10px] text-amber-300">{Math.round(glare * 100)}%</span>
           </div>
           <input type="range" min={0} max={1} step={0.05} value={glare} onChange={(e) => setGlare(Number(e.target.value))} className="w-full accent-amber-400" aria-label="Brilho do sol" />
+        </div>
+
+        {/* brilho das luzes das aeronaves */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Lightbulb size={11} /> BRILHO DAS LUZES DAS AERONAVES</span>
+            <span className="font-mono text-[10px] text-amber-300">{Math.round((options.lightBrightness ?? 1) * 100)}%</span>
+          </div>
+          <input type="range" min={0.1} max={2} step={0.05} value={options.lightBrightness ?? 1} onChange={(e) => set({ lightBrightness: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Brilho das luzes das aeronaves" />
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual.</p>
         </div>
 
         {/* nível do oceano */}

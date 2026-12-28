@@ -106,3 +106,61 @@ test("cratera/buraco rolando NÃO explode: quebra trem, no máximo amassa", () =
   const mergulho = classifyImpact({ normalSpeed: 65, tangentialSpeed: 90, surface: "dirt", contact: "nose" });
   assert.equal(mergulho.explode, true); // catastrófico de verdade explode
 });
+
+// ------------------------------------------------ itens 7: despedaçar + combustível
+import { BREAKUP_PARTS, explosionSize, explosionThreshold } from "../damageModel";
+
+test("impacto duro no solo DESPEDAÇA por completo, exploda ou não", () => {
+  const forte = classifyImpact({ normalSpeed: 24, tangentialSpeed: 8, surface: "dirt", contact: "nose", fuelKg: 3200, span: 10 });
+  assert.equal(forte.cls, "forte");
+  assert.equal(forte.wrecked, true);
+  assert.equal(forte.explode, false);
+  for (const p of ["wingL", "wingR", "cockpit", "gearL", "gearR", "elevator", "rudder"] as const) {
+    assert.ok(forte.breakup.includes(p), `faltou ${p} no despedaçamento`);
+    assert.ok(forte.parts.includes(p));
+  }
+  assert.ok(forte.fire > 0.5, `fogo do destroço fraco: ${forte.fire}`);
+  // queda vertical de barriga (gs baixo) também despedaça
+  const barriga = classifyImpact({ normalSpeed: 20, tangentialSpeed: 3, surface: "dirt", contact: "belly", belly: true, fuelKg: 3200, span: 10 });
+  assert.equal(barriga.wrecked, true);
+  assert.deepEqual(barriga.breakup, [...BREAKUP_PARTS]);
+});
+
+test("explosão proporcional a combustível × velocidade, qualquer aeronave", () => {
+  // caça rápido e cheio: explosãozona
+  const caca = classifyImpact({ normalSpeed: 85, tangentialSpeed: 60, surface: "dirt", contact: "nose", fuelKg: 3200, span: 10 });
+  assert.equal(caca.explode, true);
+  assert.ok(caca.blastSize > 50, `bola pequena p/ caça cheio rápido: ${caca.blastSize}`);
+  // Cessna lento com pouco combustível: despedaça/pega fogo, sem espetáculo
+  const cessna = classifyImpact({ normalSpeed: 26, tangentialSpeed: 30, surface: "dirt", contact: "nose", fuelKg: 60, span: 11 });
+  assert.equal(cessna.wrecked, true);
+  assert.equal(cessna.explode, false);
+  assert.ok(cessna.fire < caca.fire);
+  // nem mergulho forte de Cessna seco vira bola espetacular
+  const cessnaForte = classifyImpact({ normalSpeed: 55, tangentialSpeed: 35, surface: "dirt", contact: "nose", fuelKg: 40, span: 11 });
+  assert.equal(cessnaForte.explode, false);
+  // mesmo impacto, mais combustível = bola maior (737 cheio >> Cessna)
+  assert.ok(explosionSize(35.8, 16500, 70) > explosionSize(11, 160, 70) * 3);
+  assert.ok(explosionThreshold(16500, "nose") < explosionThreshold(160, "nose"));
+  // caça quase seco no mesmo mergulho explode menos/não explode
+  const seco = classifyImpact({ normalSpeed: 60, tangentialSpeed: 40, surface: "dirt", contact: "nose", fuelKg: 80, span: 10 });
+  assert.equal(seco.explode, false);
+});
+
+test("pancada moderada perde peça e integridade, sem explodir nem despedaçar tudo", () => {
+  const r = classifyImpact({ normalSpeed: 11, tangentialSpeed: 20, surface: "paved", contact: "nose", fuelKg: 3200, span: 10 });
+  assert.equal(r.cls, "moderado");
+  assert.deepEqual(r.parts, ["cockpit"]);
+  assert.equal(r.wrecked, false);
+  assert.equal(r.explode, false);
+  assert.ok(r.hpFrac > 0.4 && r.hpFrac < 0.75);
+  assert.deepEqual(r.breakup, []);
+});
+
+test("água forte despedaça no splash, sem fogo nem explosão", () => {
+  const r = classifyImpact({ normalSpeed: 40, tangentialSpeed: 60, surface: "water", contact: "nose", fuelKg: 3200, span: 10 });
+  assert.equal(r.explode, false);
+  assert.equal(r.fire, 0);
+  assert.ok(r.breakup.length >= 7);
+  assert.ok(r.splash > 0.8);
+});

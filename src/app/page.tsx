@@ -37,6 +37,9 @@ import { deleteAircraftRemote, loadCatalog, refFromEntry, setVisualSource, visua
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import { profileForMessage } from "@/lib/radio/profiles";
 import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
+import { AdsbTowerDirector } from "@/lib/atc/adsbTower";
+import { RadioQueue, RADIO_RATE, pilotVoiceProfile } from "@/lib/atc/radioQueue";
+import { playFluentRadioVoice, stopPilotAudio } from "@/lib/atc/pilotAudio";
 
 const HangarPreview = dynamic(() => import("@/components/HangarPreview"), { ssr: false });
 
@@ -797,6 +800,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
   const [routeInfo, setRouteInfo] = useState<FlightRouteInfo | null>(null);
   const mixerRef = useRef<AtcAudioMixer | null>(null);
+  // fila única de rádio: jogador > torre do jogador > ADS-B, sem sobrepor
+  const radioQueueRef = useRef(new RadioQueue<RadioMsg>());
+  const speakingRef = useRef(false);
+  const pttOpenRef = useRef(false);
+  const adsbDirectorRef = useRef(new AdsbTowerDirector());
   const getMixer = () => (mixerRef.current ??= new AtcAudioMixer());
   const selectedHexRef = useRef<string | null>(null);
   const dismissedAtcRef = useRef(new Set<string>());
@@ -811,6 +819,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     }
     engineRef.current?.setOceanOffset(o.oceanOffset);
     engineRef.current?.setDepthOptions(o);
+    engineRef.current?.setLightBrightness(o.lightBrightness ?? 1);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -845,6 +854,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       setOptionsState(next);
       engineRef.current?.setOceanOffset(next.oceanOffset);
       engineRef.current?.setDepthOptions(next);
+      engineRef.current?.setLightBrightness(next.lightBrightness ?? 1);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -934,9 +944,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         // exclusividade: preferência antiga com os dois ligados normaliza para
         // sintetização ligada + TTS desligado; escolha já exclusiva é preservada
         const savedTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : true;
-        setVoiceState({ ...DEFAULT_VOICE, ...v, radioFx: fx, ttsOn: savedTts });
+        setVoiceState({ ...DEFAULT_VOICE, ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: savedTts });
         setTtsOnState(savedTts);
-        voiceRef.current = { ...DEFAULT_VOICE, ...v, radioFx: fx, ttsOn: savedTts };
+        voiceRef.current = { ...DEFAULT_VOICE, ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: savedTts };
       }
       const ui = JSON.parse(localStorage.getItem("sbvs-ui") ?? "null");
       if (ui) {
@@ -956,7 +966,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     // mutuamente exclusivas: sintetização ligada => TTS desligado
     const nextTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : ttsRef.current;
     if (fx.enabled) window.speechSynthesis?.cancel();
-    const normalized: VoiceSettings = { ...v, radioFx: fx, ttsOn: nextTts };
+    const normalized: VoiceSettings = { ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: nextTts };
     setTtsOnState(nextTts);
     setVoiceState(normalized);
     localStorage.setItem("sbvs-voice", JSON.stringify(normalized));
@@ -998,6 +1008,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     mixerRef.current?.setMuted(next);
     radioProcRef.current?.setMuted(next);
     if (next) {
+      radioQueueRef.current.clear({ priority: "adsb" });
+      stopPilotAudio();
       try {
         window.speechSynthesis?.cancel();
       } catch {
@@ -1059,68 +1071,132 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   /**
-   * Caminho ORIGINAL do TTS — inalterado quando os efeitos de rádio estão desligados.
-   * É também o fallback único quando o processamento falha (nunca duplica a fala).
+   * TTS nativo do navegador, sempre em rate >= 2.0 (Chris: velocidade máxima
+   * consistente na torre e nos pilotos). Resolve quando a fala termina —
+   * é isso que permite à fila nunca sobrepor duas vozes.
    */
-  const speakNative = useCallback((text: string, isAtc: boolean) => {
-    if (typeof window === "undefined" || !window.speechSynthesis) return;
-    const v = voiceRef.current;
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "pt-BR";
-    u.rate = v.rate;
-    // canal "simAtcGain": volume do TTS controlado pelo mixer do Live ATC (ducking incluso)
-    const muteK = mutedRef.current ? 0 : 1;
-    u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
-    u.pitch = isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
-    const voices = window.speechSynthesis.getVoices();
-    const pts = voices.filter((x) => x.lang.toLowerCase().startsWith("pt"));
-    const chosen = voices.find((x) => x.voiceURI === v.voiceURI) ?? pts[0] ?? null;
-    u.voice = isAtc ? chosen : pts.find((x) => x !== chosen) ?? chosen;
-    if (v.squelch) {
-      u.onstart = () => engineRef.current?.squelch();
-      u.onend = () => engineRef.current?.squelch();
-    }
-    window.speechSynthesis.speak(u);
+  const speakNative = useCallback((text: string, isAtc: boolean, pilot?: { voiceURI: string | null; pitch: number }) => {
+    return new Promise<void>((resolve) => {
+      if (typeof window === "undefined" || !window.speechSynthesis) { resolve(); return; }
+      const v = voiceRef.current;
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "pt-BR";
+      u.rate = Math.max(RADIO_RATE, v.rate ?? RADIO_RATE);
+      const muteK = mutedRef.current ? 0 : 1;
+      u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
+      u.pitch = pilot ? pilot.pitch : isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
+      const voices = window.speechSynthesis.getVoices();
+      const pts = voices.filter((x) => x.lang.toLowerCase().startsWith("pt"));
+      const chosen = voices.find((x) => x.voiceURI === v.voiceURI) ?? pts[0] ?? null;
+      u.voice = pilot?.voiceURI
+        ? voices.find((x) => x.voiceURI === pilot.voiceURI) ?? chosen
+        : isAtc ? chosen : pts.find((x) => x !== chosen) ?? chosen;
+      let done = false;
+      const finish = () => { if (!done) { done = true; if (v.squelch) engineRef.current?.squelch(); resolve(); } };
+      u.onstart = () => { if (v.squelch) engineRef.current?.squelch(); };
+      u.onend = finish;
+      u.onerror = finish;
+      // teto de segurança: utterance perdida não trava a fila
+      window.setTimeout(finish, Math.max(4000, text.length * 90));
+      window.speechSynthesis.speak(u);
+    });
   }, []);
 
-  const speak = useCallback((m: RadioMsg) => {
-    if (typeof window === "undefined") return;
+  /** Fala UMA mensagem (a fila garante exclusividade). */
+  const speakOne = useCallback(async (m: RadioMsg) => {
+    if (typeof window === "undefined" || mutedRef.current) return;
     const v = voiceRef.current;
-    // exclusividade: sintetização ligada fala só ela; TTS só fala com ela desligada
-    if (!(v.radioFx ?? DEFAULT_RADIO_FX).enabled && !ttsRef.current) return;
+    const fx = v.radioFx ?? DEFAULT_RADIO_FX;
+    if (!fx.enabled && !ttsRef.current) return;
     const isAtc = m.kind === "atc";
     if (!isAtc && !(v.pilots && m.kind === "pilot" && m.playerId !== config.playerId)) return;
     const clean = cleanForTts(m.text);
-    // dialeto aeronáutico ICAO: indicativo e números falados por extenso
     const spoken = icaoSpeech(clean);
-    const text = isAtc ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
+    const text = isAtc || m.adsbHex ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
+    const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
 
-    // Sintetização (radioFx) ligada → só a voz processada; desligada + TTS ligado → TTS nativo
-    const fx = v.radioFx ?? DEFAULT_RADIO_FX;
+    // Piloto ADS-B: voz masculina natural do navegador variando por aeronave
+    // (rate 2.0, pitch estável por indicativo); sem voz natural, a voz fluida
+    // já existente (/api/tts) em rate 2.0 com rádio leve — nunca robótica.
+    if (m.adsbHex && m.kind === "pilot") {
+      const voices = window.speechSynthesis?.getVoices() ?? [];
+      const profile = pilotVoiceProfile(m.callsign, voices);
+      if (profile.voiceURI) { await speakNative(text, false, profile); return; }
+      if (await playFluentRadioVoice(text, gain, { hp: 450, lp: 2600 })) return;
+      await speakNative(text, false, profile);
+      return;
+    }
+    // Torre falando com ADS-B: voz fluida existente em rate 2.0 garantido
+    // (o processador de rádio acelera p/ cadência estimada, sem garantir 2.0).
+    if (m.adsbHex && isAtc && fx.enabled) {
+      if (await playFluentRadioVoice(text, gain, { hp: 300, lp: 3400 })) return;
+      await speakNative(text, true);
+      return;
+    }
     if (fx.enabled) {
       const mgr = getRadioManager();
       mgr.configure(fx);
-      const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
-      void mgr
-        .transmit({
-          text,
-          profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
-          gain,
-          staticIntensity: fx.staticIntensity,
-          interference: fx.interference,
-          pttSound: fx.pttSound,
-          endSound: fx.endSound,
-          label: m.callsign,
-        })
-        .then((res) => {
-          // sem fallback para o TTS nativo: com a sintetização ligada, só ela fala
-          if (!res.ok) radioProcRef.current?.stopAll();
-        })
-        .catch(() => radioProcRef.current?.stopAll());
+      const res = await mgr.transmit({
+        text,
+        profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
+        gain,
+        staticIntensity: fx.staticIntensity,
+        interference: fx.interference,
+        pttSound: fx.pttSound,
+        endSound: fx.endSound,
+        label: m.callsign,
+      }).catch(() => ({ ok: false as const }));
+      if (!res.ok) radioProcRef.current?.stopAll();
       return;
     }
-    speakNative(text, isAtc);
+    await speakNative(text, isAtc);
   }, [config.playerId, speakNative]);
+
+  /** Drena a fila: um por vez, prioridade jogador > torre > ADS-B, pausa no PTT. */
+  const drainRadio = useCallback(() => {
+    if (speakingRef.current || pttOpenRef.current) return;
+    const item = radioQueueRef.current.next(Date.now(), { pttOpen: pttOpenRef.current });
+    if (!item) return;
+    speakingRef.current = true;
+    void speakOne(item.payload).finally(() => {
+      speakingRef.current = false;
+      window.setTimeout(drainRadio, 350); // respiro entre transmissões
+    });
+  }, [speakOne]);
+
+  const speak = useCallback((m: RadioMsg) => {
+    if (typeof window === "undefined") return;
+    const priority = m.prio ?? (m.kind === "atc" ? "tower" : "tower");
+    radioQueueRef.current.enqueue({
+      id: `msg-${m.id}-${m.callsign}`,
+      priority,
+      payload: m,
+      expiresAt: Date.now() + (priority === "adsb" ? 45000 : 120000),
+      tag: m.adsbHex ? "adsb" : ap.icao,
+    });
+    drainRadio();
+  }, [ap.icao, drainRadio]);
+
+  // PTT do jogador segura a fila (tecla V, botão mobile e painel)
+  useEffect(() => {
+    const open = () => { pttOpenRef.current = true; };
+    const close = () => { pttOpenRef.current = false; drainRadio(); };
+    const down = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (e.code === "KeyV" && !e.repeat && tag !== "INPUT" && tag !== "TEXTAREA") open();
+    };
+    const up = (e: KeyboardEvent) => { if (e.code === "KeyV") close(); };
+    window.addEventListener("sbvs-ptt-start", open);
+    window.addEventListener("sbvs-ptt-end", close);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("sbvs-ptt-start", open);
+      window.removeEventListener("sbvs-ptt-end", close);
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, [drainRadio]);
 
   const addMsgs = useCallback((incoming: RadioMsg[], silent = false) => {
     setMsgs((prev) => {
@@ -1131,7 +1207,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         if (!silent) speak(m);
         const eng = engineRef.current;
         const t = norm(m.text);
-        if (eng && m.kind === "atc" && t.includes(norm(config.callsign))) {
+        if (eng && m.kind === "atc" && !m.adsbHex && t.includes(norm(config.callsign))) {
           if (t.includes("AUTORIZADO DECOLAR")) eng.setClearance({ takeoff: true, airspace: true });
           if (t.includes("AUTORIZADO TAXI")) eng.setClearance({ taxi: true });
           if (t.includes("AUTORIZADO POUSO") || t.includes("TOQUE E ARREMETIDA")) eng.setClearance({ landing: true, airspace: true });
@@ -1147,6 +1223,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, [addMsgs]);
 
   const sendChat = useCallback(async (channel: string, text: string, kind: "pilot" | "system" = "pilot") => {
+    radioQueueRef.current.clear({ priority: "adsb" });
     try {
       const r = await fetch("/api/chat", {
         method: "POST",
@@ -1163,6 +1240,53 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       addLocal("SISTEMA", "Falha de comunicação com o servidor de rádio.", "system");
     }
   }, [config.playerId, config.callsign, config.runway, ap.icao, addMsgs, addLocal]);
+
+  // Torre do simulador controlando o tráfego ADS-B em aproximação (item 16).
+  // Módulo distinto do ATC ao vivo: desligar o ATC ao vivo não desliga isto;
+  // respeita mute, pausa, PTT, volume e o liga/desliga de voz/pilotos.
+  useEffect(() => {
+    if (!ready) return;
+    const director = adsbDirectorRef.current;
+    director.reset();
+    const timer = window.setInterval(() => {
+      const eng = engineRef.current;
+      const v = voiceRef.current;
+      if (!eng?.ready || mutedRef.current || pausedRef.current || pttOpenRef.current) return;
+      if (document.hidden) return;
+      if (!v.pilots || (!(v.radioFx ?? DEFAULT_RADIO_FX).enabled && !ttsRef.current)) return;
+      const data = eng.adsbTowerData();
+      if (!data.contacts.length) return;
+      const [ex] = director.tick(data.contacts, {
+        towerName: ap.atcName,
+        runway: config.runway,
+        wind: snapRef.current?.wx.wind ?? windFor(config.runway),
+        appName: ap.appName,
+        appFreq: ap.freqs.app,
+        groundFreq: ap.freqs.gnd,
+        elevFt: ap.elevFt,
+        playerOnRunway: data.playerOnRunway,
+        playerCallsign: config.callsign,
+      }, Date.now());
+      if (!ex) return;
+      const towerMsg: RadioMsg = {
+        id: localId.current--, callsign: `TORRE ${ap.atcName.toUpperCase()}`,
+        channel: "tower", text: ex.towerText, kind: "atc", prio: "adsb", adsbHex: ex.hex,
+      };
+      const pilotMsg = (text: string): RadioMsg => ({
+        id: localId.current--, callsign: ex.callsign,
+        channel: "tower", text, kind: "pilot", prio: "adsb", adsbHex: ex.hex,
+      });
+      addMsgs(ex.first === "pilot"
+        ? [pilotMsg(ex.pilotText), towerMsg]
+        : [towerMsg, ...(ex.readbackText ? [pilotMsg(ex.readbackText)] : [])]);
+    }, 2500);
+    return () => {
+      window.clearInterval(timer);
+      director.reset();
+      radioQueueRef.current.clear({ tag: "adsb" });
+      stopPilotAudio();
+    };
+  }, [ready, ap, config.runway, config.callsign, addMsgs]);
 
   // motor 3D
   useEffect(() => {
@@ -1187,6 +1311,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLabels(labelsRef.current.labels3d);
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
           engineRef.current?.setDepthOptions(optionsRef.current);
+          engineRef.current?.setLightBrightness(optionsRef.current.lightBrightness ?? 1);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {
@@ -1492,7 +1617,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         voice={voice} setVoice={setVoice} onTestVoice={testVoice} online={online} myId={config.playerId} freqs={ap.freqs}
         open={radioOpen} setOpen={setRadioOpen}
         radioStatus={radioStatus}
-        onPtt={(o) => engineRef.current?.pttClick(o)}
+        onPtt={(o) => { pttOpenRef.current = o; engineRef.current?.pttClick(o); if (!o) drainRadio(); }}
       />
       </div>
       )}
@@ -1629,7 +1754,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
-              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
+              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],

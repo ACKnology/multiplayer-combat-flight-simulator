@@ -5,6 +5,7 @@ import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
+import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
 
 type Phase = "hold" | "lineup" | "takeoff" | "climb" | "crosswind" | "downwind" | "base" | "final" | "flare" | "rollout" | "exit" | "taxiback";
 
@@ -144,11 +145,38 @@ export class TrafficSystem {
     p.state = "falling";
     p.spin = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random());
     p.label.visible = false;
-    this.fx.explosion(p.pos.clone(), p.spec.span * 0.45);
-    // destroço em chamas com rastro longo; no chão, explosão grande + fumaça
+    // NPC despedaça igual ao jogador: explosão proporcional ao
+    // combustível da aeronave (spec; NPC voa de tanque cheio) e peças
+    // independentes caindo (asa, cabine, trem p/ os lados)
+    const fuelKg = p.spec.fuelKg;
+    this.fx.explosion(p.pos.clone(), Math.max(12, explosionSize(p.spec.span, fuelKg, Math.max(38, p.vel.length())) * 0.55));
+    this.fx.breakBurst(p.pos.clone(), p.spec.span * 1.2, p.vel);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(p.quat);
+    for (const sep of [
+      right.clone().multiplyScalar(-8).addScaledVector(up, 3),
+      right.clone().multiplyScalar(8).addScaledVector(up, 3),
+      up.clone().multiplyScalar(6),
+      right.clone().multiplyScalar(-10),
+      right.clone().multiplyScalar(10),
+    ]) {
+      this.fx.dropWreck({
+        obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.88).add(sep),
+        quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+      });
+    }
+    // destroço em chamas com rastro longo; no solo explode só se
+    // velocidade × combustível condizentes (senão fogo/fumaça; água splash)
     this.fx.dropWreck({
       obj: p.model.group, pos: p.pos, vel: p.vel, quat: p.quat, span: p.spec.span,
-      onImpact: (at, gy) => this.registry.explode(at, 40, 180, "blast", false, performance.now()),
+      impactBlast: (speed) => speed >= explosionThreshold(fuelKg, "nose")
+        ? explosionSize(p.spec.span, fuelKg, speed) : 0,
+      fire: fireIntensity(fuelKg, 55),
+      onImpact: (at, _gy, _water, speed) => {
+        if (speed >= explosionThreshold(fuelKg, "nose")) {
+          this.registry.explode(at, Math.max(35, explosionSize(p.spec.span, fuelKg, speed) * 0.9), 180, "blast", false, performance.now());
+        }
+      },
       onDone: () => { p.state = "dead"; p.respawnAt = performance.now() + 75000; },
     });
     this.queueRadio(p, [["TWR", `Atenção todas as estações: ${p.callsign} atingido! Emergência no setor, equipes de resgate acionadas.`]], performance.now());
@@ -218,6 +246,7 @@ export class TrafficSystem {
           p.label.visible = this.labels;
           p.dmg.alive = true;
           p.dmg.hp = p.dmg.maxHp;
+          p.shedStage = 0;
           p.bank = 0;
         }
         continue;

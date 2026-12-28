@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { groundHeight, type Quality } from "./terrain";
+import type { RecoveryClock } from "./recovery";
 
 const R = (a: number, b: number) => a + Math.random() * (b - a);
 const Z = new THREE.Vector3(0, 0, 1);
@@ -156,6 +157,13 @@ export class Scars {
   bigCraters: { x: number; z: number; r: number; expiresAt?: number }[] = [];
   /** teste "está sobre uma pista?" injetado pelo engine (layout do aeroporto) */
   runwayTest: ((x: number, z: number) => boolean) | null = null;
+  /** relógio de recuperação compartilhado (engine): em guerra a
+   *  recomposição das crateras da pista PAUSA junto com os prédios */
+  recovery: RecoveryClock | null = null;
+  private effNow() {
+    const now = performance.now();
+    return this.recovery ? this.recovery.effectiveNow(now) : now;
+  }
   static readonly RUNWAY_REPAIR_MS = 150000; // = respawnMs dos prédios/estruturas
   private runwayDecals: { layer: DecalLayer; idx: number; expiresAt: number }[] = [];
   total = 0;
@@ -180,7 +188,7 @@ export class Scars {
     const p = new THREE.Vector3(x, y, z);
     const off = 0.25 + size * 0.012;
     const onRunway = this.runwayTest?.(x, z) ?? false;
-    const expiresAt = onRunway ? performance.now() + Scars.RUNWAY_REPAIR_MS : undefined;
+    const expiresAt = onRunway ? this.effNow() + Scars.RUNWAY_REPAIR_MS : undefined;
     const scorIdx = this.scor.add(p, n, size * 2.3, off);
     if (expiresAt) this.runwayDecals.push({ layer: this.scor, idx: scorIdx, expiresAt });
     if (size >= 8) {
@@ -219,7 +227,7 @@ export class Scars {
   }
 
   craterNear(x: number, z: number, margin: number) {
-    const now = performance.now();
+    const now = this.effNow(); // em guerra a cratera continua perigosa
     for (const c of this.bigCraters) {
       if (c.expiresAt && now >= c.expiresAt) continue; // pista já recomposta
       if ((c.x - x) ** 2 + (c.z - z) ** 2 < (c.r + margin) ** 2) return c;
@@ -229,7 +237,8 @@ export class Scars {
 
   /** recompõe crateras DA PISTA vencidas (visual + perigo p/ o trem);
    *  crateras fora da pista não expiram e ficam no cenário. */
-  update(now: number) {
+  update(nowReal: number) {
+    const now = this.recovery ? this.recovery.effectiveNow(nowReal) : nowReal;
     if (this.runwayDecals.length) {
       this.runwayDecals = this.runwayDecals.filter((d) => {
         if (now < d.expiresAt) return true;

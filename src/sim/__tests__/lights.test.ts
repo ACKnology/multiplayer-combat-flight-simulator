@@ -1,0 +1,84 @@
+// Luzes externas: procedural = GLB/custom = NPC (item 14).
+// Executar: node scripts/test-flight.mjs (inclui src/sim/__tests__)
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as THREE from "three";
+import {
+  BLOOM_THRESHOLD, LIGHT_HDR_PEAK, aircraftLightGroup, applyLightBrightness,
+  beaconOnAt, clampLightBrightness, getLightBrightness, lightHdrColor,
+  lightHaloSize, setLightBrightness, strobeOnAt, type AircraftLightKind,
+} from "../models";
+
+const KINDS: AircraftLightKind[] = ["nav", "beacon", "strobe", "landing", "taxi"];
+
+test("cor CSS vira HDR acima do limiar do bloom, com o pico do tipo", () => {
+  for (const kind of KINDS) {
+    for (const color of ["#ffffff", "#ff2a2a", "#22ff55", "#fff4e0", "#660000"]) {
+      const c = lightHdrColor(kind, color);
+      assert.equal(Math.max(...c), LIGHT_HDR_PEAK[kind], `${kind} ${color}`);
+      assert.ok(Math.max(...c) > BLOOM_THRESHOLD, `${kind} ${color} abaixo do bloom`);
+    }
+  }
+  assert.deepEqual(lightHdrColor("strobe", "#ffffff"), [8, 8, 8]); // igual ao procedural
+  assert.deepEqual(lightHdrColor("nav", [7, 0.3, 0.2]), [7, 0.3, 0.2]); // tupla HDR passa direto
+  assert.ok(Math.max(...lightHdrColor("beacon")) > BLOOM_THRESHOLD); // padrão vermelho
+  assert.ok(Math.max(...lightHdrColor("nav", "#000000")) > BLOOM_THRESHOLD); // preto cai no padrão
+});
+
+test("halo escala com a envergadura na proporção do procedural", () => {
+  assert.equal(lightHaloSize("nav", 10), 2.75); // meia-envergadura 5 × 0,55
+  assert.equal(lightHaloSize("strobe", 10), 2.75 * 1.4);
+  assert.equal(lightHaloSize("nav", 2), 1.5); // mínimo
+  assert.equal(lightHaloSize("beacon", 10), 1.6);
+  assert.equal(lightHaloSize("beacon", 100), 2.6); // teto
+  assert.equal(lightHaloSize("landing", 10), 2.6);
+  assert.ok(lightHaloSize("nav", 36) > lightHaloSize("nav", 10));
+  assert.ok(lightHaloSize("strobe", 36) > lightHaloSize("nav", 36));
+});
+
+test("strobe é flash duplo forte e beacon é pulso, nos ritmos do procedural", () => {
+  assert.equal(strobeOnAt(0), true);
+  assert.equal(strobeOnAt(69), true);
+  assert.equal(strobeOnAt(70), false);
+  assert.equal(strobeOnAt(149), false);
+  assert.equal(strobeOnAt(150), true); // segundo flash
+  assert.equal(strobeOnAt(219), true);
+  assert.equal(strobeOnAt(220), false);
+  assert.equal(strobeOnAt(1500), true); // repete a cada 1,5 s
+  assert.equal(beaconOnAt(0), true);
+  assert.equal(beaconOnAt(139), true);
+  assert.equal(beaconOnAt(140), false);
+  assert.equal(beaconOnAt(1100), true);
+});
+
+test("grupo da luz: lente HDR + halo aditivo do tamanho certo", () => {
+  setLightBrightness(1);
+  const g = aircraftLightGroup({ kind: "strobe", color: "#ffffff", span: 10 });
+  assert.equal(g.children.length, 2);
+  const [lens, halo] = g.children as [THREE.Mesh, THREE.Sprite];
+  assert.equal((lens.material as THREE.MeshBasicMaterial).color.r, 8);
+  assert.ok(halo.isSprite);
+  assert.equal(halo.scale.x, lightHaloSize("strobe", 10));
+  assert.equal((halo.material as THREE.SpriteMaterial).blending, THREE.AdditiveBlending);
+  assert.equal((halo.material as THREE.SpriteMaterial).color.r, 8);
+});
+
+test("brilho: padrão 1 (forte atual), clamp e reaplicação às luzes existentes/futuras", () => {
+  assert.equal(clampLightBrightness(undefined), 1);
+  assert.equal(clampLightBrightness(Number.NaN), 1);
+  assert.equal(clampLightBrightness(0), 0.1);
+  assert.equal(clampLightBrightness(99), 2);
+  const scene = new THREE.Group();
+  const nav = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, brightness: 1 });
+  scene.add(nav);
+  const lensColor = () => ((nav.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color;
+  assert.equal(Math.max(lensColor().r, lensColor().g, lensColor().b), 7);
+  applyLightBrightness(scene, 0.5);
+  assert.equal(getLightBrightness(), 0.5);
+  assert.equal(Math.max(lensColor().r, lensColor().g, lensColor().b), 3.5);
+  // luz criada depois (NPC/GLB novo) já nasce no brilho vigente
+  const strobe = aircraftLightGroup({ kind: "strobe", color: "#ffffff", span: 10 });
+  assert.equal(((strobe.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color.r, 4);
+  applyLightBrightness(scene, 1); // restaura p/ não vazar p/ outros testes
+  assert.equal(Math.max(lensColor().r, lensColor().g, lensColor().b), 7);
+});

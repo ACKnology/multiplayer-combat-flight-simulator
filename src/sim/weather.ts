@@ -13,6 +13,11 @@ export interface Weather {
   gustMs: number;
   visM: number;
   thunder: boolean;
+  // opcionais (fonte atual não fornece; nuvens estimam base/tipo sem eles)
+  cloudBaseM?: number; // altura da base das nuvens (m AGL)
+  cloudLow?: number; // cobertura 0..1 por camada
+  cloudMid?: number;
+  cloudHigh?: number;
   summary: string;
   source: "live" | "offline";
   observed: string;
@@ -50,8 +55,15 @@ export function windText(w: Weather): string {
 
 /** densidade do ar, velocidade do som e temperatura em altitude (ISA ajustada por QNH e temperatura real) */
 export function airDensity(hMsl: number, elevM: number, w: Weather) {
-  const h = Math.max(-300, Math.min(19000, hMsl));
-  const delta = Math.pow(1 - 2.25577e-5 * h, 5.25588) * (w.pressureHpa / 1013.25);
+  const h = Math.max(-300, Math.min(32000, hMsl));
+  // ISA: troposfera até 11 km; estratosfera isotérmica acima (exponencial).
+  // Antes a fórmula da troposfera era esticada e congelada em 19 km —
+  // densidade/empuxo desabavam e virava parede invisível abaixo do teto
+  // de serviço dos caças (F-15C: 65.000 ft ≈ 19.812 m).
+  const deltaIsa = h <= 11000
+    ? Math.pow(1 - 2.25577e-5 * h, 5.25588)
+    : 0.2234 * Math.exp(-(h - 11000) / 6341);
+  const delta = deltaIsa * (w.pressureHpa / 1013.25);
   const tGround = w.tempC + 273.15;
   const tK = Math.max(216, tGround - 0.0065 * Math.max(0, h - elevM));
   const rho = 1.225 * delta * (288.15 / tK);
