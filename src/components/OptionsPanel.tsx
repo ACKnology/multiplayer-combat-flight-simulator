@@ -13,6 +13,9 @@ export interface SimOptions {
   waterPolygonOffset: boolean;
   dynamicNearFar: boolean;
   logDepthBuffer: boolean;
+  /** ATC ao vivo de torre real (Broadcastify): serviço externo, exige chave de API
+      e cobre pouquíssimas torres; desligado por padrão, sem chamadas nem áudio. */
+  liveAtc: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -24,6 +27,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   waterPolygonOffset: false,
   dynamicNearFar: false,
   logDepthBuffer: false,
+  liveAtc: false,
 };
 
 interface Props {
@@ -135,6 +139,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
           label="Near/Far dinâmico da câmera" hint="Ajusta a precisão de profundidade conforme a altitude" />
+
+        {/* ATC ao vivo (torre real, serviço externo) */}
+        <Toggle on={options.liveAtc} onClick={() => set({ liveAtc: !options.liveAtc })}
+          label="ATC ao vivo (torre real)" hint="Ouvir torre real via Broadcastify: exige chave de API e cobre poucas torres. Desligado, não chama o serviço nem toca áudio; o rádio/PTT do simulador não muda" />
 
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}

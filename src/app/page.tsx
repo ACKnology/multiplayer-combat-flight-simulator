@@ -788,7 +788,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [online, setOnline] = useState<{ id: string; callsign: string; aircraft: string }[]>([]);
   const [ttsOn, setTtsOnState] = useState(false); // padrão: sintetização ligada, TTS desligado
   const [voice, setVoiceState] = useState<VoiceSettings>(DEFAULT_VOICE);
-  const [panelHidden, setPanelHidden] = useState(false);
+  const [panelHidden, setPanelHidden] = useState(true); // painel começa oculto (desktop e mobile); P/botão PAINEL mostra
   const [radioOpen, setRadioOpen] = useState(true);
   const [radarOpen, setRadarOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
@@ -804,6 +804,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   // ---------------- opções de interface (persistidas) ----------------
   const setOptions = useCallback((o: SimOptions) => {
     setOptionsState(o);
+    if (!o.liveAtc) {
+      // ATC ao vivo desligado: fecha a janela e para qualquer áudio do serviço
+      setAtcOpen(false);
+      mixerRef.current?.stop();
+    }
     engineRef.current?.setOceanOffset(o.oceanOffset);
     engineRef.current?.setDepthOptions(o);
     try {
@@ -935,7 +940,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       }
       const ui = JSON.parse(localStorage.getItem("sbvs-ui") ?? "null");
       if (ui) {
-        setPanelHidden(Boolean(ui.panelHidden));
+        // painel sempre começa oculto, mesmo com preferência antiga salva
         setRadarOpen(Boolean(ui.radarOpen));
         setMapOpen(Boolean(ui.mapOpen));
       }
@@ -944,8 +949,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     }
   }, []);
   useEffect(() => {
-    localStorage.setItem("sbvs-ui", JSON.stringify({ panelHidden, radarOpen, mapOpen }));
-  }, [panelHidden, radarOpen, mapOpen]);
+    localStorage.setItem("sbvs-ui", JSON.stringify({ radarOpen, mapOpen }));
+  }, [radarOpen, mapOpen]);
   const setVoice = (v: VoiceSettings) => {
     const fx = normalizeRadioFx(v.radioFx);
     // mutuamente exclusivas: sintetização ligada => TTS desligado
@@ -1041,7 +1046,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAtcOpen(false);
     setAdsbPanelOpen(true);
     setShowHelp(false);
-    setPanelHidden(false);
+    setPanelHidden(true); // padrão de fábrica: painel oculto
     windowsVisibleRef.current = true;
     setWindowsVisible(true);
     setWindowGen((g) => g + 1); // remonta todas as janelas com as posições padrão
@@ -1262,7 +1267,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, [atcTarget]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !options.liveAtc) return; // ATC desligado: sem polling/chamadas ao serviço
     let cancel = false;
     const detect = async () => {
       const eng = engineRef.current;
@@ -1289,7 +1294,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     void detect();
     const t = setInterval(detect, 5000);
     return () => { cancel = true; clearInterval(t); };
-  }, [ready, config.callsign]);
+  }, [ready, config.callsign, options.liveAtc]);
 
   const fetchRouteFor = useCallback(async (hex: string, callsign: string) => {
     try {
@@ -1303,6 +1308,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   const onListenAtc = useCallback(async (hex: string) => {
+    if (!optionsRef.current.liveAtc) return;
     const eng = engineRef.current;
     if (!eng) return;
     const f = eng.live.getFlight(hex);
@@ -1406,7 +1412,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "KeyR") setRadarOpen((v) => !v);
       if (e.code === "KeyM") setMapOpen((v) => !v);
       if (e.code === "KeyJ") setRadioOpen((v) => !v);
-      if (e.code === "KeyY") setAtcOpen((v) => !v);
+      if (e.code === "KeyY" && optionsRef.current.liveAtc) setAtcOpen((v) => !v);
       if (e.code === "KeyL") {
         const on = !(labelsRef.current.labels3d || labelsRef.current.labelsRadar || labelsRef.current.labelsMap);
         setLabels3d(on);
@@ -1496,7 +1502,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           key={`adsb-${windowGen}`}
           adsb={snap.adsb}
           onSelect={onSelectFlight}
-          onListenAtc={(h) => void onListenAtc(h)}
+          onListenAtc={options.liveAtc ? (h) => void onListenAtc(h) : undefined}
           onFollow3d={onFollow3d}
           selectedHex={selectedHex}
           followHex={snap.followHex}
@@ -1504,7 +1510,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
-      {windowsVisible && ready && atcOpen && atcTarget && (
+      {windowsVisible && ready && options.liveAtc && atcOpen && atcTarget && (
         <LiveAtcPanel key={`atc-${windowGen}`} target={atcTarget} mixer={getMixer()} onClose={closeAtc} onDeselect={selectedHex ? deselectFlight : undefined} />
       )}
 
@@ -1572,9 +1578,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         >
           <SatelliteDish size={12} /> ADS-B (U){snap?.adsb?.on && snap.adsb.status === "live" ? ` · ${snap.adsb.count}` : ""}
         </button>
-        <button onClick={() => setAtcOpen((v) => !v)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
-          <Headphones size={12} /> LIVE ATC (Y)
-        </button>
+        {options.liveAtc && (
+          <button onClick={() => setAtcOpen((v) => !v)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
+            <Headphones size={12} /> LIVE ATC (Y)
+          </button>
+        )}
         <button onClick={() => setRadioOpen((v) => !v)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
         <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Indicativos na tela (L alterna tela + radar)"><Tag size={12} /> RÓTULOS (L)</button>
         <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
@@ -1621,11 +1629,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
-              ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
+              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],
-              ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC"],
+              ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
               ["Alt+Enter", "Alternar TELA CHEIA (F11 do navegador também funciona)"],
