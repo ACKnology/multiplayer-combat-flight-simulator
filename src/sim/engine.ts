@@ -1396,6 +1396,11 @@ export class FlightEngine {
 
   private crash(cause: string, by: string | null = null) {
     if (this.crashed) return;
+    // Explosão de verdade DESPEDEÇA: peças saem voando e caem independentes
+    // (nunca só uma bolinha de fogo sem destroços).
+    for (const part of ["wingR", "elevator", "rudder"] as PartId[]) {
+      if (!this.lostParts.has(part)) this.detachPart(part, cause);
+    }
     this.crashed = true;
     this.crashKind = "explosion";
     this.crashTimer = 8; // 3 s vendo a explosão + splash semitransparente (ENTER renasce antes)
@@ -1410,7 +1415,7 @@ export class FlightEngine {
       this.crashWreck(cause, by, true, 0.7);
       return;
     }
-    this.fx.explosion(boomAt, Math.max(18, this.spec.span * 1.2), { groundY: gy, water });
+    this.fx.explosion(boomAt, Math.max(30, this.spec.span * 2.1), { groundY: gy, water });
     this.boomSound(0, 40);
     if (this.pos.y - gy > 25) {
       // destruído no céu: o modelo cai pegando fogo com rastro longo e
@@ -1426,9 +1431,12 @@ export class FlightEngine {
         onDone: () => { this.wreckFalling = false; },
       });
     } else {
-      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.2, 30000);
-      if (!water) this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(10, this.spec.span * 0.7), 45000);
-      this.model.group.visible = false;
+      this.fx.burn(this.pos.clone().setY(gy + 1), this.spec.span * 0.3, 45000);
+      if (!water) this.fx.smokeColumn(this.pos.clone().setY(gy + 1), Math.max(16, this.spec.span * 1.1), 60000);
+      this.fx.breakBurst(this.pos.clone(), this.spec.span * 1.4, this.vel);
+      // destroço VISÍVEL no solo queimando — nunca some virando só fogo
+      this.model.group.visible = true;
+      this.vel.set(0, 0, 0);
     }
     this.opts.onRadio("SISTEMA", `💥 ${this.opts.callsign}: ${cause}. Renascendo na pista ${this.layout.activeIdent}… (R)`, "system");
     this.opts.onKilled(by, cause);
@@ -1866,7 +1874,7 @@ export class FlightEngine {
     // aerodinâmica por pontos (asa E/D, estabilizador, deriva, fuselagem)
     // roda em flightModel.stepFlight, depois do empuxo — ver abaixo.
     const flaps = this.flaps;
-    const wave = s.supersonic ? 0.024 * smooth01(0.88, 1.15, mach) : 0.032 * smooth01(0.72, 0.88, mach);
+    const wave = s.supersonic ? 0.012 * smooth01(0.88, 1.15, mach) : 0.02 * smooth01(0.72, 0.88, mach);
 
     // ---- motor ligado/desligado (F2/Ç) + empuxo (spool realista)
     const IDLE_RPM = 0.18;
@@ -2028,30 +2036,36 @@ export class FlightEngine {
         if (this.applyImpact(r, "pouso de barriga — trem recolhido")) return;
       }
       if (!onFieldNow && !onRunwayNow && gs > 45) {
-        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y) + gs * 0.35, tangentialSpeed: gs, surface: "dirt", contact: "belly", belly: true });
+        const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y) + gs * 0.12, tangentialSpeed: gs, surface: "dirt", contact: "belly", belly: true });
         if (this.applyImpact(r, "colisão com o terreno")) return;
       }
       // arrastar barriga/ponta de asa/cauda no solo machuca (e faísca na prática)
       if (ev.scrapeSpeed > 6) {
-        this.applyDamage((ev.scrapeSpeed - 6) * 1.6 * dt * 10, null,
+        this.applyDamage((ev.scrapeSpeed - 6) * 1.1 * dt, null,
           ev.wingtipContact ? "ponta de asa arrastando no solo" : ev.tailContact ? "cauda arrastando no solo (tail strike)" : "fuselagem arrastando no solo");
         if (this.crashed) return;
       }
       if (ev.wingtipContact && gs > 26) {
         const euS = new THREE.Euler().setFromQuaternion(this.quat, "YXZ");
-        const r = classifyImpact({ normalSpeed: gs * 0.3, tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: euS.z > 0 ? "wingtipL" : "wingtipR" });
+        const r = classifyImpact({ normalSpeed: gs * 0.18, tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: euS.z > 0 ? "wingtipL" : "wingtipR" });
         if (this.applyImpact(r, "asa tocou o solo")) return;
       }
       // crateras de bomba na pista são obstáculos reais
       const cr = onRunwayNow && gs > 12 ? this.scars.craterNear(this.pos.x, this.pos.z, 3) : null;
       if (cr && now - this.lastCrater > 2500) {
         this.lastCrater = now;
-        if (gs > 75) {
-          const r = classifyImpact({ normalSpeed: gs * 0.45, tangentialSpeed: gs, surface: "paved", contact: "gear" });
-          if (this.applyImpact(r, "colidiu em alta velocidade com cratera na pista")) return;
+        // Cratera/buraco na pista NÃO explode avião: quebra o trem, arrasta
+        // nariz/barriga e, em velocidade muito alta, amassa até inutilizar.
+        // (Antes: gs>75 classificava catastrófico e virava bola de fogo —
+        // inclusive renascendo sobre cratera antiga e tentando decolar.)
+        if (gs > 55) {
+          const r = classifyImpact({ normalSpeed: Math.min(gs * 0.16, 16), tangentialSpeed: gs, surface: "paved", contact: "gear" });
+          if (this.applyImpact(r, "trem destruído em cratera na pista")) return;
+          this.gearPos = Math.min(this.gearPos, 0.35); // trem colapsado: arrasta
+        } else {
+          this.applyDamage(6 + gs * 0.22, null, "rodas destruídas em cratera na pista");
         }
-        this.applyDamage(14 + gs * 0.5, null, "rodas destruídas em cratera na pista");
-        this.vel.y = 3.2;
+        this.vel.y = Math.min(1.6, gs * 0.02);
         this.opts.onRadio("SISTEMA", "💥 Cratera na pista! Trem de pouso danificado.", "system");
         if (this.crashed) return;
       }

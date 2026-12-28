@@ -94,9 +94,9 @@ export function classifyImpact(inp: ImpactInput): ImpactResult {
   // na barriga/ponta de asa (arrastar despedaça) e na água (agarra)
   const tWeight = water ? 0.42
     : inp.contact === "gear" ? 0.05
-    : inp.belly || inp.contact === "wingtipL" || inp.contact === "wingtipR" ? 0.38 : 0.22;
+    : inp.belly || inp.contact === "wingtipL" || inp.contact === "wingtipR" ? 0.3 : 0.22;
   const eff = Math.hypot(water ? n * 0.85 : n, t * tWeight);
-  const severity = clamp01(eff / 55);
+  const severity = clamp01(eff / 70);
 
   if (water) {
     // NUNCA explode na água. Suave: boia e afunda devagar (wrecked mesmo
@@ -111,7 +111,11 @@ export function classifyImpact(inp: ImpactInput): ImpactResult {
     };
   }
 
-  const cls: ImpactClass = eff < 5.5 ? "leve" : eff < 13 ? "moderado" : eff < 30 ? "forte" : "catastrofico";
+  // Aeronave é FORTE, não é bomba: explodir exige impacto realmente
+  // catastrófico (mergulho no terreno, colisão frontal em voo). Bater em
+  // buraco/cratera rolando, arrastar asa/barriga ou pouso duro quebra
+  // trem/peça e amassa — sem bola de fogo.
+  const cls: ImpactClass = eff < 6.5 ? "leve" : eff < 16 ? "moderado" : eff < 45 ? "forte" : "catastrofico";
   const cand = partsForContact(inp.contact);
   const parts = cls === "moderado" ? cand.slice(0, 1)
     : cls === "forte" ? cand.slice(0, 2)

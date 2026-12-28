@@ -95,3 +95,14 @@ test("perda aerodinâmica: asa fora = sustentação assimétrica e rolagem", () 
   // omega.z > 0 = rolagem p/ esquerda (asa esquerda p/ baixo) neste referencial
   assert.ok(Math.abs(st.omega.z) > 0.08, `esperava rolagem por assimetria, omega.z=${st.omega.z}`);
 });
+
+test("cratera/buraco rolando NÃO explode: quebra trem, no máximo amassa", () => {
+  for (const gs of [30, 55, 75, 100, 130]) {
+    const r = classifyImpact({ normalSpeed: Math.min(gs * 0.16, 16), tangentialSpeed: gs, surface: "paved", contact: "gear" });
+    assert.equal(r.explode, false, `gs=${gs} explodiu`);
+  }
+  const asa = classifyImpact({ normalSpeed: 25 * 0.18, tangentialSpeed: 25, surface: "paved", contact: "wingtipR" });
+  assert.equal(asa.explode, false); // asa no solo a 90 km/h não é bomba
+  const mergulho = classifyImpact({ normalSpeed: 65, tangentialSpeed: 90, surface: "dirt", contact: "nose" });
+  assert.equal(mergulho.explode, true); // catastrófico de verdade explode
+});

@@ -71,7 +71,7 @@ export function deriveParams(s: FlightSpec): FlightParams {
   const clmax = clamp(((2 * s.mass * 9.81) / (1.225 * s.stallSpeed ** 2 * s.wingArea)) * 1.22, 0.9, 2.8);
   const a0 = -0.012;
   const aWing = clmax / Math.max(0.12, s.aStall - a0);
-  const kxx = 0.15 * s.span, kyy = 0.23 * s.length;
+  const kxx = 0.12 * s.span, kyy = 0.20 * s.length; // inércia um pouco menor: resposta viva, sem virar pena
   return {
     clmax, aWing, a0,
     kInd: 1 / (Math.PI * 0.8 * (s.span ** 2 / s.wingArea)),
@@ -84,10 +84,10 @@ export function deriveParams(s: FlightSpec): FlightParams {
     noseGearZ: -0.32 * s.length,
     mainGearZ: 0.06 * s.length, // trem principal atrás do CG: o peso segura o nariz
     inertia: v3(kxx * kxx, kyy * kyy, (kxx * kxx + kyy * kyy) * 0.95),
-    elevMax: 0.42 * clamp(s.pitchRate / 1.1, 0.55, 1.3),
-    ailMax: 0.085 * clamp(s.rollRate / 3.0, 0.5, 1.25),
+    elevMax: 0.48 * clamp(s.pitchRate / 1.1, 0.55, 1.3),
+    ailMax: 0.14 * clamp(s.rollRate / 3.0, 0.5, 1.25),
     rudMax: 0.42 * clamp(s.yawRate / 0.6, 0.6, 1.3),
-    qAuth: 0.5 * 1.225 * (2.1 * s.stallSpeed) ** 2,
+    qAuth: 0.5 * 1.225 * (2.6 * s.stallSpeed) ** 2,
   };
 }
 
@@ -102,15 +102,19 @@ export function stallSpeedAt(s: FlightSpec, p: FlightParams, massKg: number, fla
  * sustentação cai e (via cdCurve) o arrasto sobe. Ângulos em rad.
  */
 export function clCurve(alpha: number, clmax: number, aStall: number, a0: number, aWing: number): number {
-  if (alpha > aStall) return clmax * Math.max(0.35, 1 - 1.9 * (alpha - aStall));
-  if (alpha < -aStall) return -0.7 * clmax * Math.max(0.35, 1 - 1.9 * (-alpha - aStall));
+  // pós-estol GENTIL (caça com strake/FBW): perde sustentação, mas não
+  // despenca irrecuperável — nariz baixo + potência recupera.
+  if (alpha > aStall) return clmax * Math.max(0.55, 1 - 1.05 * (alpha - aStall));
+  if (alpha < -aStall) return -0.7 * clmax * Math.max(0.55, 1 - 1.05 * (-alpha - aStall));
   return clamp(aWing * (alpha - a0), -0.7 * clmax, clmax);
 }
 
 /** CD da asa: perfil + induzido + arrasto de estol. */
 export function cdCurve(cl: number, alpha: number, aStall: number, kInd: number): number {
-  const stallDrag = Math.abs(alpha) > aStall ? 0.9 * (Math.abs(alpha) - aStall) ** 2 + 0.06 * (Math.abs(alpha) - aStall) : 0;
-  return 0.008 + kInd * cl * cl + stallDrag;
+  const stallDrag = Math.abs(alpha) > aStall ? 0.45 * (Math.abs(alpha) - aStall) ** 2 + 0.03 * (Math.abs(alpha) - aStall) : 0;
+  // perfil mínimo aqui: o arrasto parasita já entra via cd0 da fuselagem
+  // (antes contava duas vezes e travava a velocidade máxima dos caças)
+  return 0.002 + kInd * cl * cl + stallDrag;
 }
 
 export interface FlightState {
@@ -242,7 +246,7 @@ export function stepFlight(
 
     // autoridade dos comandos: acima de qAuth a deflexão é limitada
     // (fly-by-wire / força no manche) para o torque não explodir com q.
-    const auth = clamp(p.qAuth / Math.max(q, p.qAuth), 0.2, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
+    const auth = clamp(p.qAuth / Math.max(q, p.qAuth), 0.45, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
     const aStall = s.aStall * (1 + 0.08 * inp.flaps) * (inp.arcade ? 1.35 : 1);
     const clmax = p.clmax * (1 + 0.28 * inp.flaps) * (inp.arcade ? 1.15 : 1);
     const a0 = p.a0 - 0.042 * inp.flaps;
@@ -293,7 +297,7 @@ export function stepFlight(
       // limitador de alfa tipo FBW nos caças (não impede o estol nos demais)
       let dElev = inp.pitch * p.elevMax * auth * (inp.dmg?.elevEff ?? 1);
       if (s.gLimit >= 7.5 && inp.pitch > 0 && !inp.arcade) {
-        dElev *= clamp((1.06 * aStall - alpha) / (0.16 * aStall), 0.12, 1);
+        dElev *= clamp((1.12 * aStall - alpha) / (0.2 * aStall), 0.25, 1);
       }
       const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim - dElev * 0.78;
       const aT = 3.2; // inclinação do estabilizador (menor alongamento que a asa)
@@ -338,9 +342,34 @@ export function stepFlight(
 
     // ---- amortecimento angular residual (o grosso emerge dos pontos)
     const dampK = clamp(V / (2 * s.stallSpeed), 0, 1.4) * (inp.arcade ? 1.8 : 1);
-    Tq.x -= p.inertia.x * massKg * 0.42 * dampK * st.omega.x;
-    Tq.y -= p.inertia.y * massKg * 0.1 * dampK * st.omega.y;
-    Tq.z -= p.inertia.z * massKg * 0.12 * dampK * st.omega.z;
+    Tq.x -= p.inertia.x * massKg * 0.18 * dampK * st.omega.x;
+    Tq.y -= p.inertia.y * massKg * 0.06 * dampK * st.omega.y;
+    Tq.z -= p.inertia.z * massKg * 0.05 * dampK * st.omega.z;
+
+    // ---- FLY-BY-WIRE: comando = TAXA desejada (rate command), como nos
+    // caças reais. Virar o manche gira na taxa proporcional; CENTRALIZOU,
+    // o servo freia a rotação em fração de segundo (com inércia plausível,
+    // sem teleporte) em vez de continuar girando como aeronave analógica.
+    // Só em voo (no solo quem manda é o contato — tonneau continua
+    // impossível), autoridade cresce com a velocidade e cai com dano.
+    if (!contactProbe(st, s, p, inp, env)) {
+      const fbw = clamp(V / (1.15 * s.stallSpeed), 0.12, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
+      const gRate = (s.gLimit * G) / Math.max(V, 45); // taxa de arfagem p/ o G limite
+      let pitchDes = inp.pitch * Math.min(s.pitchRate, Math.max(0.35, gRate));
+      if (!inp.arcade && alpha > aStall && pitchDes > 0) pitchDes = Math.min(pitchDes, 0.08); // não puxa p/ dentro do estol
+      const rollDes = -inp.roll * s.rollRate; // omega.z>0 = asa esquerda p/ baixo
+      const yawDes = -inp.yaw * s.yawRate;
+      const servo = (axis: "x" | "y" | "z", des: number, gain: number, maxAcc: number, eff: number) => {
+        const I = p.inertia[axis] * massKg;
+        const acc = clamp(gain * (des - st.omega[axis]), -maxAcc, maxAcc) * fbw * eff;
+        Tq[axis] += I * acc;
+      };
+      const elevEff = inp.dmg?.elevEff ?? 1, rudEff = inp.dmg?.rudEff ?? 1;
+      const wingEff = Math.min(inp.dmg?.liftL ?? 1, inp.dmg?.liftR ?? 1);
+      servo("x", pitchDes, 5, 3.2, elevEff * elevEff);
+      servo("z", rollDes, 7, 9, wingEff * wingEff);
+      servo("y", yawDes, 3, 1.2, rudEff * rudEff);
+    }
 
     // ---- contato com o solo por pontos
     const gh = s.gearHeight * (0.42 + 0.58 * inp.gearPos);
@@ -387,8 +416,9 @@ export function stepFlight(
       const isGear = c.kind === "nose" || c.kind === "main";
       // mola: compressão estática ~0,15 m no trem; estrutura bem mais dura
       const kSpring = (massKg * G * c.share) / (isGear ? 0.15 : 0.04);
-      const cDamp = 2 * 0.75 * Math.sqrt(kSpring * massKg * c.share);
-      let nForce = kSpring * pen - cDamp * Math.min(0, pvy);
+      const cDamp = 2 * 1.05 * Math.sqrt(kSpring * massKg * c.share);
+      // amortecedor nos dois sentidos: sem ricochete elástico no toque duro
+      let nForce = kSpring * pen - cDamp * pvy;
       nForce = Math.max(0, nForce);
       normalNow += nForce;
 

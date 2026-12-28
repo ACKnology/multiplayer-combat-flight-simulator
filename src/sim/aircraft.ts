@@ -204,6 +204,17 @@ const CUSTOM_SPECS = new Map<string, AircraftSpec>();
 /** Monta a spec completa de uma aeronave nova a partir dos parâmetros salvos (padrões de caça leve). */
 export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpec {
   const length = c.length ?? 15;
+  const span = c.span ?? 10;
+  const thrust = c.thrust ?? 80000;
+  const abThrust = Math.max(c.abThrust ?? thrust, thrust);
+  const maxSpeed = c.maxSpeed ?? 500;
+  // Guardrails p/ spec custom razoável voar como o avião que ela declara:
+  // pós-combustão/supersônico inferidos quando os números dizem isso (antes
+  // o padrão era subsônico sem AB e o arrasto de onda travava um F-15 a
+  // ~260 m/s), área alar coerente com as dimensões e cd0 sem exagero.
+  const afterburner = c.afterburner ?? abThrust > thrust * 1.15;
+  const supersonic = c.supersonic ?? (maxSpeed > 340 || afterburner);
+  const wingArea = Math.max(c.wingArea ?? 30, length * span * 0.11);
   return {
     id,
     name: c.name || id,
@@ -211,20 +222,20 @@ export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpe
     role: c.role ?? "Personalizada",
     nation: c.nation ?? "—",
     panel: c.panel ?? "mfd",
-    afterburner: c.afterburner ?? false,
+    afterburner,
     fixedGear: c.fixedGear ?? false,
     length,
-    span: c.span ?? 10,
+    span,
     gearHeight: c.gearHeight ?? 1.8,
     cockpit: c.cockpit ?? [1, -length / 4],
     hp: c.hp ?? 120,
     mass: c.mass ?? 10000,
     dryMass: c.dryMass ?? 8000,
     fuelKg: c.fuelKg ?? 3000,
-    wingArea: c.wingArea ?? 30,
-    thrust: c.thrust ?? 80000,
-    abThrust: c.abThrust ?? c.thrust ?? 80000,
-    maxSpeed: c.maxSpeed ?? 500,
+    wingArea,
+    thrust,
+    abThrust,
+    maxSpeed,
     stallSpeed: c.stallSpeed ?? 55,
     pitchRate: c.pitchRate ?? 1.0,
     rollRate: c.rollRate ?? 3.0,
@@ -233,13 +244,13 @@ export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpe
     gLimit: c.gLimit ?? 8,
     loadout: c.loadout ?? { cannon: 300, bomb: 4, missileIR: 4, missileRAD: 2 },
     gunsight: c.gunsight ?? true,
-    cd0: c.cd0 ?? 0.024,
+    cd0: Math.min(c.cd0 ?? 0.024, 0.034),
     aStall: c.aStall ?? 0.42,
     stab: c.stab ?? 0.9,
     rollStab: c.rollStab ?? 0,
     tailStrike: c.tailStrike ?? 0.26,
     propeller: c.propeller ?? false,
-    supersonic: c.supersonic ?? false,
+    supersonic,
     cm: c.cm ?? { flare: 60, chaff: 60 },
     topKmh: c.topKmh ?? Math.round((c.maxSpeed ?? 500) * 3.6),
     ceilingFt: c.ceilingFt ?? 45000,

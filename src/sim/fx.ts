@@ -382,16 +382,16 @@ export class FX {
     // núcleo
     this.fire.spawn({ x: p.x, y: p.y, z: p.z, life: 0.2, s0: size * 1.1, s1: size * 2.4, c0: [9, 7, 5, 1], c1: [3, 1.5, 0.6, 0] });
     // bola de fogo
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.2, 0.9) * size);
+    for (let i = 0; i < 32; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.2, 1.0) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) * 0.8 + size * 0.15, vz: v.z,
-        life: R(0.5, 1.15), s0: size * R(0.35, 0.6), s1: size * R(1.0, 1.7),
+        life: R(0.7, 1.6), s0: size * R(0.4, 0.75), s1: size * R(1.3, 2.3),
         c0: [5, 2.4, 0.7, 1], c1: [1.4, 0.25, 0.05, 0], drag: 2.2,
       });
     }
     // brasas
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 34; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.6, 1.6) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.4, vz: v.z, life: R(0.9, 2.0),
@@ -399,18 +399,18 @@ export class FX {
       });
     }
     // fumaça
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.1, 0.45) * size);
+    for (let i = 0; i < 32; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.1, 0.5) * size);
       const g = R(0.08, 0.16);
       this.smoke.spawn({
         x: p.x + v.x * 0.5, y: p.y + v.y * 0.5, z: p.z + v.z * 0.5, vx: v.x, vy: Math.abs(v.y) * 0.5 + size * 0.12, vz: v.z,
-        life: R(3, 6.5), s0: size * R(0.5, 0.8), s1: size * R(2.2, 3.4), c0: [g, g * 0.95, g * 0.9, 0.85], c1: [0.42, 0.4, 0.38, 0],
+        life: R(4, 9), s0: size * R(0.6, 1.0), s1: size * R(2.8, 4.4), c0: [g, g * 0.95, g * 0.9, 0.85], c1: [0.42, 0.4, 0.38, 0],
         drag: 0.7, grav: -1.2,
       });
     }
     // destroços
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.5, 1.4) * size);
+    for (let i = 0; i < 40; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.5, 1.7) * size);
       this.smoke.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.5, vz: v.z, life: R(1.4, 2.6),
         s0: R(0.5, 1.6), s1: R(0.4, 1.2), c0: [0.05, 0.045, 0.04, 1], c1: [0.05, 0.045, 0.04, 0.9], grav: 9.8, drag: 0.15, rotV: R(-6, 6),

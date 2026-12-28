@@ -184,3 +184,47 @@ test("frenagem no pouso para em distância realista", () => {
   assert.ok(Math.hypot(r.st.vel.x, r.st.vel.z) < 0.6, "parou");
   assert.ok(r.dist > 250 && r.dist < 1100, `distância de frenagem=${Math.round(r.dist)} m`);
 });
+
+test("FBW: centralizar o manche para a rolagem rápido (sem continuar girando)", () => {
+  const st = airState(180, 0.04);
+  run("f16", st, 0.8, () => ({ roll: 1, thrustN: 50000, gearPos: 0 }));
+  const rateRolling = Math.abs(st.omega.z);
+  assert.ok(rateRolling > 1.6, `taxa de rolagem comandada=${rateRolling.toFixed(2)} rad/s`);
+  run("f16", st, 0.45, () => ({ roll: 0, thrustN: 50000, gearPos: 0 }));
+  assert.ok(Math.abs(st.omega.z) < 0.35, `após centralizar omega.z=${st.omega.z.toFixed(2)} rad/s`);
+});
+
+test("FBW: resposta de arfagem imediata e para ao centralizar", () => {
+  const st = airState(180, 0.04);
+  run("f16", st, 0.6, () => ({ pitch: 1, thrustN: 60000, gearPos: 0 }));
+  assert.ok(st.omega.x > 0.25, `taxa de arfagem=${st.omega.x.toFixed(2)} rad/s`);
+  run("f16", st, 0.8, () => ({ pitch: 0, thrustN: 60000, gearPos: 0 }));
+  assert.ok(Math.abs(st.omega.x) < 0.22, `após centralizar omega.x=${st.omega.x.toFixed(2)} rad/s`);
+});
+
+test("velocidade máxima: empuxo vence arrasto em velocidade de caça (F-16 e custom F-15)", () => {
+  // equilíbrio empuxo=arrasto ao nível do mar, pós-combustão, CD total
+  // aproximado do modelo (cd0 + perfil da asa + onda supersônica)
+  const vmax = (T: number, S: number, cd: number) => Math.sqrt((2 * T) / (1.225 * S * cd));
+  const f16 = byId("f16");
+  assert.ok(vmax(f16.abThrust, f16.wingArea, f16.cd0 + 0.002 + 0.012) > 420, "F-16 AB > 420 m/s no nível do mar");
+  const f15 = specFromCustom("custom-f15", {
+    name: "F-15", short: "F-15", length: 19.4, span: 13, mass: 20000,
+    dryMass: 13000, fuelKg: 6000, wingArea: 56, thrust: 130000, abThrust: 210000, maxSpeed: 740,
+  });
+  assert.equal(f15.supersonic, true);
+  assert.equal(f15.afterburner, true);
+  assert.ok(vmax(f15.abThrust, f15.wingArea, f15.cd0 + 0.002 + 0.012) > 380, "F-15 custom AB > 380 m/s");
+  // relação empuxo/peso > 1 com massa média: subida quase vertical possível
+  const m = computeMassKg(f15, 0.6, f15.loadout).totalKg;
+  assert.ok(f15.abThrust / (m * 9.81) > 1, `T/W=${(f15.abThrust / (m * 9.81)).toFixed(2)}`);
+});
+
+test("recuperação de estol: nariz baixo + potência volta a voar", () => {
+  const st = airState(52, 0.5); // lento e com alfa alto: estolado
+  const { ev } = run("f16", st, 6, (t) => ({
+    pitch: t < 1.2 ? -0.7 : 0.15, thrustN: 110000, gearPos: 0,
+  }));
+  assert.ok(ev.airspeed > 90, `velocidade após recuperação=${ev.airspeed.toFixed(0)} m/s`);
+  assert.equal(ev.stalled, false);
+});
