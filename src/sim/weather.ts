@@ -18,8 +18,15 @@ export interface Weather {
   cloudLow?: number; // cobertura 0..1 por camada
   cloudMid?: number;
   cloudHigh?: number;
+  /** clima simulado do hangar (ausentes no clima real): granizo 0..1,
+      descargas/min, turbulência 0..1, tipo/topo de nuvem pedidos */
+  hail?: number;
+  lightningPerMin?: number;
+  turbulence?: number;
+  cloudKind?: "none" | "cumulus" | "stratus" | "cirrus" | "cb" | "mixed";
+  cloudTopM?: number;
   summary: string;
-  source: "live" | "offline";
+  source: "live" | "offline" | "simulated";
   observed: string;
 }
 

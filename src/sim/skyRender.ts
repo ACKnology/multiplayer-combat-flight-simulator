@@ -276,7 +276,7 @@ void main() {
   float horizonScatter = 1.0 - exp(-density * 7.0);
   float horizonBand = pow(1.0 - up, 2.4);
   float scatter = mix(zenithScatter, horizonScatter, horizonBand);
-  vec3 col = vec3(0.075, 0.24, 0.69) + vec3(0.585) * horizonBand;
+  vec3 col = vec3(0.018, 0.145, 0.62) + vec3(0.34, 0.40, 0.36) * horizonBand; // azul anil
   col *= scatter * daylight;
   float sunCos = dot(dir, uSunDir);
   float sunCosP = max(sunCos, 0.0);
@@ -295,7 +295,7 @@ void main() {
   float cover = clamp(uCloudCover, 0.0, 1.0);
   if (cover > 0.0) {
     float gray = (0.045 + 0.52 * daylight * (0.45 + 0.55 * scatter)) * (0.75 + 0.25 * horizonBand);
-    col = mix(col, gray * vec3(0.96, 1.0, 1.02), cover * 0.93);
+    col = mix(col, gray * vec3(0.96, 1.0, 1.02), cover >= 0.97 ? 1.0 : cover * 0.93); // overcast fecha tudo
   }
   // disco e brilho próximo do Sol (some sob nuvem fechada e à noite)
   float sunVis = daylight * (1.0 - cover * 0.92);

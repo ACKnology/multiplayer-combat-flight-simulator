@@ -469,3 +469,165 @@ test("consumo: arcade rápido, realista com autonomia de verdade", () => {
   assert.ok(abMin > 4 && abMin < 10, `PC realista ${abMin.toFixed(1)} min`);
   assert.equal(fuelFlowKgPerSec(f16, { ...cruise, rpmFrac: 0, arcade: false }), 0);
 });
+
+// ------------------------------------------------ lote 28/12: estol à toa / trim / plano inclinado
+const f15Custom = () => specFromCustom("custom-f15-lote", {
+  name: "F-15", short: "F-15", length: 19.4, span: 13, mass: 20000, dryMass: 14300,
+  fuelKg: 6100, wingArea: 56.5, thrust: 130000, abThrust: 210000, stallSpeed: 58,
+  pitchRate: 1.1, rollRate: 3, yawRate: 0.6, gearHeight: 2.1, afterburner: true, gLimit: 9,
+});
+
+test("mãos fora em cruzeiro (F-15 custom): não trepa, não sangra, não estola", () => {
+  const spec = f15Custom();
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const st = airState(150, 0.03, 1500);
+  let ev: FlightEvents | null = null, maxAlpha = 0, stallT = 0;
+  for (let t = 0; t < 12; t += 1 / 60) {
+    ev = stepFlight(st, spec, p, m, { ...baseInp, thrustN: spec.thrust, gearPos: 0 }, env, 1 / 60);
+    maxAlpha = Math.max(maxAlpha, ev.alpha); if (ev.stalled) stallT += 1 / 60;
+  }
+  assert.equal(stallT, 0);
+  assert.ok(maxAlpha < 0.12, `alfa máx mãos-fora=${(maxAlpha * 57.3).toFixed(1)}°`);
+  assert.ok(ev!.airspeed > 165, `militar acelera nivelado: V=${ev!.airspeed.toFixed(0)}`);
+  assert.ok(Math.abs(st.vel.y) < 8, `sem trepada mãos-fora: vy=${st.vel.y.toFixed(1)}`);
+  assert.ok(Math.abs(pitchOf(st)) < 0.2, `pitch=${(pitchOf(st) * 57.3).toFixed(1)}°`);
+});
+
+test("decolagem com PC e mãos fora após rotação: não cabra até estolar", () => {
+  // antes: pitch 20°→50° mãos fora, V 84→65 (trim de alfa de 1G)
+  const spec = f15Custom();
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const st: FlightState = {
+    pos: { x: 0, y: spec.gearHeight, z: 0 }, vel: { x: 0, y: 0, z: 0 },
+    quat: { x: 0, y: 0, z: 0, w: 1 }, omega: { x: 0, y: 0, z: 0 }, trim: -0.085,
+  };
+  let maxPitchAfterRelease = 0, ev: FlightEvents | null = null;
+  for (let t = 0; t < 26; t += 1 / 60) {
+    ev = stepFlight(st, spec, p, m, {
+      ...baseInp, thrustN: spec.abThrust, flaps: 0.5,
+      gearPos: t > 14 ? 0 : 1, pitch: t > 9 && t < 10.2 ? 0.7 : 0,
+    }, env, 1 / 60);
+    if (t > 11) maxPitchAfterRelease = Math.max(maxPitchAfterRelease, pitchOf(st));
+  }
+  assert.ok(maxPitchAfterRelease < 0.45, `pitch máx mãos-fora=${(maxPitchAfterRelease * 57.3).toFixed(0)}° (antes 50°)`);
+  assert.ok(ev!.airspeed > 150, `velocidade constrói: V=${ev!.airspeed.toFixed(0)} (antes sangrava p/ 65)`);
+  assert.equal(ev!.stalled, false);
+});
+
+test("mush embicado: nivelar (mãos fora) baixa o alfa e ganha velocidade; embicar sai mais rápido", () => {
+  const spec = f15Custom();
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const mush = (): FlightState => ({
+    pos: { x: 0, y: 1000, z: 0 }, vel: { x: 0, y: -18, z: -62 },
+    quat: quatPitch(0), omega: { x: 0, y: 0, z: 0 }, trim: -0.25, // compensador saturado cabrado (estado antigo)
+  });
+  // nivelando: proteção de alfa/energia do FBW recupera sozinha
+  const st = mush();
+  let ev: FlightEvents | null = null, alphaAfter2s = 0;
+  for (let t = 0; t < 6; t += 1 / 60) {
+    ev = stepFlight(st, spec, p, m, { ...baseInp, thrustN: spec.thrust, gearPos: 0 }, env, 1 / 60);
+    if (Math.abs(t - 2) < 1 / 60) alphaAfter2s = ev.alpha;
+  }
+  assert.ok(alphaAfter2s < 0.17, `alfa após 2 s nivelando=${(alphaAfter2s * 57.3).toFixed(1)}° (antes ~13-16°)`);
+  assert.ok(ev!.airspeed > 92, `velocidade volta: V=${ev!.airspeed.toFixed(0)}`);
+  assert.equal(ev!.stalled, false);
+  assert.ok(st.trim > -0.16, `compensador desarma do saturado: trim=${st.trim.toFixed(2)}`);
+  // embicando (pitch −0,6 por 1 s): alfa cai abaixo de 6° rápido
+  const st2 = mush();
+  let alphaAfter1s = 0;
+  for (let t = 0; t < 3; t += 1 / 60) {
+    ev = stepFlight(st2, spec, p, m, { ...baseInp, thrustN: spec.thrust, gearPos: 0, pitch: t < 1 ? -0.6 : 0 }, env, 1 / 60);
+    if (Math.abs(t - 1) < 1 / 60) alphaAfter1s = ev.alpha;
+  }
+  assert.ok(alphaAfter1s < 0.11, `alfa após embicar 1 s=${(alphaAfter1s * 57.3).toFixed(1)}°`);
+  assert.ok(ev!.airspeed > 85, `V após embicar=${ev!.airspeed.toFixed(0)}`);
+});
+
+test("aproximação mãos fora não colapsa p/ o mush profundo", () => {
+  // antes: F-15 flaps 1, 25% potência: V 75→36, alfa 21°, vy −34
+  const spec = f15Custom();
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const st = airState(75, 0.08, 1000);
+  let ev: FlightEvents | null = null, maxAlpha = 0;
+  for (let t = 0; t < 15; t += 1 / 60) {
+    ev = stepFlight(st, spec, p, m, { ...baseInp, thrustN: 32000, flaps: 1, gearPos: 1 }, env, 1 / 60);
+    maxAlpha = Math.max(maxAlpha, ev.alpha);
+  }
+  assert.ok(maxAlpha < 0.24, `alfa máx aproximação=${(maxAlpha * 57.3).toFixed(1)}° (antes 21°)`);
+  assert.ok(ev!.airspeed > 42, `V final=${ev!.airspeed.toFixed(0)} (antes 36)`);
+  assert.equal(ev!.stalled, false);
+});
+
+test("trim do piloto (Insert/Home): trajetória compensada p/ cima/baixo, neutro nivela", () => {
+  const spec = f15Custom();
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const vyFor = (trimPilot: number) => {
+    const st = airState(150, 0.03, 1500);
+    for (let t = 0; t < 10; t += 1 / 60) {
+      stepFlight(st, spec, p, m, { ...baseInp, thrustN: 45000, gearPos: 0, trimPilot }, env, 1 / 60);
+    }
+    return st.vel.y;
+  };
+  const vyUp = vyFor(0.5), vyLevel = vyFor(0), vyDown = vyFor(-0.5);
+  assert.ok(Math.abs(vyLevel) < 3, `trim neutro nivela: vy=${vyLevel.toFixed(1)}`);
+  assert.ok(vyUp > vyLevel + 6, `trim cabrar sobe: vy=${vyUp.toFixed(1)}`);
+  assert.ok(vyDown < vyLevel - 6, `trim picar desce: vy=${vyDown.toFixed(1)}`);
+});
+
+test("plano inclinado: sem freio desce a rampa, com freio segura, plano não muda", () => {
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const onSlope = (deg: number, brake: boolean, side = false, secs = 8) => {
+    const tan = Math.tan((deg * Math.PI) / 180);
+    // longitudinal: morro sobe p/ −z (nariz morro acima), descer = +z
+    const slopeEnv: FlightEnv = {
+      ...env, groundHeight: side ? (x) => tan * x : (_x, z) => -tan * z,
+    };
+    const st: FlightState = {
+      pos: { x: 0, y: spec.gearHeight, z: 0 }, vel: { x: 0, y: 0, z: 0 },
+      quat: { x: 0, y: 0, z: 0, w: 1 }, omega: { x: 0, y: 0, z: 0 }, trim: -0.085,
+    };
+    for (let t = 0; t < secs; t += 1 / 60) {
+      stepFlight(st, spec, p, m, { ...baseInp, brake, offroad: false }, slopeEnv, 1 / 60);
+    }
+    return st;
+  };
+  // plano: nada se move (com ou sem freio)
+  assert.ok(Math.hypot(onSlope(0, false).pos.z, onSlope(0, true).pos.z) < 0.05, "plano parado");
+  // sem freio em rampa de 10°: acelera morro abaixo (g·sinθ − rolamento)
+  const free = onSlope(10, false, false, 6);
+  assert.ok(free.pos.z > 4 && free.vel.z > 1.2,
+    `sem freio desce: dz=${free.pos.z.toFixed(1)} m vz=${free.vel.z.toFixed(1)} m/s`);
+  // com freio de estacionamento segura até rampa forte (20°)
+  const held = onSlope(20, true);
+  assert.ok(Math.abs(held.pos.z) < 1.8 && Math.abs(held.vel.z) < 0.2,
+    `freio segura 20°: dz=${held.pos.z.toFixed(2)} vz=${held.vel.z.toFixed(2)}`);
+  // encosta de lado com freio: não escorrega lateralmente
+  const side = onSlope(15, true, true);
+  assert.ok(Math.abs(side.pos.x) < 1.8 && Math.abs(side.vel.x) < 0.2,
+    `lateral segura: dx=${side.pos.x.toFixed(2)} vx=${side.vel.x.toFixed(2)}`);
+});
+
+test("slopeSlideAccel (destroço/peça): atrito estático segura encosta suave, íngreme desliza", async () => {
+  const { slopeSlideAccel, terrainGradient } = await import("../flightModel");
+  const flat = slopeSlideAccel(0, 0, 0, 0, 0.45);
+  assert.equal(flat.sliding, false);
+  // 10° (tan 0,18 < μ 0,45): parado fica
+  assert.equal(slopeSlideAccel(0, -Math.tan(0.1745), 0, 0, 0.45).sliding, false);
+  // 30° (tan 0,58 > μ): desliza morro abaixo (+z quando o terreno sobe p/ −z)
+  const steep = slopeSlideAccel(0, -Math.tan(0.5236), 0, 0, 0.45);
+  assert.equal(steep.sliding, true);
+  assert.ok(steep.az > 3, `aceleração morro abaixo=${steep.az.toFixed(1)} m/s²`);
+  // já deslizando: atrito cinético reduz a aceleração líquida
+  const moving = slopeSlideAccel(0, -Math.tan(0.5236), 0, 5, 0.45);
+  assert.ok(moving.az > 0 && moving.az < steep.az, `líquida c/ atrito=${moving.az.toFixed(2)}`);
+  // gradiente de plano inclinado conhecido
+  const g = terrainGradient((x, z) => 0.3 * x - 0.2 * z, 10, 20);
+  assert.ok(Math.abs(g.gx - 0.3) < 1e-9 && Math.abs(g.gz + 0.2) < 1e-9);
+});

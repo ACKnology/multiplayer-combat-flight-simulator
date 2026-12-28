@@ -25,6 +25,9 @@ export interface CloudWxInput {
   cloudLow?: number; // 0..1 por camada, se a fonte fornecer
   cloudMid?: number;
   cloudHigh?: number;
+  /** tipo pedido no clima simulado do hangar (manda na mistura) */
+  cloudKind?: "none" | "cumulus" | "stratus" | "cirrus" | "cb" | "mixed";
+  cloudTopM?: number;
 }
 
 export interface DeckParams {
@@ -80,7 +83,12 @@ export function deriveCloudState(wx: CloudWxInput): CloudState {
   // mistura de tipos (aproximação honesta: a fonte atual só dá cobertura total
   // + código WMO; se um dia vierem camadas low/mid/high, elas mandam).
   const w: Record<CloudKind, number> = { cumulus: 0, stratus: 0, cirrus: 0, cb: 0 };
-  if (wx.cloudLow !== undefined || wx.cloudMid !== undefined || wx.cloudHigh !== undefined) {
+  if (wx.cloudKind && wx.cloudKind !== "mixed" && wx.cloudKind !== "none") {
+    // clima simulado: o tipo escolhido domina (resto é mistura de fundo)
+    w[wx.cloudKind] = 0.86;
+    w.cumulus += wx.cloudKind === "cumulus" ? 0 : 0.08;
+    w.stratus += wx.cloudKind === "stratus" ? 0 : 0.06;
+  } else if (wx.cloudLow !== undefined || wx.cloudMid !== undefined || wx.cloudHigh !== undefined) {
     w.stratus = clamp01(wx.cloudLow ?? 0) * (wet || cover > 0.7 ? 1 : 0.45);
     w.cumulus = clamp01(wx.cloudLow ?? 0) * 0.7 + clamp01(wx.cloudMid ?? 0) * 0.5;
     w.cirrus = clamp01(wx.cloudHigh ?? 0);
@@ -107,12 +115,19 @@ export function deriveCloudState(wx: CloudWxInput): CloudState {
   let baseM = wx.cloudBaseM !== undefined && Number.isFinite(wx.cloudBaseM)
     ? clamp(wx.cloudBaseM, 80, 4500)
     : cloudBaseFromLcl(wx.tempC, wx.humidity);
-  if (foggy) baseM = Math.min(baseM, 260);
-  else if (w.stratus > 0.5) baseM = Math.min(baseM, 950); // teto baixo de stratus
-  else if (stormy) baseM = Math.min(baseM, 1500);
+  // tetos só na base ESTIMADA; base explícita (clima simulado) manda
+  if (wx.cloudBaseM === undefined) {
+    if (foggy) baseM = Math.min(baseM, 260);
+    else if (w.stratus > 0.5) baseM = Math.min(baseM, 950); // teto baixo de stratus
+    else if (stormy) baseM = Math.min(baseM, 1500);
+  }
 
   const opacity = clamp01(0.32 + 0.62 * cover + Math.min(0.18, wx.precip * 0.03));
-  return { cover, opacity, baseM, weights: w, wind: windVector(wx.windDir, wx.windMs, baseM), deck: deriveDeck(cover, w.stratus, baseM, wx.precip) };
+  const deck = deriveDeck(cover, w.stratus, baseM, wx.precip);
+  if (wx.cloudTopM !== undefined && Number.isFinite(wx.cloudTopM)) {
+    deck.topM = Math.max(deck.baseM + 80, Math.min(14000, wx.cloudTopM));
+  }
+  return { cover, opacity, baseM, weights: w, wind: windVector(wx.windDir, wx.windMs, baseM), deck };
 }
 
 /**

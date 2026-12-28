@@ -5,7 +5,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
-import { applyLightBrightness, beaconOnAt, buildAircraft, makeLabel, strobeOnAt, type AircraftModel } from "./models";
+import { applyLightBrightness, beaconOnAt, buildAircraft, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
 import { GeoFrame, type MapProvider } from "./geo";
@@ -30,17 +30,27 @@ import type { ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { tzOf, type Airport } from "./airports";
 import { headLookTarget, stepHeadLook, HEAD_LEAN_MAX_M, type HeadLookState } from "./headLook";
 import { DEFAULT_WX, airDensity, fetchWeather, startEpoch, windKt, windText, type Weather } from "./weather";
+import {
+  boomDelaySec, clampQnhSet, indicatedAltFt, lightningEnvelope, machConeAudible,
+  clampFlybySeconds, flybyAheadM, normalizeSimWeather, simWeatherToWeather, speedMarksKt, vaporConeStrength,
+  type SimWeatherSettings,
+} from "./climate";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
 export interface Snapshot {
   speedKt: number; ias: number; mach: number;
-  altFt: number; aglFt: number; vsFpm: number;
+  /** altFt = altitude INDICADA (altímetro c/ QNH ajustado); trueAltFt = verdadeira */
+  altFt: number; trueAltFt: number; aglFt: number; vsFpm: number;
+  /** QNH ajustado no altímetro (F3/F4) e marcas da fita de velocidade (kt IAS) */
+  qnhSet: number; vsKt: number; vrKt: number; vneKt: number;
   headingDeg: number; pitchDeg: number; rollDeg: number;
   throttle: number; afterburner: boolean; gForce: number;
   engineOn: boolean; rpm: number;
   fuelPct: number; gear: boolean; gearPos: number; flaps: number; brake: boolean; brakeProg: number;
   stall: boolean; overspeed: boolean; onGround: boolean; crashed: boolean;
+  /** compensador de arfagem do piloto −100..100 (+ = nariz p/ cima) */
+  trimPct: number;
   /** peças desprendidas (asa/flap/profundor/leme) e esforço de overspeed 0..1 */
   lostParts: string[]; overspeedStress: number;
   score: number; kills: number; callsign: string;
@@ -58,7 +68,7 @@ export interface Snapshot {
   mouse: { on: boolean; x: number; y: number };
   spoiler: number;
   speedBrake: number;
-  lights: { nav: boolean; beacon: boolean; strobe: boolean; landing: boolean };
+  lights: { nav: boolean; beacon: boolean; strobe: boolean; landing: boolean; cockpit: boolean };
   /** guerra declarada (tecla *); false = paz, SAMs não rastreiam nem disparam */
   warDeclared: boolean;
   invert: boolean;
@@ -70,7 +80,7 @@ export interface Snapshot {
   followHex: string | null;
   followed: LiveFollowState["info"] | null;
   simMs: number; timeScale: number; sunEl: number;
-  wx: { summary: string; tempC: number; wind: string; windKt: number; windDir: number; visKm: number; cloud: number; qnh: number; precip: number; live: boolean };
+  wx: { summary: string; tempC: number; wind: string; windKt: number; windDir: number; visKm: number; cloud: number; qnh: number; precip: number; live: boolean; simulated: boolean };
   adsb: LiveInfo;
 }
 
@@ -94,7 +104,7 @@ export interface RadarData {
 
 export interface MapData {
   self: { lat: number; lon: number; hdg: number; altFt: number; gsKt: number; callsign: string };
-  trail: [number, number][];
+  trail: [number, number, number][]; // lat, lon, altFt (cor do trajeto por altitude)
   adsb: { hex: string; cs: string; type: string; lat: number; lon: number; altFt: number; gsKt: number; trackDeg: number; onGround: boolean }[];
   traffic: { id: string; cs: string; lat: number; lon: number; hdg: number }[];
   players: { id: string; cs: string; lat: number; lon: number; hdg: number }[];
@@ -121,6 +131,8 @@ export interface EngineOpts {
   timeMode: "real" | "custom";
   startHour: number;
   liveWeather: boolean;
+  /** clima simulado do hangar (preset/manual); null/ausente = real ou padrão */
+  simWeather?: SimWeatherSettings | null;
   /** 0 = brilho mínimo, 1 = máximo (slider de vídeo do hangar) */
   glare?: number;
   rudderCoupled?: boolean;
@@ -221,8 +233,10 @@ export class FlightEngine {
   invertPitch = false;
   /** leme acoplado aos ailerons (false = independente nas teclas < / > e Q / E) */
   rudderCoupled = false;
-  /** luzes externas — teclas 5 (nav) 6 (beacon) 7 (strobe) 8 (pouso/táxi) */
-  lights = { nav: true, beacon: true, strobe: false, landing: false };
+  /** luzes — 5 nav · 6 beacon · 7 strobe · 8 pouso/táxi · L luz do cockpit */
+  lights = { nav: true, beacon: true, strobe: false, landing: false, cockpit: false };
+  /** QNH ajustado no altímetro (F3 − / F4 +, Shift = ±10); nasce no ambiente */
+  altimeterQnh = 1013;
   /** guerra declarada pelo jogador (tecla *) — nasce/renasce em paz (false) */
   warDeclared = false;
   /** spoiler (derruba sustentação) — tecla / ou 9 */
@@ -278,7 +292,7 @@ export class FlightEngine {
   private inCloud = 0;
   private inCB = false;
   private cloudThunderT = 0;
-  private trailGeo: [number, number][] = [];
+  private trailGeo: [number, number, number][] = [];
   private trailGeoT = 0;
   private composer: EffectComposer | null = null;
   private ctl = { pitch: 0, roll: 0, yaw: 0 };
@@ -304,10 +318,22 @@ export class FlightEngine {
   private gForce = 1;
   private trailT = 0;
   private flybyPos = new THREE.Vector3();
+  /** tempo de flyby (Opções, 2–10 s, padrão 3): vê vir e espera ir igual */
+  flybySeconds = 3;
+  private flybyPassedAt: number | null = null;
+  setFlybySeconds(v: number) { this.flybySeconds = clampFlybySeconds(v); }
   private lockTarget: Damageable | null = null;
   private remotes = new Map<string, Remote>();
   private abLight: THREE.PointLight;
   private landLights: THREE.SpotLight[] = [];
+  private cockpitPointLights: THREE.PointLight[] = [];
+  /** cone de vapor Prandtl–Glauert (asas/fuselagem + bico), procedural */
+  private vaporCones: THREE.Mesh[] = [];
+  /** rastreio de passagem supersônica p/ o boom (por fonte) */
+  private boomTrack = new Map<string, { ahead: boolean; lastBoomAt: number }>();
+  private lightning = { nextIn: 4, t: -1, pos: new THREE.Vector3(), drift: new THREE.Vector3() };
+  private labelTmp = new THREE.Vector3();
+  private labelScaleTmp = new THREE.Vector3();
   private audio: FlightAudio | null = null;
   private currentMassKg = 0;
   private currentFuelKg = 0;
@@ -335,7 +361,9 @@ export class FlightEngine {
   private flightParams: FlightParams;
   private omega = { x: 0, y: 0, z: 0 }; // velocidade angular no corpo (rad/s)
   private steerAngle = 0; // ângulo amortecido da bequilha (-1..1)
-  private trimState = -0.085; // incidência do estabilizador (compensador)
+  private trimState = -0.085; // incidência do estabilizador (compensador automático)
+  /** compensador de arfagem do piloto −1..1 (Insert/Home, PgUp/PgDn) */
+  private trimPilot = 0;
   private windVec = new THREE.Vector3();
   private turb = new THREE.Vector3();
   private envT = 0;
@@ -397,6 +425,8 @@ export class FlightEngine {
     this.abLight.position.copy(this.model.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
     this.model.group.add(this.abLight);
     this.aimLandLights(this.model);
+    this.buildVaporCones();
+    this.aimCockpitLights(this.model);
     // PRD 03: o procedural já está na cena (nunca bloqueia); o GLB importado troca
     // apenas a representação visual quando termina de carregar.
     if (opts.importedVisual) void this.loadImportedVisual(opts.importedVisual);
@@ -438,6 +468,67 @@ export class FlightEngine {
     }
   }
 
+  /**
+   * Luz do cockpit (tecla L): PointLight(s) no(s) ponto(s) configurado(s) no
+   * Inspector (kind "cockpit", com vínculo a nó/offset) ou, sem configuração,
+   * ponto padrão discreto junto ao olho do piloto. Distância curta/decay p/
+   * iluminar painel/interior sem vazar p/ fora nem custar performance.
+   */
+  private aimCockpitLights(model: AircraftModel) {
+    for (const pl of this.cockpitPointLights) pl.removeFromParent();
+    this.cockpitPointLights = [];
+    const configured = model.cockpitLights?.length ? model.cockpitLights.slice(0, 4) : null;
+    const eye = this.imported?.cockpitEye;
+    const points = configured ?? [{
+      position: eye ? eye.clone().add(new THREE.Vector3(0, 0.32, -0.35))
+        : new THREE.Vector3(0, this.spec.cockpit[0] + 0.32, this.spec.cockpit[1] - 0.35),
+      color: "#ffd2a1", intensity: 1,
+    }];
+    for (const pt of points) {
+      const pl = new THREE.PointLight(pt.color ?? "#ffd2a1", 0, 7, 1.8);
+      pl.position.copy(pt.position);
+      pl.userData.cockpitIntensity = Math.max(0, Math.min(3, pt.intensity ?? 1));
+      pl.userData.cockpitPoint = pt; // segue o ponto (vínculo a nó atualiza pt.position)
+      model.group.add(pl);
+      this.cockpitPointLights.push(pl);
+    }
+  }
+
+  /** Cone de vapor de compressão (Prandtl–Glauert) procedural: véu branco
+      translúcido sobre asas/fuselagem + cone menor no bico. Opacidade pela
+      proximidade de Mach 1 e umidade (vaporConeStrength). */
+  private buildVaporCones() {
+    const cv = document.createElement("canvas");
+    cv.width = 128; cv.height = 128;
+    const cx = cv.getContext("2d")!;
+    const gr = cx.createRadialGradient(64, 64, 4, 64, 64, 64);
+    gr.addColorStop(0, "rgba(255,255,255,0.85)");
+    gr.addColorStop(0.55, "rgba(240,248,255,0.38)");
+    gr.addColorStop(1, "rgba(235,245,255,0)");
+    cx.fillStyle = gr;
+    cx.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(cv);
+    const mk = (radius: number, len: number, y: number, z: number) => {
+      const geo = new THREE.ConeGeometry(radius, len, 28, 1, true);
+      geo.rotateX(-Math.PI / 2); // ápice p/ frente (−Z), véu abrindo p/ trás
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex, transparent: true, opacity: 0, depthWrite: false,
+        side: THREE.DoubleSide, fog: false,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(0, y, z);
+      mesh.renderOrder = 9;
+      mesh.visible = false;
+      mesh.name = "__vapor_cone";
+      this.model.group.add(mesh);
+      this.vaporCones.push(mesh);
+      return mesh;
+    };
+    const L = this.spec.length, S = this.spec.span;
+    mk(S * 0.34, L * 0.52, 0.1, L * 0.05); // véu principal sobre asas/fuselagem
+    mk(S * 0.13, L * 0.3, 0.15, -L * 0.34); // cone do bico/canopy
+  }
+
   /** Carrega o modelo importado pelo AircraftFactory e troca SOMENTE o visual. */
   private async loadImportedVisual(ref: ImportedModelRef) {
     const res = await createAircraftVisual({
@@ -460,7 +551,9 @@ export class FlightEngine {
     nm.group.visible = old.group.visible;
     old.group.remove(this.abLight);
     nm.group.add(this.abLight);
+    for (const vc of this.vaporCones) { vc.removeFromParent(); nm.group.add(vc); }
     this.aimLandLights(nm);
+    this.aimCockpitLights(nm);
     this.abLight.position.copy(nm.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
     this.scene.remove(old.group);
     old.group.traverse((o) => {
@@ -504,13 +597,16 @@ export class FlightEngine {
     this.opts.onLoading("Consultando meteorologia ao vivo…", 0.02);
     const wxP: Promise<Weather> = this.opts.liveWeather
       ? fetchWeather(ap.lat, ap.lon, 6000)
-      : Promise.resolve({ ...DEFAULT_WX, summary: "Céu limpo (clima fixo)" });
+      : Promise.resolve(this.opts.simWeather
+        ? simWeatherToWeather(normalizeSimWeather(this.opts.simWeather))
+        : { ...DEFAULT_WX, summary: "Céu limpo (clima fixo)" });
     try {
       await this.terrain.init((t, p) => this.opts.onLoading(t, p * 0.9));
     } catch {
       this.opts.onLoading("Relevo indisponível — usando terreno plano", 0.9);
     }
     this.wx = await wxP;
+    this.altimeterQnh = clampQnhSet(this.wx.pressureHpa);
     if (this.disposed) return;
     this.opts.onLoading("Montando aeroporto, tráfego e alvos…", 0.95);
     placeFacilities(this.layout, this.terrain, ap.terminalSide);
@@ -610,10 +706,10 @@ export class FlightEngine {
     const qnh = Math.round(this.wx.pressureHpa);
     this.opts.onRadio(
       `TORRE ${ap.atcName.toUpperCase()}`,
-      `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
+      `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou Enter para o chat. Ajuste o altímetro com F3/F4.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · N freio aerodinâmico · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/X flares/chaff · botão direito/O mouse-controle · W/S/A/D cabeça na cabine (W cima · S chegar frente/painel · A/D lados) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo · / ou 9 spoiler · N freio aerodinâmico · SHIFT/CTRL potência · F2/Ç motor · G trem · F flaps · Z/X flares/chaff · L luz do cockpit · T tags/rótulos · Enter chat do rádio · F3/F4 QNH do altímetro · botão direito/O mouse-controle · W/S/A/D cabeça na cabine · Insert/Home trim · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -632,8 +728,8 @@ export class FlightEngine {
   private applyWeather() {
     const w = this.wx;
     const snow = w.snow > 0.05 || (w.tempC < 0.5 && w.precip > 0.05);
-    const k = clamp(snow ? Math.max(w.snow / 1.5, w.precip / 3) : w.precip / 4, 0, 1);
-    this.precip.set(snow ? "snow" : "rain", k, this.windVec);
+    const k = clamp(snow ? Math.max(w.snow / 2.2, w.precip / 4) : w.precip / 14, 0, 1);
+    this.precip.set(snow ? "snow" : "rain", k, this.windVec, w.hail ?? 0);
     this.envDirty = true;
   }
 
@@ -662,8 +758,20 @@ export class FlightEngine {
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
     this.initAudio();
     const c = e.code;
-    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab", "Backspace"].includes(c)) e.preventDefault();
+    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab", "Backspace", "Insert", "Home", "PageUp", "PageDown"].includes(c)) e.preventDefault();
     if (e.key === ";") this.brakeKeyCode = c; // freio progressivo (Ç continua motor)
+    // QNH do altímetro: F3 −1 hPa · F4 +1 hPa (Shift = ±10); segurar repete
+    if ((c === "F3" || c === "F4") && this.ready) {
+      e.preventDefault();
+      const step = (c === "F4" ? 1 : -1) * (e.shiftKey ? 10 : 1);
+      const next = clampQnhSet(this.altimeterQnh + step);
+      if (next !== this.altimeterQnh) {
+        this.altimeterQnh = next;
+        const amb = Math.round(this.wx.pressureHpa);
+        this.opts.onRadio("SISTEMA", `Altímetro QNH ${next} hPa${next === amb ? " (= ambiente, indicação correta)" : ` (ambiente ${amb}: erro de ${(next - amb) * 28 > 0 ? "+" : ""}${(next - amb) * 28} ft)`} — F3/F4 ajusta`, "system");
+      }
+      return;
+    }
     if (this.keys.has(c)) return;
     this.keys.add(c);
     if (!this.ready) return;
@@ -743,6 +851,7 @@ export class FlightEngine {
       case "Digit6": this.toggleLight("beacon"); break;
       case "Digit7": this.toggleLight("strobe"); break;
       case "Digit8": this.toggleLight("landing"); break;
+      case "KeyL": this.toggleLight("cockpit"); break;
       case "KeyK": {
         const scales = [1, 60, 600];
         this.timeScale = scales[(scales.indexOf(this.timeScale) + 1) % scales.length] ?? 1;
@@ -983,6 +1092,7 @@ export class FlightEngine {
       beacon: `Beacon (anti-colisão vermelho) ${on ? "LIGADO" : "DESLIGADO"} (6)`,
       strobe: `Strobes (flash branco) ${on ? "LIGADOS" : "DESLIGADOS"} (7)`,
       landing: `Luzes de pouso/táxi ${on ? "ACESAS" : "APAGADAS"} (8)`,
+      cockpit: `Luz do cockpit ${on ? "ACESA" : "APAGADA"} (L)`,
     }[key];
     this.opts.onRadio("SISTEMA", msg, "system");
   }
@@ -1687,6 +1797,7 @@ export class FlightEngine {
     this.omega = { x: 0, y: 0, z: 0 };
     this.steerAngle = 0;
     this.trimState = -0.085;
+    this.trimPilot = 0;
     this.quat.setFromAxisAngle(UP, yaw);
     this.throttle = 0;
     this.eng = 0;
@@ -1715,7 +1826,10 @@ export class FlightEngine {
   private placeFlyby() {
     const dir = this.vel.lengthSq() > 4 ? this.vel.clone().normalize() : this.forward();
     const side = new THREE.Vector3().crossVectors(dir, UP).normalize();
-    this.flybyPos.copy(this.pos).addScaledVector(dir, 120 + this.vel.length() * 4).addScaledVector(side, 25 + this.spec.span).addScaledVector(UP, 6);
+    // distância pela velocidade × tempo de flyby (Opções): vê vir por esse
+    // tempo e espera ir pelo mesmo tempo antes de reposicionar
+    this.flybyPassedAt = null;
+    this.flybyPos.copy(this.pos).addScaledVector(dir, flybyAheadM(this.vel.length(), this.flybySeconds)).addScaledVector(side, 25 + this.spec.span).addScaledVector(UP, 6);
     const gy = groundHeight(this.flybyPos.x, this.flybyPos.z) + 2;
     if (this.flybyPos.y < gy) this.flybyPos.y = gy;
   }
@@ -1920,6 +2034,12 @@ export class FlightEngine {
     // para baixo, ↓ puxa (padrão de aviação). W/S/A/D não voam: são a cabeça
     // do piloto na cabine (ver updateCamera; * = guerra).
     const inv = this.invertPitch ? -1 : 1;
+    // compensador de arfagem: Insert/PgUp cabra, Home/PgDn pica (segurar
+    // ajusta ~50%/s; Shift+Insert/Home zera). Delete/End são das janelas,
+    // ,/. são do leme — por isso Insert/Home.
+    if ((k.has("ShiftLeft") || k.has("ShiftRight")) && (k.has("Insert") || k.has("Home"))) this.trimPilot = 0;
+    else this.trimPilot = clamp(this.trimPilot
+      + ((key("Insert") + key("PageUp")) - (key("Home") + key("PageDown"))) * 0.5 * dt, -1, 1);
     let pitchIn = (key("ArrowDown") - key("ArrowUp")) * inv;
     let rollIn = key("ArrowRight") - key("ArrowLeft");
     // leme: Q/E e < / > (Comma / Period) — acoplado aos ailerons se rudderCoupled estiver ligado
@@ -1998,14 +2118,7 @@ export class FlightEngine {
     const cloudSample = this.world.clouds.sample(this.pos);
     this.inCloud = cloudSample.density;
     this.inCB = cloudSample.isCB;
-    if (cloudSample.isCB && cloudSample.density > 0.35) {
-      this.cloudThunderT -= dt;
-      if (this.cloudThunderT <= 0) {
-        this.cloudThunderT = 2.5 + Math.random() * 5;
-        this.flash = 0.9;
-        this.noiseBurst(1.8, 0.45, 190, "lowpass", 0.2 + Math.random() * 0.8);
-      }
-    }
+    // raios/trovão: sistema único no loop (flash nas nuvens + atraso dist/343)
 
     // ---- spoiler (freio aerodinâmico): anima, mata sustentação e aumenta fortemente o arrasto
     this.spoilerPos += ((this.spoiler ? 1 : 0) - this.spoilerPos) * Math.min(1, 3.6 * dt);
@@ -2059,7 +2172,7 @@ export class FlightEngine {
     const onFieldNow = this.terrain.flatWeight(this.pos.x, this.pos.z) > 0.9;
     const grip = 1 - 0.4 * clamp(this.wx.precip / 3 + this.wx.snow, 0, 1);
     // turbulência atmosférica + nuvens densas/CB como aceleração extra
-    const wxTurb = clamp(this.wx.gustMs / 25, 0, 1) * (this.wx.thunder ? 1.8 : 1) * (agl < 2500 ? 1 : 0.4);
+    const wxTurb = (clamp(this.wx.gustMs / 25, 0, 1) * (this.wx.thunder ? 1.8 : 1) + (this.wx.turbulence ?? 0) * 0.9) * (agl < 2500 ? 1 : 0.4);
     const cloudTurb = cloudSample.turb * (cloudSample.isCB ? 2.6 : 0.9);
     const turbK = Math.max(wxTurb, cloudTurb) * (contactNow ? 0.12 : 1);
     const extraAccel = { x: 0, y: 0, z: 0 };
@@ -2091,7 +2204,7 @@ export class FlightEngine {
     const ev = stepFlight(flight, s, this.flightParams, m, {
       pitch: this.ctl.pitch, roll: this.ctl.roll, yaw: this.ctl.yaw,
       thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
-      brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, steer: steerSrc, grip,
+      brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, trimPilot: this.trimPilot, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
       controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
       arcade,
@@ -2193,7 +2306,7 @@ export class FlightEngine {
       // vapor e som SÓ no toque de um pouso de verdade (armado em voo)
       const realTouchdown = this.touchdownArmed && gs > 16;
       this.touchdownArmed = false;
-      if (realTouchdown) this.audio?.playTouchdown(vyImpact, m, gs);
+      if (realTouchdown) this.audio?.playTouchdown(vyImpact, m, gs, this.cameraMode === "cockpit");
       if (realTouchdown) {
         const inten = clamp((-vyImpact) / 5.5, 0.12, 1) * clamp(gs / 55, 0.15, 1);
         const back = new THREE.Vector3(-fwd.x, 0, -fwd.z).normalize();
@@ -2354,6 +2467,26 @@ export class FlightEngine {
     const strobeOn = this.lights.strobe && strobeOnAt(now);
     for (const st of mdl.strobes) st.visible = strobeOn;
     for (const l of mdl.landing) l.visible = this.lights.landing;
+    // luz do cockpit (L): ponto(s) configurado(s) ou padrão; lente acompanha
+    for (const pl of this.cockpitPointLights) {
+      const pt = pl.userData.cockpitPoint as { position: THREE.Vector3 } | undefined;
+      if (pt) pl.position.copy(pt.position);
+      pl.intensity = this.lights.cockpit ? 14 * this.lightBrightness * ((pl.userData.cockpitIntensity as number | undefined) ?? 1) : 0;
+    }
+    if (mdl.cockpitLens) for (const lens of mdl.cockpitLens) lens.visible = this.lights.cockpit;
+    // cone de vapor de compressão perto de Mach 1 (umidade manda na força)
+    {
+      const vk = vaporConeStrength(mach, this.wx.humidity / 100) * (contactNow ? 0 : 1);
+      for (let i = 0; i < this.vaporCones.length; i++) {
+        const vc = this.vaporCones[i];
+        vc.visible = vk > 0.03;
+        if (vc.visible) {
+          (vc.material as THREE.MeshBasicMaterial).opacity = vk * (i === 0 ? 0.5 : 0.62);
+          const sc = 0.75 + vk * 0.55;
+          vc.scale.set(sc, sc, 0.8 + vk * 0.7);
+        }
+      }
+    }
     mdl.stores.bomb.forEach((o, j) => (o.visible = j < this.ammo.bomb));
     mdl.stores.missileIR.forEach((o, j) => (o.visible = j < this.ammo.missileIR));
     mdl.stores.missileRAD.forEach((o, j) => (o.visible = j < this.ammo.missileRAD));
@@ -2468,6 +2601,9 @@ export class FlightEngine {
           camPos: this.camera.position,
           camVel: this.camVel,
           followingExternal: true,
+          coneGain: this.coneGainFor(followed.pos, followed.vel),
+          rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
+          ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
           isJetOverride: followed.isJet,
           rollSpeed: followed.info.onGround ? Math.hypot(followed.vel.x, followed.vel.z) : 0,
           rollSurface: this.surfaceAt(followed.pos.x, followed.pos.z),
@@ -2491,6 +2627,9 @@ export class FlightEngine {
           camVel: this.camVel,
           // rolagem do pneu: só apoiado no solo com trem baixado; pavimento
           // pela mesma heurística da poeira (pista/pátio x terra/grama)
+          coneGain: this.cameraMode === "cockpit" ? 1 : this.coneGainFor(this.pos, this.vel),
+          rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
+          ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
           rollSpeed: contactNow && this.gearPos > 0.5 && !this.crashed ? Math.hypot(this.vel.x, this.vel.z) : 0,
           rollSurface: this.surfaceAt(this.pos.x, this.pos.z),
         });
@@ -2519,6 +2658,119 @@ export class FlightEngine {
     }
     if (fw > 0.18) return "grass";
     return "dirt";
+  }
+
+  /** Audibilidade 0..1 de uma fonte pelo cone de Mach até a câmera. */
+  private coneGainFor(srcPos: THREE.Vector3, srcVel: THREE.Vector3): number {
+    const speed = srcVel.length();
+    const atm = airDensity(srcPos.y + this.opts.airport.elevM, this.opts.airport.elevM, this.wx);
+    const mach = speed / atm.a;
+    if (mach <= 1) return 1;
+    const rel = this.labelTmp.copy(this.camera.position).sub(srcPos);
+    return machConeAudible(mach, rel, srcVel) ? 1 : 0;
+  }
+
+  /**
+   * Boom sônico: fonte supersônica passando pelo ouvinte (câmera) dispara o
+   * pá-pá com atraso distância/343. Vale p/ o jogador (torre/flyby/externa),
+   * remotos, tráfego IA e ADS-B — quem estiver supersônico.
+   */
+  private trackBoom(key: string, srcPos: THREE.Vector3, srcVel: THREE.Vector3, nowMs: number) {
+    const speed = srcVel.length();
+    if (speed < 300) { this.boomTrack.delete(key); return; }
+    const atm = airDensity(srcPos.y + this.opts.airport.elevM, this.opts.airport.elevM, this.wx);
+    const mach = speed / atm.a;
+    if (mach <= 1.0) { this.boomTrack.delete(key); return; }
+    const rel = this.labelTmp.copy(this.camera.position).sub(srcPos);
+    const dist = rel.length();
+    if (dist > 12000) { this.boomTrack.delete(key); return; }
+    const ahead = rel.dot(srcVel) > 0; // ouvinte à frente da aeronave
+    const tr = this.boomTrack.get(key);
+    if (tr?.ahead && !ahead && nowMs - tr.lastBoomAt > 4000 && this.cameraMode !== "cockpit") {
+      this.initAudio();
+      this.audio?.sonicBoom(dist, mach, boomDelaySec(dist));
+      tr.lastBoomAt = nowMs;
+    }
+    this.boomTrack.set(key, { ahead, lastBoomAt: tr?.lastBoomAt ?? 0 });
+  }
+
+  private updateBooms(nowMs: number) {
+    if (!this.audio) return;
+    this.trackBoom("self", this.pos, this.vel, nowMs);
+    for (const [id, r] of this.remotes) {
+      if (r.alive) this.trackBoom(`remote-${id}`, r.model.group.position, new THREE.Vector3(r.st.vx, r.st.vy, r.st.vz), nowMs);
+    }
+    for (const p of this.traffic.planes) if (p.state === "ok") this.trackBoom(p.id, p.pos, p.vel, nowMs);
+    for (const c of this.live.contacts()) this.trackBoom(`adsb-${c.hex}`, c.pos, c.vel, nowMs);
+  }
+
+  /**
+   * Raios: descarga nasce numa célula CB (ou perto, se não houver), nuvens
+   * acendem em sequência conforme a origem se dispersa (envelope de pulsos)
+   * e o trovão chega atrasado pela distância/343.
+   */
+  private updateLightning(dt: number) {
+    const perMin = this.wx.lightningPerMin ?? (this.wx.thunder ? 4 : 0);
+    const active = perMin > 0 && this.wx.thunder;
+    if (active && this.lightning.t < 0) {
+      this.lightning.nextIn -= dt * (this.inCB && this.inCloud > 0.35 ? 2.2 : 1);
+      if (this.lightning.nextIn <= 0) {
+        const cells = this.world.clouds.stormCells();
+        const near = cells.filter((c) => Math.hypot(c.x - this.pos.x, c.z - this.pos.z) < 16000);
+        if (near.length) {
+          const c = near[(Math.random() * near.length) | 0];
+          this.lightning.pos.set(c.x + (Math.random() - 0.5) * 900, c.y, c.z + (Math.random() - 0.5) * 900);
+        } else {
+          const ang = Math.random() * Math.PI * 2;
+          const d = 1200 + Math.random() * 5200;
+          this.lightning.pos.set(this.pos.x + Math.cos(ang) * d, 1400 + Math.random() * 1800, this.pos.z + Math.sin(ang) * d);
+        }
+        const da = Math.random() * Math.PI * 2;
+        this.lightning.drift.set(Math.cos(da) * 1500, -500, Math.sin(da) * 1500);
+        this.lightning.t = 0;
+        const dist = this.camera.position.distanceTo(this.lightning.pos);
+        this.initAudio();
+        this.audio?.thunder(dist, boomDelaySec(dist));
+        const mean = 60 / perMin;
+        this.lightning.nextIn = mean * (0.35 + Math.random() * 1.3);
+      }
+    }
+    if (this.lightning.t >= 0) {
+      this.lightning.t += dt;
+      const k = lightningEnvelope(this.lightning.t);
+      // origem dispersa durante o envelope: nuvens vizinhas acendem em sequência
+      const p = this.labelTmp.copy(this.lightning.pos).addScaledVector(this.lightning.drift, Math.min(1, this.lightning.t / 0.8));
+      this.world.clouds.setLightning(p, k);
+      this.flash = Math.max(this.flash, k * clamp(1.1 - this.camera.position.distanceTo(this.lightning.pos) / 9000, 0.15, 1));
+      if (this.lightning.t > 1.15) {
+        this.lightning.t = -1;
+        this.world.clouds.setLightning(null, 0);
+      }
+    }
+  }
+
+  /** Rótulos 3D com tamanho de tela constante (~36 px) em qualquer visão. */
+  private updateLabelScales() {
+    const hPx = Math.max(100, this.renderer.domElement.height);
+    const fov = this.camera.fov;
+    const apply = (label: THREE.Sprite, worldPos: THREE.Vector3) => {
+      const dist = this.camera.position.distanceTo(worldPos);
+      const op = this.labelsOn ? labelOpacity(dist) : 0;
+      const mat = label.material as THREE.SpriteMaterial;
+      mat.opacity = op;
+      if (op <= 0) return;
+      const worldH = labelWorldHeight(dist, fov, hPx, 36);
+      // compensa escala do pai (modelo escalado não infla o rótulo)
+      let parentK = 1;
+      if (label.parent) {
+        label.parent.getWorldScale(this.labelScaleTmp);
+        parentK = Math.max(0.01, Math.abs(this.labelScaleTmp.y));
+      }
+      label.scale.set((worldH * 4) / parentK, worldH / parentK, 1);
+    };
+    for (const p of this.traffic.planes) apply(p.label, p.pos);
+    for (const r of this.remotes.values()) apply(r.label, r.model.group.position);
+    for (const e of this.live.labelSprites()) apply(e.label, e.pos);
   }
 
   private collisions(now: number, dt: number) {
@@ -2598,8 +2850,10 @@ export class FlightEngine {
   private applyDynamicNearFar(target: THREE.Vector3, targetLength: number) {
     if (this.cameraMode === "cockpit" && !this.followHex) {
       // lean (S) chega a cabeça p/ o painel: o near encolhe junto
-      // (0,8 → 0,3 m) p/ os instrumentos não cliparem ao aproximar
-      this.camera.near = 0.8 - 0.5 * this.head.lean;
+      // (0,8 → 0,3 m) p/ os instrumentos não cliparem ao aproximar.
+      // Com olho de cabine configurado no Inspector (GLB), o painel do
+      // próprio modelo fica a <0,8 m: near curto p/ ele aparecer.
+      this.camera.near = this.imported?.cockpitEye ? 0.1 : 0.8 - 0.5 * this.head.lean;
     } else if (!this.dynamicNearFar) {
       this.camera.near = 0.8;
     } else {
@@ -2707,7 +2961,11 @@ export class FlightEngine {
       this.camera.lookAt(this.pos);
       this.camera.fov = clamp(3500 / Math.max(60, this.camera.position.distanceTo(this.pos)), 4, 60);
     } else if (this.cameraMode === "flyby") {
-      if (this.flybyPos.distanceTo(this.pos) > 900 || this.pos.clone().sub(this.flybyPos).dot(this.vel) > 250 * Math.max(1, this.vel.length() / 60)) this.placeFlyby();
+      const along = this.pos.clone().sub(this.flybyPos).dot(this.vel);
+      if (along > 0 && this.flybyPassedAt === null) this.flybyPassedAt = now; // passou pelo ponto da câmera
+      const waited = this.flybyPassedAt !== null && now - this.flybyPassedAt >= this.flybySeconds * 1000;
+      const failsafe = this.flybyPos.distanceTo(this.pos) > Math.max(2600, this.vel.length() * (this.flybySeconds * 2 + 4));
+      if (waited || failsafe) this.placeFlyby();
       this.camera.position.copy(this.flybyPos);
       this.camera.up.copy(UP);
       this.camera.lookAt(this.pos);
@@ -2728,16 +2986,26 @@ export class FlightEngine {
       this.camera.lookAt(this.pos);
       this.camera.fov = 55;
     }
-    const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.stallFlag ? 0.14 : 0) + (this.inCloud * (this.inCB ? 0.25 : 0.08)) + this.overspeedSt.warning * 0.22;
+    const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.inCloud * (this.inCB ? 0.25 : 0.08)) + this.overspeedSt.warning * 0.22;
     if (shake > 0 && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
       this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
     }
+    // buffet de estol BEM leve (pedido do Chris): ~1 cm, senoidal filtrado
+    // — antes era jitter aleatório de ~8 cm por frame. Aviso ESTOL fica.
+    if (this.stallFlag && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
+      this.camera.position.y += Math.sin(now * 0.021) * 0.008;
+      this.camera.position.x += Math.sin(now * 0.017 + 1.3) * 0.005;
+    }
     this.applyDynamicNearFar(this.pos, s.length);
     this.camera.updateProjectionMatrix();
-    const glbCockpit = Boolean(this.imported?.hasCockpitNodes && this.imported.cockpitEye);
+    // olho configurado no Inspector = ver o interior do GLB (painéis) na
+    // vista cockpit, mesmo sem nós de cabine marcados; com nós marcados,
+    // setCockpitView esconde o resto. Sem olho: comportamento atual
+    // (modelo escondido, só o painel 2D).
+    const glbCockpit = Boolean(this.imported?.cockpitEye);
     this.model.group.visible = (!this.crashed || this.wreckFalling || this.crashKind !== "explosion") && (this.cameraMode !== "cockpit" || glbCockpit);
     if (this.imported) {
-      this.imported.setCockpitView(this.cameraMode === "cockpit" && glbCockpit);
+      this.imported.setCockpitView(this.cameraMode === "cockpit" && glbCockpit && this.imported.hasCockpitNodes);
       this.imported.updateLod(this.camera.position);
     }
   }
@@ -2771,14 +3039,7 @@ export class FlightEngine {
       this.hemiBase = this.world.hemi.intensity;
       this.applyWeather0();
     }
-    if (this.wx.thunder) {
-      this.thunderT -= dt;
-      if (this.thunderT <= 0) {
-        this.thunderT = 5 + Math.random() * 11;
-        this.flash = 1;
-        this.noiseBurst(2.4, 0.5, 170, "lowpass", 0.8 + Math.random() * 4);
-      }
-    }
+    this.updateLightning(dt);
     this.flash = Math.max(0, this.flash - dt * 5);
     this.world.hemi.intensity = this.hemiBase + this.flash * 3.5;
 
@@ -2795,7 +3056,7 @@ export class FlightEngine {
       const [tLat, tLon] = this.frame.toLatLon(this.pos.x, this.pos.z);
       const last = this.trailGeo[this.trailGeo.length - 1];
       if (!last || Math.hypot(last[0] - tLat, last[1] - tLon) > 0.00025) {
-        this.trailGeo.push([tLat, tLon]);
+        this.trailGeo.push([tLat, tLon, Math.round(this.pos.y * 3.28084)]);
         if (this.trailGeo.length > 250) this.trailGeo.shift();
       }
     }
@@ -2820,6 +3081,8 @@ export class FlightEngine {
     this.scars.update(t);
     this.fx.update(dt);
     this.updateCamera(dt, t);
+    this.updateBooms(t);
+    this.updateLabelScales();
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));
     this.lastCam.copy(this.camera.position);
     this.precip.update(dt, this.camera.position, this.camVel);
@@ -2902,11 +3165,20 @@ export class FlightEngine {
     const atm = airDensity(this.pos.y + elev, elev, this.wx);
     const tas = this.vel.clone().sub(this.windVec).length();
     const w = this.wx;
+    const trueAltFt = (this.pos.y + elev) * FT;
+    const marks = speedMarksKt({
+      stallSpeedMs: this.spec.stallSpeed, massKg: this.currentMassKg, refMassKg: this.spec.mass,
+      flaps: this.flaps, gearDown: this.gearDown(), gForce: this.onGroundNow ? 1 : this.gForce,
+      maxSpeedMs: this.spec.maxSpeed, sigma: atm.sigma,
+    });
     return {
       speedKt: gs * KTS,
       ias: tas * KTS * Math.sqrt(atm.sigma),
       mach: tas / atm.a,
-      altFt: (this.pos.y + elev) * FT,
+      altFt: indicatedAltFt(trueAltFt, w.pressureHpa, this.altimeterQnh),
+      trueAltFt,
+      qnhSet: this.altimeterQnh,
+      vsKt: marks.vsKt, vrKt: marks.vrKt, vneKt: marks.vneKt,
       aglFt: Math.max(0, (this.pos.y - groundY - this.spec.gearHeight) * FT),
       vsFpm: this.vel.y * 196.85,
       headingDeg: heading,
@@ -2924,6 +3196,7 @@ export class FlightEngine {
       brake: this.brake,
       brakeProg: Math.max(this.brakeProg, this.brake ? 1 : 0),
       stall: !this.crashed && this.stallFlag,
+      trimPct: Math.round(this.trimPilot * 100),
       overspeed: gs > this.spec.maxSpeed * 0.97,
       lostParts: [...this.lostParts].map((p) => PART_LABEL[p]),
       overspeedStress: this.overspeedSt.warning,
@@ -2969,7 +3242,7 @@ export class FlightEngine {
       sunEl: this.world.state.elev,
       wx: {
         summary: w.summary, tempC: w.tempC, wind: windText(w), windKt: windKt(w), windDir: w.windDir,
-        visKm: w.visM / 1000, cloud: w.cloud, qnh: Math.round(w.pressureHpa), precip: Math.max(w.precip, w.snow), live: w.source === "live",
+        visKm: w.visM / 1000, cloud: w.cloud, qnh: Math.round(w.pressureHpa), precip: Math.max(w.precip, w.snow), live: w.source === "live", simulated: w.source === "simulated",
       },
       adsb: this.live.info(),
     };

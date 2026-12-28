@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, RadarData } from "@/sim/engine";
+import { altColor } from "@/sim/altColor";
 import { Radar, Tag, X, Plus, Minus, Navigation, Compass, GripHorizontal, GripVertical, CloudRain } from "lucide-react";
 
 const RANGES = [2, 5, 10, 20, 40, 80]; // milhas náuticas
@@ -24,7 +25,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const opts = useRef({ rangeIdx, northUp, labels, wxOn, size: geo.size });
   opts.current = { rangeIdx, northUp, labels, wxOn, size: geo.size };
-  const trails = useRef(new Map<string, { x: number; z: number }[]>());
+  const trails = useRef(new Map<string, { x: number; z: number; altFt: number }[]>());
   const lastTrail = useRef(0);
   const loaded = useRef(false);
 
@@ -74,7 +75,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
           if (c.kind !== "traffic" && c.kind !== "player") continue;
           seen.add(c.id);
           const arr = trails.current.get(c.id) ?? [];
-          arr.push({ x: c.x, z: c.z });
+          arr.push({ x: c.x, z: c.z, altFt: c.altFt });
           if (arr.length > 8) arr.shift();
           trails.current.set(c.id, arr);
         }
@@ -151,7 +152,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
 function draw(
   cv: HTMLCanvasElement, d: RadarData, t: number,
   o: { rangeIdx: number; northUp: boolean; labels: boolean; wxOn: boolean; size: number },
-  trails: Map<string, { x: number; z: number }[]>
+  trails: Map<string, { x: number; z: number; altFt: number }[]>
 ) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const S = o.size;
@@ -299,7 +300,7 @@ function draw(
   for (const arr of trails.values()) {
     arr.forEach((p, i) => {
       const [x, y] = P(p.x, p.z);
-      c.fillStyle = `rgba(90,255,138,${0.1 + (i / arr.length) * 0.35})`;
+      c.fillStyle = altColor(p.altFt, 0.15 + (i / arr.length) * 0.55);
       c.fillRect(x - 1, y - 1, 2, 2);
     });
   }

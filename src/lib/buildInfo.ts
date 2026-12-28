@@ -2,9 +2,9 @@
 // publicacao, exibidos ao lado do nome na tela de abertura do hangar.
 //
 // COMO INCREMENTAR A VERSAO (edite so a constante APP_VERSION abaixo):
-// - patch (2.1.0 -> 2.1.1): correcao de bug, ajuste fino, sem novidade.
-// - minor (2.1.0 -> 2.2.0): funcionalidade nova compativel; zera o patch.
-// - major (2.1.0 -> 3.0.0): mudanca grande/incompativel; zera minor e patch.
+// - patch (2.2.0 -> 2.1.1): correcao de bug, ajuste fino, sem novidade.
+// - minor (2.2.0 -> 2.2.0): funcionalidade nova compativel; zera o patch.
+// - major (2.2.0 -> 3.0.0): mudanca grande/incompativel; zera minor e patch.
 //
 // O hash curto do commit continua ao lado para conferencia exata da
 // publicacao: na Vercel, next.config.ts injeta NEXT_PUBLIC_BUILD_* a partir
@@ -13,10 +13,10 @@
 // Fora da Vercel (dev local) o hash cai para "dev".
 
 /** Versao semantica atual do simulador. */
-export const APP_VERSION = "2.1.0";
+export const APP_VERSION = "2.2.0";
 
 export interface BuildInfo {
-  /** Rotulo curto exibido ao lado do nome, ex.: "v2.1.0 · 722514d · teste". */
+  /** Rotulo curto exibido ao lado do nome, ex.: "v2.2.0 · 722514d · teste". */
   label: string;
   /** Texto completo para tooltip, com o SHA inteiro quando houver. */
   title: string;

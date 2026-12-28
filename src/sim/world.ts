@@ -795,7 +795,7 @@ export function buildWorld(c: {
     const daylight = smooth(-6, 6, elev);
     const dark = 1 - smooth(-9, 2, elev);
     const warm = (1 - smooth(2, 28, elev)) * smooth(-5, 3, elev);
-    const over = THREE.MathUtils.clamp(wx.cloud * 0.8 + Math.min(1, wx.precip / 3 + wx.snow) * 0.5, 0, 1);
+    const over = wx.cloud >= 0.97 ? 1 : THREE.MathUtils.clamp(wx.cloud * 0.8 + Math.min(1, wx.precip / 3 + wx.snow) * 0.5, 0, 1);
     st.elev = elev; st.dark = dark; st.daylight = daylight; st.over = over;
 
     for (const u of skyUniforms) {
@@ -805,8 +805,9 @@ export function buildWorld(c: {
       u.mieDirectionalG.value = 0.75;
       u.sunPosition.value.copy(sunDir);
     }
-    (overDome.material as THREE.MeshBasicMaterial).opacity = over * 0.9 * (0.25 + 0.75 * daylight);
-    (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x12161d, 0xa3abb3, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
+    // overcast fecha o céu por completo (opacidade 1); parcial só embacia
+    (overDome.material as THREE.MeshBasicMaterial).opacity = wx.cloud >= 0.97 ? 1 : over * 0.55 * (0.25 + 0.75 * daylight);
+    (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x0d1119, 0xc3ccd4, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
 
     // luz direcional: Sol ou Lua
     const sunI = 2.1 * smooth(-1, 14, elev) * (1 - 0.82 * over);
@@ -828,7 +829,7 @@ export function buildWorld(c: {
     // névoa: cor do horizonte + visibilidade real
     const dayFog = mixC(0x9db6cc, 0xd1a283, warm);
     const fogC = mixC(0x070b18, 0x070b18, 0).lerp(dayFog, daylight);
-    fogC.lerp(mixC(0x05070c, 0x8d959c, daylight), over * 0.7);
+    fogC.lerp(mixC(0x05070c, 0xaebac4, daylight), over * 0.45);
     (scene.fog as THREE.FogExp2).color.copy(fogC);
     (scene.background as THREE.Color).copy(fogC);
     const vis = Math.max(500, Math.min(wx.visM, 45000));
@@ -838,9 +839,11 @@ export function buildWorld(c: {
     (scene.fog as THREE.FogExp2).density = baseDens;
     renderer.toneMappingExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (1 + 0.25 * over) * (0.78 + 0.22 * glare);
 
-    // nuvens dinâmicas
-    cloudTintC.copy(mixC(0x28304a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.5);
-    cloudTintC.lerp(mixC(0x1a1d24, 0x7f868e, daylight), over * 0.6);
+    // nuvens dinâmicas: a cor é a LUZ que bate nelas (sol/hemisfério pela
+    // hora) — branco de dia, quente no crepúsculo, escura à noite (sem luz
+    // própria). Cobertura NÃO acinzenta: sombra só na base/autosombra e no
+    // CB (shade por puff em clouds.ts); raio acende por dentro à parte.
+    cloudTintC.copy(mixC(0x11182a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.55);
     clouds.setWeather(wx);
     clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over), lightDir, daylight * (1 - over * 0.7));
 

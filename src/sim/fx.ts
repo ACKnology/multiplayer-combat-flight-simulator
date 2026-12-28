@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { groundHeight, isWater, type Quality } from "./terrain";
+import { terrainGradient, slopeSlideAccel } from "./flightModel";
 import type { Scars } from "./scars";
 
 function canvasTex(size: number, draw: (c: CanvasRenderingContext2D, s: number) => void): THREE.CanvasTexture {
@@ -312,6 +313,8 @@ interface WreckBody {
   quat: THREE.Quaternion; axis: THREE.Vector3; spin: number; span: number;
   acc: number; age: number; minor: boolean; quiet?: boolean;
   onImpact?: WreckOpts["onImpact"]; onDone?: () => void;
+  /** já bateu e está deslizando/rolando morro abaixo (plano inclinado) */
+  sliding?: boolean; slideT?: number;
   impactBlast?: WreckOpts["impactBlast"]; fire?: number;
 }
 
@@ -646,7 +649,15 @@ export class FX {
   private finishWreck(w: WreckBody, impact: boolean) {
     const i = this.wrecks.indexOf(w);
     if (i >= 0) this.wrecks.splice(i, 1);
-    if (impact) {
+    if (impact) this.impactEffects(w);
+    if (w.own) this.scene.remove(w.obj);
+    else w.obj.visible = false;
+    w.onDone?.();
+  }
+
+  /** explosão/fogo/splash/poeira do impacto (sem remover o corpo: em
+   *  encosta ele ainda desliza morro abaixo depois disto) */
+  private impactEffects(w: WreckBody) {
       const gy = groundHeight(w.pos.x, w.pos.z);
       const water = isWater(w.pos.x, w.pos.z);
       const at = w.pos.clone().setY(gy + Math.max(1.5, w.span * 0.1));
@@ -683,16 +694,45 @@ export class FX {
         else this.burn(at, 5, 25000);
       }
       w.onImpact?.(at, gy, water, w.vel.length());
+  }
+
+  /** destroço/peça apoiado em encosta: g·sinθ morro abaixo − atrito,
+   *  rolando, seguindo o terreno, até o atrito segurar (ou sair da encosta) */
+  private slideWreck(w: WreckBody, dt: number) {
+    w.slideT = (w.slideT ?? 0) + dt;
+    const { gx, gz } = terrainGradient(groundHeight, w.pos.x, w.pos.z, 3);
+    const mu = w.quiet ? 0.38 : 0.45; // peça solta desliza um pouco mais
+    const acc = slopeSlideAccel(gx, gz, w.vel.x, w.vel.z, mu);
+    const sp0 = Math.hypot(w.vel.x, w.vel.z);
+    if ((!acc.sliding && sp0 < 0.4) || (w.slideT ?? 0) > 14 || isWater(w.pos.x, w.pos.z)) {
+      this.finishWreck(w, false); // assentou: some como antes (fogo fica no impacto)
+      return;
     }
-    if (w.own) this.scene.remove(w.obj);
-    else w.obj.visible = false;
-    w.onDone?.();
+    w.vel.x += acc.ax * dt;
+    w.vel.z += acc.az * dt;
+    w.vel.y = 0;
+    const sp = Math.hypot(w.vel.x, w.vel.z);
+    if (sp > 20) { w.vel.x *= 20 / sp; w.vel.z *= 20 / sp; } // tombamento não vira trenó
+    w.pos.x += w.vel.x * dt;
+    w.pos.z += w.vel.z * dt;
+    w.pos.y = groundHeight(w.pos.x, w.pos.z) + Math.max(0.6, w.span * 0.07);
+    if (sp > 0.1) {
+      // rola em torno do eixo horizontal perpendicular ao movimento
+      const axis = new THREE.Vector3(w.vel.z / sp, 0, -w.vel.x / sp);
+      const radius = Math.max(0.6, w.span * 0.12);
+      w.quat.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, (sp * dt) / radius));
+    }
+    w.obj.position.copy(w.pos);
+    w.obj.quaternion.copy(w.quat);
+    if (!w.quiet && sp > 1) this.flame(w.pos, Math.max(1.2, w.span * 0.18));
+    if (sp > 2.5 && Math.random() < dt * 8) this.dust(w.pos, false);
   }
 
   private updateWrecks(dt: number) {
     for (const w of [...this.wrecks]) {
       if (!this.wrecks.includes(w)) continue; // já finalizado por callback/cap
       w.age += dt;
+      if (w.sliding) { this.slideWreck(w, dt); continue; }
       // gravidade + arrasto (velocidade terminal ~75 m/s, horizontal sangra)
       w.vel.y = Math.max(-78, w.vel.y - 9.81 * dt);
       const damp = Math.exp(-(w.minor ? 0.22 : 0.1) * dt);
@@ -717,7 +757,21 @@ export class FX {
         if (!w.minor) this.flame(w.pos, Math.max(1.2, w.span * 0.16));
       }
       const gy = groundHeight(w.pos.x, w.pos.z);
-      if (w.pos.y <= gy + Math.max(0.6, w.span * 0.07) || w.age > 180) this.finishWreck(w, true);
+      if (w.pos.y <= gy + Math.max(0.6, w.span * 0.07) || w.age > 180) {
+        // PLANO INCLINADO: em encosta (não água, inclinação de verdade) o
+        // destroço/peça não fica grudado no ponto do impacto — dispara os
+        // efeitos do impacto e desliza/rola morro abaixo até assentar.
+        const { gx, gz } = terrainGradient(groundHeight, w.pos.x, w.pos.z, 3);
+        if (w.age <= 180 && !isWater(w.pos.x, w.pos.z) && Math.hypot(gx, gz) > 0.12) {
+          this.impactEffects(w);
+          w.sliding = true;
+          w.slideT = 0;
+          w.vel.y = 0;
+          w.vel.x *= 0.35; w.vel.z *= 0.35; // impacto come a maior parte
+          w.pos.y = gy + Math.max(0.6, w.span * 0.07);
+          w.obj.position.copy(w.pos);
+        } else this.finishWreck(w, true);
+      }
     }
   }
 

@@ -326,10 +326,11 @@ export function skyColorAt(o: SkyColorInput): [number, number, number] {
   const horizonScatter = 1 - Math.exp(-density * 7);
   const horizonBand = Math.pow(1 - up, 2.4);
   const scatter = zenithScatter + (horizonScatter - zenithScatter) * horizonBand;
-  // base diurna: zênite azul profundo -> horizonte azul-claro
-  let r = (0.075 + 0.585 * horizonBand) * scatter * daylight;
-  let g = (0.24 + 0.585 * horizonBand) * scatter * daylight;
-  let b = (0.69 + 0.585 * horizonBand) * scatter * daylight;
+  // base diurna: zênite AZUL ANIL saturado -> horizonte azul-claro (sem
+  // lavar p/ branco: o horizonte soma menos vermelho/verde que azul)
+  let r = (0.018 + 0.34 * horizonBand) * scatter * daylight;
+  let g = (0.145 + 0.40 * horizonBand) * scatter * daylight;
+  let b = (0.62 + 0.36 * horizonBand) * scatter * daylight;
   // brilho em torno do Sol (halo), mais forte com Sol baixo
   const sunCos = Math.max(0, o.sunCosAngle);
   const lowSun = Math.max(0, Math.min(1, 1 - Math.abs(o.sunElevDeg) / 22));
@@ -353,7 +354,8 @@ export function skyColorAt(o: SkyColorInput): [number, number, number] {
   const cover = Math.max(0, Math.min(1, o.cloudCover01));
   if (cover > 0) {
     const gray = (0.045 + 0.52 * daylight * (0.45 + 0.55 * scatter)) * (0.75 + 0.25 * horizonBand);
-    const k = cover * 0.93;
+    // overcast (>=0,97): cinza TOTAL, nenhum pedacinho azul sobra
+    const k = cover >= 0.97 ? 1 : cover * 0.93;
     r += (gray * 0.96 - r) * k;
     g += (gray * 1.00 - g) * k;
     b += (gray * 1.02 - b) * k;

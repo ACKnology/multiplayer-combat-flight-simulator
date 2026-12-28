@@ -15,6 +15,10 @@ import {
   bestRunway, fetchWeather, fmtLocal, phaseOfDay, solarPosition, startEpoch, windComponents, windKt, windText, type Weather,
 } from "@/sim/weather";
 import ClockWeather from "@/components/ClockWeather";
+import {
+  SIM_PRESETS, applySimPreset, editSimWeather, normalizeSimWeather,
+  type SimCloudKind, type SimWeatherSettings,
+} from "@/sim/climate";
 import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
@@ -50,6 +54,7 @@ interface FlightConfig {
   timeMode: "real" | "custom";
   startHour: number;
   liveWeather: boolean;
+  simWeather?: SimWeatherSettings | null;
   glare: number;
   rudderCoupled: boolean;
   /** local de nascimento: pátio (padrão) ou pista */
@@ -101,7 +106,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [callsign, setCallsign] = useState("");
   const [timeMode, setTimeMode] = useState<"real" | "custom">("real");
   const [startHour, setStartHour] = useState(8);
-  const [liveWx, setLiveWx] = useState(true);
+  const [liveWx, setLiveWx] = useState(true); // padrão: clima REAL
+  const [simWx, setSimWx] = useState<SimWeatherSettings>(() => applySimPreset("limpo"));
   const [hwx, setHwx] = useState<Weather | null>(null);
   const [tick, setTick] = useState(0);
   const [mounted, setMounted] = useState(false);
@@ -209,6 +215,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
         if (p.timeMode) setTimeMode(p.timeMode);
         if (typeof p.startHour === "number") setStartHour(p.startHour);
         if (typeof p.liveWx === "boolean") setLiveWx(p.liveWx);
+        if (p.simWx) setSimWx(normalizeSimWeather(p.simWx));
         if (typeof p.glare === "number") setGlare(Math.min(1, Math.max(0, p.glare)));
         if (p.spawnLocation === "runway" || p.spawnLocation === "apron") setSpawnLocation(p.spawnLocation);
         if (typeof p.startFullscreen === "boolean") setStartFullscreen(p.startFullscreen);
@@ -253,8 +260,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
       }
     }
     const mp = provider === "google" && !google ? "esri" : provider;
-    localStorage.setItem("sbvs-prefs", JSON.stringify({ sel, icao, runway, provider: mp, quality, timeMode, startHour, liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade }));
-    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality, importedVisual: useImported ? importedRef : null });
+    localStorage.setItem("sbvs-prefs", JSON.stringify({ sel, icao, runway, provider: mp, quality, timeMode, startHour, liveWx, simWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade }));
+    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, simWeather: liveWx ? null : simWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality, importedVisual: useImported ? importedRef : null });
   };
 
   const filtered = AIRPORTS.filter((a) => norm(`${a.icao} ${a.iata} ${a.name} ${a.city} ${a.country}`).includes(norm(query)));
@@ -610,10 +617,11 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
 
             <label className="mt-3 flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-500"><CloudSun size={11} /> CLIMA</label>
             <div className="mt-1 grid grid-cols-2 gap-1.5">
-              {([[true, "Ao vivo (real)"], [false, "Céu limpo"]] as const).map(([v, l]) => (
+              {([[true, "Real (ao vivo)"], [false, "Simulado"]] as const).map(([v, l]) => (
                 <button key={l} onClick={() => setLiveWx(v)} className={`rounded border py-1.5 text-[10px] font-bold tracking-wide transition ${liveWx === v ? "border-sky-400/70 bg-sky-400/10 text-sky-300" : "border-slate-700 bg-slate-900 text-slate-500 hover:text-slate-300"}`}>{l}</button>
               ))}
             </div>
+            {liveWx ? (
             <div className="mt-1.5 rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2 text-[10px] text-slate-300">
               {!hwx ? <span className="text-slate-500">Consultando meteorologia de {ap.icao}…</span> : (
                 <>
@@ -638,6 +646,68 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                 </>
               )}
             </div>
+            ) : (
+            <div className="mt-1.5 rounded border border-sky-900/70 bg-slate-900/70 px-2.5 py-2 text-[10px] text-slate-300">
+              <div className="flex items-center justify-between">
+                <b className="text-sky-300">{simWx.preset === "custom" ? "Personalizado" : SIM_PRESETS.find((p) => p.id === simWx.preset)?.label}</b>
+                <span className="rounded bg-sky-500/20 px-1.5 text-[8px] font-bold text-sky-300">SIMULADO</span>
+              </div>
+              <div className="mt-1.5 grid grid-cols-4 gap-1">
+                {SIM_PRESETS.map((p) => (
+                  <button key={p.id} onClick={() => setSimWx(applySimPreset(p.id))}
+                    className={`rounded border px-1 py-1 text-[8px] font-bold leading-tight transition ${simWx.preset === p.id ? "border-sky-400/70 bg-sky-400/10 text-sky-300" : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"}`}>
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-[8px] leading-3 text-slate-500">Preset pronto ou ajuste manual abaixo — mexer em qualquer parâmetro vira “Personalizado”. Tudo reflete no voo: visual, vento/turbulência na física e som de chuva/vento/trovão.</p>
+              {(() => {
+                const edit = (patch: Partial<SimWeatherSettings>) => setSimWx((cur) => editSimWeather(cur, patch));
+                const slider = (label: string, value: number, min: number, max: number, step: number, fmt: string, on: (v: number) => void) => (
+                  <label key={label} className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                    <span className="w-24 shrink-0 font-bold tracking-wide">{label}</span>
+                    <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => on(Number(e.target.value))} className="min-w-0 flex-1 accent-sky-400" aria-label={label} />
+                    <span className="w-14 shrink-0 text-right text-sky-200">{fmt}</span>
+                  </label>
+                );
+                return (
+                  <div className="mt-1.5 space-y-1">
+                    {slider("VENTO", simWx.windKt, 0, 90, 1, `${simWx.windKt} kt`, (v) => edit({ windKt: v }))}
+                    {slider("DIREÇÃO VENTO", simWx.windDir, 0, 359, 5, `${String(simWx.windDir).padStart(3, "0")}°`, (v) => edit({ windDir: v }))}
+                    {slider("RAJADA", simWx.gustKt, 0, 120, 1, `${simWx.gustKt} kt`, (v) => edit({ gustKt: v }))}
+                    {slider("TURBULÊNCIA", Math.round(simWx.turbulence * 100), 0, 100, 5, `${Math.round(simWx.turbulence * 100)}%`, (v) => edit({ turbulence: v / 100 }))}
+                    <label className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="w-24 shrink-0 font-bold tracking-wide">TIPO DE NUVEM</span>
+                      <select value={simWx.cloudKind} onChange={(e) => edit({ cloudKind: e.target.value as SimCloudKind })}
+                        className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" aria-label="Tipo de nuvem">
+                        <option value="none">nenhuma</option>
+                        <option value="cumulus">cumulus</option>
+                        <option value="stratus">stratus (camada)</option>
+                        <option value="cirrus">cirrus (alta)</option>
+                        <option value="cb">cumulonimbus (CB)</option>
+                        <option value="mixed">misturada (auto)</option>
+                      </select>
+                    </label>
+                    {slider("COBERTURA", Math.round(simWx.cloudCover * 100), 0, 100, 1, `${Math.round(simWx.cloudCover * 100)}%`, (v) => edit({ cloudCover: v / 100 }))}
+                    {slider("BASE NUVEM", simWx.cloudBaseM, 60, 4500, 20, `${simWx.cloudBaseM} m`, (v) => edit({ cloudBaseM: v }))}
+                    {slider("TOPO NUVEM", simWx.cloudTopM, 200, 12000, 100, `${simWx.cloudTopM} m`, (v) => edit({ cloudTopM: v }))}
+                    {slider("CHUVA", simWx.rainMmH, 0, 60, 0.5, `${simWx.rainMmH} mm/h`, (v) => edit({ rainMmH: v }))}
+                    {slider("GRANIZO", Math.round(simWx.hail * 100), 0, 100, 5, `${Math.round(simWx.hail * 100)}%`, (v) => edit({ hail: v / 100 }))}
+                    {slider("NEVE", simWx.snowCmH, 0, 8, 0.25, `${simWx.snowCmH} cm/h`, (v) => edit({ snowCmH: v }))}
+                    <label className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="w-24 shrink-0 font-bold tracking-wide">RAIOS</span>
+                      <input type="checkbox" checked={simWx.lightning} onChange={(e) => edit({ lightning: e.target.checked, lightningPerMin: e.target.checked ? Math.max(1, simWx.lightningPerMin) : simWx.lightningPerMin })} className="accent-amber-400" aria-label="Raios ligados" />
+                      <span>{simWx.lightning ? "ligados" : "desligados"}</span>
+                    </label>
+                    {slider("RAIOS/MIN", simWx.lightningPerMin, 0, 20, 0.5, `${simWx.lightningPerMin}/min`, (v) => edit({ lightningPerMin: v, lightning: v > 0 ? true : simWx.lightning }))}
+                    {slider("VISIBILIDADE", simWx.visKm, 0.2, 50, 0.1, `${simWx.visKm.toFixed(1)} km`, (v) => edit({ visKm: v }))}
+                    {slider("TEMPERATURA", simWx.tempC, -25, 42, 1, `${simWx.tempC}°C`, (v) => edit({ tempC: v }))}
+                    {slider("QNH", simWx.qnh, 940, 1050, 1, `${simWx.qnh} hPa`, (v) => edit({ qnh: v }))}
+                  </div>
+                );
+              })()}
+            </div>
+            )}
 
             <label className="mt-3 block text-[10px] font-bold tracking-widest text-slate-500">QUALIDADE GRÁFICA</label>
             {seg(quality, setQuality, [["low", "Baixa", <Cpu key="l" size={14} />], ["medium", "Média", <Cpu key="m" size={14} />], ["high", "Alta + Bloom", <Cpu key="h" size={14} />]])}
@@ -726,7 +796,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
             </button>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-[10px] leading-4 text-slate-500">
-            🎙 Rádio por <b className="text-slate-300">voz em pt-BR</b> (segure <kbd className="rounded bg-slate-800 px-1">V</kbd>) com resposta falada da torre — velocidade da voz ajustável — ou chat (<kbd className="rounded bg-slate-800 px-1">T</kbd>). Jogadores no mesmo aeroporto se veem, conversam e combatem em tempo real.
+            🎙 Rádio por <b className="text-slate-300">voz em pt-BR</b> (segure <kbd className="rounded bg-slate-800 px-1">V</kbd>) com resposta falada da torre — velocidade da voz ajustável — ou chat (<kbd className="rounded bg-slate-800 px-1">Enter</kbd>). Jogadores no mesmo aeroporto se veem, conversam e combatem em tempo real.
           </div>
           <Link
             href="/aircraft"
@@ -821,6 +891,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setOceanOffset(o.oceanOffset);
     engineRef.current?.setDepthOptions(o);
     engineRef.current?.setLightBrightness(o.lightBrightness ?? 1);
+    engineRef.current?.setFlybySeconds(o.flybySeconds ?? 3);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -856,6 +927,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setOceanOffset(next.oceanOffset);
       engineRef.current?.setDepthOptions(next);
       engineRef.current?.setLightBrightness(next.lightBrightness ?? 1);
+      engineRef.current?.setFlybySeconds(next.flybySeconds ?? 3);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1299,7 +1371,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engine = new FlightEngine(containerRef.current, {
         aircraftId: config.aircraftId, callsign: config.callsign, airport: ap, runway: config.runway,
         mapProvider: config.mapProvider, quality: config.quality, timeMode: config.timeMode, startHour: config.startHour,
-        liveWeather: config.liveWeather, glare: config.glare, rudderCoupled: config.rudderCoupled, spawnLocation: config.spawnLocation, arcade: config.arcade,
+        liveWeather: config.liveWeather, simWeather: config.simWeather ?? null, glare: config.glare, rudderCoupled: config.rudderCoupled, spawnLocation: config.spawnLocation, arcade: config.arcade,
         importedVisual: config.importedVisual ?? null,
         onSnapshot: (s) => {
           snapRef.current = s;
@@ -1313,6 +1385,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
           engineRef.current?.setDepthOptions(optionsRef.current);
           engineRef.current?.setLightBrightness(optionsRef.current.lightBrightness ?? 1);
+          engineRef.current?.setFlybySeconds(optionsRef.current.flybySeconds ?? 3);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {
@@ -1528,7 +1601,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     };
   }, [options.autoHideToolbar]);
 
-  // atalhos de interface: R = Janela do Radar · M = Nova Janela de Mapa · L = Rótulos · J = Rádio · Y = Live ATC
+  // atalhos de interface: R Radar · M Mapa · T Tags/rótulos · L luz do cockpit (motor) · J Rádio · Y Live ATC · Enter chat
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -1539,7 +1612,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "KeyM") setMapOpen((v) => !v);
       if (e.code === "KeyJ") setRadioOpen((v) => !v);
       if (e.code === "KeyY" && optionsRef.current.liveAtc) setAtcOpen((v) => !v);
-      if (e.code === "KeyL") {
+      if (e.code === "KeyT") {
         const on = !(labelsRef.current.labels3d || labelsRef.current.labelsRadar || labelsRef.current.labelsMap);
         setLabels3d(on);
         setLabelsRadar(on);
@@ -1619,6 +1692,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         open={radioOpen} setOpen={setRadioOpen}
         radioStatus={radioStatus}
         onPtt={(o) => { pttOpenRef.current = o; engineRef.current?.pttClick(o); if (!o) drainRadio(); }}
+        crashed={snap?.crashed ?? false}
       />
       </div>
       )}
@@ -1710,7 +1784,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </button>
         )}
         <button onClick={() => setRadioOpen((v) => !v)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
-        <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Indicativos na tela (L alterna tela + radar)"><Tag size={12} /> RÓTULOS (L)</button>
+        <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Tags/indicativos na tela, radar e mapa (T alterna)"><Tag size={12} /> TAGS (T)</button>
         <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
         </button>
@@ -1749,13 +1823,14 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["Q / E · < / >", "Leme independente (guinada)"], ["* (asterisco)", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
               ["TAB", "Leme + ailerons: acoplados vs. separados"],
               ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
-              ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
+              ["C", "Câmera: perseguição · cabine · torre · órbita · passagem (flyby: tempo nas Opções, vê vir e espera ir igual)"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
               ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO", "Disparar arma selecionada"],
               ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9 · N", "SPOILER (mata sustentação) · FREIO AERODINÂMICO (arrasto forte)"],
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
-              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
-              ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
-              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"],
+              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["T", "Tags/indicativos na tela, no radar e no mapa (tamanho constante)"],
+              ["L", "Luz do cockpit (interna)"], ["F3 / F4", "QNH do altímetro −/+ 1 hPa (Shift = ±10)"],
+              ["[ / ]", "Alcance do radar"], ["V (segurar) / Enter", "Falar no rádio (voz pt-BR) / Chat (Enter envia e fecha; vazio fecha)"],
+              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],

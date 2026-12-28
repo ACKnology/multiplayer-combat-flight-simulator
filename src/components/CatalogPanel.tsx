@@ -11,7 +11,7 @@ import type * as THREE from "three";
 import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2, Copy, Download, Upload, Bot } from "lucide-react";
 import { AIRCRAFT, byId, specFromCustom, type CustomAircraftParams } from "@/sim/aircraft";
 import type { LabConfig } from "@/lib/aircraft/articulation";
-import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestEmitter, type ManifestLight, type ManifestMaterialRef } from "@/lib/aircraft/catalog/manifest";
+import { componentsFromArticulations, manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type ManifestMaterialRef } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
   activateVersionRemote, deleteAircraftRemote, deleteVersionRemote, fileUrl, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
@@ -34,6 +34,8 @@ export interface ImportedConfig {
   exhausts?: ManifestEmitter[];
   /** ajustes de material (roughness/metalness/alpha) por nome */
   materials?: ManifestMaterialRef[];
+  /** câmera do cockpit (olho do piloto X/Y/Z no referencial do GLB; eye null = padrão) */
+  cockpit?: ManifestCockpit;
   scale?: number;
   orientation?: { x: number; y: number; z: number };
   customSpec?: CustomAircraftParams;
@@ -46,6 +48,8 @@ interface Props {
   lights?: ManifestLight[];
   /** pontos de exaustão/heat haze definidos no Inspector */
   exhausts?: ManifestEmitter[];
+  /** câmera do cockpit ajustada no Inspector (undefined = manter detectada/salva) */
+  cockpit?: ManifestCockpit;
   /** ajustes de material do Inspector (aba MATERIAIS) */
   materialOverrides?: ManifestMaterialRef[];
   /** articulações atuais do laboratório (p/ detectar alteração) */
@@ -199,6 +203,9 @@ export default function CatalogPanel(p: Props) {
     if (p.lights?.length) points.lights = p.lights;
     // pontos de exaustão do Inspector prevalecem (heat haze/chama/rastro)
     if (p.exhausts?.length) points.emitters = [...points.emitters.filter((e) => e.kind !== "afterburner"), ...p.exhausts];
+    // câmera do cockpit do Inspector prevalece sobre a detectada por nome
+    // (inclusive eye null = voltar à posição padrão do simulador)
+    if (p.cockpit) points.cockpit = p.cockpit;
     const specName = isNew ? custom.name || p.modelName || "Aeronave nova" : `${AIRCRAFT.find((a) => a.id === aircraftId)?.short ?? aircraftId} — ${p.modelName ?? "modelo importado"}`;
     return manifestFromLab({
       aircraftId: effectiveId,
@@ -255,6 +262,7 @@ export default function CatalogPanel(p: Props) {
             lights: p.lights ?? base.lights,
             materials: p.materialOverrides?.length ? (() => { const ov = new Map(p.materialOverrides.map((x) => [x.name, x])); const merged = (base.materials ?? []).map((m) => ({ ...m, ...ov.get(m.name), name: m.name })); for (const x of p.materialOverrides) if (!merged.some((m) => m.name === x.name)) merged.push({ texture: null, ...x }); return merged; })() : base.materials,
             emitters: p.exhausts?.length ? [...base.emitters.filter((e) => e.kind !== "afterburner"), ...p.exhausts] : base.emitters,
+            cockpit: p.cockpit ?? base.cockpit,
             scale: +p.scale.toFixed(6),
             dimensions: (() => {
               const size = p.stats?.size;
@@ -358,7 +366,7 @@ export default function CatalogPanel(p: Props) {
   const hasModel = Boolean(p.getRoot());
   // Detecção geral de alteração: luzes, descrição/parâmetros/nome (custom),
   // articulações, orientação ou manifesto editado — qualquer um habilita salvar.
-  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], exhausts: p.exhausts ?? [], materialOverrides: p.materialOverrides ?? [], custom: isNew ? custom : null, yaw, pitch, roll, scale: p.scale, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
+  const dirtySnapshot = JSON.stringify({ lights: p.lights ?? [], exhausts: p.exhausts ?? [], cockpit: p.cockpit ?? null, materialOverrides: p.materialOverrides ?? [], custom: isNew ? custom : null, yaw, pitch, roll, scale: p.scale, lab: p.labDefs ?? null, preset: p.labPreset ?? null });
   useEffect(() => {
     if (baseline === null && entry && loadedFor === entry.aircraftId) setBaseline(dirtySnapshot);
     // eslint-disable-next-line react-hooks/exhaustive-deps

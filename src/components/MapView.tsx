@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, MapData } from "@/sim/engine";
 import { loadImage, merc, tileUrls } from "@/sim/geo";
+import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
   Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X,
   GripVertical, GripHorizontal, ChevronDown, ChevronUp,
@@ -259,6 +260,10 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
               setZoom((z) => Math.max(7, Math.min(17, z + (e.deltaY < 0 ? 1 : -1))));
             }}
           />
+          <div className="pointer-events-none absolute bottom-1 left-1 rounded bg-slate-950/45 px-1 py-0.5 opacity-80">
+            <div className="h-1 w-24 rounded" style={{ background: ALT_GRADIENT_CSS }} />
+            <div className="mt-0.5 font-mono text-[7px] leading-none text-slate-400">ALT {ALT_LEGEND}</div>
+          </div>
           <div
             onPointerDown={(e) => dragWin(e, "size")}
             title="Arraste para redimensionar"
@@ -336,19 +341,17 @@ function drawMap(
   }
   c.lineWidth = 1;
 
-  // rastro de voo da sua aeronave
+  // rastro de voo colorido por altitude (estilo Flightradar24)
   if (d.trail.length > 1) {
-    c.strokeStyle = "rgba(56, 189, 248, 0.85)";
-    c.lineWidth = 2;
-    c.beginPath();
-    d.trail.forEach(([la, lo], i) => {
-      const [px, py] = toScreen(la, lo);
-      if (i === 0) c.moveTo(px, py);
-      else c.lineTo(px, py);
-    });
-    const [sx, sy] = toScreen(d.self.lat, d.self.lon);
-    c.lineTo(sx, sy);
-    c.stroke();
+    c.lineWidth = 2.5;
+    c.lineCap = "round";
+    const pts = [...d.trail, [d.self.lat, d.self.lon, d.self.altFt] as [number, number, number]];
+    for (let i = 1; i < pts.length; i++) {
+      const [x1, y1] = toScreen(pts[i - 1][0], pts[i - 1][1]);
+      const [x2, y2] = toScreen(pts[i][0], pts[i][1]);
+      c.strokeStyle = altColor((pts[i - 1][2] + pts[i][2]) / 2, 0.92);
+      c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+    }
     c.lineWidth = 1;
   }
 

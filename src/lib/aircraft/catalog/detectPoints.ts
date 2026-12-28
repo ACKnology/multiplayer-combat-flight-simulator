@@ -21,6 +21,7 @@ const LIGHT_RULES: [LightKind, RegExp][] = [
   ["strobe", /strobe/i],
   ["landing", /(landing[-_ ]?light|light[-_ ]?landing|ldg[-_ ]?light)/i],
   ["taxi", /taxi[-_ ]?light/i],
+  ["cockpit", /(cockpit[-_ ]?light|luz[-_ ]?(do[-_ ]?)?cockpit|dome[-_ ]?light|cabin[-_ ]?light)/i],
 ];
 const ENGINE_RE = /(nozzle|exhaust|engine|motor|turbine|bocal|escapamento)/i;
 const GEAR_RE = /(gear|wheel|strut|bequilha|trem|roda)/i;
@@ -69,7 +70,7 @@ export function detectManifestPoints(root: THREE.Object3D, materialNames: string
     for (const [kind, re] of LIGHT_RULES) {
       if (!re.test(o.name)) continue;
       const sd = side(o.name);
-      const color = kind === "nav" ? (sd === "l" ? "#ff2a2a" : sd === "r" ? "#22ff55" : "#ffffff") : kind === "beacon" ? "#ff3b1f" : kind === "landing" || kind === "taxi" ? "#fff4e0" : "#ffffff";
+      const color = kind === "nav" ? (sd === "l" ? "#ff2a2a" : sd === "r" ? "#22ff55" : "#ffffff") : kind === "beacon" ? "#ff3b1f" : kind === "landing" || kind === "taxi" ? "#fff4e0" : kind === "cockpit" ? "#ffd2a1" : "#ffffff";
       lights.push({ id: `${kind}${lights.length}`, kind, position: local(o), color, node: o.name });
       break;
     }

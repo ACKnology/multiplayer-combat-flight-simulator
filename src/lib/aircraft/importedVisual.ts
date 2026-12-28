@@ -22,6 +22,7 @@ import { ArticulationEngine, toArticulationState, type FlightVisualState } from 
 import { inspectGlb } from "./catalog/files";
 import { fetchCatalogFileCached, onGlbCacheInvalidate, parseCatalogFileUrl } from "./catalog/glbCache";
 import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector } from "./catalog/manifest";
+import { boundWorldPosition, nodeDeltaQuaternion } from "./nodeBinding";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
 
@@ -303,11 +304,13 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     /** ponto do referencial do GLB → referencial da aeronave (root local) */
     const toAircraft = (p: Vec3) => root.worldToLocal(scene.localToWorld(v3(p)));
     const nodeOf = (name?: string | null) => (name ? scene.getObjectByName(name) ?? null : null);
-    const livePoint = (p: Vec3, node: string | null | undefined) => {
+    // ponto vinculado: origem do nó + offset LOCAL (acompanha translação e
+    // rotação do pivô); sem offset (manifesto antigo) = origem do nó, como antes
+    const livePoint = (p: Vec3, node: string | null | undefined, nodeOffset?: Vec3) => {
       const n = nodeOf(node);
       if (!n) return toAircraft(p);
       root.updateMatrixWorld(true);
-      return root.worldToLocal(n.getWorldPosition(new THREE.Vector3()));
+      return root.worldToLocal(boundWorldPosition(n, nodeOffset));
     };
 
     // ---------- articulações (mesmo motor do laboratório)
@@ -367,12 +370,14 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     const len = Math.max(1, m.dimensions.length || spec.length);
     const bulb = THREE.MathUtils.clamp(len * 0.012, 0.08, 0.35);
     const lights = { nav: [] as THREE.Object3D[], beacons: [] as THREE.Object3D[], strobes: [] as THREE.Object3D[], landing: [] as THREE.Object3D[] };
+    const cockpitLights: { position: THREE.Vector3; color?: string; intensity: number }[] = [];
+    const cockpitLens: THREE.Object3D[] = [];
     // Sem pontos de luz no manifesto: luzes procedurais padrão pela caixa do
     // modelo (pontas de asa, cauda, dorso, nariz) — nunca ficam escondidas.
     // O usuário pode reposicionar cada ponto no Inspector (aba LABORATÓRIO).
     const lightBox = new THREE.Box3().setFromObject(align);
     const lightSpan = lightBox.getSize(new THREE.Vector3()).x || spec.span;
-    const manifestLights = m.lights.length ? m.lights : (() => {
+    const manifestLights: typeof m.lights = m.lights.length ? m.lights : (() => {
       const b = lightBox;
       const c = b.getCenter(new THREE.Vector3());
       const at = (x: number, y: number, z: number) => ({ position: [x, y, z] as [number, number, number], node: null });
@@ -388,25 +393,62 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     })();
     const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number }[] = [];
     // luz/exaustão presa a nó acompanha o nó em tempo real (trem, leme, qualquer
-    // articulação/animação): posição recalculada a cada update, não congelada
-    const boundFollowers: { obj: THREE.Object3D; position: Vec3; node: string; aim?: { position: THREE.Vector3 } }[] = [];
+    // articulação/animação): posição (origem + offset local) recalculada a cada
+    // update, não congelada; `rotate` gira junto feixe/chama pela rotação do pivô
+    interface BoundFollower {
+      position: Vec3;
+      node: string;
+      nodeOffset?: Vec3;
+      sinks: ((pt: THREE.Vector3) => void)[];
+      rotate?: (delta: THREE.Quaternion) => void;
+      refQuat?: THREE.Quaternion;
+    }
+    const boundFollowers: BoundFollower[] = [];
+    const follow = (position: Vec3, node: string, nodeOffset: Vec3 | undefined, sinks: BoundFollower["sinks"], rotate?: BoundFollower["rotate"]) => {
+      const n = nodeOf(node);
+      boundFollowers.push({
+        position, node, nodeOffset, sinks, rotate,
+        refQuat: rotate && n ? n.getWorldQuaternion(new THREE.Quaternion()) : undefined,
+      });
+    };
     for (const l of manifestLights) {
       if ((l as { enabled?: boolean }).enabled === false) continue; // desligada no Inspector: não acende no voo
       // MESMA lente HDR + halo do procedural (antes: esferinha cor ≤1 sem halo,
       // abaixo do limiar do bloom — strobe piscava invisível)
       const color = l.color ?? (l.kind === "nav" && /left|esq/i.test(l.id) ? "#ff2a2a" : l.kind === "nav" && /right|dir/i.test(l.id) ? "#22ff55" : undefined);
       const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, intensity: (l as { intensity?: number }).intensity, hdr: (l as { hdr?: boolean }).hdr, haloScale: (l as { halo?: number }).halo });
-      mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
+      mesh.position.copy(m.lights.length ? livePoint(l.position, l.node, l.nodeOffset) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
-      if (m.lights.length && l.node) boundFollowers.push({ obj: mesh, position: l.position, node: l.node });
-      (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+      const lightFollower = m.lights.length && l.node
+        ? (follow(l.position, l.node, l.nodeOffset, [(pt) => mesh.position.copy(pt)]), boundFollowers[boundFollowers.length - 1])
+        : null;
+      if (l.kind === "cockpit") {
+        // luz interna: lente discreta + ponto p/ o PointLight do motor (tecla L)
+        mesh.visible = false;
+        cockpitLens.push(mesh);
+        const cp = { position: mesh.position.clone(), color: l.color, intensity: (l as { intensity?: number }).intensity ?? 1 };
+        cockpitLights.push(cp);
+        if (lightFollower) lightFollower.sinks.push((pt) => cp.position.copy(pt));
+      } else {
+        (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+      }
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
         const aim = { position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1 };
         landingAim.push(aim);
-        const bf = boundFollowers[boundFollowers.length - 1];
-        if (bf && bf.obj === mesh) bf.aim = aim;
+        if (lightFollower) {
+          // feixe acompanha posição E rotação do pivô (luz no trem que recolhe)
+          const baseDir = aim.direction.clone();
+          lightFollower.sinks.push((pt) => aim.position.copy(pt));
+          lightFollower.rotate = (delta) => {
+            // delta está no mundo; a direção do feixe vive no referencial da aeronave
+            const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+            aim.direction.copy(baseDir).applyQuaternion(rootQ.clone().invert().multiply(delta).multiply(rootQ)).normalize();
+          };
+          const n = nodeOf(l.node);
+          if (n) lightFollower.refQuat = n.getWorldQuaternion(new THREE.Quaternion());
+        }
       }
     }
     // pouso primeiro (feixe principal), táxi depois
@@ -431,8 +473,8 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     for (const { ob, kind, color } of namedLights) created.push(attachLightHalo(ob, kind, color, lightSpan));
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
-    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), pos: e.position, node: e.node, r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
-    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node), pos: e.position, node: e.node, r: len * 0.03 * (e.scale ?? 1), ab: true }));
+    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node, e.nodeOffset), pos: e.position, node: e.node, nodeOffset: e.nodeOffset, r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
+    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node, e.nodeOffset), pos: e.position, node: e.node, nodeOffset: e.nodeOffset, r: len * 0.03 * (e.scale ?? 1), ab: true }));
     for (const e of abPts.length ? abPts : engPts) {
       if (!e.ab) continue;
       const g = new THREE.Group();
@@ -448,7 +490,10 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       g.visible = false;
       g.name = "__afterburner";
       add(g);
-      if (e.node) boundFollowers.push({ obj: g, position: e.pos, node: e.node });
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => g.position.copy(pt)], (delta) => {
+        const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+        g.quaternion.copy(rootQ.clone().invert().multiply(delta).multiply(rootQ));
+      });
       abGroups.push(g);
     }
     for (const e of engPts) {
@@ -456,7 +501,10 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       disc.position.copy(e.p).add(new THREE.Vector3(0, 0, 0.02));
       disc.name = "__nozzle_glow";
       add(disc);
-      if (e.node) boundFollowers.push({ obj: disc, position: e.pos, node: e.node });
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => disc.position.copy(pt).add(new THREE.Vector3(0, 0, 0.02))], (delta) => {
+        const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+        disc.quaternion.copy(rootQ.clone().invert().multiply(delta).multiply(rootQ));
+      });
       nozzleGlow.push(disc);
     }
 
@@ -481,11 +529,18 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     }
 
     // pontos de efeitos: fumaça/chamas de dano saem dos emissores (ou dos motores)
-    const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => toAircraft(e.position));
+    const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => livePoint(e.position, e.node, e.nodeOffset));
     const box = new THREE.Box3().setFromObject(align);
     // âncora de exaustão (heat haze, chama, rastro): pontos configurados no
     // Inspector (emitters "afterburner") > motores detectados > fumaça > caixa
-    const exhausts = abPts.length ? abPts.map((e) => e.p.clone()) : engPts.length ? engPts.map((e) => e.p.clone()) : fxPts.length ? fxPts : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    // âncoras de exaustão (heat haze/rastro no motor de voo) são os MESMOS
+    // Vector3 de model.exhausts: se o ponto é vinculado, o follower atualiza
+    // a âncora junto — antes era clone congelado e o efeito ficava parado
+    const exhaustSrc = abPts.length ? abPts : engPts;
+    const exhausts = exhaustSrc.length ? exhaustSrc.map((e) => e.p.clone()) : fxPts.length ? fxPts : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    exhaustSrc.forEach((e, i) => {
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => exhausts[i].copy(pt)]);
+    });
     const wingtips = [new THREE.Vector3(box.min.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2), new THREE.Vector3(box.max.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2)];
 
     // trem: o motor anima o `gear` procedural por escala — aqui é um grupo neutro
@@ -512,6 +567,8 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       exhausts,
       landingLight: null,
       landingAim,
+      cockpitLights,
+      cockpitLens,
     };
 
     // ---------- montagens (armas/efeitos)
@@ -533,7 +590,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         const list = m.emitters.filter((e) => e.kind === kind);
         if (!list.length) return null;
         const e = list[Math.abs(n) % list.length];
-        return livePoint(e.position, e.node);
+        return livePoint(e.position, e.node, e.nodeOffset);
       },
     };
 
@@ -573,10 +630,15 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
           mixer.update(dt);
         }
         if (gearNodes.length) for (const g of gearNodes) g.visible = s.gearPos > 0.05;
-        // luz/exaustão presa a nó segue o nó neste quadro (articulação/animação)
+        // luz/exaustão presa a nó segue o nó neste quadro (articulação/animação),
+        // na posição exata do offset local; feixe/chama giram com o pivô
         for (const f of boundFollowers) {
-          f.obj.position.copy(livePoint(f.position, f.node));
-          if (f.aim) f.aim.position.copy(f.obj.position);
+          const pt = livePoint(f.position, f.node, f.nodeOffset);
+          for (const sink of f.sinks) sink(pt);
+          if (f.rotate && f.refQuat) {
+            const n = nodeOf(f.node);
+            if (n) f.rotate(nodeDeltaQuaternion(n, f.refQuat));
+          }
         }
       },
       updateLod(cameraWorld) {

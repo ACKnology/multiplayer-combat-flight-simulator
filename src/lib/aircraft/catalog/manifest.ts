@@ -44,11 +44,11 @@ export type Vec3 = [number, number, number];
 
 export type HardpointKind = "missileIR" | "missileRAD" | "bomb" | "cannon" | "countermeasure";
 export type EmitterKind = "smoke" | "flame" | "afterburner" | "explosion" | "missileTrail";
-export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi";
+export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi" | "cockpit";
 
 export const HARDPOINT_KINDS: HardpointKind[] = ["missileIR", "missileRAD", "bomb", "cannon", "countermeasure"];
 export const EMITTER_KINDS: EmitterKind[] = ["smoke", "flame", "afterburner", "explosion", "missileTrail"];
-export const LIGHT_KINDS: LightKind[] = ["nav", "beacon", "strobe", "landing", "taxi"];
+export const LIGHT_KINDS: LightKind[] = ["nav", "beacon", "strobe", "landing", "taxi", "cockpit"];
 
 export interface ManifestHardpoint {
   id: string;
@@ -68,6 +68,15 @@ export interface ManifestEmitter {
   /** direção de emissão (referencial do GLB); padrão = para trás */
   direction?: Vec3;
   node?: string | null;
+  /**
+   * Deslocamento LOCAL em relação ao nó/pivô vinculado (`node`), nas
+   * coordenadas locais do nó: o ponto final é `node.localToWorld(nodeOffset)`,
+   * então acompanha translação E rotação do pivô (ex.: luz no trem que
+   * recolhe). Ausente = [0,0,0] (manifestos antigos: ponto na origem do nó).
+   * `position` continua sendo a posição no referencial do GLB (reserva se o
+   * nó sumir); ajustar X/Y/Z no Inspector atualiza os dois sem desvincular.
+   */
+  nodeOffset?: Vec3;
   /** escala relativa do efeito (1 = padrão do simulador) */
   scale?: number;
 }
@@ -76,6 +85,8 @@ export interface ManifestEngine {
   id: string;
   position: Vec3;
   node?: string | null;
+  /** deslocamento local em relação ao nó vinculado (ver ManifestEmitter.nodeOffset) */
+  nodeOffset?: Vec3;
   afterburner?: boolean;
   /** raio do bocal (m, referencial do GLB) — usado só para dimensionar a chama */
   radius?: number;
@@ -83,11 +94,15 @@ export interface ManifestEngine {
 
 export interface ManifestLight {
   id: string;
+  /** cockpit = luz interna da cabine (tecla L no voo; manifestos antigos
+      sem ela funcionam — o voo usa um ponto padrão discreto no cockpit) */
   kind: LightKind;
   position: Vec3;
   /** cor CSS hex (#rrggbb) */
   color?: string;
   node?: string | null;
+  /** deslocamento local em relação ao nó vinculado (ver ManifestEmitter.nodeOffset) */
+  nodeOffset?: Vec3;
   /**
    * Direção do feixe (pouso/táxi), graus no referencial da aeronave:
    * yaw 0 = para a frente (−Z), positivo = para a direita;
@@ -144,6 +159,45 @@ export function lightAimVector(dir?: { yaw: number; pitch: number } | null): Vec
   const yaw = ((dir?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw) * Math.PI) / 180;
   const pitch = ((dir?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch) * Math.PI) / 180;
   return [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+}
+
+/** Limite são p/ olho da cabine e offset de nó (unidades do GLB; cm cabe folgado). */
+export const COCKPIT_EYE_LIMIT = 10000;
+export const NODE_OFFSET_LIMIT = 10000;
+
+/**
+ * Vetor tolerante: inválido → null; fora do limite → clamp por eixo.
+ * Nunca invalida a versão — quem chama registra o aviso em pt-BR.
+ */
+export function clampVec3Tolerant(raw: unknown, limit: number): { value: Vec3 | null; clamped: boolean } {
+  if (!Array.isArray(raw) || raw.length !== 3 || raw.some((x) => typeof x !== "number" || !Number.isFinite(x))) {
+    return { value: null, clamped: false };
+  }
+  const value = raw.map((x) => Math.max(-limit, Math.min(limit, x as number))) as Vec3;
+  return { value, clamped: value.some((x, i) => x !== raw[i]) };
+}
+
+/** Offset de nó saneado (config/manifesto): inválido/ausente = undefined (= zero, comportamento antigo). */
+export function sanitizeNodeOffset(raw: unknown): Vec3 | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  return clampVec3Tolerant(raw, NODE_OFFSET_LIMIT).value ?? undefined;
+}
+
+/**
+ * Cabine saneada de forma tolerante (LER CONFIG/manifesto): olho inválido =
+ * null (câmera padrão atual do simulador), olho absurdo = clamp, FOV fora de
+ * 20..120 = clamp, orientação clampada. Nunca lança nem invalida a aeronave.
+ */
+export function sanitizeCockpit(raw: unknown): ManifestCockpit {
+  const o = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  const ori = (o.orientation && typeof o.orientation === "object" ? o.orientation : {}) as Record<string, unknown>;
+  const deg = (v: unknown, lim: number) => (typeof v === "number" && Number.isFinite(v) ? Math.max(-lim, Math.min(lim, v)) : 0);
+  return {
+    eye: o.eye === undefined || o.eye === null ? null : clampVec3Tolerant(o.eye, COCKPIT_EYE_LIMIT).value,
+    orientation: { pitch: deg(ori.pitch, 90), yaw: deg(ori.yaw, 180), roll: deg(ori.roll, 180) },
+    fov: typeof o.fov === "number" && Number.isFinite(o.fov) ? Math.max(20, Math.min(120, o.fov)) : null,
+    nodes: Array.isArray(o.nodes) ? o.nodes.filter((n): n is string => typeof n === "string" && n.length > 0).slice(0, MANIFEST_LIMITS.maxNodesList) : [],
+  };
 }
 
 export interface ManifestLandingGear {
@@ -393,6 +447,18 @@ function optNode(v: V, raw: unknown, path: string): string | null {
   return (v.str(raw, path) as string | undefined) ?? null;
 }
 
+/** Offset local do vínculo com o nó: tolerante (clamp + aviso, nunca invalida). */
+function optNodeOffset(v: V, raw: unknown, path: string): Vec3 | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const { value, clamped } = clampVec3Tolerant(raw, NODE_OFFSET_LIMIT);
+  if (!value) {
+    v.warn(path, "offset do vínculo com o nó inválido — ignorado, vale zero (ponto na origem do nó)");
+    return undefined;
+  }
+  if (clamped) v.warn(path, `offset do vínculo com o nó fora de ±${NODE_OFFSET_LIMIT} — ajustado ao limite`);
+  return value;
+}
+
 /** Parâmetros de voo de aeronave nova: tudo opcional (padrões no runtime), faixas sãs. */
 function validateCustomSpec(v: V, raw: unknown, required: boolean): CustomAircraftParams | undefined {
   if (raw === undefined || raw === null) {
@@ -555,6 +621,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `emitters[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `emitters[${i}].node`),
     };
+    const emOff = optNodeOffset(v, r.nodeOffset, `emitters[${i}].nodeOffset`);
+    if (emOff) em.nodeOffset = emOff;
     if (r.direction !== undefined) em.direction = v.vec3(r.direction, `emitters[${i}].direction`) ?? undefined;
     const sc = v.num(r.scale, `emitters[${i}].scale`, { min: 0.01, max: 100, optional: true });
     if (typeof sc === "number") em.scale = sc;
@@ -567,6 +635,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `engines[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `engines[${i}].node`),
     };
+    const enOff = optNodeOffset(v, r.nodeOffset, `engines[${i}].nodeOffset`);
+    if (enOff) en.nodeOffset = enOff;
     const ab = v.bool(r.afterburner, `engines[${i}].afterburner`, true);
     if (ab !== undefined) en.afterburner = ab;
     const rad = v.num(r.radius, `engines[${i}].radius`, { min: 0, max: 100, optional: true });
@@ -581,6 +651,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `lights[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `lights[${i}].node`),
     };
+    const liOff = optNodeOffset(v, r.nodeOffset, `lights[${i}].nodeOffset`);
+    if (liOff) li.nodeOffset = liOff;
     if (r.color !== undefined) li.color = (v.str(r.color, `lights[${i}].color`, { re: COLOR_RE }) as string | undefined) ?? undefined;
     if (r.direction !== undefined && r.direction !== null) {
       const d = v.obj(r.direction, `lights[${i}].direction`);
@@ -657,8 +729,18 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   });
   const ckRaw = v.obj(o.cockpit ?? { eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] }, "cockpit") ?? {};
   const ckOri = v.obj(ckRaw.orientation ?? { pitch: 0, yaw: 0, roll: 0 }, "cockpit.orientation") ?? {};
+  // olho da cabine tolerante: inválido = null (câmera padrão atual), absurdo =
+  // clamp — aviso em pt-BR, nunca invalida a versão (manifesto antigo sem
+  // cockpit.eye continua exatamente como antes)
+  const eyeParsed = ckRaw.eye === undefined || ckRaw.eye === null
+    ? { value: null as Vec3 | null, clamped: false }
+    : clampVec3Tolerant(ckRaw.eye, COCKPIT_EYE_LIMIT);
+  if (ckRaw.eye !== undefined && ckRaw.eye !== null && !eyeParsed.value) {
+    v.warn("cockpit.eye", "posição da câmera do cockpit inválida — ignorada, vale a posição padrão atual do simulador");
+  }
+  if (eyeParsed.clamped) v.warn("cockpit.eye", `posição da câmera do cockpit fora de ±${COCKPIT_EYE_LIMIT} — ajustada ao limite`);
   const cockpit: ManifestCockpit = {
-    eye: ckRaw.eye === undefined ? null : v.vec3(ckRaw.eye, "cockpit.eye", true) ?? null,
+    eye: eyeParsed.value,
     orientation: {
       pitch: (v.num(ckOri.pitch, "cockpit.orientation.pitch", { min: -90, max: 90 }) as number | undefined) ?? 0,
       yaw: (v.num(ckOri.yaw, "cockpit.orientation.yaw", { min: -180, max: 180 }) as number | undefined) ?? 0,
@@ -696,11 +778,12 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     }
     // pontos livres (exaustão/heat haze, luz, motor, hardpoint): a posição no
     // referencial do modelo basta; nó ausente NÃO invalida — vira ponto livre
-    const pts: [string, { node?: string | null }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
+    const pts: [string, { node?: string | null; nodeOffset?: Vec3 }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
     for (const [p, list] of pts) list.forEach((x, i) => {
       if (x.node && !has(x.node)) {
         v.warn(`${p}[${i}].node`, `ponto livre: o nó "${x.node}" não existe no GLB, então vale a posição configurada — isso não invalida a aeronave`);
         x.node = null;
+        delete x.nodeOffset; // sem nó, o offset não tem referência
       }
     });
     lods.forEach((l, i) => {

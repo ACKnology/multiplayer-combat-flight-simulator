@@ -31,7 +31,22 @@ export interface AudioParams {
   rollSpeed?: number;
   /** superfície sob as rodas: cada uma com timbre próprio de rolagem */
   rollSurface?: RollSurface;
+  /** 0..1 audibilidade pelo cone de Mach (0 = na frente de supersônico: silêncio) */
+  coneGain?: number;
+  /** clima ao redor do ouvinte: chuva mm/h, granizo 0..1, vento m/s, turbulência 0..1 */
+  rainMmH?: number;
+  hail?: number;
+  ambientWindMs?: number;
+  turbulence?: number;
 }
+
+/** Configuração de rolagem por superfície (tabela estática: zero alocação/frame). */
+const ROLL_CFG = {
+  asphalt: { main: 0.75, mainF: (gs: number) => clamp(650 + gs * 22, 650, 2600), mainQ: 0.9, rough: 0.25, roughF: (_gs: number) => 320, tone: 0.34, grain: 0.5, grainF: 2300 },
+  grass: { main: 0.55, mainF: (gs: number) => clamp(420 + gs * 9, 420, 1100), mainQ: 0.6, rough: 0.7, roughF: (_gs: number) => 240, tone: 0.05, grain: 0.12, grainF: 1500 },
+  dirt: { main: 0.35, mainF: (gs: number) => clamp(500 + gs * 12, 500, 1500), mainQ: 0.7, rough: 1.25, roughF: (gs: number) => clamp(170 + gs * 5, 170, 520), tone: 0.1, grain: 0.42, grainF: 1700 },
+  sand: { main: 0.3, mainF: (gs: number) => clamp(330 + gs * 6, 330, 800), mainQ: 0.55, rough: 1.05, roughF: (gs: number) => clamp(120 + gs * 3, 120, 300), tone: 0.03, grain: 0.06, grainF: 1100 },
+} as const;
 
 /**
  * Motor de áudio aeronáutico em Web Audio API:
@@ -105,6 +120,15 @@ export class FlightAudio {
   private rollJointDist = 0; // metros desde a última junta do pavimento
   private rollStoneDist = 0; // metros desde o último estalo de pedra (terra)
   private lastUpdateT = 0;
+
+  // clima ao redor do ouvinte (camadas contínuas reutilizadas)
+  private rainGain: GainNode;
+  private hailGain: GainNode;
+  private ambWindGain: GainNode;
+  private ambWindFilter: BiquadFilterNode;
+  /** vozes one-shot ativas (limite c/ prioridade: boom/trovão > detalhes) */
+  private voices = 0;
+  private paramCache = new Map<string, number>();
 
   private pinkBuf: AudioBuffer;
   private brownBuf: AudioBuffer;
@@ -324,6 +348,41 @@ export class FlightAudio {
     this.rollGrainGain = ctx.createGain();
     this.rollGrainGain.gain.value = 0;
     this.rollGrainSrc.connect(this.rollGrainFilter).connect(this.rollGrainGain).connect(master);
+
+    // ---- 10. Clima: chuva (chiado), granizo (tique agudo), vento ambiente.
+    // Camadas contínuas criadas UMA vez; só ganhos/filtro mudam (20 Hz).
+    const mkLayer = (buf: AudioBuffer, type: BiquadFilterType, freq: number, q = 0.6) => {
+      const src = this.loopSrc(buf);
+      const f = ctx.createBiquadFilter();
+      f.type = type; f.frequency.value = freq; f.Q.value = q;
+      const g = ctx.createGain();
+      g.gain.value = 0;
+      src.connect(f).connect(g).connect(master);
+      return { f, g };
+    };
+    this.rainGain = mkLayer(this.pinkBuf, "bandpass", 1900, 0.45).g;
+    this.hailGain = mkLayer(this.whiteBuf, "highpass", 3400).g;
+    const amb = mkLayer(this.brownBuf, "lowpass", 420, 0.8);
+    this.ambWindGain = amb.g;
+    this.ambWindFilter = amb.f;
+  }
+
+  /** setTargetAtTime com cache: valor igual (dentro de epsilon) não agenda
+      evento de automação — era o acúmulo que fazia o áudio engasgar. */
+  private setP(key: string, param: AudioParam, value: number, t: number, tau: number) {
+    const prev = this.paramCache.get(key);
+    if (prev !== undefined && Math.abs(prev - value) < Math.max(0.0008, Math.abs(value) * 0.004)) return;
+    this.paramCache.set(key, value);
+    param.setTargetAtTime(value, t, tau);
+  }
+
+  /** Reserva uma voz one-shot; prioridade alta (boom/trovão) fura a fila. */
+  private takeVoice(prio: number, durSec: number): boolean {
+    const MAX = 22;
+    if (this.voices >= MAX && prio < 2) return false;
+    this.voices++;
+    window.setTimeout(() => { this.voices = Math.max(0, this.voices - 1); }, Math.max(30, durSec * 1000));
+    return true;
   }
 
   private loopSrc(buf: AudioBuffer): AudioBufferSourceNode {
@@ -398,10 +457,10 @@ export class FlightAudio {
   private lastParamT = 0;
   update(p: AudioParams) {
     if (this.disposed) return;
-    // Parâmetros a 30 Hz com rampas: 60 Hz × dezenas de setTargetAtTime/frame
-    // acumulava eventos de automação e cortava o áudio (mau contato). O dt de
-    // rolagem/juntas continua correto (acumula desde a última atualização).
-    if (this.ctx.currentTime - this.lastParamT < 1 / 30) return;
+    // Parâmetros a 20 Hz com rampas + cache (setP): 60 Hz × dezenas de
+    // setTargetAtTime/frame acumulava eventos de automação e cortava o
+    // áudio (mau contato). O dt de rolagem/juntas continua correto.
+    if (this.ctx.currentTime - this.lastParamT < 1 / 20) return;
     this.lastParamT = this.ctx.currentTime;
     if (this.ctx.state === "suspended") void this.ctx.resume();
     const t = this.ctx.currentTime;
@@ -412,12 +471,14 @@ export class FlightAudio {
     const dist = Math.max(1, this.toCam.length());
     const u = this.toCam.divideScalar(dist); // unidade câmera -> aeronave
     // velocidade relativa de aproximação: positiva quando a aeronave se aproxima da câmera
-    const vr = p.camVel.clone().sub(p.srcVel).dot(u);
+    const vr = (p.camVel.x - p.srcVel.x) * u.x + (p.camVel.y - p.srcVel.y) * u.y + (p.camVel.z - p.srcVel.z) * u.z;
     const cSound = 343;
     const doppler = p.cockpit ? 1.0 : clamp(cSound / Math.max(85, cSound - vr), 0.55, 1.65);
 
     // atenuação por distância + absorção atmosférica das frequências altas
-    const distAtt = p.cockpit ? 1.0 : clamp(1 / (1 + Math.max(0, dist - 28) / 150), 0.03, 1);
+    // cone de Mach: na frente de aeronave supersônica o som ainda não chegou
+    const cone = p.cockpit ? 1 : clamp(p.coneGain ?? 1, 0, 1);
+    const distAtt = (p.cockpit ? 1.0 : clamp(1 / (1 + Math.max(0, dist - 28) / 150), 0.03, 1)) * cone;
     const airCutoff = p.cockpit ? 18000 : clamp(16000 / (1 + dist / 450), 900, 16000);
     this.distFilter.frequency.setTargetAtTime(airCutoff, t, dt);
 
@@ -481,7 +542,7 @@ export class FlightAudio {
     const spoilerWind = p.spoilerPos * speedFrac * 0.9;
     // turbulência do ar na asa em curva fechada: nasce ~3G, forte perto do limite
     const gBuffet = clamp((Math.abs(p.gForce ?? 1) - 3) / 5.5, 0, 1) * clamp(speedFrac, 0, 1);
-    const windAudible = p.cockpit ? 1.0 : distAtt * 0.65;
+    const windAudible = p.cockpit ? 1.0 : distAtt * 0.65; // distAtt já inclui o cone
 
     this.windLowSrc.playbackRate.setTargetAtTime((0.75 + 0.55 * speedFrac) * doppler, t, 0.06);
     this.windLowFilter.frequency.setTargetAtTime(clamp((120 + p.speed * 1.4 + spoilerWind * 200) * doppler, 90, 1200), t, 0.1);
@@ -505,7 +566,8 @@ export class FlightAudio {
     const gs = Math.max(0, p.rollSpeed ?? 0);
     const surf: RollSurface = p.rollSurface ?? "asphalt";
     const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
-    const rollVol = Math.pow(rollFrac, 1.15) * (p.cockpit ? 0.3 : 0.22 * distAtt);
+    // pneu rolando SÓ dentro do cockpit (torre/externa não ouvem rolagem)
+    const rollVol = p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 : 0;
     const jitter = 0.78 + Math.random() * 0.44; // irregularidade do terreno
     // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
     const wheelHz = gs / (2 * Math.PI * 0.55);
@@ -514,31 +576,32 @@ export class FlightAudio {
     this.rollTone2.frequency.setTargetAtTime(toneHz * 2.02, t, 0.05);
 
     // ganhos/filtros por superfície (crossfade curto, sem clique)
-    const cfg = {
-      // asfalto: grão presente, tom claro, juntas ritmadas
-      asphalt: { main: 0.75, mainF: clamp(650 + gs * 22, 650, 2600), mainQ: 0.9, rough: 0.25, roughF: 320, tone: 0.34, grain: 0.5, grainF: 2300 },
-      // gramado: abafado e macio, swish irregular, sem tom nem junta
-      grass: { main: 0.55, mainF: clamp(420 + gs * 9, 420, 1100), mainQ: 0.6, rough: 0.7, roughF: 240, tone: 0.05, grain: 0.12, grainF: 1500 },
-      // terra: grave, áspero, cascalho estalando, irregular
-      dirt: { main: 0.35, mainF: clamp(500 + gs * 12, 500, 1500), mainQ: 0.7, rough: 1.25, roughF: clamp(170 + gs * 5, 170, 520), tone: 0.1, grain: 0.42, grainF: 1700 },
-      // areia: muito abafado, surdo, arrastado (sulcando), quase sem grão
-      sand: { main: 0.3, mainF: clamp(330 + gs * 6, 330, 800), mainQ: 0.55, rough: 1.05, roughF: clamp(120 + gs * 3, 120, 300), tone: 0.03, grain: 0.06, grainF: 1100 },
-    }[surf];
+    const cfg = ROLL_CFG[surf];
     const irregular = surf === "asphalt" ? 1 : jitter;
     this.rollPavedGain.gain.setTargetAtTime(rollVol * cfg.main * irregular, t, 0.08);
-    this.rollPavedFilter.frequency.setTargetAtTime(cfg.mainF * doppler, t, 0.08);
+    this.rollPavedFilter.frequency.setTargetAtTime(cfg.mainF(gs) * doppler, t, 0.08);
     this.rollPavedFilter.Q.setTargetAtTime(cfg.mainQ, t, 0.08);
     this.rollPavedSrc.playbackRate.setTargetAtTime(clamp(0.85 + gs / 80, 0.85, 1.8) * doppler, t, 0.08);
     this.rollRoughGain.gain.setTargetAtTime(rollVol * cfg.rough * irregular, t, 0.06);
-    this.rollRoughFilter.frequency.setTargetAtTime(cfg.roughF * doppler, t, 0.08);
+    this.rollRoughFilter.frequency.setTargetAtTime(cfg.roughF(gs) * doppler, t, 0.08);
     this.rollRoughSrc.playbackRate.setTargetAtTime(clamp(0.65 + gs / 65, 0.65, 1.9) * doppler, t, 0.06);
     this.rollToneGain.gain.setTargetAtTime(rollVol * cfg.tone, t, 0.07);
     this.rollGrainGain.gain.setTargetAtTime(rollVol * cfg.grain * irregular, t, 0.06);
     this.rollGrainFilter.frequency.setTargetAtTime(cfg.grainF * doppler, t, 0.08);
     this.rollGrainSrc.playbackRate.setTargetAtTime(clamp(0.9 + gs / 60, 0.9, 2.0) * doppler, t, 0.06);
 
+    // clima ao redor do ouvinte (coerente com o visual/física do hangar):
+    // chuva chiando (mais forte no cockpit/solo), granizo tiquetando,
+    // vento ambiente subindo com o vento e a turbulência
+    const rainK = clamp((p.rainMmH ?? 0) / 18, 0, 1);
+    this.setP("rain", this.rainGain.gain, rainK * (p.cockpit ? 0.16 : 0.11), t, 0.25);
+    this.setP("hail", this.hailGain.gain, clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.13 : 0.08), t, 0.2);
+    const ambK = clamp((p.ambientWindMs ?? 0) / 26, 0, 1.3) + clamp(p.turbulence ?? 0, 0, 1) * 0.35;
+    this.setP("ambWind", this.ambWindGain.gain, clamp(ambK * ambK * 0.34, 0, 0.5) * (p.cockpit ? 0.55 : 1), t, 0.3);
+    this.setP("ambWindF", this.ambWindFilter.frequency, 320 + ambK * 620, t, 0.3);
+
     // juntas/frisos do pavimento: a cada 7,5 m, ataque percussivo audível
-    if (surf === "asphalt" && gs > 4 && rollDt > 0) {
+    if (p.cockpit && surf === "asphalt" && gs > 4 && rollDt > 0) {
       this.rollJointDist += gs * rollDt;
       if (this.rollJointDist >= 7.5) {
         this.rollJointDist = 0;
@@ -546,7 +609,7 @@ export class FlightAudio {
       }
     } else if (surf !== "asphalt") this.rollJointDist = 0;
     // terra: estalos de pedra/cascalho ritmados pela distância
-    if (surf === "dirt" && gs > 3 && rollDt > 0) {
+    if (p.cockpit && surf === "dirt" && gs > 3 && rollDt > 0) {
       this.rollStoneDist += gs * rollDt;
       if (this.rollStoneDist >= 2.2 + Math.random() * 2.5) {
         this.rollStoneDist = 0;
@@ -618,7 +681,7 @@ export class FlightAudio {
   }
 
   /** Impacto das rodas + amortecedores + chiado curto de pneu na pista */
-  playTouchdown(vyImpact: number, massKg: number, groundSpeed = 60) {
+  playTouchdown(vyImpact: number, massKg: number, groundSpeed = 60, cockpit = true) {
     if (this.disposed) return;
     const t = this.ctx.currentTime;
     const sev = clamp(-vyImpact / 6.5, 0.2, 1.3);
@@ -639,6 +702,7 @@ export class FlightAudio {
     // golpe estrutural
     this.noiseBurst(0.24, 0.34 * sev, 240, "lowpass");
 
+    if (!cockpit) return; // fora: só o baque estrutural acima; chiado de pneu é do cockpit
     // chiado curto dos pneus acelerando no asfalto (chirp)
     const sq = this.ctx.createBufferSource();
     sq.buffer = this.pinkBuf;
@@ -750,7 +814,7 @@ export class FlightAudio {
   }
 
   blip(freq: number, dur: number, vol = 0.12, type: OscillatorType = "square") {
-    if (this.disposed) return;
+    if (this.disposed || !this.takeVoice(0, dur)) return;
     const t = this.ctx.currentTime;
     const o = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -763,27 +827,89 @@ export class FlightAudio {
     o.stop(t + dur);
   }
 
-  noiseBurst(dur: number, vol: number, freq: number, type: BiquadFilterType, delay = 0) {
-    if (this.disposed) return;
+  /**
+   * Rajada de ruído reutilizando os buffers orgânicos (rosa/marrom/branco)
+   * com envelope no ganho — antes cada chamada alocava um AudioBuffer novo
+   * e preenchia com random (engasgo). prio: 2 = boom/trovão (fura o limite
+   * de vozes), 1 = impacto, 0 = detalhe (descartável sob carga).
+   */
+  noiseBurst(dur: number, vol: number, freq: number, type: BiquadFilterType, delay = 0, prio = 0) {
+    if (this.disposed || vol <= 0.002 || !this.takeVoice(prio, dur + delay)) return;
     const t = this.ctx.currentTime + delay;
-    const len = Math.max(64, Math.floor(this.ctx.sampleRate * dur));
-    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
     const src = this.ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = type === "highpass" ? this.whiteBuf : freq < 420 ? this.brownBuf : this.pinkBuf;
+    src.loop = true;
     const f = this.ctx.createBiquadFilter();
     f.type = type;
     f.frequency.value = freq;
     const g = this.ctx.createGain();
-    g.gain.value = vol;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol), t + Math.min(0.02, dur * 0.15));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     src.connect(f).connect(g).connect(this.master);
-    src.start(t);
+    src.start(t, Math.random() * 2);
+    src.stop(t + dur + 0.05);
+    src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+  }
+
+  /** Trovão com atraso real (distância/343 já aplicado pelo chamador). */
+  thunder(distM: number, delaySec: number) {
+    const vol = clamp(1.15 - distM / 6500, 0.12, 1) * 0.85;
+    const cut = clamp(320 - distM * 0.035, 70, 320);
+    this.noiseBurst(2.6, vol, cut, "lowpass", delaySec, 2);
+    this.noiseBurst(1.4, vol * 0.55, cut * 1.8, "lowpass", delaySec + 0.12, 2);
+    if (distM < 2200) this.noiseBurst(0.35, vol * 0.8, 1600, "bandpass", delaySec, 2); // estalo perto
+  }
+
+  /**
+   * BOOM SÔNICO duplo (pá-pá, onda N): dois estalos secos e estrondosos
+   * separados por ~110 ms + corpo grave. delaySec = distância/343.
+   */
+  sonicBoom(distM: number, mach: number, delaySec: number) {
+    if (this.disposed) return;
+    const t = this.ctx.currentTime + Math.max(0, delaySec);
+    const vol = clamp(1.25 - distM / 5200, 0.15, 1.15) * clamp(0.75 + (mach - 1) * 0.5, 0.75, 1.25);
+    const sep = clamp(0.085 + distM / 45000, 0.085, 0.16);
+    const crack = (at: number, v: number) => {
+      if (!this.takeVoice(2, 1.2)) return;
+      // estalo: ruído branco curto com ataque instantâneo (o "pá")
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.whiteBuf;
+      src.loop = true;
+      const f = this.ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.setValueAtTime(clamp(5200 - distM * 0.9, 700, 5200), at);
+      f.frequency.exponentialRampToValueAtTime(240, at + 0.22);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(v, at + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + 0.3);
+      src.connect(f).connect(g).connect(this.master);
+      src.start(at, Math.random() * 2);
+      src.stop(at + 0.36);
+      src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+      // corpo grave do choque (o estrondo que treme)
+      const o = this.ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.setValueAtTime(96, at);
+      o.frequency.exponentialRampToValueAtTime(34, at + 0.42);
+      const og = this.ctx.createGain();
+      og.gain.setValueAtTime(0.0001, at);
+      og.gain.exponentialRampToValueAtTime(v * 0.95, at + 0.012);
+      og.gain.exponentialRampToValueAtTime(0.0001, at + 0.55);
+      o.connect(og).connect(this.master);
+      o.start(at);
+      o.stop(at + 0.6);
+      o.onended = () => { o.disconnect(); og.disconnect(); };
+    };
+    crack(t, vol);
+    crack(t + sep, vol * 0.88);
+    this.noiseBurst(1.1, vol * 0.4, 150, "lowpass", Math.max(0, delaySec) + sep, 2);
   }
 
   boom(dist: number, size: number) {
     const vol = Math.min(0.95, size * 0.036) * clamp(1 - dist / 7000, 0.04, 1);
-    this.noiseBurst(1.0 + size * 0.02, vol, Math.max(85, 320 - dist * 0.03), "lowpass", Math.min(6, dist / 343));
+    this.noiseBurst(1.0 + size * 0.02, vol, Math.max(85, 320 - dist * 0.03), "lowpass", Math.min(6, dist / 343), 1);
   }
 
   squelch() {

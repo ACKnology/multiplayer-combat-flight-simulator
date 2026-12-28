@@ -49,13 +49,29 @@ function Attitude({ pitch, roll, size = 150, digital = false }: { pitch: number;
   );
 }
 
-function RoundDial({ label, value, unit, max, size = 108, digits = 0, danger = 0 }:
-  { label: string; value: number; unit: string; max: number; size?: number; digits?: number; danger?: number }) {
+function RoundDial({ label, value, unit, max, size = 108, digits = 0, danger = 0, marks }:
+  { label: string; value: number; unit: string; max: number; size?: number; digits?: number; danger?: number;
+    marks?: { vs: number; vr: number; vne: number } }) {
   const r = size / 2;
   const ang = (Math.min(Math.max(value, 0), max) / max) * 300 - 150;
+  const angOf = (v: number) => (Math.min(Math.max(v, 0), max) / max) * 300 - 150;
+  const arc = (v0: number, v1: number, color: string) => {
+    const a0 = (angOf(v0) * Math.PI) / 180, a1 = (angOf(v1) * Math.PI) / 180;
+    const rr = r - 10;
+    const large = Math.abs(angOf(v1) - angOf(v0)) > 180 ? 1 : 0;
+    return <path d={`M ${r + Math.sin(a0) * rr} ${r - Math.cos(a0) * rr} A ${rr} ${rr} 0 ${large} 1 ${r + Math.sin(a1) * rr} ${r - Math.cos(a1) * rr}`}
+      fill="none" stroke={color} strokeWidth="4" opacity="0.85" />;
+  };
   return (
     <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
       <circle cx={r} cy={r} r={r - 2} fill="#0d1015" stroke="#3a4250" strokeWidth="3" />
+      {marks && arc(0, marks.vs, "#ff3a2a")}
+      {marks && marks.vne < max && arc(marks.vne, max, "#ff3a2a")}
+      {marks && (
+        <g transform={`rotate(${angOf(marks.vr)} ${r} ${r})`}>
+          <polygon points={`${r},${r - r + 4} ${r - 5},${r - r + 15} ${r + 5},${r - r + 15}`} fill="#ff3a2a" />
+        </g>
+      )}
       {Array.from({ length: 11 }).map((_, i) => {
         const a = ((i / 10) * 300 - 150) * (Math.PI / 180);
         const isDanger = danger > 0 && i / 10 >= danger;
@@ -107,8 +123,9 @@ function Compass({ heading, size = 130, digital = false }: { heading: number; si
   );
 }
 
-function Tape({ value, label, unit, step, digits = 0, height = 170, green = false }:
-  { value: number; label: string; unit: string; step: number; digits?: number; height?: number; green?: boolean }) {
+function Tape({ value, label, unit, step, digits = 0, height = 170, green = false, marks }:
+  { value: number; label: string; unit: string; step: number; digits?: number; height?: number; green?: boolean;
+    marks?: { vs: number; vr: number; vne: number } }) {
   const h = height, w = 74, mid = h / 2;
   const col = green ? "#5aff8a" : "#e8f2ea";
   const ticks: { v: number; y: number }[] = [];
@@ -123,6 +140,19 @@ function Tape({ value, label, unit, step, digits = 0, height = 170, green = fals
       <rect x="2" y="16" width={w - 4} height={h} fill="rgba(6,12,9,0.82)" stroke="#2f4f3f" rx="4" />
       <clipPath id={`tape-${label}`}><rect x="2" y="16" width={w - 4} height={h} /></clipPath>
       <g clipPath={`url(#tape-${label})`} transform="translate(0 16)">
+        {marks && (() => {
+          const yOf = (v: number) => mid - ((v - value) / step) * (h / 9);
+          const band = (vTop: number, vBot: number) => {
+            const y1 = Math.max(-4, yOf(vTop)), y2 = Math.min(h + 4, yOf(vBot));
+            return y2 > y1 ? <rect x="2" y={y1} width="7" height={y2 - y1} fill="#ff3a2a" opacity="0.85" /> : null;
+          };
+          const vrY = yOf(marks.vr);
+          return (<>
+            {band(marks.vs, -9999)}
+            {band(99999, marks.vne)}
+            {vrY > -6 && vrY < h + 6 && <polygon points={`9,${vrY} 17,${vrY - 5} 17,${vrY + 5}`} fill="#ff3a2a" />}
+          </>);
+        })()}
         {ticks.map(({ v, y }, i) => (
           <g key={i}>
             <line x1={w - 12} y1={y} x2={w - 4} y2={y} stroke="#5a7a66" strokeWidth="1.4" />
@@ -226,6 +256,8 @@ export function GunsightHUD({ snap, spec }: { snap: Snapshot; spec: AircraftSpec
         <text x="374" y="174" fill={green} fontSize="8" fontFamily="monospace" textAnchor="end">ALT FT</text>
         <text x="374" y="196" fill={green} fontSize="10" fontFamily="monospace" textAnchor="end">M {snap.mach.toFixed(2)}</text>
         <text x="66" y="196" fill={green} fontSize="10" fontFamily="monospace">{snap.gForce.toFixed(1)}G</text>
+        <text x="66" y="210" fill="#ff6a5a" fontSize="8" fontFamily="monospace">Vs {fmt(snap.vsKt)} Vr {fmt(snap.vrKt)}</text>
+        <text x="374" y="210" fill={green} fontSize="8" fontFamily="monospace" textAnchor="end">QNH {snap.qnhSet}</text>
         <text x="220" y="26" fill={green} fontSize="11" fontFamily="monospace" textAnchor="middle">
           {String(Math.round(snap.headingDeg) % 360).padStart(3, "0")}
         </text>
@@ -292,6 +324,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("IAS", `${fmt(snap.ias)} kt`, snap.stall)}
       {item("MACH", snap.mach.toFixed(2), snap.mach >= 1)}
       {item("ALT", `${fmt(snap.altFt)} ft`)}
+      {item("QNH", `${snap.qnhSet}`, snap.qnhSet !== snap.wx.qnh)}
       {item("V/S", `${snap.vsFpm >= 0 ? "+" : ""}${fmt(snap.vsFpm)}`)}
       {item("PROA", `${String(Math.round(snap.headingDeg) % 360).padStart(3, "0")}°`)}
       {item("MOTOR", snap.engineOn ? `${Math.round(snap.rpm * 100)}%` : "DESLIG", !snap.engineOn)}
@@ -302,6 +335,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("SPOIL", `${Math.round(snap.spoiler * 100)}%`, snap.spoiler > 0.05)}
       {item("F.AERO", `${Math.round(snap.speedBrake * 100)}%`, snap.speedBrake > 0.05)}
       {item("LEME", snap.rudderCoupled ? "ACOPL" : "INDEP")}
+      {item("TRIM", `${snap.trimPct > 0 ? "+" : ""}${snap.trimPct}%`, Math.abs(snap.trimPct) > 60)}
       {item("ESTADO", snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ", snap.warDeclared)}
       {item("COMB", `${Math.round(snap.fuelPct)}%`, snap.fuelPct < 15)}
       {item("INTEG", `${Math.round((snap.hp / snap.hpMax) * 100)}%`, snap.hp < snap.hpMax * 0.5)}
@@ -320,13 +354,14 @@ function LightsPanel({ snap, onToggleLight, onToggleSpoiler, onToggleRudder }: {
     { key: "beacon", digit: "6", label: "BCN", color: "#ff3a2a", title: "Beacon anti-colisão vermelho" },
     { key: "strobe", digit: "7", label: "STRB", color: "#ffffff", title: "Strobes brancos" },
     { key: "landing", digit: "8", label: "POUSO", color: "#ffe9a8", title: "Luzes de pouso/táxi" },
+    { key: "cockpit", digit: "L", label: "CABINE", color: "#ffd2a1", title: "Luz do cockpit (interna, ilumina painel/interior)" },
   ];
   return (
     <PanelShell
       title="LUZES EXTERNAS"
       icon={<Lightbulb size={13} />}
       accent="slate"
-      width={214}
+      width={262}
       storageKey="lights"
       defaultPos={{ x: 12, y: 56 }}
       collapsedHint={<span className="font-mono text-[9px] text-slate-400">{snap.lights.nav ? "NAV" : "off"}</span>}
@@ -384,8 +419,15 @@ function LightsPanel({ snap, onToggleLight, onToggleSpoiler, onToggleRudder }: {
         </button>
         <span className="font-mono text-[7px] text-slate-500">TAB</span>
       </div>
+      <div className="flex items-center justify-between border-t border-slate-800 px-2 py-1.5 font-mono text-[8px] font-bold tracking-wide text-slate-400">
+        <span>TRIM ARFAGEM</span>
+        <span className={Math.abs(snap.trimPct) > 60 ? "text-amber-300" : "text-emerald-300"}>
+          {snap.trimPct > 0 ? "+" : ""}{snap.trimPct}% {snap.trimPct > 2 ? "▲ cabrar" : snap.trimPct < -2 ? "▼ picar" : "· neutro"}
+        </span>
+        <span className="text-[7px] text-slate-500">Insert/Home</span>
+      </div>
       <div className="px-2 pb-1.5 text-center text-[7px] tracking-[0.14em] text-slate-600">
-        CLIQUE OU TECLAS 5 NAV · 6 BEACON · 7 STROBE · 8 POUSO
+        CLIQUE OU TECLAS 5 NAV · 6 BEACON · 7 STROBE · 8 POUSO · L CABINE
       </div>
     </PanelShell>
   );
@@ -522,7 +564,7 @@ export default function Cockpit({
           {/* ---- SIX-PACK ANALÓGICO (C-172) ---- */}
           {spec.panel === "steam" && (
             <div className="flex items-end gap-2 rounded-t-xl border-x border-t-4 border-[#2a2118] bg-gradient-to-b from-[#241c14]/95 to-[#15100a]/95 px-4 pb-2 pt-3 shadow-2xl">
-              <RoundDial label="VELOCÍMETRO" value={snap.ias} unit="kt" max={160} danger={0.8} />
+              <RoundDial label="VELOCÍMETRO" value={snap.ias} unit="kt" max={160} marks={{ vs: snap.vsKt, vr: snap.vrKt, vne: snap.vneKt }} />
               <Attitude pitch={snap.pitchDeg} roll={snap.rollDeg} size={118} />
               <RoundDial label="ALTÍMETRO" value={snap.altFt % 10000} unit="ft" max={10000} />
               <Compass heading={snap.headingDeg} size={112} />
@@ -535,7 +577,7 @@ export default function Cockpit({
                   <Lamp on={snap.flaps > 0} label={`FLAP ${snap.flaps * 30}°`} color="#ffd23c" />
                   <Lamp on={snap.brake} label="FREIO" color="#ff5a4a" />
                 </div>
-                <div className="pt-0.5 font-mono text-[9px] text-amber-200/80">ALT {fmt(snap.altFt)} ft · VS {fmt(snap.vsFpm)} fpm</div>
+                <div className="pt-0.5 font-mono text-[9px] text-amber-200/80">ALT {fmt(snap.altFt)} ft · QNH {snap.qnhSet} (F3/F4) · VS {fmt(snap.vsFpm)} fpm</div>
               </div>
             </div>
           )}
@@ -544,7 +586,7 @@ export default function Cockpit({
           {spec.panel === "mfd" && (
             <div className="flex items-stretch gap-3 rounded-t-xl border-x border-t-4 border-[#1a2a20] bg-gradient-to-b from-[#0a1410]/95 to-[#050a07]/95 px-4 pb-2 pt-3 shadow-2xl">
               <div className="flex flex-col justify-between">
-                <Tape value={snap.ias} label="IAS" unit="NÓS" step={20} green />
+                <Tape value={snap.ias} label="IAS" unit="NÓS" step={20} green marks={{ vs: snap.vsKt, vr: snap.vrKt, vne: snap.vneKt }} />
                 <div className="pb-1 font-mono text-[10px] text-emerald-400">M {snap.mach.toFixed(2)} · {snap.gForce.toFixed(1)}G</div>
               </div>
               <div className="flex flex-col items-center gap-1">
@@ -553,7 +595,7 @@ export default function Cockpit({
               </div>
               <div className="flex flex-col justify-between">
                 <Tape value={snap.altFt} label="ALT" unit="PÉS" step={200} green />
-                <div className="pb-1 font-mono text-[10px] text-emerald-400">VS {snap.vsFpm >= 0 ? "+" : ""}{fmt(snap.vsFpm)} · AGL {fmt(snap.aglFt)}</div>
+                <div className="pb-1 font-mono text-[10px] text-emerald-400">VS {snap.vsFpm >= 0 ? "+" : ""}{fmt(snap.vsFpm)} · AGL {fmt(snap.aglFt)} · QNH {snap.qnhSet}</div>
               </div>
               <div className="flex flex-col items-center gap-1">
                 <RadarScope snap={snap} />
@@ -580,7 +622,7 @@ export default function Cockpit({
           {/* ---- GLASS COCKPIT (737) ---- */}
           {spec.panel === "glass" && (
             <div className="flex items-stretch gap-3 rounded-t-xl border-x border-t-4 border-[#1c2733] bg-gradient-to-b from-[#0b1119]/95 to-[#05080d]/95 px-4 pb-2 pt-3 shadow-2xl">
-              <Tape value={snap.ias} label="IAS" unit="NÓS" step={20} />
+              <Tape value={snap.ias} label="IAS" unit="NÓS" step={20} marks={{ vs: snap.vsKt, vr: snap.vrKt, vne: snap.vneKt }} />
               <div className="flex flex-col items-center gap-1">
                 <Attitude pitch={snap.pitchDeg} roll={snap.rollDeg} size={172} digital />
                 <div className="font-mono text-[10px] text-sky-300">FD · AP OFF · A/THR OFF</div>
@@ -600,7 +642,7 @@ export default function Cockpit({
                 <div className="mt-1 font-mono text-[9px] leading-4 text-slate-400">
                   <div>VS {snap.vsFpm >= 0 ? "+" : ""}{fmt(snap.vsFpm)} fpm</div>
                   <div>M {snap.mach.toFixed(2)} · {snap.gForce.toFixed(1)}G</div>
-                  <div>AGL {fmt(snap.aglFt)} ft</div>
+                  <div>AGL {fmt(snap.aglFt)} ft · QNH {snap.qnhSet}</div>
                   <div className="text-sky-300">SBVS · ILS 27</div>
                 </div>
               </div>

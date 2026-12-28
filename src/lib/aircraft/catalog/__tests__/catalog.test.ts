@@ -9,7 +9,7 @@ import * as THREE from "three";
 import { ArticulationEngine, suggestArticulations, toArticulationState, type ArticulationDef } from "../../articulation";
 import {
   validateManifest, manifestFromLab, lightAimVector, labConfigFromManifest, componentsFromArticulations,
-  type AircraftAssetManifest,
+  type AircraftAssetManifest, type ManifestLight,
 } from "../manifest";
 import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
 import { canActivate, planActivation, pickRollbackTarget, applyChanges, statusAfterValidation, type VersionLike } from "../versioning";
@@ -858,4 +858,139 @@ test("HDR/halo/liga-desliga por luz: persiste, clamp/aviso, inválido/antigo = a
   assert.equal(r2.manifest!.lights[0].halo, undefined);
   assert.equal(r2.manifest!.lights[0].enabled, undefined);
   assert.ok(r2.warnings.length >= 3);
+});
+
+test("vínculo com offset: persiste luz/exaustão/motor, clamp/aviso, inválido/antigo = zero", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "trem", kind: "landing", position: [0.4, -1.2, -5], node: "LandingGear", nodeOffset: [0.1, -0.8, 0.25] },
+    { id: "absurda", kind: "nav", position: [5, 0, 0], node: "Aileron_L", nodeOffset: [99999, 0, -99999] },
+    { id: "velha", kind: "nav", position: [5, 0, 0], node: "Aileron_L" },
+  ];
+  m.emitters = [{ id: "ex0", kind: "afterburner", position: [0, 0, 7], node: "Rudder", nodeOffset: [0, 0.3, 0.9] }];
+  m.engines = [{ id: "eng0", position: [0, 0, 7], node: "Rudder", nodeOffset: [0, 0.3, 0.9], afterburner: true }];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.lights[0].nodeOffset, [0.1, -0.8, 0.25], "offset da luz persiste");
+  assert.equal(r.manifest!.lights[0].node, "LandingGear");
+  assert.deepEqual(r.manifest!.lights[1].nodeOffset, [10000, 0, -10000], "offset absurdo ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[2].nodeOffset, undefined, "manifesto antigo sem offset continua igual (= zero)");
+  assert.deepEqual(r.manifest!.emitters[0].nodeOffset, [0, 0.3, 0.9], "offset da exaustão persiste");
+  assert.deepEqual(r.manifest!.engines[0].nodeOffset, [0, 0.3, 0.9], "offset do motor persiste");
+  assert.ok(r.warnings.some((w) => w.path.includes("nodeOffset")));
+  // offset inválido não invalida; nó inexistente vira ponto livre sem offset
+  const m2 = f16Manifest();
+  m2.lights = [
+    { id: "x", kind: "nav", position: [0, 0, 0], node: "Aileron_L", nodeOffset: "perto" as never },
+    { id: "y", kind: "nav", position: [1, 2, 3], node: "No_Que_Nao_Existe", nodeOffset: [0.5, 0, 0] },
+  ];
+  const r2 = validateManifest(m2, { nodeNames: new Set<string>(SYNTHETIC_NODES) });
+  assert.equal(r2.ok, true, "offset inválido/nó ausente não invalidam a versão");
+  assert.equal(r2.manifest!.lights[0].nodeOffset, undefined);
+  assert.equal(r2.manifest!.lights[0].node, "Aileron_L", "vínculo mantido mesmo com offset inválido");
+  assert.equal(r2.manifest!.lights[1].node, null);
+  assert.equal(r2.manifest!.lights[1].nodeOffset, undefined, "sem nó, offset é descartado e vale a posição");
+  assert.deepEqual(r2.manifest!.lights[1].position, [1, 2, 3]);
+});
+
+test("câmera do cockpit: olho persiste, antigo = padrão (null), inválido/clamp não invalida", () => {
+  const m = f16Manifest();
+  m.cockpit = { eye: [0.35, 1.62, -4.8], orientation: { pitch: -2, yaw: 0, roll: 0 }, fov: 74, nodes: [] };
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.cockpit.eye, [0.35, 1.62, -4.8], "altura/posição do piloto persiste por aeronave");
+  // manifesto antigo sem cockpit: olho null = posição padrão atual do simulador
+  const old = JSON.parse(enc(f16Manifest()));
+  delete old.cockpit;
+  const ro = validateManifest(old);
+  assert.equal(ro.ok, true, JSON.stringify(ro.errors));
+  assert.equal(ro.manifest!.cockpit.eye, null);
+  // olho inválido: aviso pt-BR + padrão, nunca invalida a versão
+  const bad = f16Manifest();
+  bad.cockpit = { ...bad.cockpit, eye: ["alto", null, 0] as never };
+  const rb = validateManifest(bad);
+  assert.equal(rb.ok, true, "olho inválido não invalida a versão");
+  assert.equal(rb.manifest!.cockpit.eye, null);
+  assert.ok(rb.warnings.some((w) => w.path === "cockpit.eye" && /padrão/.test(w.message)));
+  // olho absurdo: clamp com aviso
+  const far = f16Manifest();
+  far.cockpit = { ...far.cockpit, eye: [0, 99999, -99999] };
+  const rf = validateManifest(far);
+  assert.equal(rf.ok, true);
+  assert.deepEqual(rf.manifest!.cockpit.eye, [0, 10000, -10000]);
+  assert.ok(rf.warnings.some((w) => w.path === "cockpit.eye"));
+});
+
+test("vínculo com offset: ajustar X/Y/Z não desvincula e segue translação+rotação do pivô", async () => {
+  const { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, unbindPoint } =
+    await import("../../nodeBinding");
+  // GLB: raiz -> pivô do trem em (1,2,3); luz ajustada em (1.4, 0.8, 3.25)
+  const root = new THREE.Group();
+  const gear = new THREE.Group();
+  gear.name = "TremDianteiro";
+  gear.position.set(1, 2, 3);
+  root.add(gear);
+  root.updateMatrixWorld(true);
+  let light: ManifestLight = bindPoint(
+    { id: "pouso", kind: "landing" as const, position: [1.4, 0.8, 3.25] as [number, number, number], node: null },
+    "TremDianteiro", gear, root, [1, 2, 3]
+  );
+  assert.equal(light.node, "TremDianteiro");
+  assert.deepEqual(light.position, [1.4, 0.8, 3.25], "vincular mantém a posição exata ajustada");
+  assert.deepEqual(light.nodeOffset, [0.4, -1.2, 0.25], "offset local guardado em relação ao pivô");
+  // ajustar Y NÃO desvincula: atualiza posição + offset
+  light = adjustBoundPointAxis(light, 1, 0.5, gear, root);
+  assert.equal(light.node, "TremDianteiro", "ajuste mantém o vínculo");
+  assert.deepEqual(light.position, [1.4, 0.5, 3.25]);
+  assert.deepEqual(light.nodeOffset, [0.4, -1.5, 0.25]);
+  // trem translada: luz acompanha exatamente
+  gear.position.set(1, 2.6, 3.4);
+  root.updateMatrixWorld(true);
+  assert.deepEqual(glbPositionOfBound(gear, root, light.nodeOffset), [1.4, 1.1, 3.65]);
+  // trem gira 90° no pivô (recolhendo): offset gira junto
+  gear.position.set(1, 2, 3);
+  gear.rotation.x = Math.PI / 2;
+  root.updateMatrixWorld(true);
+  const p = boundWorldPosition(gear, light.nodeOffset);
+  // offset (0.4,-1.5,0.25) rotacionado em X+90° -> (0.4,-0.25,-1.5); + pivô (1,2,3)
+  assert.ok(Math.abs(p.x - 1.4) < 1e-9 && Math.abs(p.y - 1.75) < 1e-9 && Math.abs(p.z - 1.5) < 1e-9, JSON.stringify(p));
+  // ajustar com o pivô já girado: outros eixos não pulam, vínculo mantido
+  const before = glbPositionOfBound(gear, root, light.nodeOffset);
+  light = adjustBoundPointAxis(light, 0, 2.0, gear, root);
+  assert.equal(light.node, "TremDianteiro");
+  const after = glbPositionOfBound(gear, root, light.nodeOffset);
+  assert.ok(Math.abs(after[0] - 2.0) < 1e-4 && Math.abs(after[1] - before[1]) < 1e-4 && Math.abs(after[2] - before[2]) < 1e-4,
+    `ajuste exato sem pulo: ${before} -> ${after}`);
+  // soltar (explícito): ponto livre exatamente onde estava, sem offset
+  const free = unbindPoint(light, gear, root);
+  assert.equal(free.node, null);
+  assert.equal(free.nodeOffset, undefined);
+  assert.deepEqual(free.position, after);
+  // ponto novo na origem vinculando pula para o nó (offset zero, como antes)
+  const fresh: ManifestLight = bindPoint(
+    { id: "nova", kind: "nav" as const, position: [0, 0, 0] as [number, number, number], node: null },
+    "TremDianteiro", gear, root, [1, 2, 3]
+  );
+  assert.deepEqual(fresh.position, [1, 2, 3]);
+  assert.equal(fresh.nodeOffset, undefined);
+  // manifesto antigo (sem offset): ponto na origem do nó
+  const origin = boundWorldPosition(gear, undefined);
+  assert.ok(Math.abs(origin.x - 1) < 1e-9 && Math.abs(origin.y - 2) < 1e-9 && Math.abs(origin.z - 3) < 1e-9);
+});
+
+test("manifesto: luz do cockpit (kind cockpit) valida c/ nó/offset/cor; antigo sem ela segue válido", () => {
+  const m = f16Manifest();
+  assert.equal(validateManifest(enc(m)).ok, true); // sem luz de cockpit: ok
+  const withCockpit = JSON.parse(enc(m));
+  withCockpit.lights.push({
+    id: "cabine1", kind: "cockpit", position: [0, 1.4, -3.2], color: "#ffd2a1",
+    node: "Canopy", nodeOffset: [0.1, 0.2, 0.3], intensity: 1.6, hdr: true, halo: 0.5, enabled: true,
+  });
+  const r = validateManifest(withCockpit);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const cl = r.manifest!.lights.find((l) => l.kind === "cockpit")!;
+  assert.equal(cl.node, "Canopy");
+  assert.deepEqual(cl.nodeOffset, [0.1, 0.2, 0.3]);
+  assert.equal(cl.intensity, 1.6);
+  assert.equal(cl.color, "#ffd2a1");
 });

@@ -105,9 +105,9 @@ function cloudAtlasTexture(quality: Quality): THREE.CanvasTexture {
         dens = dens * dens * (3 - 2 * dens);
         dens *= 0.72 + 0.38 * detail;
         // sombreamento interno: gradiente vertical + relevo do ruído
-        const grad = 1.06 - ny * 0.52; // topo ~1.06, base ~0.54
-        const relief = 0.78 + 0.5 * n + 0.18 * (detail - 0.5);
-        const shade = clamp(grad * relief, 0.3, 1.18);
+        const grad = 1.14 - ny * 0.34; // topo ~1.14 branquinho, base ~0.80
+        const relief = 0.88 + 0.34 * n + 0.14 * (detail - 0.5);
+        const shade = clamp(grad * relief, 0.42, 1.22);
         const i = ((oy + py) * size + (ox + px)) * 4;
         data[i] = Math.round(255 * clamp(shade * 0.96, 0, 1)); // R levemente frio na base
         data[i + 1] = Math.round(255 * clamp(shade * 0.99, 0, 1));
@@ -167,6 +167,8 @@ export class CloudField {
   private deckUniforms: Record<string, THREE.IUniform>;
   private deckDrift = { x: 0, z: 0 }; // deslocamento integrado do vento (sem teleporte)
   private items: RenderPuff[] = [];
+  private flashPos = new THREE.Vector3();
+  private flashK = 0; // 0 = sem raio; >0 acende nuvens perto da descarga
   private itemCount = 0;
 
   constructor(quality: Quality, wx: Weather) {
@@ -264,6 +266,7 @@ export class CloudField {
     deckUniforms.uDrift = { value: new THREE.Vector2(0, 0) };
     deckUniforms.uSunDir = { value: new THREE.Vector3(0, 1, 0) };
     deckUniforms.uSunGlow = { value: 0 };
+    deckUniforms.uFlash = { value: 0 };
     this.deckUniforms = deckUniforms;
     const deckMat = new THREE.ShaderMaterial({
       uniforms: deckUniforms,
@@ -285,7 +288,7 @@ export class CloudField {
       fragmentShader: /* glsl */ `
         uniform vec3 tint; uniform float opacity;
         uniform float uCoverage; uniform float uAlpha; uniform vec2 uDrift;
-        uniform vec3 uSunDir; uniform float uSunGlow;
+        uniform vec3 uSunDir; uniform float uSunGlow; uniform float uFlash;
         uniform vec3 fogColor; uniform float fogDensity;
         varying vec3 vWorld;
         #include <logdepthbuf_pars_fragment>
@@ -308,21 +311,24 @@ export class CloudField {
           float detail = fbm(xz / 1700.0 + 31.7);
           // limiar de cobertura (espelho de deckAlphaAt): >=0.97 fecha tudo
           float a;
-          if (uCoverage >= 0.97) a = 1.0;
-          else a = smoothstep(1.0 - uCoverage - 0.18, 1.0 - uCoverage + 0.18, n);
-          a *= 0.82 + 0.3 * detail;
+          if (uCoverage >= 0.97) a = 1.0; // overcast: fecha o céu, sem azul
+          else {
+            a = smoothstep(1.0 - uCoverage - 0.18, 1.0 - uCoverage + 0.18, n);
+            a *= 0.82 + 0.3 * detail;
+          }
           // some na borda do plano e ao atravessar o plano (sem corte duro);
           // a imersão dentro da camada é a névoa interna (sample/world)
           float distXZ = length(vWorld.xz - cameraPosition.xz);
           a *= 1.0 - smoothstep(24000.0, 34000.0, distXZ);
           a *= smoothstep(25.0, 150.0, abs(cameraPosition.y - vWorld.y));
-          a *= uAlpha * opacity;
+          a *= uCoverage >= 0.97 ? 1.0 : uAlpha * opacity;
           if (a < 0.004) discard;
-          float top = gl_FrontFacing ? 1.0 : 0.0; // de cima claro, de baixo escuro
-          float shade = mix(0.52, 1.04, top) * (0.8 + 0.42 * detail + 0.18 * n);
+          float top = gl_FrontFacing ? 1.0 : 0.0; // de cima branquinho, de baixo cinza claro
+          float shade = mix(0.8, 1.14, top) * (0.88 + 0.3 * detail + 0.12 * n);
           vec3 col = vec3(shade * 0.97, shade, shade * 1.05) * tint;
           vec3 toFrag = normalize(vWorld - cameraPosition);
           col += vec3(1.0, 0.82, 0.62) * pow(max(dot(toFrag, uSunDir), 0.0), 5.0) * uSunGlow * 0.5;
+          col += vec3(0.72, 0.8, 1.15) * uFlash; // luz interna do raio (branco-azulada)
           float fogDepth = length(vWorld - cameraPosition);
           float fogK = 1.0 - exp(-fogDensity * fogDensity * fogDepth * fogDepth * 0.38);
           col = mix(col, fogColor, clamp(fogK, 0.0, 1.0));
@@ -369,6 +375,19 @@ export class CloudField {
     this.blend.setTarget(deriveCloudState(wx));
   }
 
+  /** Flash de raio: origem da descarga + intensidade (envelope do motor).
+      As nuvens acendem em sequência conforme a origem se dispersa. */
+  setLightning(pos: THREE.Vector3 | null, strength: number) {
+    if (pos) this.flashPos.copy(pos);
+    this.flashK = Math.max(0, Math.min(1.4, strength));
+    this.deckUniforms.uFlash.value = this.flashK * 0.55;
+  }
+
+  /** Posições das células CB (p/ o raio nascer dentro da tempestade). */
+  stormCells(): { x: number; y: number; z: number }[] {
+    return this.cells.filter((c) => c.kind === "cb" && c.fade > 0.3).map((c) => ({ x: c.x, y: c.y, z: c.z }));
+  }
+
   setAppearance(tint: THREE.Color, opacity: number, sunDir?: THREE.Vector3, sunGlow = 0) {
     (this.uniforms.tint.value as THREE.Color).copy(tint);
     this.uniforms.opacity.value = opacity;
@@ -405,7 +424,7 @@ export class CloudField {
         puffs.push({
           ox: gauss() * rx * spread, oy: (hFrac - 0.5) * ry * 1.75, oz: gauss() * rz * spread,
           w, h: w * (anvil ? R(0.3, 0.42) : R(0.55, 0.8)),
-          shade: hFrac < 0.25 ? R(0.4, 0.52) : hFrac < 0.6 ? R(0.58, 0.78) : R(0.88, 1.05),
+          shade: hFrac < 0.25 ? R(0.38, 0.52) : hFrac < 0.6 ? R(0.6, 0.82) : R(0.92, 1.08),
           alpha: R(0.55, 0.78), tilt: R(-0.05, 0.05), variant: (rng() * 4) | 0, phase: rng() * 6.28,
         });
       }
@@ -419,7 +438,7 @@ export class CloudField {
         puffs.push({
           ox: gauss() * rx * 0.95, oy: gauss() * ry * 0.85, oz: gauss() * rz * 0.95,
           w, h: w * R(0.16, 0.26),
-          shade: R(0.6, 0.82), alpha: R(0.4, 0.58),
+          shade: R(0.86, 1.02), alpha: R(0.4, 0.58),
           tilt: R(-0.03, 0.03), variant: (rng() * 4) | 0, phase: rng() * 6.28,
         });
       }
@@ -432,7 +451,7 @@ export class CloudField {
         puffs.push({
           ox: gauss() * rx, oy: gauss() * ry, oz: gauss() * rz * 0.7,
           w, h: w * R(0.07, 0.13),
-          shade: R(0.92, 1.05), alpha: R(0.16, 0.3),
+          shade: R(1.0, 1.12), alpha: R(0.16, 0.3),
           tilt: R(-0.07, 0.07), variant: (rng() * 4) | 0, phase: rng() * 6.28,
         });
       }
@@ -446,11 +465,11 @@ export class CloudField {
         const layer = rng();
         let oy: number, w: number, shade: number, spread: number;
         if (layer < 0.38) { // fileira da base: larga, chata, escura
-          oy = -ry * R(0.45, 0.8); w = R(950, 1600); shade = R(0.55, 0.7); spread = 0.95;
+          oy = -ry * R(0.45, 0.8); w = R(950, 1600); shade = R(0.74, 0.88); spread = 0.95;
         } else if (layer < 0.78) { // massa do meio
-          oy = gauss() * ry * 0.55; w = R(800, 1350); shade = R(0.78, 0.98); spread = 0.8;
+          oy = gauss() * ry * 0.55; w = R(800, 1350); shade = R(0.94, 1.08); spread = 0.8;
         } else { // torres do topo: menores, claras
-          oy = ry * R(0.45, 0.95); w = R(550, 950); shade = R(0.98, 1.12); spread = 0.5;
+          oy = ry * R(0.45, 0.95); w = R(550, 950); shade = R(1.06, 1.2); spread = 0.5;
         }
         puffs.push({
           ox: gauss() * rx * spread, oy, oz: gauss() * rz * spread,
@@ -563,9 +582,19 @@ export class CloudField {
         it.w = p.w * pulse; it.h = p.h * pulse;
         // lado voltado ao sol clareia um pouco (volume), base segue escura
         const sun = this.uniforms.uSunDir.value as THREE.Vector3;
-        const sunSide = clamp((p.ox * sun.x + p.oz * sun.z) / Math.max(1, c.rx), -1, 1) * 0.09;
-        const shade = clamp(p.shade + sunSide, 0.32, 1.2);
+        const sunSide = clamp((p.ox * sun.x + p.oz * sun.z) / Math.max(1, c.rx), -1, 1) * 0.12;
+        // autosombra: puff baixo (coberto pelos de cima) escurece; topo recebe
+        // a luz cheia do sol/hemisfério (tint). CB escurece mais na base.
+        const vFrac = clamp(p.oy / Math.max(1, c.ry) * 0.5 + 0.5, 0, 1);
+        const selfShadow = c.kind === "cb" ? 0.72 + 0.34 * vFrac : 0.88 + 0.18 * vFrac;
+        const shade = clamp((p.shade + sunSide) * selfShadow, 0.3, 1.28);
         it.r = shade * 0.97; it.g = shade; it.b = shade * 1.04;
+        if (this.flashK > 0.003) {
+          // luz interna do raio: forte perto da descarga, cai com a distância
+          const fd = Math.hypot(it.x - this.flashPos.x, it.y - this.flashPos.y, it.z - this.flashPos.z);
+          const fk = this.flashK * Math.exp(-fd / 2600) * (c.kind === "cb" ? 1.25 : 0.8);
+          it.r += fk * 0.72; it.g += fk * 0.8; it.b += fk * 1.2;
+        }
         // fade de proximidade: atravessar o puff não corta num plano duro
         const dx = it.x - camX, dy = it.y - camY, dz = it.z - camZ;
         it.d2 = dx * dx + dy * dy + dz * dz;

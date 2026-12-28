@@ -163,11 +163,17 @@ test("luz/exaustão presa a nó acompanha o nó em tempo real (Inspector e voo)"
   const insp = readFileSync("src/components/AircraftInspector.tsx", "utf8");
   // prévia, TESTAR LUZES e TESTAR EXAUSTÃO: seguidores por quadro
   assert.ok((insp.match(/followers\.push/g) ?? []).length >= 5, "seguidores nos três modos");
-  assert.ok(insp.includes("getWorldPosition"), "posição relida do nó a cada quadro");
+  // com offset local: posição = origem do nó + offset (segue translação e rotação do pivô)
+  assert.ok(insp.includes("boundWorldPosition(node, l.nodeOffset)"), "TESTAR LUZES segue nó+offset");
+  assert.ok(insp.includes("boundWorldPosition(node, x.nodeOffset)"), "TESTAR EXAUSTÃO segue nó+offset");
+  assert.ok(insp.includes("adjustPoint(x, ai,"), "ajustar X/Y/Z mantém o vínculo (não desvincula)");
+  assert.ok(!insp.includes("node: null };\n                                })"), "ajuste não zera mais o nó");
+  assert.ok(insp.includes("SOLTAR DO NÓ"), "desvincular só pelo botão explícito");
   const flight = readFileSync("src/lib/aircraft/importedVisual.ts", "utf8");
   assert.ok(flight.includes("boundFollowers"), "voo registra luzes/exaustões presas a nó");
-  assert.ok(flight.includes("f.obj.position.copy(livePoint(f.position, f.node))"), "update reposiciona pelo nó");
-  assert.ok(flight.includes("f.aim.position.copy(f.obj.position)"), "feixe de pouso/táxi acompanha");
+  assert.ok(flight.includes("livePoint(f.position, f.node, f.nodeOffset)"), "update reposiciona pelo nó+offset");
+  assert.ok(flight.includes("aim.position.copy(pt)"), "feixe de pouso/táxi acompanha");
+  assert.ok(flight.includes("exhausts[i].copy(pt)"), "âncora de exaustão (heat haze/rastro) acompanha");
 });
 
 test("Inspector esconde as luzes próprias do modelo (desligada não continua acesa)", async () => {

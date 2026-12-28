@@ -4,6 +4,9 @@ import * as THREE from "three";
 export class Precip {
   private rain: THREE.LineSegments;
   private snow: THREE.Points;
+  private hailPts: THREE.Points;
+  private hp = new Float32Array(900 * 3);
+  hail = 0; // 0..1 intensidade do granizo (junto da chuva)
   private rp = new Float32Array(3200 * 3);
   private rv: Float32Array;
   private sp = new Float32Array(2200 * 3);
@@ -37,19 +40,29 @@ export class Precip {
     this.snow = new THREE.Points(sg, new THREE.PointsMaterial({ color: 0xffffff, size: 0.9, map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, fog: false, sizeAttenuation: true }));
     this.snow.frustumCulled = false;
     this.snow.visible = false;
-    scene.add(this.rain, this.snow);
+    for (let i = 0; i < 900 * 3; i++) this.hp[i] = (Math.random() - 0.5) * this.box;
+    const hg = new THREE.BufferGeometry();
+    hg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(900 * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    this.hailPts = new THREE.Points(hg, new THREE.PointsMaterial({ color: 0xeaf4ff, size: 0.32, map: new THREE.CanvasTexture(cv), transparent: true, opacity: 0.95, depthWrite: false, fog: false, sizeAttenuation: true }));
+    this.hailPts.frustumCulled = false;
+    this.hailPts.visible = false;
+    scene.add(this.rain, this.snow, this.hailPts);
     void half;
   }
 
-  set(mode: "none" | "rain" | "snow", intensity: number, wind: THREE.Vector3) {
-    this.mode = intensity < 0.03 ? "none" : mode;
+  set(mode: "none" | "rain" | "snow", intensity: number, wind: THREE.Vector3, hail = 0) {
+    this.mode = intensity < 0.03 && hail < 0.03 ? "none" : mode === "none" && hail >= 0.03 ? "rain" : mode;
     this.intensity = intensity;
+    this.hail = Math.max(0, Math.min(1, hail));
     this.wind.copy(wind);
     this.rain.visible = this.mode === "rain";
     this.snow.visible = this.mode === "snow";
+    this.hailPts.visible = this.hail >= 0.03;
   }
 
   update(dt: number, cam: THREE.Vector3, camVel: THREE.Vector3) {
+    if (this.mode === "none" && this.hail < 0.03) return;
+    if (this.hail >= 0.03) this.updateHail(dt, cam);
     if (this.mode === "none") return;
     const half = this.box / 2, box = this.box;
     if (this.mode === "rain") {
@@ -100,5 +113,28 @@ export class Precip {
       this.snow.geometry.setDrawRange(0, n);
       (this.snow.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     }
+  }
+
+  /** Granizo: pedrinhas rápidas e inclinadas pelo vento ao redor da câmera. */
+  private updateHail(dt: number, cam: THREE.Vector3) {
+    const half = this.box / 2, box = this.box;
+    const n = Math.max(120, Math.floor(900 * this.hail));
+    const arr = (this.hailPts.geometry.attributes.position as THREE.BufferAttribute).array as Float32Array;
+    for (let i = 0; i < n; i++) {
+      let x = this.hp[i * 3] + this.wind.x * 0.85 * dt;
+      let y = this.hp[i * 3 + 1] - 31 * dt;
+      let z = this.hp[i * 3 + 2] + this.wind.z * 0.85 * dt;
+      let ax = x - cam.x, ay = y - cam.y, az = z - cam.z;
+      while (ax > half) { ax -= box; x -= box; }
+      while (ax < -half) { ax += box; x += box; }
+      while (ay > half) { ay -= box; y -= box; }
+      while (ay < -half) { ay += box; y += box; }
+      while (az > half) { az -= box; z -= box; }
+      while (az < -half) { az += box; z += box; }
+      this.hp[i * 3] = x; this.hp[i * 3 + 1] = y; this.hp[i * 3 + 2] = z;
+      arr[i * 3] = x; arr[i * 3 + 1] = y; arr[i * 3 + 2] = z;
+    }
+    this.hailPts.geometry.setDrawRange(0, n);
+    (this.hailPts.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
   }
 }

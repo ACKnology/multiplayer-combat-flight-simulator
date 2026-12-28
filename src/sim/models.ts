@@ -43,6 +43,10 @@ export interface AircraftModel {
   wingtips: THREE.Vector3[];
   exhausts: THREE.Vector3[];
   landingLight: THREE.Mesh | null;
+  /** luzes do cockpit configuradas (Inspector) ou padrão: ponto+cor+intensidade */
+  cockpitLights?: { position: THREE.Vector3; color?: string; intensity: number }[];
+  /** lentes visíveis das luzes do cockpit (acendem com a tecla L) */
+  cockpitLens?: THREE.Object3D[];
   /** feixes de pouso/táxi configurados (posição/direção no referencial da aeronave) */
   landingAim?: { position: THREE.Vector3; direction: THREE.Vector3; intensity?: number }[];
 }
@@ -239,17 +243,17 @@ function haloTexture(): THREE.CanvasTexture {
 // Causa do GLB "sem flash/glow": o procedural usa cor HDR (7–9, acima do limiar
 // 3,4 do bloom) + sprite de halo aditivo grande; o GLB era só uma esferinha com
 // cor CSS (≤1, abaixo do limiar) e nenhum halo — o piscar existia, invisível.
-export type AircraftLightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi";
+export type AircraftLightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi" | "cockpit";
 
 /** pico HDR por tipo — os mesmos valores das luzes procedurais */
-export const LIGHT_HDR_PEAK: Record<AircraftLightKind, number> = { nav: 7, beacon: 8, strobe: 8, landing: 9, taxi: 8 };
+export const LIGHT_HDR_PEAK: Record<AircraftLightKind, number> = { nav: 7, beacon: 8, strobe: 8, landing: 9, taxi: 8, cockpit: 2.2 };
 /** limiar do UnrealBloomPass do motor (engine.ts) — toda luz tem de passar dele */
 export const BLOOM_THRESHOLD = 3.4;
 
 /** cor CSS/hex → RGB HDR com o pico do tipo (matiz preservado, brilho igual ao procedural) */
 export function lightHdrColor(kind: AircraftLightKind, color?: string | number | [number, number, number]): [number, number, number] {
   if (Array.isArray(color)) return color;
-  const fallback = kind === "beacon" ? "#ff3b1f" : kind === "landing" || kind === "taxi" ? "#fff4e0" : "#ffffff";
+  const fallback = kind === "beacon" ? "#ff3b1f" : kind === "landing" || kind === "taxi" ? "#fff4e0" : kind === "cockpit" ? "#ffd2a1" : "#ffffff";
   const c = new THREE.Color(color ?? fallback);
   const peak = Math.max(c.r, c.g, c.b);
   if (!(peak > 1e-4)) return lightHdrColor(kind, fallback);
@@ -279,6 +283,7 @@ export function lightHaloSize(kind: AircraftLightKind, span: number): number {
     case "beacon": return Math.min(2.6, Math.max(1.6, s * 0.075));
     case "landing": return Math.min(4.5, Math.max(2.6, s * 0.18));
     case "taxi": return Math.min(3.6, Math.max(2.1, s * 0.145));
+    case "cockpit": return 0.55; // halo discreto dentro da cabine
     default: return nav;
   }
 }
@@ -861,7 +866,25 @@ export function buildAircraft(spec: AircraftSpec, reg = ""): AircraftModel {
   }
 }
 
-/** rótulo com tamanho constante na tela (callsign) */
+/**
+ * Altura MUNDIAL do rótulo p/ ele ter `px` pixels de altura na tela:
+ * compensa distância e FOV (cockpit/chase/externa/torre enxergam igual).
+ * Clamp são: nunca some de longe nem vira outdoor de perto.
+ */
+export function labelWorldHeight(distM: number, fovDeg: number, viewportHPx: number, px = 36): number {
+  const h = 2 * Math.max(1, distM) * Math.tan((Math.max(5, fovDeg) * Math.PI) / 360) * (px / Math.max(100, viewportHPx));
+  return Math.max(0.9, Math.min(850, h));
+}
+/** Opacidade do rótulo: some colado (polui) e muito longe (ilegível). */
+export function labelOpacity(distM: number): number {
+  if (distM < 16) return 0;
+  if (distM < 40) return (distM - 16) / 24;
+  if (distM > 30000) return 0;
+  if (distM > 16000) return 1 - ((distM - 16000) / 14000) * 0.65;
+  return 1;
+}
+
+/** rótulo (callsign): escala compensada por distância/FOV no motor de voo */
 export function makeLabel(text: string, color = "#7dd3fc", sub = ""): THREE.Sprite {
   const { canvas: cv, ctx: ctx2 } = canvas2d();
   cv.width = 512;
@@ -889,9 +912,9 @@ export function makeLabel(text: string, color = "#7dd3fc", sub = ""): THREE.Spri
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, sizeAttenuation: false, toneMapped: false })
+    new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, sizeAttenuation: true, toneMapped: false })
   );
-  sprite.scale.set(0.15, 0.0375, 1);
+  sprite.scale.set(16, 4, 1); // inicial; o motor compensa p/ ~36 px constantes
   sprite.center.set(0.5, -0.9);
   sprite.renderOrder = 999;
   return sprite;

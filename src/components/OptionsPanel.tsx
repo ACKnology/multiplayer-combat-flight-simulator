@@ -19,6 +19,8 @@ export interface SimOptions {
   /** brilho das luzes das aeronaves (nav/beacon/strobe/pouso): 1 = forte atual
       das procedurais/NPCs; vale procedural, GLB/custom e NPCs no voo */
   lightBrightness: number;
+  /** tempo da câmera flyby (s, 2–10, padrão 3): vê vir e espera ir igual */
+  flybySeconds: number;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -32,6 +34,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   logDepthBuffer: false,
   liveAtc: false,
   lightBrightness: 1,
+  flybySeconds: 3,
 };
 
 interface Props {
@@ -137,6 +140,16 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           </div>
           <input type="range" min={0.1} max={2} step={0.05} value={options.lightBrightness ?? 1} onChange={(e) => set({ lightBrightness: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Brilho das luzes das aeronaves" />
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual.</p>
+        </div>
+
+        {/* tempo de flyby */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="text-[10px] font-bold tracking-widest text-slate-400">TEMPO DE FLYBY (CÂMERA DE PASSAGEM)</span>
+            <span className="font-mono text-[10px] text-amber-300">{(options.flybySeconds ?? 3).toFixed(1)} s</span>
+          </div>
+          <input type="range" min={2} max={10} step={0.5} value={options.flybySeconds ?? 3} onChange={(e) => set({ flybySeconds: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Tempo de flyby em segundos" />
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">A câmera fica à frente a velocidade × esse tempo: vê a aeronave vir por esse tempo e espera ir pelo mesmo tempo antes de reposicionar.</p>
         </div>
 
         {/* nível do oceano */}

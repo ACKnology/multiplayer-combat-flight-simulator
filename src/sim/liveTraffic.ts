@@ -905,6 +905,11 @@ export class LiveTraffic {
   }
 
   /** contatos para o radar ATC e mapa real */
+  /** Rótulos p/ escala de tela constante no motor de voo. */
+  labelSprites(): { label: THREE.Sprite; pos: THREE.Vector3 }[] {
+    return [...this.entries.values()].filter((e) => e.model.group.visible).map((e) => ({ label: e.label, pos: e.pos }));
+  }
+
   contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean }[] {
     if (!this.enabled) return [];
     return [...this.entries.values()]

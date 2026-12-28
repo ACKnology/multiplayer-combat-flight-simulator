@@ -160,6 +160,9 @@ export interface FlightInput {
   gearPos: number; // 0 recolhido .. 1 baixado
   brake: boolean; // estacionamento (liga/desliga)
   brakeForce?: number; // freio progressivo 0..1 (tecla ; segurada)
+  /** compensador de arfagem do piloto −1..1 (+ = nariz p/ cima): mãos fora,
+   *  o FBW busca a trajetória (gamma) compensada em vez de nivelar sempre */
+  trimPilot?: number;
   steer: number; // esterçamento da bequilha −1..1 (+ = direita)
   grip: number; // aderência do piso 0..1 (chuva/neve reduz)
   offroad: boolean; // fora de pista/pátio: mais resistência de rolamento
@@ -226,6 +229,44 @@ const cross = (a: Vec3, b: Vec3, out: Vec3) => {
 };
 
 const G = 9.81;
+
+/** Gradiente do terreno (dh/dx, dh/dz) por diferenças centrais. */
+export function terrainGradient(
+  groundHeight: (x: number, z: number) => number, x: number, z: number, eps = 2.5,
+): { gx: number; gz: number } {
+  return {
+    gx: (groundHeight(x + eps, z) - groundHeight(x - eps, z)) / (2 * eps),
+    gz: (groundHeight(x, z + eps) - groundHeight(x, z - eps)) / (2 * eps),
+  };
+}
+
+/**
+ * Aceleração horizontal de um corpo apoiado num plano inclinado (destroço,
+ * peça solta): componente da gravidade no plano, g·sinθ na direção de
+ * descida, menos o atrito cinético μ·g·cosθ contra o movimento. Parado,
+ * só vence o atrito estático se tanθ > μ (senão fica onde está).
+ */
+export function slopeSlideAccel(
+  gx: number, gz: number, vx: number, vz: number, mu: number,
+): { ax: number; az: number; tan: number; sliding: boolean } {
+  const g2 = gx * gx + gz * gz;
+  const tan = Math.sqrt(g2);
+  const cos = 1 / Math.sqrt(1 + g2);
+  // gravidade projetada no plano (componentes horizontais)
+  const axg = (-G * gx) / (1 + g2), azg = (-G * gz) / (1 + g2);
+  const sp = Math.hypot(vx, vz);
+  const fric = mu * G * cos;
+  if (sp < 0.05) {
+    // parado: atrito estático segura até tanθ = μ
+    if (tan <= mu) return { ax: 0, az: 0, tan, sliding: false };
+    return { ax: axg, az: azg, tan, sliding: true };
+  }
+  return {
+    ax: axg - (fric * vx) / sp,
+    az: azg - (fric * vz) / sp,
+    tan, sliding: true,
+  };
+}
 
 /**
  * Avança o estado por dt (com subpassos de até 1/240 s para o contato
@@ -406,16 +447,48 @@ export function stepFlight(
       const fbw = clamp(V / (1.15 * s.stallSpeed), 0.3, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
       const gRate = (s.gLimit * G) / Math.max(V, 45); // taxa de arfagem p/ o G limite
       let pitchDes = inp.pitch * Math.min(s.pitchRate, Math.max(0.5, gRate * 1.5));
-      // TRIM DE ALFA (mãos fora): sem isto o rate-command puro (taxa zero)
-      // perdia p/ o momento aerodinâmico do trim fixo — o nariz subia sem
-      // parar, alfa assentava ~6-7° com sustentação 2,7× o peso, a aeronave
-      // trepava, sangrava velocidade e estolava mesmo embicada (relato do
-      // Chris). Como no modelo antigo, sem comando o FBW busca o alfa de
-      // 1G p/ a velocidade/peso atuais; comando do piloto vence a tendência.
-      const clReq1G = (massKg * G) / Math.max(1, q * s.wingArea);
-      const aTrim1G = clamp(a0 + clReq1G / aWing, a0, aStall * 0.45);
-      const trimRate = u > Math.max(8, s.stallSpeed * 0.35) ? clamp(-0.9 * (alpha - aTrim1G), -0.25, 0.25) : 0; // suave; sem escoamento frontal não inventa trim
-      pitchDes += (1 - Math.min(1, Math.abs(inp.pitch) / 0.3)) * trimRate;
+      // TRIM MÃOS-FORA = TRAJETÓRIA (gamma), não alfa de 1G. O trim de alfa
+      // anterior era a causa do "estol à toa" (relato do Chris, 28/12):
+      // buscando o alfa de 1G (teto ~10,8°), em subida o alfa ficava abaixo
+      // do alvo e o FBW cabrava sem parar (pitch 20°→50° mãos fora após a
+      // rotação com PC, velocidade 84→65 m/s); em aproximação/baixa potência
+      // o alfa assentava em 13-21° (mush: arrasto induzido enorme, nariz
+      // embicado, afundando 20-35 m/s sem ganhar velocidade) e o compensador
+      // automático saturava cabrado. Agora, como no FBW de caça (1G/flight-
+      // path hold): mãos fora segura a trajetória compensada pelo piloto
+      // (trimPilot; zero = nivelado, excesso de empuxo vira aceleração, não
+      // trepada), com PROTEÇÃO DE ALFA/ENERGIA por cima: passou do alfa
+      // macio (ou lento demais p/ o alfa), o nariz baixa com autoridade até
+      // recuperar velocidade — nivelar/embicar sai do mush/estol rápido.
+      // Comando do piloto vence a tendência (blend some com |pitch|≥0,3).
+      const trimPilot = clamp(inp.trimPilot ?? 0, -1, 1);
+      const gamma = Math.asin(clamp((st.vel.y - env.wind.y) / Math.max(1, V), -1, 1));
+      const gammaTgt = trimPilot * 0.16; // ±9,2° de trajetória compensada
+      let trimRate = 0;
+      if (u > Math.max(8, s.stallSpeed * 0.35)) {
+        trimRate = clamp(0.6 * (gammaTgt - gamma), -0.22, 0.22);
+        // teto macio de alfa mãos-fora (flap permite mais, p/ aproximação)
+        const alphaSoft = aStall * (0.3 + 0.18 * inp.flaps) + trimPilot * 0.03;
+        if (alpha > alphaSoft) {
+          trimRate = Math.min(trimRate, clamp(-2.0 * (alpha - alphaSoft), -0.65, 0));
+        }
+        // alfa negativo fundo (invertido/tonneau mãos fora): limitador
+        // simétrico suave, sem lutar contra o comando do piloto
+        if (alpha < -aStall * 0.22) {
+          trimRate = Math.max(trimRate, clamp(-2.0 * (alpha + aStall * 0.22), 0, 0.5));
+        }
+        // lento e com alfa alto = mush: baixa o nariz mesmo abaixo do teto
+        const vsNow = stallSpeedAt(s, p, massKg, inp.flaps, env.rho);
+        if (V < vsNow * 1.25 && alpha > aStall * 0.3) {
+          trimRate = Math.min(trimRate, clamp(-1.2 * (alpha - aStall * 0.3), -0.45, 0));
+        }
+      }
+      // manobrando em rolagem/guinada (glissada, curva), a tendência de
+      // trajetória atenua — quem manda é o piloto, sem o trim puxando junto
+      const maneuver = Math.max(Math.abs(inp.roll), Math.abs(inp.yaw) * 0.7);
+      const trimBlend = (1 - Math.min(1, Math.abs(inp.pitch) / 0.3))
+        * (1 - 0.65 * Math.min(1, maneuver / 0.5));
+      pitchDes += trimBlend * trimRate;
       // limitador de alfa suave (FBW): a puxada morre ao aproximar do
       // crítico e vira embicada leve além dele — sem isto a rotação na
       // decolagem levava o alfa a 22° e a velocidade estagnava no estol
@@ -520,6 +593,14 @@ export function stepFlight(
       nForce = Math.max(0, nForce);
       normalNow += nForce;
 
+      // PLANO INCLINADO: a normal segue o gradiente do terreno e o atrito
+      // vive no plano tangente — a gravidade ganha a resultante g·sinθ
+      // morro abaixo (antes a normal era sempre vertical e a aeronave
+      // ficava grudada em rampa/montanha, sem freio ou com freio igual).
+      // Em plano (pista/pátio) gradiente ~0 e nada muda.
+      const { gx, gz } = terrainGradient(env.groundHeight, px, pz);
+      const nLen = Math.hypot(gx, 1, gz) || 1;
+      const nx = -gx / nLen, ny = 1 / nLen, nz = -gz / nLen;
       // atrito: longitudinal (rolamento/freio) x lateral (aderência)
       let fx = fwdFlat.x, fz = fwdFlat.z, rx = rightFlat.x, rz = rightFlat.z;
       if (c.kind === "nose" && inp.steer !== 0) {
@@ -528,8 +609,16 @@ export function stepFlight(
         const nfx = fx * ca - fz * sa, nfz = fx * sa + fz * ca;
         fx = nfx; fz = nfz; rx = -fz; rz = fx;
       }
-      const vLong = pvx * fx + pvz * fz;
-      const vLat = pvx * rx + pvz * rz;
+      // direções de atrito projetadas no plano tangente
+      const tangent = (dx: number, dz: number) => {
+        const d = dx * nx + dz * nz;
+        const tx = dx - d * nx, ty = -d * ny, tz = dz - d * nz;
+        const l = Math.hypot(tx, ty, tz) || 1;
+        return { x: tx / l, y: ty / l, z: tz / l };
+      };
+      const fT = tangent(fx, fz), rT = tangent(rx, rz);
+      const vLong = pvx * fT.x + pvy * fT.y + pvz * fT.z;
+      const vLat = pvx * rT.x + pvy * rT.y + pvz * rT.z;
       const bf = inp.brake ? 1 : clamp(inp.brakeForce ?? 0, 0, 1);
       const muLong = isGear
         ? (bf > 0 ? (0.028 + 0.59 * bf) * inp.grip : 0.028 + (inp.offroad ? 0.075 : 0) + 0.04 * inp.spoiler)
@@ -537,14 +626,23 @@ export function stepFlight(
       const muLat = isGear ? 0.75 * inp.grip : 0.55;
       let fLong = -muLong * nForce * Math.tanh(vLong / (bf > 0 ? 0.22 : 0.45));
       if (isGear && bf > 0) {
-        // atrito estático do freio de estacionamento: segura a aeronave parada
-        // mesmo com empuxo de marcha lenta/moderado (tanh sozinho zera parado)
-        fLong += -bf * clamp(vLong * nForce * 3.2, -0.34 * nForce, 0.34 * nForce) / (1 + Math.abs(vLong) / 1.5);
+        // atrito estático do freio: segura parada mesmo com empuxo moderado
+        // e em rampa (até tanθ ~0,6; tanh sozinho zera parado e rastejava)
+        fLong += -bf * clamp(vLong * nForce * 30, -0.55 * nForce, 0.55 * nForce) / (1 + Math.abs(vLong) / 0.6);
       }
       // bequilha com transição mais macia: guinada progressiva no táxi,
       // sem degrau de atrito que fazia a direção dar saltos
-      const fLat = -muLat * nForce * Math.tanh(vLat / (c.kind === "nose" ? 1.1 : 0.45));
-      const fWorld = v3(fx * fLong + rx * fLat, nForce, fz * fLong + rz * fLat);
+      let fLat = -muLat * nForce * Math.tanh(vLat / (c.kind === "nose" ? 1.1 : 0.45));
+      if (isGear) {
+        // aderência lateral estática: em encosta de lado o pneu segura
+        // (sem isto rastejava de lado a ~0,1-0,4 m/s em qualquer rampa)
+        fLat += -clamp(vLat * nForce * 20, -0.55 * nForce, 0.55 * nForce) / (1 + Math.abs(vLat) / 0.8);
+      }
+      const fWorld = v3(
+        nx * nForce + fT.x * fLong + rT.x * fLat,
+        ny * nForce + fT.y * fLong + rT.y * fLat,
+        nz * nForce + fT.z * fLong + rT.z * fLat,
+      );
       F.x += fWorld.x; F.y += fWorld.y; F.z += fWorld.z;
       rotQInv(st.quat, fWorld, fB);
       cross(c.r, fB, tmp2);
@@ -588,14 +686,15 @@ export function stepFlight(
     const qn = Math.hypot(q0.x, q0.y, q0.z, q0.w) || 1;
     q0.x /= qn; q0.y /= qn; q0.z /= qn; q0.w /= qn;
 
-    // compensador automático lento: mãos fora do manche, ajusta a
-    // incidência do estabilizador p/ zerar o momento de arfagem (trim).
-    if (!ev.contact && Math.abs(inp.pitch) < 0.05 && V > s.stallSpeed * 0.8 && !ev.stalled) {
-      // aprende pelo erro de alfa (o torque total inclui o servo, que já
-      // equilibra o momento — aprender por ele não movia o trim nunca)
-      const clReq1G = (massKg * G) / Math.max(1, q * s.wingArea);
-      const aTrim1G = clamp(a0 + clReq1G / aWing, a0, aStall * 0.92);
-      st.trim = clamp(st.trim + clamp(alpha - aTrim1G, -1, 1) * 1.2 * h, -0.25, 0.12);
+    // compensador automático lento do estabilizador: mãos fora, busca a
+    // incidência que NEUTRALIZA o estabilizador no alfa atual (aTail≈0),
+    // aliviando o servo sem criar momento próprio. Antes ele "aprendia"
+    // pelo erro de alfa e saturava cabrado (−0,25, "profundor todo
+    // puxado") no mush/estol e em alta velocidade, lutando contra o FBW
+    // de trajetória e contra a recuperação; agora sem windup possível.
+    if (!ev.contact && Math.abs(inp.pitch) < 0.05 && !ev.stalled && V > s.stallSpeed * 0.8) {
+      const trimNeutral = clamp(-0.65 * alpha, -0.12, 0.08);
+      st.trim += clamp(trimNeutral - st.trim, -0.12 * h, 0.12 * h);
     }
   }
 

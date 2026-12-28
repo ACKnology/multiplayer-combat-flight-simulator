@@ -68,6 +68,8 @@ interface Props {
   radioStatus?: string;
   /** sons de PTT (abertura/fechamento do canal) */
   onPtt?: (open: boolean) => void;
+  /** aeronave perdida: Enter renasce (motor), não abre o chat */
+  crashed?: boolean;
 }
 
 type SpeechRecognitionLike = {
@@ -77,7 +79,7 @@ type SpeechRecognitionLike = {
   start: () => void; stop: () => void;
 };
 
-export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioStatus = "idle", onPtt }: Props) {
+export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioStatus = "idle", onPtt, crashed = false }: Props) {
   const [advanced, setAdvanced] = useState(false);
   const [channel, setChannel] = useState<string>("ground");
   const [text, setText] = useState("");
@@ -152,13 +154,17 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
   stopRef.current = stopPTT;
   const pttRef = useRef(onPtt);
   pttRef.current = onPtt;
+  const crashedRef = useRef(crashed);
+  crashedRef.current = crashed;
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "KeyV" && !e.repeat) startRef.current();
-      if (e.code === "KeyT") {
+      // Enter abre o chat (só no voo, sem digitar em outro campo; caído,
+      // Enter renasce). T agora alterna tags, L a luz do cockpit.
+      if (e.code === "Enter" && !e.repeat && !crashedRef.current) {
         e.preventDefault();
         setOpen(true);
         setTimeout(() => inputRef.current?.focus(), 30);
@@ -193,6 +199,13 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     if (!t) return;
     onSend(channel, t);
     setText("");
+  };
+  /** Enter no campo: com mensagem envia e fecha; vazio só fecha. Nos dois
+      casos tira o foco (blur) p/ o teclado voltar a controlar o simulador. */
+  const enterInChat = () => {
+    if (text.trim()) send();
+    setOpen(false);
+    inputRef.current?.blur();
   };
 
   const slider = (label: string, key: "rate" | "pitch" | "volume", min: number, max: number, step: number, fmt: (v: number) => string) => (
@@ -361,11 +374,11 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
         </button>
         <input
           ref={inputRef} value={text} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") send(); if (e.key === "Escape") (e.target as HTMLInputElement).blur(); e.stopPropagation(); }}
-          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (T)`}
+          onKeyDown={(e) => { if (e.key === "Enter") enterInChat(); if (e.key === "Escape") { setOpen(false); (e.target as HTMLInputElement).blur(); } e.stopPropagation(); }}
+          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (Enter envia e fecha)`}
           className="h-8 flex-1 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-emerald-500"
         />
-        <button onClick={send} className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
+        <button onClick={() => { send(); inputRef.current?.blur(); }} title="Enviar (Enter envia e fecha)" className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
       </div>
 
       <div className="flex items-center gap-2 border-t border-slate-800 bg-slate-900/50 px-3 py-1.5">
