@@ -21,6 +21,9 @@ export interface SimOptions {
   lightBrightness: number;
   /** tempo da câmera flyby (s, 2–10, padrão 3): vê vir e espera ir igual */
   flybySeconds: number;
+  /** física pelo formato da malha 3D (CG/sustentação/empenagem medidos);
+      nesta branch de experimento nasce LIGADA, desligar compara com a ficha */
+  shapePhysics: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -35,6 +38,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   liveAtc: false,
   lightBrightness: 1,
   flybySeconds: 3,
+  shapePhysics: true,
 };
 
 interface Props {
@@ -162,6 +166,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
 
+        <Toggle on={options.shapePhysics ?? true} onClick={() => set({ shapePhysics: !(options.shapePhysics ?? true) })}
+          label="Física pelo formato da aeronave" hint={snap?.shapeGeo
+            ? `CG a ${snap.shapeGeo.cgStationPct}% do comprimento · asa ${snap.shapeGeo.wingArea} m² · empenagem ${snap.shapeGeo.tailArea} m² a ${snap.shapeGeo.tailArmM} m do CG · sustentação ${snap.shapeGeo.wingArmM} m atrás do CG (${snap.shapeGeo.source}). Desligado = física só pela ficha, p/ comparar no mesmo voo`
+            : "Mede CG, asa, empenagem e linha de empuxo na malha 3D (GLB/procedural). Desligado = física só pela ficha"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
