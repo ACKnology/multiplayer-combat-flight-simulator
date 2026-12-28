@@ -305,6 +305,31 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       }
     }
 
+    // ajustes de material do Inspector (roughness/metalness/alpha por nome);
+    // clona antes de mexer para não contaminar o cache compartilhado
+    const matOverrides = new Map((m.materials ?? []).filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, x]));
+    if (matOverrides.size) {
+      scene.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const apply = (mat: THREE.Material) => {
+          const ov = matOverrides.get(mat.name);
+          if (!ov) return mat;
+          const c = mat.clone() as THREE.MeshStandardMaterial;
+          if (ov.roughness !== undefined && typeof c.roughness === "number") c.roughness = ov.roughness;
+          if (ov.metalness !== undefined && typeof c.metalness === "number") c.metalness = ov.metalness;
+          if (ov.opacity !== undefined) {
+            c.opacity = ov.opacity;
+            c.transparent = ov.opacity < 1 || mat.transparent;
+            c.depthWrite = ov.opacity < 1 ? false : mat.depthWrite;
+          }
+          c.needsUpdate = true;
+          return c;
+        };
+        mesh.material = Array.isArray(mesh.material) ? mesh.material.map(apply) : apply(mesh.material);
+      });
+    }
+
     // ---------- adaptador AircraftModel
     const created: THREE.Object3D[] = [];
     const add = (ob: THREE.Object3D) => {

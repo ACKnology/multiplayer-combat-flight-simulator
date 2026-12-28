@@ -120,6 +120,11 @@ export interface ManifestMaterialRef {
   name: string;
   /** textura externa dentro de textures/ (opcional) */
   texture?: string | null;
+  /** ajustes PBR do Inspector (0..1); ausente = valor do GLB */
+  roughness?: number;
+  metalness?: number;
+  /** canal alpha/opacidade (0..1); < 1 liga transparência */
+  opacity?: number;
 }
 
 export interface ManifestLod {
@@ -565,7 +570,17 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   const materials = v.arr(o.materials ?? [], "materials", MANIFEST_LIMITS.maxNodesList).map((m, i) => {
     const r = v.obj(m, `materials[${i}]`) ?? {};
     const t = r.texture === undefined || r.texture === null ? null : (v.str(r.texture, `materials[${i}].texture`, { re: TEXTURE_RE }) as string | undefined) ?? null;
-    return { name: (v.str(r.name, `materials[${i}].name`) as string | undefined) ?? "", texture: t };
+    const ref: ManifestMaterialRef = { name: (v.str(r.name, `materials[${i}].name`) as string | undefined) ?? "", texture: t };
+    for (const k of ["roughness", "metalness", "opacity"] as const) {
+      const val = r[k];
+      if (val === undefined || val === null) continue;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const c = Math.max(0, Math.min(1, val));
+        if (c !== val) v.warn(`materials[${i}].${k}`, "fora de 0..1 — ajustado ao limite");
+        ref[k] = c;
+      } else v.warn(`materials[${i}].${k}`, "inválido — ignorado, vale o valor do GLB");
+    }
+    return ref;
   });
   const lods = v.arr(o.lods ?? [], "lods", 8).map((l, i) => {
     const r = v.obj(l, `lods[${i}]`) ?? {};

@@ -759,3 +759,18 @@ test("direção da luz de pouso/táxi: persiste, clamp com aviso, inválida não
   assert.ok(lightAimVector({ yaw: 90, pitch: 0 })[0] > 0.99);
   assert.ok(lightAimVector({ yaw: 0, pitch: 45 })[1] > 0.7);
 });
+
+test("ajustes de material: roughness/metalness/alpha persistem, clamp, antigo inalterado", () => {
+  const m = f16Manifest();
+  m.materials = [
+    { name: "canopy", texture: null, roughness: 0.1, metalness: 0, opacity: 0.45 },
+    { name: "fuselagem", texture: null, roughness: 7, opacity: -2 },
+    { name: "antigo", texture: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.materials[0], { name: "canopy", texture: null, roughness: 0.1, metalness: 0, opacity: 0.45 });
+  assert.equal(r.manifest!.materials[1].roughness, 1);
+  assert.equal(r.manifest!.materials[1].opacity, 0);
+  assert.equal(r.manifest!.materials[2].opacity, undefined);
+});

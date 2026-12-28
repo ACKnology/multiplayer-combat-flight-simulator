@@ -209,6 +209,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
   const [dbSource, setDbSource] = useState<"procedural" | "imported">("imported");
   const [lights, setLights] = useState<ManifestLight[]>([]);
+  /** ajustes de material por nome (roughness/metalness/alpha) */
+  const [matOverrides, setMatOverrides] = useState<Record<string, { roughness?: number; metalness?: number; opacity?: number }>>({});
+  const matOriginalsRef = useRef(new Map<string, { roughness?: number; metalness?: number; opacity: number; transparent: boolean; depthWrite: boolean }>());
   const [exhausts, setExhausts] = useState<ManifestEmitter[]>([]);
   const [importedConfig, setImportedConfig] = useState<ImportedConfig | null>(null);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
@@ -511,6 +514,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         visual = await createAircraftVisual({ specId: selectedId, imported: ref });
         setAssetAvailable(true);
         setLights(ref.manifest.lights ?? []);
+        setMatOverrides(Object.fromEntries((ref.manifest.materials ?? []).filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
         setExhausts((ref.manifest.emitters ?? []).filter((e) => e.kind === "afterburner"));
       } else if (selected) {
         const available = await checkAvailability(selected);
@@ -520,6 +524,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         else visual = buildProceduralVisual(selected.specId ?? selected.id);
         setLights([]);
         setExhausts([]);
+        setMatOverrides({});
       } else {
         throw new Error("Aeronave nova sem GLB ativo no banco — importe o GLB e salve/ative na aba CATÁLOGO.");
       }
@@ -1074,11 +1079,12 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
       lights,
       exhausts,
+      materials: Object.entries(matOverrides).map(([name, v]) => ({ name, texture: null, ...v })),
       scale: baseScale * calib,
       orientation: importedConfig?.orientation,
       customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
     };
-  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, calib, baseScale, importedConfig]);
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, matOverrides, calib, baseScale, importedConfig]);
 
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
@@ -1115,7 +1121,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         const v = validateManifest(raw);
         if (!v.ok || !v.manifest) throw new Error(v.errors.slice(0, 3).map((x) => `${x.path}: ${x.message}`).join(" · "));
         const m = v.manifest;
-        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
+        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), materials: m.materials, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
       } else if (Array.isArray(raw.articulations)) {
         cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
       } else {
@@ -1127,6 +1133,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       }
       if (cfg.lights) setLights(cfg.lights);
       if (cfg.exhausts) setExhausts(cfg.exhausts);
+      if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
       if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
       setImportedConfig(cfg);
       setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes, ${cfg.exhausts?.length ?? 0} exaustões${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
@@ -1135,6 +1142,32 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, [baseScale]);
+
+  // prévia imediata dos ajustes de material no display 3D
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e?.model) return;
+    e.model.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        if (!mat || mat.name.startsWith("__")) continue;
+        const std = mat as THREE.MeshStandardMaterial;
+        if (!matOriginalsRef.current.has(mat.uuid)) {
+          matOriginalsRef.current.set(mat.uuid, { roughness: std.roughness, metalness: std.metalness, opacity: mat.opacity, transparent: mat.transparent, depthWrite: mat.depthWrite });
+        }
+        const orig = matOriginalsRef.current.get(mat.uuid)!;
+        const ov = matOverrides[mat.name];
+        if (typeof std.roughness === "number") std.roughness = ov?.roughness ?? orig.roughness ?? std.roughness;
+        if (typeof std.metalness === "number") std.metalness = ov?.metalness ?? orig.metalness ?? std.metalness;
+        const op = ov?.opacity ?? orig.opacity;
+        mat.opacity = op;
+        mat.transparent = op < 1 || orig.transparent;
+        mat.depthWrite = op < 1 ? false : orig.depthWrite;
+        mat.needsUpdate = true;
+      }
+    });
+  }, [matOverrides, matInfo]);
 
   // marcadores dos pontos de luz no display 3D — posições relativas ao MODELO
   // (referencial do arquivo GLB), transformadas para a cena: pousar na grid ou
@@ -1654,6 +1687,30 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                       </div>
                     )}
                     {m.slots.length === 0 && <div className="mt-0.5 text-[8px] text-slate-600">sem texturas (fatores PBR puros)</div>}
+                    <div className="mt-1.5 space-y-1 border-t border-slate-800 pt-1.5">
+                      {([["roughness", "rugosidade (roughness)", m.rough], ["metalness", "metalness", m.metal], ["opacity", "alpha (opacidade)", m.opacity]] as const).map(([key, label, base]) => base === null ? null : (
+                        <label key={key} className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                          <span className="w-28 shrink-0">{label}</span>
+                          <input
+                            type="range" min={0} max={1} step={0.01}
+                            value={matOverrides[m.name]?.[key] ?? base}
+                            onChange={(e) => setMatOverrides((o) => ({ ...o, [m.name]: { ...o[m.name], [key]: Number(e.target.value) } }))}
+                            className="min-w-0 flex-1 accent-sky-500"
+                          />
+                          <input
+                            type="number" min={0} max={1} step={0.01}
+                            value={+(matOverrides[m.name]?.[key] ?? base).toFixed(2)}
+                            onChange={(e) => setMatOverrides((o) => ({ ...o, [m.name]: { ...o[m.name], [key]: Math.max(0, Math.min(1, Number(e.target.value) || 0)) } }))}
+                            className="w-14 shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                          />
+                        </label>
+                      ))}
+                      {matOverrides[m.name] && (
+                        <button onClick={() => setMatOverrides((o) => { const n = { ...o }; delete n[m.name]; return n; })} className="text-[8px] font-bold text-amber-300">
+                          ↩ voltar aos valores do GLB
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
                 <button onClick={() => setDisplay(display === "texture" ? "original" : "texture")} className={`flex w-full items-center justify-center gap-1.5 rounded border px-2 py-1.5 text-[10px] font-bold ${display === "texture" ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 text-slate-400"}`}>
@@ -1711,6 +1768,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 materials={matInfo.map((m) => m.name)}
                 lights={lights}
                 exhausts={exhausts}
+                materialOverrides={Object.entries(matOverrides).map(([name, v]) => ({ name, texture: null, ...v }))}
                 labDefs={lab}
                 labPreset={labPreset}
                 importedConfig={importedConfig}
