@@ -305,7 +305,7 @@ export class FlightEngine {
   private lockTarget: Damageable | null = null;
   private remotes = new Map<string, Remote>();
   private abLight: THREE.PointLight;
-  private landLight: THREE.SpotLight;
+  private landLights: THREE.SpotLight[] = [];
   private audio: FlightAudio | null = null;
   private currentMassKg = 0;
   private currentFuelKg = 0;
@@ -392,10 +392,7 @@ export class FlightEngine {
     this.abLight = new THREE.PointLight(0xff9a40, 0, 120, 2);
     this.abLight.position.copy(this.model.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
     this.model.group.add(this.abLight);
-    this.landLight = new THREE.SpotLight(0xfff4e0, 0, 1400, 0.32, 0.5, 1.2);
-    this.landLight.position.set(0, -0.6, -this.spec.length * 0.35);
-    this.landLight.target.position.set(0, -60, -500);
-    this.model.group.add(this.landLight, this.landLight.target);
+    this.aimLandLights(this.model);
     // PRD 03: o procedural já está na cena (nunca bloqueia); o GLB importado troca
     // apenas a representação visual quando termina de carregar.
     if (opts.importedVisual) void this.loadImportedVisual(opts.importedVisual);
@@ -413,6 +410,26 @@ export class FlightEngine {
     cvs.addEventListener("wheel", this.onWheel, { passive: false });
     cvs.addEventListener("contextmenu", this.onContext);
     void this.init();
+  }
+
+  /**
+   * Feixes de pouso/táxi: um spotlight por ponto configurado no Inspector
+   * (posição + direção do manifesto), até 4. Sem pontos (procedural), o
+   * feixe padrão de sempre: nariz, frente e levemente para baixo.
+   */
+  private aimLandLights(model: AircraftModel) {
+    for (const sp of this.landLights) { sp.removeFromParent(); sp.target.removeFromParent(); }
+    this.landLights = [];
+    const aims = model.landingAim?.length
+      ? model.landingAim.slice(0, 4)
+      : [{ position: new THREE.Vector3(0, -0.6, -this.spec.length * 0.35), direction: new THREE.Vector3(0, -0.12, -1).normalize() }];
+    for (const a of aims) {
+      const sp = new THREE.SpotLight(0xfff4e0, 0, 1400, 0.32, 0.5, 1.2);
+      sp.position.copy(a.position);
+      sp.target.position.copy(a.position).addScaledVector(a.direction, 500);
+      model.group.add(sp, sp.target);
+      this.landLights.push(sp);
+    }
   }
 
   /** Carrega o modelo importado pelo AircraftFactory e troca SOMENTE o visual. */
@@ -435,8 +452,9 @@ export class FlightEngine {
     nm.group.position.copy(old.group.position);
     nm.group.quaternion.copy(old.group.quaternion);
     nm.group.visible = old.group.visible;
-    old.group.remove(this.abLight, this.landLight, this.landLight.target);
-    nm.group.add(this.abLight, this.landLight, this.landLight.target);
+    old.group.remove(this.abLight);
+    nm.group.add(this.abLight);
+    this.aimLandLights(nm);
     this.abLight.position.copy(nm.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
     this.scene.remove(old.group);
     old.group.traverse((o) => {
@@ -2162,7 +2180,7 @@ export class FlightEngine {
     mdl.gear.visible = this.gearPos > 0.03;
     mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
     for (const spPanel of mdl.spoilers) spPanel.rotation.x = this.spoilerPos * 1.02;
-    this.landLight.intensity = this.lights.landing ? 2600 : 0;
+    for (const sp of this.landLights) sp.intensity = this.lights.landing ? 2600 : 0;
     for (const g of mdl.ab) {
       g.visible = ab;
       if (ab) g.scale.set(1, 1, 0.75 + Math.random() * 0.45);

@@ -34,7 +34,7 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
@@ -180,6 +180,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
+  const [nodeFilter, setNodeFilter] = useState("");
   const [stats, setStats] = useState<ModelStats | null>(null);
   const [calib, setCalib] = useState(1);
   /** escala já embutida no visual carregado (manifesto do GLB do banco); a escala salva = baseScale × calib */
@@ -1010,6 +1011,47 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     return out;
   }, [tree]);
 
+  /** Posição (referencial do GLB) de um nó pelo uuid, para prender o ponto nele. */
+  const posOfNode = useCallback((uuid: string): [number, number, number] | null => {
+    const e = engineRef.current;
+    const obj = e?.scene.getObjectByProperty("uuid", uuid);
+    if (!e?.model || !obj) return null;
+    e.model.updateMatrixWorld(true);
+    const wp = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
+    return [+wp.x.toFixed(4), +wp.y.toFixed(4), +wp.z.toFixed(4)];
+  }, [glbRootOf]);
+
+  /** Caixa de seleção de nó do GLB (com busca) para prender luz/exaustão. */
+  const nodePicker = (current: string | null | undefined, onPick: (name: string | null, pos: [number, number, number] | null) => void) => {
+    const f = nodeFilter.trim().toLowerCase();
+    const opts = flatNodes.filter((n) => n.name && (!f || n.name.toLowerCase().includes(f) || n.parent.toLowerCase().includes(f)));
+    return (
+      <div className="mt-1 flex items-center gap-1">
+        <input
+          value={nodeFilter} onChange={(e) => setNodeFilter(e.target.value)} placeholder="buscar nó…"
+          className="w-24 shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200 placeholder:text-slate-600"
+        />
+        <select
+          value={current ?? ""}
+          onChange={(e) => {
+            const uuid = e.target.value;
+            if (!uuid) { onPick(null, null); return; }
+            const n = flatNodes.find((x) => x.uuid === uuid);
+            if (n) onPick(n.name, posOfNode(uuid));
+          }}
+          className="min-w-0 flex-1 rounded border border-sky-800 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
+          title="Escolha um nó do GLB para prender este ponto nele (o marcador pula para o nó)"
+        >
+          <option value="">{current ? `preso ao nó: ${current} — soltar (posição livre)` : "— prender a um nó do GLB —"}</option>
+          {opts.map((n) => (
+            <option key={n.uuid} value={n.uuid}>{n.name}{n.parent && n.parent !== "scene" ? `  (${n.parent})` : ""}</option>
+          ))}
+        </select>
+        {opts.length === 0 && <span className="text-[8px] text-amber-300">nenhum nó{flatNodes.length ? " com esse nome" : " no modelo"}</span>}
+      </div>
+    );
+  };
+
   // ---------- configuração em arquivo (salvar / ler do disco) ----------
   const downloadBlob = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob);
@@ -1114,6 +1156,15 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       if (node) mesh.position.copy(node.getWorldPosition(new THREE.Vector3()));
       else mesh.position.copy(root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2])));
       group.add(mesh);
+      // setinha do feixe (pouso/táxi): mostra para onde a luz aponta
+      const kind = (l as ManifestLight).kind;
+      if (kind === "landing" || kind === "taxi") {
+        const d = lightAimVector((l as ManifestLight).direction);
+        const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        const arrow = new THREE.ArrowHelper(dir, mesh.position.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
+        arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+        group.add(arrow);
+      }
     }
     e.scene.add(group);
     return () => {
@@ -1682,7 +1733,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Posição no referencial do arquivo; os marcadores aparecem no display. Selecione um nó na HIERARQUIA e use “usar nó” para prender a luz nele.</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
                   <div className="space-y-1.5">
                     {lights.map((l, i) => (
                       <div key={l.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
@@ -1695,26 +1746,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                             <option value="landing">pouso</option>
                             <option value="taxi">táxi</option>
                           </select>
-                          <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500">{l.node ? `nó: ${l.node}` : "posição livre"}</span>
-                          <button
-                            disabled={!selNode}
-                            onClick={() => {
-                              if (!selNode) return;
-                              const e = engineRef.current;
-                              const obj = e?.scene.getObjectByProperty("uuid", selNode.uuid);
-                              let pos: [number, number, number] | null = null;
-                              if (e?.model && obj) {
-                                e.model.updateMatrixWorld(true);
-                                const p = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
-                                pos = [+p.x.toFixed(4), +p.y.toFixed(4), +p.z.toFixed(4)];
-                              }
-                              setLights((ls) => ls.map((x, j) => (j === i ? { ...x, node: selNode.name, ...(pos ? { position: pos } : {}) } : x)));
-                            }}
-                            className="rounded border border-slate-700 px-1 py-0.5 text-[8px] font-bold text-sky-300 disabled:opacity-40"
-                            title="Prender esta luz ao nó selecionado na hierarquia"
-                          >USAR NÓ</button>
+                          <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${l.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{l.node ? `✓ preso ao nó: ${l.node}` : "posição livre"}</span>
                           <button onClick={() => setLights((ls) => ls.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
                         </div>
+                        {nodePicker(l.node, (name, pos) => { setLights((ls) => ls.map((x, j) => (j === i ? { ...x, node: name, ...(pos ? { position: pos } : {}) } : x))); setLabMsg(name ? `Luz presa ao nó “${name}” — o marcador pulou para ele no display.` : "Luz solta do nó (posição livre)."); })}
                         <div className="mt-1 grid grid-cols-3 gap-1">
                           {(["X", "Y", "Z"] as const).map((axis, ai) => (
                             <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
@@ -1732,6 +1767,22 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                             </label>
                           ))}
                         </div>
+                        {(l.kind === "landing" || l.kind === "taxi") && (
+                          <div className="mt-1 grid grid-cols-2 gap-1">
+                            {([["GUINADA °", "yaw", -180, 180], ["INCLINAÇÃO °", "pitch", -90, 90]] as const).map(([label, key, mn, mx]) => (
+                              <label key={key} className="flex items-center gap-1 font-mono text-[8px] text-slate-500" title={key === "yaw" ? "0 = frente; positivo = direita; negativo = esquerda" : "0 = horizontal; negativo = para baixo; positivo = para cima"}>
+                                {label}
+                                <input
+                                  type="number" step={1} min={mn} max={mx}
+                                  value={l.direction?.[key] ?? DEFAULT_LIGHT_DIRECTION[key]}
+                                  onChange={(e) => setLights((ls) => ls.map((x, j) => j === i ? { ...x, direction: { yaw: x.direction?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw, pitch: x.direction?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch, [key]: Math.max(mn, Math.min(mx, Number(e.target.value) || 0)) } } : x))}
+                                  className="w-full rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                                />
+                              </label>
+                            ))}
+                            <p className="col-span-2 text-[8px] leading-3 text-slate-500">Direção do feixe: guinada 0 = frente (+ direita), inclinação negativa = para baixo. A setinha no display mostra para onde aponta.</p>
+                          </div>
+                        )}
                       </div>
                     ))}
                     {lights.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, luzes padrão são geradas pela caixa do modelo. Adicione pontos para posicionar com precisão.</p>}
@@ -1745,32 +1796,16 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                       className="rounded border border-orange-700 bg-orange-950/40 px-1.5 py-0.5 text-[8px] text-orange-300 hover:border-orange-400"
                     >+ EXAUSTÃO</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Saída de cada turbina: o tremular do ar quente, a chama da pós-combustão e o rastro começam atrás deste ponto. Marcador laranja no display; posição no referencial do arquivo. Selecione um nó na HIERARQUIA e use “usar nó” para prender o ponto nele. Sem pontos, usa a estimativa automática.</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Saída de cada turbina: o tremular do ar quente, a chama da pós-combustão e o rastro começam atrás deste ponto. Marcador laranja no display; posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada ponto para escolher o nó (tem busca). Sem pontos, usa a estimativa automática.</p>
                   <div className="space-y-1.5">
                     {exhausts.map((x, i) => (
                       <div key={x.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
                         <div className="flex items-center gap-1">
                           <span className="h-3 w-3 shrink-0 rounded-full bg-orange-500" />
-                          <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500">{x.node ? `nó: ${x.node}` : "posição livre"}</span>
-                          <button
-                            disabled={!selNode}
-                            onClick={() => {
-                              if (!selNode) return;
-                              const e = engineRef.current;
-                              const obj = e?.scene.getObjectByProperty("uuid", selNode.uuid);
-                              let pos: [number, number, number] | null = null;
-                              if (e?.model && obj) {
-                                e.model.updateMatrixWorld(true);
-                                const wp = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
-                                pos = [+wp.x.toFixed(4), +wp.y.toFixed(4), +wp.z.toFixed(4)];
-                              }
-                              setExhausts((xs) => xs.map((y, j) => (j === i ? { ...y, node: selNode.name, ...(pos ? { position: pos } : {}) } : y)));
-                            }}
-                            className="rounded border border-slate-700 px-1 py-0.5 text-[8px] font-bold text-sky-300 disabled:opacity-40"
-                            title="Prender este ponto ao nó selecionado na hierarquia"
-                          >USAR NÓ</button>
+                          <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${x.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{x.node ? `✓ preso ao nó: ${x.node}` : "posição livre"}</span>
                           <button onClick={() => setExhausts((xs) => xs.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
                         </div>
+                        {nodePicker(x.node, (name, pos) => { setExhausts((xs) => xs.map((y, j) => (j === i ? { ...y, node: name, ...(pos ? { position: pos } : {}) } : y))); setLabMsg(name ? `Exaustão presa ao nó “${name}” — o marcador pulou para ele no display.` : "Exaustão solta do nó (posição livre)."); })}
                         <div className="mt-1 grid grid-cols-3 gap-1">
                           {(["X", "Y", "Z"] as const).map((axis, ai) => (
                             <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">

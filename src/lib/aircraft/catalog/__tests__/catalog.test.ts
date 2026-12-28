@@ -7,7 +7,7 @@ import { join } from "node:path";
 import * as THREE from "three";
 import { ArticulationEngine, suggestArticulations, toArticulationState, type ArticulationDef } from "../../articulation";
 import {
-  validateManifest, manifestFromLab, labConfigFromManifest, componentsFromArticulations,
+  validateManifest, manifestFromLab, lightAimVector, labConfigFromManifest, componentsFromArticulations,
   type AircraftAssetManifest,
 } from "../manifest";
 import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
@@ -733,4 +733,29 @@ test("excluir do catálogo: apaga arquivos, versões e parâmetros; existente pe
   assert.equal(r2.custom, false);
   assert.equal((await getAircraftCatalog("f16", d)).activeVersion, null);
   assert.equal(await d.storage.get("aircraft/f16/v1/model.glb"), null);
+});
+
+test("direção da luz de pouso/táxi: persiste, clamp com aviso, inválida não invalida", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pouso", kind: "landing", position: [0, -1, -6], color: "#fff4e0", node: null, direction: { yaw: 12, pitch: -20 } },
+    { id: "taxi", kind: "taxi", position: [0, -1.4, -6], node: null, direction: { yaw: 999, pitch: -999 } },
+    { id: "velha", kind: "landing", position: [0, -1, -6], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.lights[0].direction, { yaw: 12, pitch: -20 });
+  assert.deepEqual(r.manifest!.lights[1].direction, { yaw: 180, pitch: -90 }, "absurdo é ajustado ao limite, não rejeitado");
+  assert.equal(r.manifest!.lights[2].direction, undefined, "manifesto antigo sem direção continua igual");
+  assert.ok(r.warnings.some((w) => w.path.includes("direction")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "landing", position: [0, 0, 0], node: null, direction: { yaw: "frente", pitch: null } as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "direção inválida não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].direction, undefined);
+  // vetor do feixe: padrão frente/baixo; yaw + = direita; pitch + = cima
+  const d0 = lightAimVector(undefined);
+  assert.ok(Math.abs(d0[0]) < 1e-9 && d0[1] < 0 && d0[2] < -0.99, JSON.stringify(d0));
+  assert.ok(lightAimVector({ yaw: 90, pitch: 0 })[0] > 0.99);
+  assert.ok(lightAimVector({ yaw: 0, pitch: 45 })[1] > 0.7);
 });

@@ -21,7 +21,7 @@ import type { AircraftSpec } from "@/sim/aircraft";
 import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
 import { inspectGlb } from "./catalog/files";
 import { fetchInParts } from "./catalog/transfer";
-import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3 } from "./catalog/manifest";
+import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector } from "./catalog/manifest";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
 
@@ -332,13 +332,20 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         { id: "landing-nose", kind: "landing" as const, color: "#fff4e0", ...at(c.x, b.min.y + (b.max.y - b.min.y) * 0.25, b.min.z) },
       ];
     })();
+    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean }[] = [];
     for (const l of manifestLights) {
       const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, 10, 8), glowMat(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : "#ffffff")));
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
       (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+      if (l.kind === "landing" || l.kind === "taxi") {
+        const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
+        landingAim.push({ position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi" });
+      }
     }
+    // pouso primeiro (feixe principal), táxi depois
+    landingAim.sort((a, b) => Number(a.taxi) - Number(b.taxi));
     // nós de luz do próprio GLB (nomes padronizados do Blender) obedecem aos
     // mesmos interruptores das procedurais: Luz_Navegacao_*, Luz_Cauda_Branca,
     // Beacon_*, Strobe_* (e pouso/táxi quando houver)
@@ -430,6 +437,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       wingtips,
       exhausts,
       landingLight: null,
+      landingAim,
     };
 
     // ---------- montagens (armas/efeitos)

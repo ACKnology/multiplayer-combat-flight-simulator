@@ -43,6 +43,8 @@ export interface AircraftModel {
   wingtips: THREE.Vector3[];
   exhausts: THREE.Vector3[];
   landingLight: THREE.Mesh | null;
+  /** feixes de pouso/táxi configurados (posição/direção no referencial da aeronave) */
+  landingAim?: { position: THREE.Vector3; direction: THREE.Vector3 }[];
 }
 
 // ---------------- materiais ----------------

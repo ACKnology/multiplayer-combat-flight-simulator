@@ -88,6 +88,23 @@ export interface ManifestLight {
   /** cor CSS hex (#rrggbb) */
   color?: string;
   node?: string | null;
+  /**
+   * Direção do feixe (pouso/táxi), graus no referencial da aeronave:
+   * yaw 0 = para a frente (−Z), positivo = para a direita;
+   * pitch 0 = horizontal, negativo = para baixo. Ausente = padrão
+   * (frente e levemente para baixo), como nos manifestos antigos.
+   */
+  direction?: { yaw: number; pitch: number };
+}
+
+/** Direção padrão do feixe de pouso/táxi: frente, ~7° para baixo. */
+export const DEFAULT_LIGHT_DIRECTION = { yaw: 0, pitch: -7 } as const;
+
+/** Vetor unitário do feixe no referencial da aeronave (nariz = −Z). */
+export function lightAimVector(dir?: { yaw: number; pitch: number } | null): Vec3 {
+  const yaw = ((dir?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw) * Math.PI) / 180;
+  const pitch = ((dir?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch) * Math.PI) / 180;
+  return [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
 }
 
 export interface ManifestLandingGear {
@@ -521,6 +538,18 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       node: optNode(v, r.node, `lights[${i}].node`),
     };
     if (r.color !== undefined) li.color = (v.str(r.color, `lights[${i}].color`, { re: COLOR_RE }) as string | undefined) ?? undefined;
+    if (r.direction !== undefined && r.direction !== null) {
+      const d = v.obj(r.direction, `lights[${i}].direction`);
+      const yaw = d?.yaw, pitch = d?.pitch;
+      if (typeof yaw === "number" && Number.isFinite(yaw) && typeof pitch === "number" && Number.isFinite(pitch)) {
+        const cy = Math.max(-180, Math.min(180, yaw));
+        const cp = Math.max(-90, Math.min(90, pitch));
+        if (cy !== yaw || cp !== pitch) v.warn(`lights[${i}].direction`, "direção fora da faixa (yaw ±180, pitch ±90) — ajustada ao limite");
+        li.direction = { yaw: cy, pitch: cp };
+      } else {
+        v.warn(`lights[${i}].direction`, "direção inválida — ignorada, vale o padrão (frente e levemente para baixo)");
+      }
+    }
     return li;
   });
 
