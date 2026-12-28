@@ -47,6 +47,19 @@ test("suggestArticulations reconhece aliases e atribui confiança", () => {
   assert.equal(found.find((d) => d.objectName === "Aileron_R")?.reverse, true);
 });
 
+test("nós sintéticos do visual (__afterburner etc.) nunca viram articulação", () => {
+  const g = model();
+  for (const n of ["__afterburner", "__light_nav", "__gear_proxy", "__nozzle_glow"]) {
+    const o = new THREE.Group(); o.name = n; g.add(o);
+  }
+  const found = suggestArticulations(g);
+  assert.ok(found.every((d) => !d.objectName.startsWith("__")), JSON.stringify(found.map((d) => d.objectName)));
+  const preset = presetArticulations(g, "fighter");
+  assert.ok(preset.every((d) => !d.objectName.startsWith("__")));
+  const ab = preset.find((d) => d.channel === "afterburner")!;
+  assert.equal(ab.enabled, false, "sem nó real de pós-combustão, fica espaço manual desabilitado");
+});
+
 test("presets cobrem os 3 perfis e não exigem que todos os nós existam", () => {
   const g = model();
   for (const k of ["fighter", "airliner", "propeller"] as const) {

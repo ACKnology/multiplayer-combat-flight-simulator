@@ -569,12 +569,30 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   if (opts.nodeNames) {
     const has = (n: string) => opts.nodeNames!.has(n);
     arts.forEach((a, i) => {
-      if (a.enabled && a.objectName && !has(a.objectName)) v.err(`lab.articulations[${i}].objectName`, `nó "${a.objectName}" não existe no GLB`);
+      if (!a.enabled || !a.objectName || has(a.objectName)) return;
+      if (a.objectName.startsWith("__")) {
+        // nó sintético do visual (ex.: "__afterburner", criado ao abrir o GLB
+        // do banco): não existe no arquivo e não é articulação de verdade.
+        // Desabilita na normalização em vez de invalidar a versão inteira —
+        // assim re-salvar/revalidar corrige configurações já gravadas assim.
+        a.enabled = false;
+        v.warn(`lab.articulations[${i}].objectName`, `"${a.objectName}" é um objeto interno do simulador, não um nó do GLB — articulação "${a.label}" desabilitada automaticamente; a aeronave continua válida`);
+      } else {
+        v.err(`lab.articulations[${i}].objectName`, `a articulação "${a.label}" aponta para o nó "${a.objectName}", que não existe neste GLB — no Inspector (aba LABORATÓRIO), selecione um nó existente para ela ou desabilite a articulação e salve de novo`);
+      }
     });
-    for (const [k, n] of Object.entries(components)) if (!has(n)) v.warn(`components.${k}`, `nó "${n}" não existe no GLB`);
+    for (const [k, n] of Object.entries(components)) if (!has(n)) {
+      v.warn(`components.${k}`, `nó "${n}" não existe no GLB — referência removida`);
+      delete components[k];
+    }
+    // pontos livres (exaustão/heat haze, luz, motor, hardpoint): a posição no
+    // referencial do modelo basta; nó ausente NÃO invalida — vira ponto livre
     const pts: [string, { node?: string | null }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
     for (const [p, list] of pts) list.forEach((x, i) => {
-      if (x.node && !has(x.node)) v.warn(`${p}[${i}].node`, `nó "${x.node}" não existe no GLB — será usada a posição`);
+      if (x.node && !has(x.node)) {
+        v.warn(`${p}[${i}].node`, `ponto livre: o nó "${x.node}" não existe no GLB, então vale a posição configurada — isso não invalida a aeronave`);
+        x.node = null;
+      }
     });
     lods.forEach((l, i) => {
       if (!has(l.node)) v.err(`lods[${i}].node`, `nó "${l.node}" não existe no GLB`);
@@ -614,7 +632,7 @@ const COMPONENT_KEY: Record<string, string> = {
 export function componentsFromArticulations(defs: ArticulationDef[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const d of defs) {
-    if (!d.enabled || !d.objectName) continue;
+    if (!d.enabled || !d.objectName || d.objectName.startsWith("__")) continue;
     let key = COMPONENT_KEY[d.label] ?? d.channel;
     let n = 2;
     while (out[key] && out[key] !== d.objectName) key = `${COMPONENT_KEY[d.label] ?? d.channel}${n++}`;

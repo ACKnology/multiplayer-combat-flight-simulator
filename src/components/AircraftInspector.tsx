@@ -650,9 +650,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     e.art?.dispose();
     const art = new ArticulationEngine(root);
     const saved = loadLabSession(id);
-    const defs = saved?.articulations.length
-      ? saved.articulations
-      : suggestArticulations(root);
+    // sessão antiga pode ter articulação presa a nó sintético do visual
+    // (__afterburner etc.), que não existe no GLB e invalidava o salvamento
+    const savedDefs = (saved?.articulations ?? []).filter((d) => !d.objectName?.startsWith("__"));
+    const defs = savedDefs.length ? savedDefs : suggestArticulations(root);
     art.setDefs(defs);
     e.art = art;
     setLab(defs);

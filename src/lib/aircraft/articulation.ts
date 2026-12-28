@@ -175,7 +175,10 @@ export function suggestArticulations(root: THREE.Object3D): ArticulationDef[] {
   const out: ArticulationDef[] = [];
   const used = new Set<string>();
   root.traverse((o) => {
-    if (!o.name) return;
+    // nós sintéticos do visual (__afterburner, __light_*, __gear_proxy…) não
+    // existem no arquivo GLB: nunca viram articulação (senão o manifesto salvo
+    // referencia um nó inexistente e a versão nasce inválida no catálogo)
+    if (!o.name || o.name.startsWith("__")) return;
     for (const g of LAB_GROUPS) {
       if (used.has(o.uuid)) break;
       const nm = canon(o.name);
@@ -203,7 +206,7 @@ export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "a
   const out: ArticulationDef[] = [];
   const byKey = new Map(LAB_GROUPS.map((g) => [g.key, g]));
   const nodes: THREE.Object3D[] = [];
-  root.traverse((o) => nodes.push(o));
+  root.traverse((o) => { if (!o.name.startsWith("__")) nodes.push(o); });
   for (const k of keys) {
     const g = byKey.get(k);
     if (!g) continue;

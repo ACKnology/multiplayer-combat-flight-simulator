@@ -100,6 +100,32 @@ test("manifesto: referências conferidas contra os nós reais do GLB", () => {
   assert.ok(r.warnings.some((w) => w.message.includes("Pylon_X")), "nó de hardpoint ausente = aviso (usa a posição)");
 });
 
+test("manifesto: __afterburner sintético e pontos livres não invalidam a versão", () => {
+  const nodes = new Set<string>(SYNTHETIC_NODES);
+  const m = f16Manifest();
+  // articulação presa ao grupo sintético do visual (bug: salvar no Inspector
+  // gerava versão INVÁLIDA porque "__afterburner" não existe no GLB)
+  m.lab.articulations.push(art("ab-sintetico", "afterburner", "__afterburner", { label: "Pós-combustão" }));
+  m.components = { ...m.components, afterburner: "__afterburner" };
+  // ponto de exaustão livre (posição X/Y/Z, sem nó correspondente no GLB)
+  m.emitters.push({ id: "exaustao0", kind: "afterburner", position: [0, 0, -8], node: "No_Que_Nao_Existe" });
+  m.lights.push({ id: "luz-livre", kind: "nav", position: [5, 0, 0], node: "Ponta_Inexistente" });
+  const r = validateManifest(m, { nodeNames: nodes });
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const ab = r.manifest!.lab.articulations.find((a) => a.objectName === "__afterburner")!;
+  assert.equal(ab.enabled, false, "articulação sintética desabilitada na normalização");
+  assert.equal(r.manifest!.components.afterburner, undefined);
+  assert.equal(r.manifest!.emitters.find((e) => e.id === "exaustao0")!.node, null, "exaustão livre normalizada sem nó");
+  assert.equal(r.manifest!.lights.find((l) => l.id === "luz-livre")!.node, null);
+  assert.ok(r.warnings.some((w) => w.message.includes("__afterburner")));
+  // articulação real apontando para nó inexistente continua erro, com instrução
+  const bad = f16Manifest();
+  bad.lab.articulations[4] = { ...bad.lab.articulations[4], objectName: "Leme_Inexistente" };
+  const rb = validateManifest(bad, { nodeNames: nodes });
+  assert.equal(rb.ok, false);
+  assert.ok(rb.errors.some((e) => e.message.includes("LABORATÓRIO")), JSON.stringify(rb.errors));
+});
+
 test("manifesto: dimensões são informativas — nunca alteram parâmetros físicos", async () => {
   const { byId } = await import("@/sim/aircraft");
   const before = JSON.stringify(byId("f16"));
