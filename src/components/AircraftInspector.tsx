@@ -184,6 +184,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [calib, setCalib] = useState(1);
   /** escala já embutida no visual carregado (manifesto do GLB do banco); a escala salva = baseScale × calib */
   const [baseScale, setBaseScale] = useState(1);
+  const [measureOpen, setMeasureOpen] = useState(false);
   const [measure, setMeasure] = useState<Record<MeasureAxis, string>>({ height: "", length: "", span: "" });
   const [groundTick, setGroundTick] = useState(0);
   const pendingFrameRef = useRef(false);
@@ -1466,31 +1467,37 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         </div>
 
         {/* ------- painel lateral ------- */}
-        <div className="flex w-[390px] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-slate-800 px-3 py-2">
-            <button onClick={rerunDiscovery} className="flex h-7 items-center gap-1.5 rounded bg-emerald-700 px-2 text-[10px] font-bold text-white hover:bg-emerald-600"><RefreshCw size={11} /> RE-ANALISAR</button>
-            <button onClick={exportJson} className="flex h-7 items-center gap-1.5 rounded bg-sky-700 px-2 text-[10px] font-bold text-white hover:bg-sky-600"><Download size={11} /> EXPORTAR</button>
-            <button onClick={exportConfig} className="flex h-7 items-center gap-1 rounded bg-violet-700 px-2 text-[9px] font-bold text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
-            <button onClick={() => configInputRef.current?.click()} className="flex h-7 items-center gap-1 rounded bg-violet-900 px-2 text-[9px] font-bold text-violet-200 hover:bg-violet-800" title="Ler uma configuração do disco e aplicar no GLB atual">LER CONFIG</button>
-            <button onClick={() => void exportGlbWithConfig()} className="flex h-7 items-center gap-1 rounded bg-fuchsia-800 px-2 text-[9px] font-bold text-fuchsia-100 hover:bg-fuchsia-700" title="Exportar o GLB junto com a configuração">GLB+CONFIG</button>
+        <div className="flex w-[440px] max-w-[48vw] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95">
+          {/* barrinha fina de ações globais: uma linha só, botões pequenininhos,
+              para a área de edição/rolagem ficar com todo o espaço abaixo */}
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-800 px-2 py-1 [scrollbar-width:none]">
+            <button onClick={rerunDiscovery} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-emerald-700 text-white hover:bg-emerald-600" title="Re-analisar o modelo"><RefreshCw size={9} /> RE-ANALISAR</button>
+            <button onClick={exportJson} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-sky-700 text-white hover:bg-sky-600" title="Exportar análise em JSON"><Download size={9} /> EXPORTAR</button>
+            <button onClick={exportConfig} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-violet-700 text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
+            <button onClick={() => configInputRef.current?.click()} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-violet-900 text-violet-200 hover:bg-violet-800" title="Ler uma configuração do disco e aplicar no GLB atual">LER CONFIG</button>
+            <button onClick={() => void exportGlbWithConfig()} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-fuchsia-800 text-fuchsia-100 hover:bg-fuchsia-700" title="Exportar o GLB junto com a configuração">GLB+CONFIG</button>
+            <button
+              onClick={() => { if (groundModel()) setConfigMsg("Aeronave pousada no plano da grid (roda/ponto mais baixo encostado no plano)."); }}
+              className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-emerald-800 font-black tracking-wide text-emerald-100 hover:bg-emerald-700"
+              title="Encosta a aeronave no plano da grid: a roda do trem de pouso fica certinha sobre o plano"
+            >
+              POUSAR NO PLANO
+            </button>
+            <button onClick={() => setMeasureOpen((v) => !v)} className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold border ${measureOpen ? "border-amber-400 bg-amber-500/15 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`} title="Escalar o modelo por uma medida real (altura, comprimento ou envergadura)">
+              MEDIDA REAL {measureOpen ? "▾" : "▸"}
+            </button>
           </div>
 
-          {/* plano da grid + medida real */}
-          <div className="shrink-0 border-b border-slate-800 bg-slate-900/40 px-3 py-2">
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => { if (groundModel()) setConfigMsg("Aeronave pousada no plano da grid (roda/ponto mais baixo encostado no plano)."); }}
-                className="flex h-7 items-center gap-1.5 rounded bg-emerald-700 px-2.5 text-[10px] font-black tracking-wider text-white hover:bg-emerald-600"
-                title="Encosta a aeronave no plano da grid: a roda do trem de pouso fica certinha sobre o plano"
-              >
-                POUSAR NO PLANO
-              </button>
+          {/* medida real: expansível, fechado por padrão — não rouba altura da edição */}
+          {measureOpen && (
+            <div className="shrink-0 border-b border-slate-800 bg-slate-900/40 px-3 py-2">
+              <div className="flex items-center gap-2">
               {stats && (
                 <span className="font-mono text-[9px] leading-3 text-slate-400">
                   altura {fmt(stats.size[1] * calib, 2)} m · comprimento {fmt(stats.size[2] * calib, 2)} m · envergadura {fmt(stats.size[0] * calib, 2)} m
                 </span>
               )}
-            </div>
+              </div>
             <div className="mt-1.5 grid grid-cols-3 gap-1.5">
               {([["height", "ALTURA real (m)"], ["length", "COMPRIM. real (m)"], ["span", "ENVERG. real (m)"]] as [MeasureAxis, string][]).map(([axis, label]) => (
                 <label key={axis} className="block">
@@ -1507,8 +1514,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 </label>
               ))}
             </div>
-            <p className="mt-1 text-[8px] leading-3 text-slate-500">Informe UMA medida real (ex.: altura do chão ao topo do leme) e o modelo escala proporcional ao mundo, já pousado no plano. A escala entra na configuração salva (catálogo e SALVAR CONFIG); luzes e articulações acompanham, pois são relativas ao modelo.</p>
-          </div>
+              <p className="mt-1 text-[8px] leading-3 text-slate-500">Informe UMA medida real (ex.: altura do chão ao topo do leme) e o modelo escala proporcional ao mundo, já pousado no plano. A escala entra na configuração salva (catálogo e SALVAR CONFIG); luzes e articulações acompanham, pois são relativas ao modelo.</p>
+            </div>
+          )}
 
           {/* abas */}
           <div className="flex shrink-0 border-b border-slate-800 text-[9px] font-bold tracking-widest">
@@ -1518,17 +1526,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`], ["cat", "CATÁLOGO"],
               ] as ["hier" | "mats" | "anims" | "lab" | "cat", string][]
             ).map(([k, l]) => (
-              <button key={k} onClick={() => setTab(k)} className={`flex-1 py-2 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
+              <button key={k} onClick={() => setTab(k)} className={`flex-1 py-1.5 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
             ))}
           </div>
 
-          {configMsg && (
-            <div className="shrink-0 border-b border-violet-800/60 bg-violet-950/50 px-3 py-1.5 text-[9px] leading-4 text-violet-200">
-              {configMsg}
-              <button className="ml-2 font-bold text-violet-400" onClick={() => setConfigMsg(null)}>×</button>
-            </div>
-          )}
-          <div className="min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-gutter:stable]">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 [scrollbar-gutter:stable]">
+            {configMsg && (
+              <div className="mb-2 rounded border border-violet-800/60 bg-violet-950/50 px-2.5 py-1.5 text-[9px] leading-4 text-violet-200">
+                {configMsg}
+                <button className="ml-2 font-bold text-violet-400" onClick={() => setConfigMsg(null)}>×</button>
+              </div>
+            )}
             {tab === "hier" && (
               <>
                 {selNode && tf && (
