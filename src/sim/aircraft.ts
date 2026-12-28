@@ -309,6 +309,31 @@ export function computeMassKg(
   return { totalKg: spec.dryMass + fuelKg + weaponsKg, fuelKg, weaponsKg };
 }
 
+/**
+ * Consumo de combustível (kg/s).
+ * Arcade: ritmo de gameplay de sempre (fração do tanque/s) — caça esvazia
+ * em ~15–19 min de cruzeiro, ~5 min em pós-combustão.
+ * Realista (arcade desligado): fluxo pelo empuxo real via TSFC típico —
+ * jato seco ~0,85 kg/(kgf·h), pós-combustão ~2,1, hélice ~0,45 — mais um
+ * piso de marcha lenta proporcional ao tamanho do tanque. Ex.: F-16
+ * (3.200 kg) cruzeiro ~15 kN ≈ 0,36 kg/s ≈ 2,5 h; militar seco cheio
+ * ≈ 29 min; pós-combustão cheia ≈ 7 min (como no real).
+ */
+export function fuelFlowKgPerSec(
+  spec: Pick<AircraftSpec, "fuelKg" | "propeller">,
+  o: { thrustN: number; afterburner: boolean; throttle: number; rpmFrac: number; arcade: boolean }
+): number {
+  const rpm = Math.max(0, Math.min(1, o.rpmFrac));
+  if (rpm <= 0) return 0;
+  if (o.arcade) {
+    return spec.fuelKg * (0.00035 + o.throttle * 0.0009 + (o.afterburner ? 0.0022 : 0)) * rpm;
+  }
+  const tsfc = spec.propeller ? 0.45 : o.afterburner ? 2.1 : 0.85; // kg/(kgf·h)
+  const byThrust = (Math.max(0, o.thrustN) / 9.81) * (tsfc / 3600);
+  const idleFloor = spec.fuelKg * 0.000025 * rpm; // F-16 ≈ 0,08 kg/s parado
+  return Math.max(byThrust, idleFloor);
+}
+
 export const WEAPON_LABEL: Record<WeaponKind, string> = {
   cannon: "CANHÃO",
   bomb: "BOMBA MK-82",

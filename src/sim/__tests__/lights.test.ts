@@ -113,3 +113,33 @@ test("intensidade por luz multiplica o brilho global (furtiva fraca x comercial 
   assert.equal(pico(padrao), 3.5);
   applyLightBrightness(scene, 1); // restaura p/ não vazar p/ outros testes
 });
+
+test("HDR/halo por luz: navegação sem HDR/halo, strobe com tudo; antigo = atual", async () => {
+  const { clampLightHalo, lightLensColor } = await import("../models");
+  assert.equal(clampLightHalo(undefined), 1);
+  assert.equal(clampLightHalo(Number.NaN), 1);
+  assert.equal(clampLightHalo(-1), 0);
+  assert.equal(clampLightHalo(99), 3);
+  // sem HDR: pico 1, abaixo do bloom (sem flash); com HDR: pico do tipo
+  assert.equal(Math.max(...lightLensColor("nav", "#ff2a2a", false)), 1);
+  assert.ok(Math.max(...lightLensColor("nav", "#ff2a2a", false)) < BLOOM_THRESHOLD);
+  assert.equal(Math.max(...lightLensColor("strobe", "#ffffff", true)), 8);
+  assert.equal(Math.max(...lightLensColor("strobe", "#ffffff")), 8); // ausente = ligado
+  setLightBrightness(1);
+  const nav = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, hdr: false, haloScale: 0 });
+  assert.equal(nav.children.length, 1, "halo 0% = sem sprite de halo");
+  const nc = ((nav.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color;
+  assert.equal(Math.max(nc.r, nc.g, nc.b), 1);
+  const strobe = aircraftLightGroup({ kind: "strobe", color: "#ffffff", span: 10, hdr: true, haloScale: 2 });
+  assert.equal(strobe.children.length, 2);
+  assert.equal(((strobe.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color.r, 8);
+  assert.equal((strobe.children[1] as THREE.Sprite).scale.x, lightHaloSize("strobe", 10) * 2);
+  const padrao = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10 });
+  assert.equal(padrao.children.length, 2, "sem hdr/halo = comportamento atual");
+  assert.equal((padrao.children[1] as THREE.Sprite).scale.x, lightHaloSize("nav", 10));
+  // intensidade e brilho global continuam multiplicando com HDR desligado
+  const fraca = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, hdr: false, haloScale: 0.5, intensity: 0.5 });
+  const fc = ((fraca.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial).color;
+  assert.equal(Math.max(fc.r, fc.g, fc.b), 0.5);
+  assert.equal((fraca.children[1] as THREE.Sprite).scale.x, lightHaloSize("nav", 10) * 0.5);
+});

@@ -101,6 +101,23 @@ export interface ManifestLight {
    * No voo multiplica o brilho global das Opções.
    */
   intensity?: number;
+  /**
+   * Lente HDR (pico 7–9, passa do bloom e dá flash/glow). Ausente/true =
+   * comportamento atual. false = lente com cor normal (pico 1, sem flash) —
+   * ex.: navegação discreta, enquanto o strobe mantém o HDR.
+   */
+  hdr?: boolean;
+  /**
+   * Tamanho do halo desta luz (1 = 100%, padrão dos manifestos antigos;
+   * 0 = sem halo). Multiplica o diâmetro padrão pelo tipo/envergadura.
+   */
+  halo?: number;
+  /**
+   * Luz habilitada (ausente/true = ligada, manifestos antigos). false =
+   * desligada no TESTAR LUZES e no voo — testar/configurar uma de cada vez
+   * sem apagar o ponto.
+   */
+  enabled?: boolean;
 }
 
 /** Faixa da intensidade por luz: 0% (apagada) a 300%. */
@@ -109,6 +126,14 @@ export function clampLightIntensity(v: number | undefined | null): number {
   return typeof v === "number" && Number.isFinite(v)
     ? Math.min(LIGHT_INTENSITY.max, Math.max(LIGHT_INTENSITY.min, v))
     : LIGHT_INTENSITY.default;
+}
+
+/** Faixa do tamanho do halo por luz: 0% (sem halo) a 300%. */
+export const LIGHT_HALO = { min: 0, max: 3, default: 1 } as const;
+export function clampLightHalo(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_HALO.max, Math.max(LIGHT_HALO.min, v))
+    : LIGHT_HALO.default;
 }
 
 /** Direção padrão do feixe de pouso/táxi: frente, ~7° para baixo. */
@@ -577,6 +602,23 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       } else {
         v.warn(`lights[${i}].intensity`, "intensidade inválida — ignorada, vale 100%");
       }
+    }
+    if (r.hdr !== undefined && r.hdr !== null) {
+      if (typeof r.hdr === "boolean") li.hdr = r.hdr;
+      else v.warn(`lights[${i}].hdr`, "lente HDR inválida — ignorada, vale ligada");
+    }
+    if (r.halo !== undefined && r.halo !== null) {
+      if (typeof r.halo === "number" && Number.isFinite(r.halo)) {
+        const ch = clampLightHalo(r.halo);
+        if (ch !== r.halo) v.warn(`lights[${i}].halo`, "tamanho do halo fora de 0..3 (0%..300%) — ajustado ao limite");
+        li.halo = ch;
+      } else {
+        v.warn(`lights[${i}].halo`, "tamanho do halo inválido — ignorado, vale 100%");
+      }
+    }
+    if (r.enabled !== undefined && r.enabled !== null) {
+      if (typeof r.enabled === "boolean") li.enabled = r.enabled;
+      else v.warn(`lights[${i}].enabled`, "liga/desliga inválido — ignorado, vale ligada");
     }
     return li;
   });

@@ -4,7 +4,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
-import { byId, computeMassKg, type AircraftSpec, type WeaponKind } from "./aircraft";
+import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
 import { applyLightBrightness, beaconOnAt, buildAircraft, makeLabel, strobeOnAt, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
@@ -2044,7 +2044,12 @@ export class FlightEngine {
     // sem empuxo com motor desligado/parando (some conforme o RPM cai)
     T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
     if (this.fuel <= 0) T = 0;
-    if (this.rpm > 0.03) this.fuel = Math.max(0, this.fuel - dt * (0.00035 + this.throttle * 0.0009 + (ab ? 0.0022 : 0)) * clamp(this.rpm / IDLE_RPM, 0, 1));
+    // consumo: arcade = ritmo rápido de gameplay; realista = fluxo pelo
+    // empuxo (TSFC) — autonomia de horas em cruzeiro, minutos em PC.
+    if (this.rpm > 0.03 && s.fuelKg > 0) {
+      const flow = fuelFlowKgPerSec(s, { thrustN: T, afterburner: ab, throttle: this.throttle, rpmFrac: clamp(this.rpm / IDLE_RPM, 0, 1), arcade });
+      this.fuel = Math.max(0, this.fuel - (dt * flow) / s.fuelKg);
+    }
 
     // ---- MODELO DE VOO POR PONTOS + contato com o solo por pontos
     // (flightModel.ts: blade element simplificado, corpo rígido com massa
@@ -2114,7 +2119,7 @@ export class FlightEngine {
     this.onGroundNow = ev.gearContact || ev.bellyContact;
     this.gearCompression += (ev.compression - this.gearCompression) * Math.min(1, 14 * dt);
     this.gForce = ev.gForce;
-    this.stallFlag = ev.stalled || (alpha > s.aStall * 0.92 && V < s.stallSpeed * Math.sqrt(m / s.mass) * 1.4 && !touching);
+    this.stallFlag = !touching && (ev.stalled || (alpha > s.aStall * 0.92 && V > Math.max(8, s.stallSpeed * 0.35) && V < s.stallSpeed * Math.sqrt(m / s.mass) * 1.4)); // sem estol parado no solo/táxi lento
     if (!arcade && !touching && this.gForce > s.gLimit * 1.2) {
       this.applyDamage((this.gForce - s.gLimit * 1.2) * 6 * dt, null, "falha estrutural por excesso de G");
       if (this.crashed) return;

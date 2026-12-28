@@ -34,7 +34,7 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, clampLightIntensity, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, clampLightIntensity, clampLightHalo, type ManifestEmitter, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
@@ -1322,6 +1322,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
     const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
     for (const l of lights) {
+      if (l.enabled === false) continue; // desligada: testar uma de cada vez
       const node = l.node ? e.model.getObjectByName(l.node) : null;
       const pos = node ? node.getWorldPosition(new THREE.Vector3()) : root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2]));
       const color = new THREE.Color(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"));
@@ -1330,7 +1331,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const bulb = aircraftLightGroup({
         kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
         span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-        depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity),
+        depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
       });
       bulb.position.copy(pos);
       group.add(bulb);
@@ -2118,7 +2119,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Cada luz tem intensidade própria (0–300%): furtiva bem fraca, comercial bem forte — ajuste com TESTAR LUZES ligado e veja na hora. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. Ajuste com TESTAR LUZES ligado e veja na hora. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
                   <button
                     onClick={() => setTestLights((v) => !v)}
                     className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
@@ -2172,6 +2173,35 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, intensity: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
                               className="w-12 rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
                               aria-label={`Intensidade da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center gap-2">
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Liga/desliga só esta luz (TESTAR LUZES e voo) — testar uma de cada vez sem apagar o ponto">
+                            <input type="checkbox" checked={l.enabled !== false} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, enabled: e.target.checked } : x)))} className="accent-emerald-400" aria-label={`Luz ${i + 1} ligada`} />
+                            LIGADA
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Lente HDR: brilho acima do normal, passa do bloom e dá flash/glow (strobe). Desligada = cor normal, sem flash (navegação discreta)">
+                            <input type="checkbox" checked={l.hdr !== false} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, hdr: e.target.checked } : x)))} className="accent-amber-400" aria-label={`Lente HDR da luz ${i + 1}`} />
+                            LENTE HDR
+                          </label>
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Com TESTAR LUZES ligado, muda na hora">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">HALO</span>
+                          <input
+                            type="range" min={0} max={300} step={5}
+                            value={Math.round(clampLightHalo(l.halo) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, halo: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-sky-400"
+                            aria-label={`Tamanho do halo da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={0} max={300} step={5}
+                              value={Math.round(clampLightHalo(l.halo) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, halo: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
+                              className="w-12 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
+                              aria-label={`Tamanho do halo da luz ${i + 1} em porcentagem`}
                             />%
                           </span>
                         </div>

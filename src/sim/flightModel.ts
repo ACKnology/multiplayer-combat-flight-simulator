@@ -84,7 +84,7 @@ export function deriveParams(s: FlightSpec): FlightParams {
     noseGearZ: -0.32 * s.length,
     mainGearZ: 0.06 * s.length, // trem principal atrás do CG: o peso segura o nariz
     inertia: v3(kxx * kxx, kyy * kyy, (kxx * kxx + kyy * kyy) * 0.95),
-    elevMax: 0.48 * clamp(s.pitchRate / 1.1, 0.55, 1.3),
+    elevMax: 0.22 * clamp(s.pitchRate / 1.1, 0.55, 1.3),
     ailMax: 0.14 * clamp(s.rollRate / 3.0, 0.5, 1.25),
     rudMax: 0.42 * clamp(s.yawRate / 0.6, 0.6, 1.3),
     qAuth: 0.5 * 1.225 * (2.6 * s.stallSpeed) ** 2,
@@ -102,6 +102,19 @@ export function jetThrustFactor(sigma: number, mach: number): number {
   const m2 = Math.max(0, mach) ** 2;
   const ram = 1 + 0.55 * (m2 / (1 + m2)) * (1 - Math.min(1, sig));
   return Math.pow(sig, 0.85) * ram;
+}
+
+/**
+ * Aviso/estado de estol: só em VOO de verdade. Parado no solo ou em táxi
+ * lento o alfa calculado é lixo (vento de través/trás com u≈0 ou negativo
+ * joga atan2 p/ perto de ±π) — era o "estolando parado" relatado.
+ * Exige: sem contato, escoamento frontal de verdade (u acima de fração da
+ * velocidade de estol) e alfa acima do crítico.
+ */
+export function stallWarning(o: { alpha: number; aStall: number; forwardAirspeed: number; stallSpeed: number; contact: boolean; arcade?: boolean }): boolean {
+  if (o.arcade || o.contact) return false;
+  if (!(o.forwardAirspeed > Math.max(8, o.stallSpeed * 0.35))) return false;
+  return o.alpha > o.aStall;
 }
 
 /** Velocidade de estol (m/s) para uma massa, flap e densidade dados. */
@@ -307,7 +320,7 @@ export function stepFlight(
       fB.y = (L * uu - D * -vb.y) / spd;
       fB.z = (L * -vb.y + D * uu) / spd;
       addForceBody(r, fB);
-      if (side === 1) ev.stalled = !inp.arcade && alpha > aStall && V > 5;
+      if (side === 1) ev.stalled = stallWarning({ alpha, aStall, forwardAirspeed: u, stallSpeed: s.stallSpeed, contact: ev.contact, arcade: inp.arcade });
     }
     ev.liftN = liftTotal;
 
@@ -324,7 +337,7 @@ export function stepFlight(
       // autoridade do profundor cai forte com q (FBW): em alta velocidade
       // deflexão pequena já gera o momento todo — sem isso o torque do
       // estabilizador atropela o servo e enfia o nariz no estol a 9G+.
-      const authElev = clamp(((1.6 * s.stallSpeed) / Math.max(V, 1)) ** 2, 0.06, 1) * inp.controlEff;
+      const authElev = clamp(((1.6 * s.stallSpeed) / Math.max(V, 1)) ** 2, 0.06, 0.6) * inp.controlEff;
       let dElev = inp.pitch * p.elevMax * authElev * (inp.dmg?.elevEff ?? 1);
       if (s.gLimit >= 7.5 && inp.pitch > 0 && !inp.arcade) {
         // LIMITADOR FBW de G/alfa: permite puxar até o G da spec (9G no
@@ -390,10 +403,26 @@ export function stepFlight(
     // Só em voo (no solo quem manda é o contato — tonneau continua
     // impossível), autoridade cresce com a velocidade e cai com dano.
     if (!contactProbe(st, s, p, inp, env)) {
-      const fbw = clamp(V / (1.15 * s.stallSpeed), 0.12, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
+      const fbw = clamp(V / (1.15 * s.stallSpeed), 0.3, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
       const gRate = (s.gLimit * G) / Math.max(V, 45); // taxa de arfagem p/ o G limite
-      let pitchDes = inp.pitch * Math.min(s.pitchRate, Math.max(0.35, gRate));
-      if (!inp.arcade && alpha > aStall && pitchDes > 0) pitchDes = Math.min(pitchDes, 0.08); // não puxa p/ dentro do estol
+      let pitchDes = inp.pitch * Math.min(s.pitchRate, Math.max(0.5, gRate * 1.5));
+      // TRIM DE ALFA (mãos fora): sem isto o rate-command puro (taxa zero)
+      // perdia p/ o momento aerodinâmico do trim fixo — o nariz subia sem
+      // parar, alfa assentava ~6-7° com sustentação 2,7× o peso, a aeronave
+      // trepava, sangrava velocidade e estolava mesmo embicada (relato do
+      // Chris). Como no modelo antigo, sem comando o FBW busca o alfa de
+      // 1G p/ a velocidade/peso atuais; comando do piloto vence a tendência.
+      const clReq1G = (massKg * G) / Math.max(1, q * s.wingArea);
+      const aTrim1G = clamp(a0 + clReq1G / aWing, a0, aStall * 0.45);
+      const trimRate = u > Math.max(8, s.stallSpeed * 0.35) ? clamp(-0.9 * (alpha - aTrim1G), -0.25, 0.25) : 0; // suave; sem escoamento frontal não inventa trim
+      pitchDes += (1 - Math.min(1, Math.abs(inp.pitch) / 0.3)) * trimRate;
+      // limitador de alfa suave (FBW): a puxada morre ao aproximar do
+      // crítico e vira embicada leve além dele — sem isto a rotação na
+      // decolagem levava o alfa a 22° e a velocidade estagnava no estol
+      if (!inp.arcade && pitchDes > 0 && V < 1.6 * s.stallSpeed) {
+        pitchDes *= clamp((aStall * 0.92 - alpha) / (aStall * 0.32), 0, 1);
+        if (alpha > aStall) pitchDes = Math.min(pitchDes, -0.15);
+      }
       // segurando no limite G: passou do limite, o FBW alivia a puxada
       // taxa comandada também respeita o alfa do G limite (senão o servo
       // enfia o nariz no estol e sangra energia mesmo com o profundor limitado)
@@ -425,7 +454,7 @@ export function stepFlight(
       };
       const elevEff = inp.dmg?.elevEff ?? 1, rudEff = inp.dmg?.rudEff ?? 1;
       const wingEff = Math.min(inp.dmg?.liftL ?? 1, inp.dmg?.liftR ?? 1);
-      servo("x", pitchDes, 30, 20, elevEff * elevEff);
+      servo("x", pitchDes, 120, 60, elevEff * elevEff); // autoridade p/ embicar e sair do estol em baixa velocidade
       servo("z", rollDes, 7, 9, wingEff * wingEff);
       // servo de guinada mais firme nos caças (segura a taxa comandada
       // contra o cata-vento da deriva); demais aeronaves como estavam
@@ -562,10 +591,15 @@ export function stepFlight(
     // compensador automático lento: mãos fora do manche, ajusta a
     // incidência do estabilizador p/ zerar o momento de arfagem (trim).
     if (!ev.contact && Math.abs(inp.pitch) < 0.05 && V > s.stallSpeed * 0.8 && !ev.stalled) {
-      st.trim = clamp(st.trim + clamp(Tq.x / Math.max(1, q * p.tailArea * p.tailZ), -1, 1) * 0.15 * h, -0.18, 0.04);
+      // aprende pelo erro de alfa (o torque total inclui o servo, que já
+      // equilibra o momento — aprender por ele não movia o trim nunca)
+      const clReq1G = (massKg * G) / Math.max(1, q * s.wingArea);
+      const aTrim1G = clamp(a0 + clReq1G / aWing, a0, aStall * 0.92);
+      st.trim = clamp(st.trim + clamp(alpha - aTrim1G, -1, 1) * 1.2 * h, -0.25, 0.12);
     }
   }
 
+  if (ev.contact) ev.stalled = false; // tocou o solo: sem estol parado/táxi
   ev.normalFrac = clamp(normalSum / (massKg * G), 0, 1.6);
   ev.compression = clamp(maxPen / 0.4, 0, 1);
   ev.gForce = ev.contact ? 1 + ev.compression * 0.8 : clamp(ev.liftN / (massKg * G), -3, 12);

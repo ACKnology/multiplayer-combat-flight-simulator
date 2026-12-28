@@ -827,3 +827,35 @@ test("intensidade por luz: persiste, clamp com aviso, inválida/antiga = 100%", 
   assert.equal(r2.ok, true, "intensidade inválida não invalida a versão");
   assert.equal(r2.manifest!.lights[0].intensity, undefined);
 });
+
+test("HDR/halo/liga-desliga por luz: persiste, clamp/aviso, inválido/antigo = atual", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "nav-discreta", kind: "nav", position: [5, 0, 0], node: null, hdr: false, halo: 0 },
+    { id: "strobe-forte", kind: "strobe", position: [-5, 0, 0], node: null, hdr: true, halo: 2, enabled: true },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, halo: 99 },
+    { id: "desligada", kind: "taxi", position: [0, 0, 5], node: null, enabled: false },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].hdr, false);
+  assert.equal(r.manifest!.lights[0].halo, 0);
+  assert.equal(r.manifest!.lights[1].hdr, true);
+  assert.equal(r.manifest!.lights[1].halo, 2);
+  assert.equal(r.manifest!.lights[1].enabled, true);
+  assert.equal(r.manifest!.lights[2].halo, 3, "halo acima de 300% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].enabled, false);
+  assert.equal(r.manifest!.lights[4].hdr, undefined, "antigo sem hdr = ligado");
+  assert.equal(r.manifest!.lights[4].halo, undefined, "antigo sem halo = 100%");
+  assert.equal(r.manifest!.lights[4].enabled, undefined, "antigo sem enabled = ligada");
+  assert.ok(r.warnings.some((w) => w.path.includes("halo")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, hdr: "sim" as never, halo: "grande" as never, enabled: "talvez" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "hdr/halo/enabled inválidos não invalidam a versão");
+  assert.equal(r2.manifest!.lights[0].hdr, undefined);
+  assert.equal(r2.manifest!.lights[0].halo, undefined);
+  assert.equal(r2.manifest!.lights[0].enabled, undefined);
+  assert.ok(r2.warnings.length >= 3);
+});

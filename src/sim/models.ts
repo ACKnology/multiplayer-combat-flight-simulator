@@ -257,6 +257,19 @@ export function lightHdrColor(kind: AircraftLightKind, color?: string | number |
   return [c.r * k, c.g * k, c.b * k];
 }
 
+/** cor da lente conforme a opção HDR da luz: ligada = pico HDR do tipo; desligada = cor normal (pico 1, sem flash/bloom) */
+export function lightLensColor(kind: AircraftLightKind, color?: string | number | [number, number, number], hdr = true): [number, number, number] {
+  const c = lightHdrColor(kind, color);
+  if (hdr) return c;
+  const peak = Math.max(c[0], c[1], c[2]);
+  return peak > 1e-4 ? [c[0] / peak, c[1] / peak, c[2] / peak] : c;
+}
+
+/** tamanho do halo por luz (Inspector): 0..3, ausente/inválido = 1 (100%); 0 = sem halo */
+export function clampLightHalo(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(3, Math.max(0, v as number)) : 1;
+}
+
 /** diâmetro do halo (m) pela envergadura — mesma proporção do procedural (nav = meia-envergadura × 0,55) */
 export function lightHaloSize(kind: AircraftLightKind, span: number): number {
   const s = Number.isFinite(span) && span > 0 ? span : 10;
@@ -348,11 +361,15 @@ export interface AircraftLightOptions {
   brightness?: number;
   /** intensidade própria desta luz (0..3, padrão 1) — multiplica o brilho global */
   intensity?: number;
+  /** lente HDR (padrão true); false = cor normal, sem flash/bloom */
+  hdr?: boolean;
+  /** tamanho do halo (0..3, padrão 1); 0 = sem halo */
+  haloScale?: number;
 }
 
 /** lente HDR + halo aditivo — o halo é o que torna a luz visível a quilômetros */
 export function aircraftLightGroup(o: AircraftLightOptions): THREE.Group {
-  const c = lightHdrColor(o.kind, o.color);
+  const c = lightLensColor(o.kind, o.color, o.hdr !== false);
   const g = new THREE.Group();
   const r = o.bulbRadius ?? (o.kind === "beacon" ? 0.14 : o.kind === "strobe" || o.kind === "landing" || o.kind === "taxi" ? 0.12 : 0.1);
   const brightness = o.brightness === undefined ? currentLightBrightness : clampLightBrightness(o.brightness);
@@ -363,9 +380,14 @@ export function aircraftLightGroup(o: AircraftLightOptions): THREE.Group {
     (lens.material as THREE.MeshBasicMaterial).depthTest = false;
     (lens.material as THREE.MeshBasicMaterial).transparent = true;
   }
-  const halo = haloSprite(c, o.haloSize ?? lightHaloSize(o.kind, o.span ?? 10), o.depthTest !== false, brightness, intensity);
-  if (o.renderOrder !== undefined) { lens.renderOrder = o.renderOrder; halo.renderOrder = o.renderOrder; }
-  g.add(lens, halo);
+  const haloScale = clampLightHalo(o.haloScale);
+  g.add(lens);
+  if (haloScale > 0) {
+    const halo = haloSprite(c, (o.haloSize ?? lightHaloSize(o.kind, o.span ?? 10)) * haloScale, o.depthTest !== false, brightness, intensity);
+    if (o.renderOrder !== undefined) halo.renderOrder = o.renderOrder;
+    g.add(halo);
+  }
+  if (o.renderOrder !== undefined) lens.renderOrder = o.renderOrder;
   return g;
 }
 

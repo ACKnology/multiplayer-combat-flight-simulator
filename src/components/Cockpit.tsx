@@ -290,6 +290,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
   return (
     <div className="pointer-events-none absolute bottom-14 left-1/2 z-10 flex -translate-x-1/2 items-center divide-x divide-emerald-900/60 rounded-md border border-emerald-900/70 bg-[#04120a]/70 py-1 backdrop-blur-sm">
       {item("IAS", `${fmt(snap.ias)} kt`, snap.stall)}
+      {item("MACH", snap.mach.toFixed(2), snap.mach >= 1)}
       {item("ALT", `${fmt(snap.altFt)} ft`)}
       {item("V/S", `${snap.vsFpm >= 0 ? "+" : ""}${fmt(snap.vsFpm)}`)}
       {item("PROA", `${String(Math.round(snap.headingDeg) % 360).padStart(3, "0")}°`)}

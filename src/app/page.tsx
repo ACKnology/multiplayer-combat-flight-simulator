@@ -718,7 +718,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                 <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${arcade ? "left-[18px]" : "left-0.5"}`} />
               </span>
             </button>
-            <p className="mt-1.5 text-[10px] leading-4 text-slate-500">{arcade ? "Física assistida, pousos tolerantes e auto-nivelamento." : "Física realista: estol, fator G, peso de combustível/armas, amortecedores e torre cobrando autorizações."}</p>
+            <p className="mt-1.5 text-[10px] leading-4 text-slate-500">{arcade ? "Física assistida, pousos tolerantes, auto-nivelamento e consumo de combustível rápido (gameplay)." : "Física realista: estol, fator G, peso de combustível/armas, amortecedores, torre cobrando autorizações e consumo de combustível realista (autonomia de horas em cruzeiro)."}</p>
 
             <button onClick={start} className="mt-4 w-full rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 py-3.5 font-display text-base font-black tracking-[0.25em] text-slate-950 shadow-[0_8px_30px_rgba(245,158,11,0.35)] transition hover:brightness-110 active:scale-[0.98]">
               ▶ DECOLAR DE {ap.icao}

@@ -403,3 +403,69 @@ test("custom caça com teto herdado baixo ganha teto coerente com o desempenho",
   });
   assert.equal(lento.ceilingFt, 12000);
 });
+
+test("sem estol parado no solo/táxi lento (vento de través/trás não é estol)", async () => {
+  const { stallWarning } = await import("../flightModel");
+  const base = { aStall: 0.42, stallSpeed: 62 };
+  // parado: alfa lixo perto de π, escoamento frontal ~0/negativo
+  assert.equal(stallWarning({ ...base, alpha: 3.0, forwardAirspeed: 0, contact: true }), false);
+  assert.equal(stallWarning({ ...base, alpha: 3.0, forwardAirspeed: -6, contact: false }), false);
+  assert.equal(stallWarning({ ...base, alpha: 1.2, forwardAirspeed: 5, contact: false }), false, "táxi lento");
+  assert.equal(stallWarning({ ...base, alpha: 0.6, forwardAirspeed: 50, contact: true }), false, "corrida no solo");
+  // em voo de verdade, alfa acima do crítico: estol
+  assert.equal(stallWarning({ ...base, alpha: 0.6, forwardAirspeed: 50, contact: false }), true);
+  assert.equal(stallWarning({ ...base, alpha: 0.2, forwardAirspeed: 50, contact: false }), false);
+  // integração: parado no solo com vento forte de través/trás não estola
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  for (const wind of [{ x: 14, y: 0, z: 0 }, { x: 0, y: 0, z: -14 }, { x: -10, y: 3, z: -10 }]) {
+    const st = groundState("f16", 0);
+    let ev: FlightEvents | null = null;
+    for (let t = 0; t < 1; t += 1 / 60) {
+      ev = stepFlight(st, spec, p, m, { ...baseInp, brake: true }, { ...env, wind }, 1 / 60);
+      assert.equal(ev.stalled, false, `vento ${JSON.stringify(wind)} parado não pode estolar`);
+    }
+    assert.equal(ev!.contact, true);
+  }
+  // táxi lento (8 m/s) também não
+  const st = groundState("f16", 8);
+  const { ev } = run("f16", st, 0.5, () => ({ thrustN: 20000 }));
+  assert.equal(ev.stalled, false);
+});
+
+test("mãos fora não trepa nem estola: FBW busca alfa de 1G e turbina acelera", () => {
+  const st = airState(180, 0.04, 1000);
+  const { ev } = run("f16", st, 10, () => ({ thrustN: byId("f16").abThrust, gearPos: 0 }), computeMassKg(byId("f16"), 0.6, byId("f16").loadout).totalKg);
+  assert.ok(ev.alpha < 0.09, `alfa mãos-fora=${(ev.alpha * 57.3).toFixed(1)}° (antes assentava ~6,4° com 2,7× o peso)`);
+  assert.ok(Math.hypot(st.vel.x, st.vel.y, st.vel.z) > 215, `AB acelera: V=${Math.hypot(st.vel.x, st.vel.y, st.vel.z).toFixed(0)}`);
+  assert.equal(ev.stalled, false);
+});
+
+test("embicar sai do estol rápido (sem estol embicado)", () => {
+  const st: FlightState = { pos: { x: 0, y: 1000, z: 0 }, vel: { x: 0, y: -10, z: -45 }, quat: quatPitch(0.5), omega: { x: 0, y: 0, z: 0 }, trim: -0.085 };
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 0.6, spec.loadout).totalKg;
+  let ev: FlightEvents | null = null;
+  let stalledAfter1s = false;
+  for (let t = 0; t < 3; t += 1 / 60) {
+    ev = stepFlight(st, spec, p, m, { ...baseInp, thrustN: spec.abThrust, gearPos: 0, pitch: t < 1.5 ? -1 : 0 }, env, 1 / 60);
+    if (t > 1 && ev.stalled) stalledAfter1s = true;
+  }
+  assert.equal(stalledAfter1s, false, "embicou: estol tem que sair em <1 s");
+  assert.ok(Math.hypot(st.vel.x, st.vel.y, st.vel.z) > 65, "velocidade volta");
+});
+
+import { fuelFlowKgPerSec } from "../aircraft";
+test("consumo: arcade rápido, realista com autonomia de verdade", () => {
+  const f16 = byId("f16");
+  const cruise = { thrustN: 15000, afterburner: false, throttle: 0.6, rpmFrac: 1 };
+  const realH = f16.fuelKg / fuelFlowKgPerSec(f16, { ...cruise, arcade: false }) / 3600;
+  assert.ok(realH > 2 && realH < 3.5, `cruzeiro realista ${realH.toFixed(2)} h`);
+  const arcMin = f16.fuelKg / fuelFlowKgPerSec(f16, { ...cruise, arcade: true }) / 60;
+  assert.ok(arcMin > 12 && arcMin < 22, `cruzeiro arcade ${arcMin.toFixed(1)} min`);
+  const abMin = f16.fuelKg / fuelFlowKgPerSec(f16, { thrustN: f16.abThrust, afterburner: true, throttle: 1, rpmFrac: 1, arcade: false }) / 60;
+  assert.ok(abMin > 4 && abMin < 10, `PC realista ${abMin.toFixed(1)} min`);
+  assert.equal(fuelFlowKgPerSec(f16, { ...cruise, rpmFrac: 0, arcade: false }), 0);
+});
