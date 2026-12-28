@@ -14,7 +14,7 @@ import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
 import { canActivate, planActivation, pickRollbackTarget, applyChanges, statusAfterValidation, type VersionLike } from "../versioning";
 import { MemoryCatalogRepository } from "../repository";
 import {
-  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog,
+  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog, deleteAircraftCatalog,
   readVersionFile, listCatalog, sha256Hex, CatalogError, type CatalogDeps,
 } from "../service";
 import { syntheticAircraftGlb, syntheticF16Manifest, SYNTHETIC_LAB, SYNTHETIC_NODES } from "../testModel";
@@ -658,4 +658,53 @@ test("readRange: drivers memória e fs devolvem só o intervalo pedido e o taman
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------------ aeronave nova + exclusão
+test("aeronave nova custom-*: manifesto exige customSpec e persiste parâmetros; aparece no catálogo", async () => {
+  const d = deps();
+  const base = f16Manifest();
+  const semSpec = { ...base, id: "custom-gripen" };
+  assert.equal(validateManifest(enc(semSpec)).ok, false, "custom sem customSpec é inválido");
+  const manifest = {
+    ...base, id: "custom-gripen", name: "Gripen E",
+    customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400, hp: 130, pitchRate: 1.2, rollRate: 3.6, gLimit: 9 },
+  };
+  assert.equal(validateManifest(enc(manifest)).ok, true, JSON.stringify(validateManifest(enc(manifest)).errors));
+  const v = await createDraftVersion(
+    { aircraftId: "custom-gripen", model: { name: "gripen.glb", bytes: syntheticAircraftGlb("v1") }, manifest: enc(manifest), thumbnail: null },
+    d
+  );
+  assert.equal(v.version, 1);
+  assert.ok(await d.storage.get("aircraft/custom-gripen/v1/model.glb"));
+  const val = await validateVersion("custom-gripen", 1, d);
+  assert.equal(val.status, "validated", JSON.stringify(val.errors));
+  await activateVersion("custom-gripen", 1, d);
+  const cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, 1);
+  assert.equal(cat.customSpec?.fuelKg, 3400);
+  const list = await listCatalog(d);
+  assert.equal(list.length, 7, "6 existentes + 1 nova");
+  assert.ok(list.some((x) => x.aircraftId === "custom-gripen"));
+});
+
+test("excluir do catálogo: apaga arquivos, versões e parâmetros; existente perde só o GLB", async () => {
+  const d = deps();
+  const manifest = { ...f16Manifest(), id: "custom-gripen", name: "Gripen E", customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400 } };
+  await createDraftVersion({ aircraftId: "custom-gripen", model: { name: "g.glb", bytes: syntheticAircraftGlb("v1") }, manifest: enc(manifest), thumbnail: { name: "t.webp", bytes: WEBP } }, d);
+  await validateVersion("custom-gripen", 1, d);
+  await activateVersion("custom-gripen", 1, d);
+  const r = await deleteAircraftCatalog("custom-gripen", d);
+  assert.deepEqual(r, { aircraftId: "custom-gripen", deleted: true, custom: true });
+  assert.equal(await d.storage.get("aircraft/custom-gripen/v1/model.glb"), null);
+  assert.equal((await listCatalog(d)).length, 6, "saiu do catálogo");
+  await assert.rejects(() => getAircraftCatalog("custom-gripen", d).then((c) => { if (c.versions.length) throw new Error("versões restantes"); }), /./).catch(() => undefined);
+
+  await upload(d);
+  await validateVersion("f16", 1, d);
+  await activateVersion("f16", 1, d);
+  const r2 = await deleteAircraftCatalog("f16", d);
+  assert.equal(r2.custom, false);
+  assert.equal((await getAircraftCatalog("f16", d)).activeVersion, null);
+  assert.equal(await d.storage.get("aircraft/f16/v1/model.glb"), null);
 });

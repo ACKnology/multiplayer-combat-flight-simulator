@@ -315,9 +315,26 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     const len = Math.max(1, m.dimensions.length || spec.length);
     const bulb = THREE.MathUtils.clamp(len * 0.012, 0.08, 0.35);
     const lights = { nav: [] as THREE.Object3D[], beacons: [] as THREE.Object3D[], strobes: [] as THREE.Object3D[], landing: [] as THREE.Object3D[] };
-    for (const l of m.lights) {
+    // Sem pontos de luz no manifesto: luzes procedurais padrão pela caixa do
+    // modelo (pontas de asa, cauda, dorso, nariz) — nunca ficam escondidas.
+    // O usuário pode reposicionar cada ponto no Inspector (aba LABORATÓRIO).
+    const manifestLights = m.lights.length ? m.lights : (() => {
+      const b = new THREE.Box3().setFromObject(align);
+      const c = b.getCenter(new THREE.Vector3());
+      const at = (x: number, y: number, z: number) => ({ position: [x, y, z] as [number, number, number], node: null });
+      return [
+        { id: "nav-left", kind: "nav" as const, color: "#ff2a2a", ...at(b.min.x, c.y, c.z) },
+        { id: "nav-right", kind: "nav" as const, color: "#22ff55", ...at(b.max.x, c.y, c.z) },
+        { id: "nav-tail", kind: "nav" as const, color: "#ffffff", ...at(c.x, c.y, b.max.z) },
+        { id: "beacon-top", kind: "beacon" as const, color: "#ff3b1f", ...at(c.x, b.max.y, c.z) },
+        { id: "strobe-left", kind: "strobe" as const, color: "#ffffff", ...at(b.min.x, c.y, c.z) },
+        { id: "strobe-right", kind: "strobe" as const, color: "#ffffff", ...at(b.max.x, c.y, c.z) },
+        { id: "landing-nose", kind: "landing" as const, color: "#fff4e0", ...at(c.x, b.min.y + (b.max.y - b.min.y) * 0.25, b.min.z) },
+      ];
+    })();
+    for (const l of manifestLights) {
       const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, 10, 8), glowMat(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : "#ffffff")));
-      mesh.position.copy(livePoint(l.position, l.node));
+      mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
       (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);

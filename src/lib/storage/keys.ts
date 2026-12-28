@@ -10,12 +10,12 @@
  * existentes, versões inteiras e nomes de arquivo da lista branca — isolando
  * cada aeronave em sua "pasta" e impedindo path traversal.
  */
-import { isCatalogAircraftId } from "@/lib/aircraft/catalog/manifest";
+import { isAircraftAssetId } from "@/lib/aircraft/catalog/manifest";
 
 export type AssetFile = "model.glb" | "manifest.json" | "thumbnail.webp" | "thumbnail.png" | `textures/${string}`;
 
 const TEXTURE_NAME = /^[a-z0-9][a-z0-9_.-]{0,95}\.(png|jpg|jpeg|webp)$/;
-const KEY_RE = /^aircraft\/(f16|a10|su35|fa18|c172|b737)\/v([1-9]\d{0,5})\/(model\.glb|manifest\.json|thumbnail\.(webp|png)|textures\/[a-z0-9][a-z0-9_.-]{0,95}\.(png|jpg|jpeg|webp))$/;
+const KEY_RE = /^aircraft\/(f16|a10|su35|fa18|c172|b737|custom-[a-z0-9][a-z0-9-]{1,40})\/v([1-9]\d{0,5})\/(model\.glb|manifest\.json|thumbnail\.(webp|png)|textures\/[a-z0-9][a-z0-9_.-]{0,95}\.(png|jpg|jpeg|webp))$/;
 
 export function isAssetFile(f: string): f is AssetFile {
   if (f === "model.glb" || f === "manifest.json" || f === "thumbnail.webp" || f === "thumbnail.png") return true;
@@ -25,7 +25,7 @@ export function isAssetFile(f: string): f is AssetFile {
 }
 
 export function assetPrefix(aircraftId: string, version?: number): string {
-  if (!isCatalogAircraftId(aircraftId)) throw new Error(`aeronave desconhecida: ${String(aircraftId).slice(0, 40)}`);
+  if (!isAircraftAssetId(aircraftId)) throw new Error(`aeronave desconhecida: ${String(aircraftId).slice(0, 40)}`);
   if (version === undefined) return `aircraft/${aircraftId}/`;
   if (!Number.isInteger(version) || version < 1 || version > 999999) throw new Error("versão inválida");
   return `aircraft/${aircraftId}/v${version}/`;

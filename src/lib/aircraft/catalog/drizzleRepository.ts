@@ -1,8 +1,9 @@
 /** Repositório do catálogo em PostgreSQL (Drizzle). Somente servidor. */
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { aircraftAssets, aircraftAssetVersions } from "@/db/schema";
-import type { AssetRow, CatalogRepository, NewVersion, VersionRow } from "./repository";
+import { aircraftAssets, aircraftAssetVersions, customAircraft } from "@/db/schema";
+import type { AssetRow, CatalogRepository, CustomSpecRow, NewVersion, VersionRow } from "./repository";
+import type { CustomAircraftParams } from "@/sim/aircraft";
 import type { StatusChange } from "./versioning";
 
 type Db = NodePgDatabase<Record<string, never>>;
@@ -80,5 +81,22 @@ export class DrizzleCatalogRepository implements CatalogRepository {
         })
         .where(eq(aircraftAssets.id, assetId));
     });
+  }
+  async deleteAsset(aircraftId: string) {
+    // versões caem por cascade (FK onDelete cascade)
+    await this.db.delete(aircraftAssets).where(eq(aircraftAssets.aircraftId, aircraftId));
+  }
+  async listCustomSpecs(): Promise<CustomSpecRow[]> {
+    const rows = await this.db.select().from(customAircraft).orderBy(asc(customAircraft.name));
+    return rows.map((r) => ({ id: r.id, name: r.name, params: (r.params ?? {}) as CustomAircraftParams, updatedAt: r.updatedAt }));
+  }
+  async upsertCustomSpec(id: string, params: CustomAircraftParams) {
+    await this.db
+      .insert(customAircraft)
+      .values({ id, name: params.name, params: params as object })
+      .onConflictDoUpdate({ target: customAircraft.id, set: { name: params.name, params: params as object, updatedAt: new Date() } });
+  }
+  async deleteCustomSpec(id: string) {
+    await this.db.delete(customAircraft).where(eq(customAircraft.id, id));
   }
 }

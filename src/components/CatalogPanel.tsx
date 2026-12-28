@@ -8,13 +8,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import type * as THREE from "three";
-import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database } from "lucide-react";
-import { AIRCRAFT } from "@/sim/aircraft";
+import { Save, CloudUpload, CheckCircle2, XCircle, RotateCcw, Eye, Power, RefreshCw, KeyRound, ChevronDown, ChevronRight, X, Database, Trash2 } from "lucide-react";
+import { AIRCRAFT, byId, type CustomAircraftParams } from "@/sim/aircraft";
 import type { LabConfig } from "@/lib/aircraft/articulation";
-import { manifestFromLab, validateManifest, isCatalogAircraftId, type AircraftAssetManifest, type CatalogAircraftId } from "@/lib/aircraft/catalog/manifest";
+import { manifestFromLab, validateManifest, customIdFromName, isCustomAircraftId, type AircraftAssetManifest, type ManifestLight } from "@/lib/aircraft/catalog/manifest";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import {
-  activateVersionRemote, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
+  activateVersionRemote, deleteAircraftRemote, getAdminToken, getEntry, loadCatalog, rollbackRemote, setAdminToken, uploadVersion,
   validateVersionRemote, versionRef, type CatalogDto, type CatalogEntryDto, type ImportedModelRef, type VersionSummaryDto,
 } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
@@ -22,7 +22,23 @@ import type { ModelStats } from "@/lib/aircraft/glbImport";
 
 const HangarPreview = dynamic(() => import("./HangarPreview"), { ssr: false });
 
+/** Configuração lida do disco no Inspector (articulações, luzes, parâmetros). */
+export interface ImportedConfig {
+  aircraftId?: string;
+  name?: string;
+  lab?: AircraftAssetManifest["lab"];
+  lights?: ManifestLight[];
+  scale?: number;
+  orientation?: { x: number; y: number; z: number };
+  customSpec?: CustomAircraftParams;
+}
+
 interface Props {
+  /** pontos de luz definidos no Inspector (aba LABORATÓRIO) */
+  lights?: ManifestLight[];
+  /** configuração importada do disco (aplica orientação/parâmetros) */
+  importedConfig?: ImportedConfig | null;
+  onCatalogChanged?: () => void;
   /** modelo carregado no Inspector (raiz importada) */
   getRoot: () => THREE.Object3D | null;
   /** LabConfig atual do laboratório (PRD 02) */
@@ -48,7 +64,7 @@ const STATUS: Record<VersionSummaryDto["status"], [string, string]> = {
 };
 const mb = (n: number) => (n < 1048576 ? `${(n / 1024).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} KB` : `${(n / 1048576).toLocaleString("pt-BR", { maximumFractionDigits: 2 })} MB`);
 
-function guessAircraft(name: string | null): CatalogAircraftId {
+function guessAircraft(name: string | null): string {
   const n = (name ?? "").toLowerCase();
   if (/a-?10/.test(n)) return "a10";
   if (/su-?3[57]|flanker/.test(n)) return "su35";
@@ -60,7 +76,24 @@ function guessAircraft(name: string | null): CatalogAircraftId {
 
 export default function CatalogPanel(p: Props) {
   const [catalog, setCatalog] = useState<CatalogDto | null>(null);
-  const [aircraftId, setAircraftId] = useState<CatalogAircraftId>(() => guessAircraft(p.modelName));
+  const [aircraftId, setAircraftId] = useState<string>(() => guessAircraft(p.modelName));
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  // parâmetros da aeronave nova (padrões de caça leve, editáveis)
+  const [custom, setCustom] = useState<CustomAircraftParams>(() => {
+    const b = byId("f16");
+    return {
+      name: "", short: "", role: "Personalizada", nation: "—", panel: "mfd",
+      afterburner: true, fixedGear: false, length: 15, span: 10, gearHeight: 1.8,
+      hp: 120, mass: b.mass, dryMass: b.dryMass, fuelKg: b.fuelKg, wingArea: b.wingArea,
+      thrust: b.thrust, abThrust: b.abThrust, maxSpeed: b.maxSpeed, stallSpeed: b.stallSpeed,
+      pitchRate: b.pitchRate, rollRate: b.rollRate, yawRate: b.yawRate, turnCoupling: b.turnCoupling,
+      gLimit: b.gLimit, loadout: { ...b.loadout }, gunsight: true, cd0: b.cd0, aStall: b.aStall,
+      stab: b.stab, rollStab: b.rollStab, tailStrike: b.tailStrike, propeller: false, supersonic: true,
+      cm: { ...b.cm }, topKmh: b.topKmh, ceilingFt: b.ceilingFt, stats: { ...b.stats }, desc: "",
+    };
+  });
+  const isNew = aircraftId === "__new__" || isCustomAircraftId(aircraftId);
+  const effectiveId = aircraftId === "__new__" ? customIdFromName(custom.short || custom.name || p.modelName || "aeronave") : aircraftId;
   const [yaw, setYaw] = useState(180);
   const [pitch, setPitch] = useState(0);
   const [roll, setRoll] = useState(0);
@@ -78,6 +111,16 @@ export default function CatalogPanel(p: Props) {
   useEffect(() => {
     void loadCatalog(true).then(setCatalog);
   }, []);
+  useEffect(() => {
+    const cfg = p.importedConfig;
+    if (!cfg) return;
+    if (cfg.orientation) { setYaw(cfg.orientation.y); setPitch(cfg.orientation.x); setRoll(cfg.orientation.z); }
+    if (cfg.customSpec) {
+      setCustom((c) => ({ ...c, ...cfg.customSpec }));
+      setAircraftId(cfg.aircraftId && isCustomAircraftId(cfg.aircraftId) ? cfg.aircraftId : "__new__");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.importedConfig]);
   const refreshEntry = useCallback(
     (id: string) =>
       getEntry(id).then(setEntry, (e: unknown) => {
@@ -88,6 +131,7 @@ export default function CatalogPanel(p: Props) {
   );
   useEffect(() => {
     let alive = true;
+    if (aircraftId === "__new__") return;
     getEntry(aircraftId).then(
       (en) => alive && setEntry(en),
       (e: unknown) => alive && setMsg({ kind: "err", text: `Catálogo indisponível: ${e instanceof Error ? e.message : String(e)}` })
@@ -101,20 +145,24 @@ export default function CatalogPanel(p: Props) {
     const root = p.getRoot();
     const lab = p.getLab();
     if (!root || !lab) return null;
-    const spec = AIRCRAFT.find((a) => a.id === aircraftId)!;
     const size = p.stats?.size ?? [0, 0, 0];
     const sorted = [...size].map((x) => x * p.scale).sort((a, b) => b - a);
+    const points = detectManifestPoints(root, p.materials);
+    // pontos de luz definidos no Inspector prevalecem sobre os detectados por nome
+    if (p.lights?.length) points.lights = p.lights;
+    const specName = isNew ? custom.name || p.modelName || "Aeronave nova" : `${AIRCRAFT.find((a) => a.id === aircraftId)?.short ?? aircraftId} — ${p.modelName ?? "modelo importado"}`;
     return manifestFromLab({
-      aircraftId,
-      name: `${spec.short} — ${p.modelName ?? "modelo importado"}`,
+      aircraftId: effectiveId,
+      name: specName,
       lab,
       scale: +p.scale.toFixed(6),
       orientation: { x: pitch, y: yaw, z: roll },
-      dimensions: { length: +sorted[0].toFixed(2), wingspan: +sorted[1].toFixed(2), height: +sorted[2].toFixed(2) },
+      dimensions: { length: +(isNew && custom.length ? custom.length : sorted[0]).toFixed(2), wingspan: +(isNew && custom.span ? custom.span : sorted[1]).toFixed(2), height: +sorted[2].toFixed(2) },
       clips: p.clips,
-      points: detectManifestPoints(root, p.materials),
+      points,
+      customSpec: isNew ? { ...custom, name: custom.name || specName, short: custom.short || custom.name || specName } : undefined,
     });
-  }, [p, aircraftId, yaw, pitch, roll]);
+  }, [p, aircraftId, effectiveId, isNew, custom, yaw, pitch, roll]);
 
   const regenerate = () => {
     const m = buildManifest();
@@ -143,7 +191,7 @@ export default function CatalogPanel(p: Props) {
     if (!files?.length) return setMsg({ kind: "err", text: "Salvar no catálogo exige um arquivo importado do dispositivo (IMPORTAR AERONAVE)." });
     const manifest = currentManifest();
     if (!manifest) return;
-    if (manifest.id !== aircraftId) manifest.id = aircraftId;
+    if (manifest.id !== effectiveId) manifest.id = effectiveId;
     const local = validateManifest(manifest);
     if (!local.ok) return setMsg({ kind: "err", text: local.errors.slice(0, 4).map((e) => `${e.path}: ${e.message}`).join(" · ") });
     setAdminToken(token.trim());
@@ -163,7 +211,7 @@ export default function CatalogPanel(p: Props) {
       }
       setBusy(`Enviando ${mb(model.size)}…`);
       const draft = await uploadVersion(
-        aircraftId,
+        effectiveId,
         { model, modelName, manifest: { ...local.manifest!, thumbnail: thumb ? (thumb.type === "image/png" ? "thumbnail.png" : "thumbnail.webp") : null }, thumbnail: thumb },
         {
           onProgress: (pr) =>
@@ -175,12 +223,13 @@ export default function CatalogPanel(p: Props) {
         }
       );
       setBusy(`Validando versão ${draft.version}…`);
-      const v = await validateVersionRemote(aircraftId, draft.version);
+      const v = await validateVersionRemote(effectiveId, draft.version);
       setResult(v);
       setMsg(v.status === "validated"
         ? { kind: "ok", text: `Versão ${v.version} salva e VALIDADA. Use TESTAR VERSÃO e depois ATIVAR. A versão ativa atual não foi alterada.` }
         : { kind: "err", text: `Versão ${v.version} salva, porém INVÁLIDA — não pode ser ativada. Corrija e salve novamente.` });
-      await refreshEntry(aircraftId);
+      await refreshEntry(effectiveId);
+      p.onCatalogChanged?.();
     } catch (e) {
       setMsg({ kind: "err", text: `Falha ao salvar: ${e instanceof Error ? e.message : String(e)}` });
     } finally {
@@ -194,8 +243,9 @@ export default function CatalogPanel(p: Props) {
     try {
       await fn();
       setMsg({ kind: "ok", text: ok });
-      await refreshEntry(aircraftId);
+      await refreshEntry(effectiveId);
       setCatalog(await loadCatalog(true));
+      p.onCatalogChanged?.();
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -204,7 +254,7 @@ export default function CatalogPanel(p: Props) {
   };
   const test = async (v: number) => {
     try {
-      setTestRef(await versionRef(aircraftId, v));
+      setTestRef(await versionRef(effectiveId, v));
     } catch (e) {
       setMsg({ kind: "err", text: `Não foi possível abrir a versão ${v}: ${e instanceof Error ? e.message : String(e)}` });
     }
@@ -213,7 +263,8 @@ export default function CatalogPanel(p: Props) {
   const hasModel = Boolean(p.getRoot());
   const canRollback = Boolean(entry?.versions.some((v) => v.status === "validated" && v.activatedAt));
   const storage = catalog?.storage;
-  const spec = useMemo(() => AIRCRAFT.find((a) => a.id === aircraftId)!, [aircraftId]);
+  const spec = useMemo(() => AIRCRAFT.find((a) => a.id === aircraftId) ?? byId(effectiveId), [aircraftId, effectiveId]);
+  const customEntries = (catalog?.aircraft ?? []).filter((a) => a.customSpec);
 
   return (
     <div className="space-y-2.5" data-testid="catalog-panel">
@@ -226,15 +277,22 @@ export default function CatalogPanel(p: Props) {
         </div>
         <label className="block">
           <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">AERONAVE ASSOCIADA (dados físicos preservados)</span>
-          <select data-testid="catalog-aircraft" value={aircraftId} onChange={(e) => isCatalogAircraftId(e.target.value) && setAircraftId(e.target.value)} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200">
+          <select data-testid="catalog-aircraft" value={aircraftId} onChange={(e) => { setAircraftId(e.target.value); setConfirmDelete(false); if (e.target.value === "__new__") setEntry(null); }} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200">
             {AIRCRAFT.map((a) => (
               <option key={a.id} value={a.id}>{a.short} — {a.name}</option>
             ))}
+            {customEntries.map((a) => (
+              <option key={a.aircraftId} value={a.aircraftId}>{a.customSpec?.short ?? a.name} — {a.name} (nova)</option>
+            ))}
+            <option value="__new__">＋ NOVA AERONAVE (sem procedural)…</option>
           </select>
         </label>
-        <div className="mt-1 font-mono text-[8px] leading-3 text-slate-500">
-          Massa {spec.mass.toLocaleString("pt-BR")} kg · área alar {spec.wingArea} m² · empuxo {spec.thrust.toLocaleString("pt-BR")} N · estol {spec.stallSpeed} m/s · {spec.gLimit} G — continuam do SBVS; o GLB é só visual.
-        </div>
+        {!isNew && (
+          <div className="mt-1 font-mono text-[8px] leading-3 text-slate-500">
+            Massa {spec.mass.toLocaleString("pt-BR")} kg · área alar {spec.wingArea} m² · empuxo {spec.thrust.toLocaleString("pt-BR")} N · estol {spec.stallSpeed} m/s · {spec.gLimit} G — continuam do SBVS; o GLB é só visual.
+          </div>
+        )}
+        {isNew && <CustomSpecForm custom={custom} setCustom={setCustom} effectiveId={effectiveId} />}
         <div className="mt-2 grid grid-cols-3 gap-1.5">
           {([["GUINADA (Y)", yaw, setYaw, [0, 90, 180, 270]], ["ARFAGEM (X)", pitch, setPitch, [0, 90, -90, 180]], ["ROLAGEM (Z)", roll, setRoll, [0, 90, -90, 180]]] as const).map(([l, v, set, opts]) => (
             <label key={l} className="block">
@@ -294,8 +352,8 @@ export default function CatalogPanel(p: Props) {
 
       <section className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
         <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-slate-400">
-          <span>VERSÕES — {spec.short}</span>
-          <button onClick={() => void refreshEntry(aircraftId)} className="text-slate-500 hover:text-slate-200" title="Atualizar"><RefreshCw size={10} /></button>
+          <span>VERSÕES — {isNew ? custom.short || custom.name || "nova" : spec.short}</span>
+          <button onClick={() => void refreshEntry(effectiveId)} className="text-slate-500 hover:text-slate-200" title="Atualizar"><RefreshCw size={10} /></button>
         </div>
         {!entry?.versions.length && <p className="text-[9px] text-slate-500">Nenhuma versão salva — o hangar usa o modelo procedural.</p>}
         <div className="space-y-1" data-testid="catalog-versions">
@@ -306,19 +364,59 @@ export default function CatalogPanel(p: Props) {
               <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500" title={`sha256 ${v.checksum}`}>{mb(v.fileSize)} · {new Date(v.createdAt).toLocaleString("pt-BR")}</span>
               <button onClick={() => void test(v.version)} disabled={v.status === "invalid"} className={`${btn} border-slate-700 bg-slate-900 px-1.5 py-1 text-sky-300 hover:border-sky-500`} title="Testar no preview (mesmo carregamento do simulador)"><Eye size={10} /> TESTAR</button>
               {v.status === "validated" && (
-                <button onClick={() => void act(`Ativando v${v.version}…`, () => activateVersionRemote(aircraftId, v.version), `Versão ${v.version} ATIVA — o hangar e o voo passam a usá-la.`)} disabled={Boolean(busy)} className={`${btn} border-emerald-700 bg-emerald-950/50 px-1.5 py-1 text-emerald-300 hover:border-emerald-400`}><Power size={10} /> ATIVAR</button>
+                <button onClick={() => void act(`Ativando v${v.version}…`, () => activateVersionRemote(effectiveId, v.version), `Versão ${v.version} ATIVA — o hangar e o voo passam a usá-la.`)} disabled={Boolean(busy)} className={`${btn} border-emerald-700 bg-emerald-950/50 px-1.5 py-1 text-emerald-300 hover:border-emerald-400`}><Power size={10} /> ATIVAR</button>
               )}
             </div>
           ))}
         </div>
         <button
           data-testid="catalog-rollback"
-          onClick={() => void act("Voltando à versão anterior…", () => rollbackRemote(aircraftId), "Versão anterior reativada.")}
+          onClick={() => void act("Voltando à versão anterior…", () => rollbackRemote(effectiveId), "Versão anterior reativada.")}
           disabled={!canRollback || Boolean(busy)}
           className={`${btn} mt-2 w-full border-amber-700/70 bg-amber-950/30 text-amber-300 hover:border-amber-400`}
         >
           <RotateCcw size={10} /> VOLTAR À VERSÃO ANTERIOR
         </button>
+        {(entry?.versions.length || isCustomAircraftId(aircraftId)) && (
+          <div className="mt-2 border-t border-red-900/50 pt-2">
+            {!confirmDelete ? (
+              <button
+                data-testid="catalog-delete"
+                onClick={() => setConfirmDelete(true)}
+                disabled={Boolean(busy)}
+                className={`${btn} w-full border-red-800/70 bg-red-950/30 text-red-300 hover:border-red-500`}
+              >
+                <Trash2 size={10} /> EXCLUIR DO CATÁLOGO
+              </button>
+            ) : (
+              <div className="rounded border border-red-700/70 bg-red-950/40 p-2">
+                <p className="text-[9px] leading-4 text-red-200">
+                  Excluir <b>{isNew ? custom.name || effectiveId : spec.name}</b> do catálogo/banco?
+                  {isCustomAircraftId(aircraftId)
+                    ? " A aeronave nova, o GLB e os parâmetros serão apagados e ela sai do hangar."
+                    : " Todas as versões do GLB serão apagadas; a aeronave procedural continua no simulador."}
+                </p>
+                <div className="mt-1.5 flex gap-1.5">
+                  <button
+                    data-testid="catalog-delete-confirm"
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      setAdminToken(token.trim());
+                      void act("Excluindo do catálogo…", async () => {
+                        await deleteAircraftRemote(effectiveId);
+                        setConfirmDelete(false);
+                        setEntry(null);
+                        if (isCustomAircraftId(aircraftId)) setAircraftId("f16");
+                      }, "Aeronave excluída do catálogo.");
+                    }}
+                    className={`${btn} flex-1 border-red-500 bg-red-700 text-white hover:bg-red-600`}
+                  >SIM, EXCLUIR</button>
+                  <button onClick={() => setConfirmDelete(false)} className={`${btn} flex-1 border-slate-700 bg-slate-900 text-slate-300`}>CANCELAR</button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {testRef && (
@@ -336,6 +434,100 @@ export default function CatalogPanel(p: Props) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Parâmetros da aeronave nova: nome/modelo, tanque, armadura, manobrabilidade e o resto das opções das aeronaves atuais. */
+function CustomSpecForm({ custom, setCustom, effectiveId }: { custom: CustomAircraftParams; setCustom: React.Dispatch<React.SetStateAction<CustomAircraftParams>>; effectiveId: string }) {
+  const set = (patch: Partial<CustomAircraftParams>) => setCustom((c) => ({ ...c, ...patch }));
+  const num = (label: string, key: keyof CustomAircraftParams, step = 1) => (
+    <label className="block">
+      <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{label}</span>
+      <input
+        type="number" step={step} value={(custom[key] as number | undefined) ?? ""}
+        onChange={(e) => set({ [key]: e.target.value === "" ? undefined : Number(e.target.value) } as Partial<CustomAircraftParams>)}
+        className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200"
+      />
+    </label>
+  );
+  const txt = (label: string, key: keyof CustomAircraftParams) => (
+    <label className="block">
+      <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{label}</span>
+      <input value={(custom[key] as string | undefined) ?? ""} onChange={(e) => set({ [key]: e.target.value } as Partial<CustomAircraftParams>)} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" />
+    </label>
+  );
+  const chk = (label: string, key: keyof CustomAircraftParams) => (
+    <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
+      <input type="checkbox" checked={Boolean(custom[key])} onChange={(e) => set({ [key]: e.target.checked } as Partial<CustomAircraftParams>)} className="accent-fuchsia-500" />
+      {label}
+    </label>
+  );
+  return (
+    <div className="mt-2 space-y-2 rounded border border-fuchsia-800/50 bg-fuchsia-950/20 p-2" data-testid="custom-spec-form">
+      <div className="text-[9px] font-bold tracking-widest text-fuchsia-300">AERONAVE NOVA — <span className="font-mono normal-case">{effectiveId}</span></div>
+      <div className="grid grid-cols-2 gap-1.5">
+        {txt("NOME", "name")}
+        {txt("MODELO (curto)", "short")}
+        {txt("FUNÇÃO", "role")}
+        {txt("NAÇÃO", "nation")}
+      </div>
+      <div className="grid grid-cols-3 gap-1.5">
+        {num("TANQUE (kg)", "fuelKg")}
+        {num("ARMADURA (hp)", "hp")}
+        {num("LIMITE G", "gLimit", 0.5)}
+        {num("ARFAGEM (rad/s)", "pitchRate", 0.05)}
+        {num("ROLAGEM (rad/s)", "rollRate", 0.1)}
+        {num("GUINADA (rad/s)", "yawRate", 0.05)}
+        {num("MASSA (kg)", "mass")}
+        {num("MASSA SECA (kg)", "dryMass")}
+        {num("ÁREA ALAR (m²)", "wingArea")}
+        {num("EMPUXO (N)", "thrust", 1000)}
+        {num("EMPUXO PÓS-COMB. (N)", "abThrust", 1000)}
+        {num("V. MÁX (m/s)", "maxSpeed")}
+        {num("ESTOL (m/s)", "stallSpeed")}
+        {num("COMPRIMENTO (m)", "length", 0.1)}
+        {num("ENVERGADURA (m)", "span", 0.1)}
+        {num("ALT. TREM (m)", "gearHeight", 0.1)}
+        {num("TETO (ft)", "ceilingFt", 1000)}
+        {num("V. MÁX (km/h)", "topKmh")}
+      </div>
+      <div className="grid grid-cols-4 gap-1.5">
+        {(["cannon", "bomb", "missileIR", "missileRAD"] as const).map((k) => (
+          <label key={k} className="block">
+            <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{k === "cannon" ? "CANHÃO" : k === "bomb" ? "BOMBAS" : k === "missileIR" ? "MÍSSIL IR" : "MÍSSIL RÁDIO"}</span>
+            <input type="number" value={custom.loadout?.[k] ?? 0} onChange={(e) => set({ loadout: { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0, ...custom.loadout, [k]: Number(e.target.value) || 0 } })} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" />
+          </label>
+        ))}
+      </div>
+      <div className="grid grid-cols-4 gap-1.5">
+        {(["speed", "agility", "firepower", "armor"] as const).map((k) => (
+          <label key={k} className="block">
+            <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{k === "speed" ? "VELOC." : k === "agility" ? "AGILID." : k === "firepower" ? "FOGO" : "RESIST."} 0-100</span>
+            <input type="number" min={0} max={100} value={custom.stats?.[k] ?? 50} onChange={(e) => set({ stats: { speed: 50, agility: 50, firepower: 50, armor: 50, ...custom.stats, [k]: Math.max(0, Math.min(100, Number(e.target.value) || 0)) } })} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" />
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-x-3 gap-y-1">
+        {chk("pós-combustão", "afterburner")}
+        {chk("trem fixo", "fixedGear")}
+        {chk("hélice", "propeller")}
+        {chk("supersônico", "supersonic")}
+        {chk("mira", "gunsight")}
+        <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
+          painel
+          <select value={custom.panel ?? "mfd"} onChange={(e) => set({ panel: e.target.value as CustomAircraftParams["panel"] })} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200">
+            <option value="mfd">MFD</option>
+            <option value="steam">analógico</option>
+            <option value="glass">glass</option>
+          </select>
+        </label>
+      </div>
+      <label className="block">
+        <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">DESCRIÇÃO (hangar)</span>
+        <textarea value={custom.desc ?? ""} onChange={(e) => set({ desc: e.target.value })} rows={2} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" />
+      </label>
+      <p className="text-[8px] leading-3 text-slate-500">Salvar no catálogo grava o GLB e estes parâmetros; depois de ATIVAR, a aeronave aparece no hangar e pode voar. Dá para salvar/ler tudo em arquivo com SALVAR CONFIG / LER CONFIG.</p>
     </div>
   );
 }

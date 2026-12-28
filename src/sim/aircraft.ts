@@ -148,7 +148,117 @@ export const AIRCRAFT: AircraftSpec[] = [
   }),
 ];
 
-export const byId = (id: string) => AIRCRAFT.find((a) => a.id === id) ?? AIRCRAFT[0];
+/**
+ * Aeronaves NOVAS criadas pelo usuário no Inspector (sem correspondente
+ * procedural): os parâmetros vivem no banco (tabela custom_aircraft) e são
+ * registrados aqui em runtime quando o catálogo é lido, para hangar, voo e
+ * tráfego resolverem a spec pelo mesmo `byId`.
+ */
+export interface CustomAircraftParams {
+  name: string;
+  short: string;
+  role?: string;
+  nation?: string;
+  panel?: PanelType;
+  afterburner?: boolean;
+  fixedGear?: boolean;
+  length?: number;
+  span?: number;
+  gearHeight?: number;
+  cockpit?: [number, number];
+  /** integridade estrutural / armadura da fuselagem */
+  hp?: number;
+  mass?: number;
+  dryMass?: number;
+  /** capacidade do tanque (kg de combustível) */
+  fuelKg?: number;
+  wingArea?: number;
+  thrust?: number;
+  abThrust?: number;
+  maxSpeed?: number;
+  stallSpeed?: number;
+  pitchRate?: number;
+  rollRate?: number;
+  yawRate?: number;
+  turnCoupling?: number;
+  gLimit?: number;
+  loadout?: { cannon: number; bomb: number; missileIR: number; missileRAD: number };
+  gunsight?: boolean;
+  cd0?: number;
+  aStall?: number;
+  stab?: number;
+  rollStab?: number;
+  tailStrike?: number;
+  propeller?: boolean;
+  supersonic?: boolean;
+  cm?: { flare: number; chaff: number };
+  topKmh?: number;
+  ceilingFt?: number;
+  stats?: { speed: number; agility: number; firepower: number; armor: number };
+  colors?: { body: number; accent: number; canopy: number };
+  desc?: string;
+}
+
+const CUSTOM_SPECS = new Map<string, AircraftSpec>();
+
+/** Monta a spec completa de uma aeronave nova a partir dos parâmetros salvos (padrões de caça leve). */
+export function specFromCustom(id: string, c: CustomAircraftParams): AircraftSpec {
+  const length = c.length ?? 15;
+  return {
+    id,
+    name: c.name || id,
+    short: c.short || c.name || id,
+    role: c.role ?? "Personalizada",
+    nation: c.nation ?? "—",
+    panel: c.panel ?? "mfd",
+    afterburner: c.afterburner ?? false,
+    fixedGear: c.fixedGear ?? false,
+    length,
+    span: c.span ?? 10,
+    gearHeight: c.gearHeight ?? 1.8,
+    cockpit: c.cockpit ?? [1, -length / 4],
+    hp: c.hp ?? 120,
+    mass: c.mass ?? 10000,
+    dryMass: c.dryMass ?? 8000,
+    fuelKg: c.fuelKg ?? 3000,
+    wingArea: c.wingArea ?? 30,
+    thrust: c.thrust ?? 80000,
+    abThrust: c.abThrust ?? c.thrust ?? 80000,
+    maxSpeed: c.maxSpeed ?? 500,
+    stallSpeed: c.stallSpeed ?? 55,
+    pitchRate: c.pitchRate ?? 1.0,
+    rollRate: c.rollRate ?? 3.0,
+    yawRate: c.yawRate ?? 0.55,
+    turnCoupling: c.turnCoupling ?? 2.2,
+    gLimit: c.gLimit ?? 8,
+    loadout: c.loadout ?? { cannon: 300, bomb: 4, missileIR: 4, missileRAD: 2 },
+    gunsight: c.gunsight ?? true,
+    cd0: c.cd0 ?? 0.024,
+    aStall: c.aStall ?? 0.42,
+    stab: c.stab ?? 0.9,
+    rollStab: c.rollStab ?? 0,
+    tailStrike: c.tailStrike ?? 0.26,
+    propeller: c.propeller ?? false,
+    supersonic: c.supersonic ?? false,
+    cm: c.cm ?? { flare: 60, chaff: 60 },
+    topKmh: c.topKmh ?? Math.round((c.maxSpeed ?? 500) * 3.6),
+    ceilingFt: c.ceilingFt ?? 45000,
+    stats: c.stats ?? { speed: 70, agility: 70, firepower: 60, armor: 50 },
+    colors: c.colors ?? { body: 0x8d99a6, accent: 0x4a5663, canopy: 0xd9b64a },
+    desc: c.desc ?? "Aeronave personalizada criada no Inspector.",
+    scale: length / 15,
+  };
+}
+
+export function registerCustomSpecs(list: { id: string; params: CustomAircraftParams }[]): AircraftSpec[] {
+  CUSTOM_SPECS.clear();
+  for (const c of list) CUSTOM_SPECS.set(c.id, specFromCustom(c.id, c.params));
+  return [...CUSTOM_SPECS.values()];
+}
+export const customSpecs = (): AircraftSpec[] => [...CUSTOM_SPECS.values()];
+export const isCustomId = (id: string) => id.startsWith("custom-");
+
+export const byId = (id: string) => CUSTOM_SPECS.get(id) ?? AIRCRAFT.find((a) => a.id === id) ?? AIRCRAFT[0];
 
 /** Peso instantâneo em kg = massa operacional + combustível + armamento carregado */
 export function computeMassKg(

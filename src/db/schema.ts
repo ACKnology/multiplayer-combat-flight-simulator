@@ -138,3 +138,17 @@ export const storageChunks = pgTable(
   },
   (t) => [primaryKey({ columns: [t.key, t.seq] })]
 );
+
+/**
+ * Aeronaves NOVAS criadas no Inspector (sem correspondente procedural):
+ * parâmetros de voo configurados pelo usuário. O modelo visual continua em
+ * aircraft_assets/aircraft_asset_versions com aircraft_id = id custom-*.
+ */
+export const customAircraft = pgTable("custom_aircraft", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  /** CustomAircraftParams (src/sim/aircraft.ts) */
+  params: jsonb("params").notNull().default({}),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});

@@ -3,7 +3,8 @@
  * Toda falha é capturada e devolvida como diagnóstico: o hangar e o simulador
  * nunca são bloqueados (fallback procedural).
  */
-import type { AircraftAssetManifest, CatalogAircraftId, ValidationIssue } from "./manifest";
+import type { AircraftAssetManifest, ValidationIssue } from "./manifest";
+import type { CustomAircraftParams } from "@/sim/aircraft";
 import { CHUNKED_UPLOAD_THRESHOLD, runPool, TransferError, withRetry } from "./transfer";
 
 export interface VersionSummaryDto {
@@ -23,6 +24,7 @@ export interface VersionSummaryDto {
 export interface CatalogEntryDto {
   aircraftId: string;
   name: string;
+  customSpec?: CustomAircraftParams;
   activeVersion: number | null;
   latestVersion: number;
   updatedAt: string | null;
@@ -38,7 +40,7 @@ export interface CatalogDto {
 
 /** Referência a um modelo importado pronta para o factory (sem caminhos do cliente). */
 export interface ImportedModelRef {
-  aircraftId: CatalogAircraftId;
+  aircraftId: string;
   version: number;
   modelUrl: string;
   thumbnailUrl: string | null;
@@ -55,7 +57,7 @@ export function refFromEntry(e: CatalogEntryDto | null | undefined): ImportedMod
   const v = e.activeVersion;
   const m = e.active.manifest;
   return {
-    aircraftId: e.aircraftId as CatalogAircraftId,
+    aircraftId: e.aircraftId,
     version: v,
     modelUrl: fileUrl(e.aircraftId, v, "model.glb"),
     thumbnailUrl: m.thumbnail ? fileUrl(e.aircraftId, v, m.thumbnail) : null,
@@ -161,7 +163,7 @@ export interface UploadProgress {
  * Cria uma nova versão em rascunho. Acima de ~3,5 MB usa o upload em partes
  * (corpos de requisição na Vercel são limitados a 4,5 MB); abaixo, o multipart único.
  */
-export async function uploadVersion(aircraftId: CatalogAircraftId, files: UploadFiles, opts: { onProgress?: (p: UploadProgress) => void; forceChunked?: boolean } = {}): Promise<VersionSummaryDto> {
+export async function uploadVersion(aircraftId: string, files: UploadFiles, opts: { onProgress?: (p: UploadProgress) => void; forceChunked?: boolean } = {}): Promise<VersionSummaryDto> {
   const manifestText = JSON.stringify(files.manifest);
   const total = files.model.size + (files.thumbnail?.size ?? 0) + (files.textures ?? []).reduce((a, t) => a + t.blob.size, 0) + manifestText.length;
   if (opts.forceChunked || total > CHUNKED_UPLOAD_THRESHOLD) return uploadVersionChunked(aircraftId, files, manifestText, opts.onProgress);
@@ -197,7 +199,7 @@ async function sendJson<T>(url: string, init: RequestInit, timeoutMs: number): P
 }
 
 /** Upload em partes: init → PUT de cada parte (concorrência 2, até 3 tentativas) → complete. */
-export async function uploadVersionChunked(aircraftId: CatalogAircraftId, files: UploadFiles, manifestText: string, onProgress?: (p: UploadProgress) => void): Promise<VersionSummaryDto> {
+export async function uploadVersionChunked(aircraftId: string, files: UploadFiles, manifestText: string, onProgress?: (p: UploadProgress) => void): Promise<VersionSummaryDto> {
   const blobs: { kind: "model" | "thumbnail" | "texture"; name: string; blob: Blob }[] = [{ kind: "model", name: files.modelName, blob: files.model }];
   if (files.thumbnail) blobs.push({ kind: "thumbnail", name: files.thumbnail.type === "image/png" ? "thumbnail.png" : "thumbnail.webp", blob: files.thumbnail });
   for (const t of files.textures ?? []) blobs.push({ kind: "texture", name: t.name, blob: t.blob });
@@ -242,11 +244,16 @@ export async function getEntry(aircraftId: string): Promise<CatalogEntryDto> {
   return (await fetchJson<{ entry: CatalogEntryDto }>(`${API}/${aircraftId}`, { cache: "no-store" })).entry;
 }
 /** Referência a QUALQUER versão (inclusive não ativa) — "TESTAR VERSÃO". */
-export async function versionRef(aircraftId: CatalogAircraftId, version: number): Promise<ImportedModelRef> {
+export async function versionRef(aircraftId: string, version: number): Promise<ImportedModelRef> {
   const d = await fetchJson<{ summary: VersionSummaryDto; manifest: AircraftAssetManifest }>(`${API}/${aircraftId}/versions/${version}`, { cache: "no-store" });
   return {
     aircraftId, version, modelUrl: fileUrl(aircraftId, version, "model.glb"),
     thumbnailUrl: d.manifest?.thumbnail ? fileUrl(aircraftId, version, d.manifest.thumbnail) : null,
     manifest: d.manifest, checksum: d.summary.checksum,
   };
+}
+
+/** Exclui a aeronave do catálogo/banco (admin). Nas existentes remove só o GLB. */
+export async function deleteAircraftRemote(aircraftId: string): Promise<{ aircraftId: string; deleted: boolean; custom: boolean }> {
+  return (await fetchJson<{ result: { aircraftId: string; deleted: boolean; custom: boolean } }>(`${API}/${aircraftId}`, { method: "DELETE", headers: adminHeaders(), timeoutMs: 120000 })).result;
 }

@@ -17,6 +17,8 @@
  *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
  */
 import type { ArticulationDef, LabChannel, LabConfig } from "../articulation";
+import type { CustomAircraftParams } from "@/sim/aircraft";
+export type { CustomAircraftParams };
 
 export const MANIFEST_SCHEMA = "sbvs.aircraft-manifest" as const;
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -26,6 +28,17 @@ export const CATALOG_AIRCRAFT_IDS = ["f16", "a10", "su35", "fa18", "c172", "b737
 export type CatalogAircraftId = (typeof CATALOG_AIRCRAFT_IDS)[number];
 export const isCatalogAircraftId = (s: unknown): s is CatalogAircraftId =>
   typeof s === "string" && (CATALOG_AIRCRAFT_IDS as readonly string[]).includes(s);
+
+/** Aeronave NOVA criada no Inspector, sem correspondente procedural: id `custom-<slug>`. */
+export const CUSTOM_ID_RE = /^custom-[a-z0-9][a-z0-9-]{1,40}$/;
+export const isCustomAircraftId = (s: unknown): s is string => typeof s === "string" && CUSTOM_ID_RE.test(s);
+/** Qualquer id aceito pelo catálogo persistente (existente ou nova). */
+export const isAircraftAssetId = (s: unknown): s is string => isCatalogAircraftId(s) || isCustomAircraftId(s);
+/** Gera o id de uma aeronave nova a partir do nome/modelo. */
+export function customIdFromName(name: string): string {
+  const slug = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "aeronave";
+  return `custom-${slug.length < 2 ? slug + "-1" : slug}`;
+}
 
 export type Vec3 = [number, number, number];
 
@@ -127,8 +140,10 @@ export type ManifestLab = Pick<LabConfig, "preset" | "articulations" | "clip">;
 export interface AircraftAssetManifest {
   schema: typeof MANIFEST_SCHEMA;
   schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
-  /** id da aeronave física existente */
-  id: CatalogAircraftId;
+  /** id da aeronave física existente OU de aeronave nova (`custom-<slug>`) */
+  id: string;
+  /** parâmetros de voo da aeronave nova (obrigatório quando id é custom-*; ignorado nas existentes) */
+  customSpec?: CustomAircraftParams;
   name: string;
   model: "model.glb";
   format: "glb";
@@ -317,6 +332,63 @@ function optNode(v: V, raw: unknown, path: string): string | null {
   return (v.str(raw, path) as string | undefined) ?? null;
 }
 
+/** Parâmetros de voo de aeronave nova: tudo opcional (padrões no runtime), faixas sãs. */
+function validateCustomSpec(v: V, raw: unknown, required: boolean): CustomAircraftParams | undefined {
+  if (raw === undefined || raw === null) {
+    if (required) v.err("customSpec", "aeronave nova exige os parâmetros (nome, modelo, tanque, armadura, manobrabilidade…)");
+    return undefined;
+  }
+  const o = v.obj(raw, "customSpec");
+  if (!o) return undefined;
+  const n = (k: string, min: number, max: number) => {
+    const x = v.num(o[k], `customSpec.${k}`, { min, max, optional: true });
+    return typeof x === "number" ? x : undefined;
+  };
+  const b = (k: string) => v.bool(o[k], `customSpec.${k}`, true);
+  const t = (k: string, max = 120) => {
+    const x = v.str(o[k], `customSpec.${k}`, { optional: true, max });
+    return typeof x === "string" && x ? x : undefined;
+  };
+  const name = t("name") ?? "";
+  const short = t("short", 40) ?? name;
+  if (required && !name) v.err("customSpec.name", "informe o nome da aeronave nova");
+  const panel = o.panel === undefined ? undefined : v.oneOf(o.panel, "customSpec.panel", ["mfd", "steam", "glass"] as const);
+  const cockpitRaw = Array.isArray(o.cockpit) && o.cockpit.length === 2 ? o.cockpit : undefined;
+  const loadRaw = o.loadout === undefined ? undefined : v.obj(o.loadout, "customSpec.loadout") ?? undefined;
+  const cmRaw = o.cm === undefined ? undefined : v.obj(o.cm, "customSpec.cm") ?? undefined;
+  const statsRaw = o.stats === undefined ? undefined : v.obj(o.stats, "customSpec.stats") ?? undefined;
+  const colorsRaw = o.colors === undefined ? undefined : v.obj(o.colors, "customSpec.colors") ?? undefined;
+  const li = (r: Record<string, unknown> | undefined, k: string, max: number) => {
+    if (!r) return 0;
+    const x = v.num(r[k], `customSpec.${k}`, { min: 0, max, int: true, optional: true });
+    return typeof x === "number" ? x : 0;
+  };
+  const out: CustomAircraftParams = {
+    name, short,
+    role: t("role", 60), nation: t("nation", 60), panel,
+    afterburner: b("afterburner"), fixedGear: b("fixedGear"),
+    length: n("length", 2, 120), span: n("span", 2, 120), gearHeight: n("gearHeight", 0.2, 10),
+    cockpit: cockpitRaw ? [Number(cockpitRaw[0]) || 0, Number(cockpitRaw[1]) || 0] : undefined,
+    hp: n("hp", 1, 5000), mass: n("mass", 100, 500000), dryMass: n("dryMass", 50, 500000),
+    fuelKg: n("fuelKg", 0, 200000), wingArea: n("wingArea", 2, 1000),
+    thrust: n("thrust", 0, 2000000), abThrust: n("abThrust", 0, 3000000),
+    maxSpeed: n("maxSpeed", 20, 1500), stallSpeed: n("stallSpeed", 5, 300),
+    pitchRate: n("pitchRate", 0.05, 5), rollRate: n("rollRate", 0.05, 10), yawRate: n("yawRate", 0.02, 3),
+    turnCoupling: n("turnCoupling", 0, 10), gLimit: n("gLimit", 1, 20),
+    loadout: loadRaw ? { cannon: li(loadRaw, "cannon", 10000), bomb: li(loadRaw, "bomb", 100), missileIR: li(loadRaw, "missileIR", 100), missileRAD: li(loadRaw, "missileRAD", 100) } : undefined,
+    gunsight: b("gunsight"), cd0: n("cd0", 0.001, 0.3), aStall: n("aStall", 0.05, 1.2),
+    stab: n("stab", 0, 5), rollStab: n("rollStab", -2, 2), tailStrike: n("tailStrike", 0.02, 1),
+    propeller: b("propeller"), supersonic: b("supersonic"),
+    cm: cmRaw ? { flare: li(cmRaw, "flare", 1000), chaff: li(cmRaw, "chaff", 1000) } : undefined,
+    topKmh: n("topKmh", 50, 5000), ceilingFt: n("ceilingFt", 1000, 100000),
+    stats: statsRaw ? { speed: li(statsRaw, "speed", 100), agility: li(statsRaw, "agility", 100), firepower: li(statsRaw, "firepower", 100), armor: li(statsRaw, "armor", 100) } : undefined,
+    colors: colorsRaw ? { body: li(colorsRaw, "body", 0xffffff), accent: li(colorsRaw, "accent", 0xffffff), canopy: li(colorsRaw, "canopy", 0xffffff) } : undefined,
+    desc: t("desc", 600),
+  };
+  for (const k of Object.keys(out) as (keyof CustomAircraftParams)[]) if (out[k] === undefined) delete out[k];
+  return out;
+}
+
 /**
  * Valida e NORMALIZA um manifesto. Nunca lança. Campos opcionais ausentes recebem
  * padrões seguros; campos inválidos geram `errors` (manifesto rejeitado).
@@ -339,7 +411,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
 
   if (o.schema !== MANIFEST_SCHEMA) v.err("schema", `deve ser "${MANIFEST_SCHEMA}"`);
   if (o.schemaVersion !== MANIFEST_SCHEMA_VERSION) v.err("schemaVersion", `versão de schema suportada: ${MANIFEST_SCHEMA_VERSION}`);
-  const id = isCatalogAircraftId(o.id) ? o.id : (v.err("id", `deve ser uma aeronave existente: ${CATALOG_AIRCRAFT_IDS.join(", ")}`), "f16" as CatalogAircraftId);
+  const id = isAircraftAssetId(o.id) ? o.id : (v.err("id", `deve ser uma aeronave existente (${CATALOG_AIRCRAFT_IDS.join(", ")}) ou nova (custom-<nome>)`), "f16");
+  const customSpec = validateCustomSpec(v, o.customSpec, isCustomAircraftId(id));
   const name = (v.str(o.name, "name") as string | undefined) ?? "";
   if (o.model !== "model.glb") v.err("model", 'deve ser "model.glb" (caminho lógico fixo; o cliente não escolhe caminhos)');
   if (o.format !== "glb") v.err("format", 'formato suportado: "glb"');
@@ -518,6 +591,7 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     version, scale, orientation, alignment, offset, dimensions, units: { length: "meters", angles: "degrees" },
     components, lab: { preset, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
     landingGear, materials, lods, cockpit, textures, thumbnail, createdAt,
+    ...(customSpec ? { customSpec } : {}),
     ...(notes ? { notes } : {}),
   };
   return { ok: v.errors.length === 0, errors: v.errors, warnings: v.warnings, manifest: v.errors.length === 0 ? manifest : null };
@@ -563,7 +637,8 @@ export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
 }
 
 export interface ManifestDraftInput {
-  aircraftId: CatalogAircraftId;
+  aircraftId: string;
+  customSpec?: CustomAircraftParams;
   name: string;
   lab: LabConfig;
   scale: number;
@@ -606,5 +681,6 @@ export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifes
     textures: p.textures ?? [],
     thumbnail: input.thumbnail ?? null,
     createdAt: new Date().toISOString(),
+    ...(input.customSpec ? { customSpec: input.customSpec } : {}),
   };
 }

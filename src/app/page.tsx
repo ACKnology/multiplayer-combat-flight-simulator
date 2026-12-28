@@ -5,9 +5,9 @@ import Link from "next/link";
 import {
   Plane, Radio, Crosshair, Users, Sun, Sunset, Moon, Gamepad2, Gauge, Shield, Zap, Flame, Rocket, Bomb, LogOut,
   Keyboard, X, TowerControl, Map as MapIcon, Search, PanelBottomClose, PanelBottomOpen, Radar, Tag, Cpu, MapPin, Mountain, Pause, Play, Volume2, VolumeX, Eraser, Eye, EyeOff, RotateCcw, Maximize, Minimize,
-  Clock, Wind, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings,
+  Clock, Wind, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2,
 } from "lucide-react";
-import { AIRCRAFT, byId } from "@/sim/aircraft";
+import { AIRCRAFT, byId, registerCustomSpecs, type AircraftSpec } from "@/sim/aircraft";
 import { AIRPORTS, airportByIcao, runwayEnds, runwayOf, windFor, tzOf, type Airport } from "@/sim/airports";
 import { MAP_PROVIDERS, tileOf, type MapProvider } from "@/sim/geo";
 import type { Snapshot, FlightEngine, RemoteState } from "@/sim/engine";
@@ -33,7 +33,7 @@ import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
 import { RadioCommunicationManager } from "@/lib/radio/RadioCommunicationManager";
 import { cleanForTts } from "@/lib/radio/text";
 import { icaoSpeech } from "@/lib/atc/phonetic";
-import { loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
+import { deleteAircraftRemote, loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import { profileForMessage } from "@/lib/radio/profiles";
 import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
@@ -121,18 +121,46 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [catalog, setCatalog] = useState<CatalogDto | null>(null);
   const [visualPick, setVisualPick] = useState<Record<string, VisualSource>>({});
   const [visualDiag, setVisualDiag] = useState<{ d: VisualDiagnostics | null; loading: boolean }>({ d: null, loading: false });
+  const [customSpecs, setCustomSpecs] = useState<AircraftSpec[]>([]);
+  const [deleteMsg, setDeleteMsg] = useState<string | null>(null);
+  const reloadCatalog = useCallback(async (force = false) => {
+    const c = await loadCatalog(force);
+    setCustomSpecs(registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! }))));
+    setCatalog(c);
+    return c;
+  }, []);
   useEffect(() => {
     let alive = true;
     void loadCatalog().then((c) => {
-      if (alive) setCatalog(c);
+      if (!alive) return;
+      setCustomSpecs(registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! }))));
+      setCatalog(c);
     });
     return () => {
       alive = false;
     };
   }, []);
+  const hangarAircraft = [...AIRCRAFT, ...customSpecs];
+  const deleteFromCatalog = async (a: AircraftSpec) => {
+    const isCustom = a.id.startsWith("custom-");
+    const ok = window.confirm(
+      isCustom
+        ? `Excluir a aeronave nova "${a.name}" do catálogo/banco? O GLB e os parâmetros serão apagados e ela sai do hangar.`
+        : `Excluir o modelo GLB de "${a.name}" do catálogo/banco? A aeronave procedural continua no simulador.`
+    );
+    if (!ok) return;
+    try {
+      await deleteAircraftRemote(a.id);
+      if (sel === a.id && isCustom) setSel("f16");
+      await reloadCatalog(true);
+      setDeleteMsg(`"${a.name}" excluída do catálogo.`);
+    } catch (e) {
+      setDeleteMsg(`Não foi possível excluir: ${e instanceof Error ? e.message : String(e)} (o token de admin fica na aba CATÁLOGO do Inspector)`);
+    }
+  };
   const importedRef = refFromEntry(catalog?.aircraft.find((a) => a.aircraftId === sel));
   const visualSrc: VisualSource = visualPick[sel] ?? (mounted ? visualSourceFor(sel, Boolean(importedRef)) : "procedural");
-  const useImported = Boolean(importedRef) && visualSrc === "imported";
+  const useImported = Boolean(importedRef) && (visualSrc === "imported" || sel.startsWith("custom-"));
   const pickVisual = (src: VisualSource) => {
     setVisualSource(sel, src);
     setVisualPick((p) => ({ ...p, [sel]: src }));
@@ -351,12 +379,14 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
       <main className="relative z-10 mx-auto grid max-w-[1400px] gap-4 px-4 py-5 lg:grid-cols-[270px_1fr_330px]">
         {/* aeronaves */}
         <section>
-          <h2 className="mb-2 flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400"><Plane size={14} className="text-amber-300" /> HANGAR — {AIRCRAFT.length} AERONAVES</h2>
+          <h2 className="mb-2 flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400"><Plane size={14} className="text-amber-300" /> HANGAR — {hangarAircraft.length} AERONAVES</h2>
           <div className="space-y-2">
-            {AIRCRAFT.map((a) => {
+            {hangarAircraft.map((a) => {
               const imp = refFromEntry(catalog?.aircraft.find((x) => x.aircraftId === a.id));
+              const inCatalog = Boolean(catalog?.aircraft.find((x) => x.aircraftId === a.id && (x.versions.length || x.customSpec)));
               return (
-              <button key={a.id} data-aircraft={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
+              <div key={a.id} className="relative">
+              <button data-aircraft={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex min-w-0 items-center gap-2">
                     {imp?.thumbnailUrl && (
@@ -374,8 +404,19 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                   <span>{a.length.toFixed(1)} m · {a.topKmh.toLocaleString("pt-BR")} km/h</span>
                 </div>
               </button>
+              {inCatalog && (
+                <button
+                  onClick={() => void deleteFromCatalog(a)}
+                  title={a.id.startsWith("custom-") ? "Excluir aeronave nova do catálogo" : "Excluir GLB do catálogo"}
+                  className="absolute right-1.5 top-1.5 rounded p-1 text-slate-600 transition hover:bg-red-950/70 hover:text-red-300"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
+              </div>
               );
             })}
+            {deleteMsg && <div className="rounded border border-slate-700 bg-slate-900/70 px-2 py-1.5 text-[10px] leading-4 text-slate-300">{deleteMsg}</div>}
           </div>
           {online.length > 0 && (
             <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">

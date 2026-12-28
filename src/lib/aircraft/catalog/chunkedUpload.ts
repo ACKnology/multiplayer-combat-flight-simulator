@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
 import type { StorageDriver } from "@/lib/storage/types";
 import { extOf, sanitizeFilename } from "./files";
 import { TRANSFER_PART_SIZE } from "./transfer";
-import { isCatalogAircraftId, CATALOG_AIRCRAFT_IDS, MANIFEST_LIMITS } from "./manifest";
+import { isAircraftAssetId, CATALOG_AIRCRAFT_IDS, MANIFEST_LIMITS } from "./manifest";
 import { CatalogError, createDraftVersion, limitsFromEnv, sha256Hex, type CatalogDeps, type VersionSummary } from "./service";
 
 /** Tamanho de cada parte: 3,5 MiB (< 4,5 MB da Vercel, com folga para cabeçalhos). */
@@ -97,7 +97,7 @@ async function deleteUpload(storage: StorageDriver, id: string) {
 
 /** 1) Valida a lista de arquivos (nomes, tamanhos, limites) e abre a área de staging. */
 export async function initChunkedUpload(aircraftId: string, body: unknown, deps: CatalogDeps): Promise<InitUploadResult> {
-  if (!isCatalogAircraftId(aircraftId)) throw new CatalogError(404, `aeronave desconhecida — use uma das existentes: ${CATALOG_AIRCRAFT_IDS.join(", ")}`);
+  if (!isAircraftAssetId(aircraftId)) throw new CatalogError(404, `aeronave desconhecida — use uma das existentes: ${CATALOG_AIRCRAFT_IDS.join(", ")}`);
   const limits = deps.limits ?? limitsFromEnv();
   const raw = (body as { files?: unknown } | null)?.files;
   if (!Array.isArray(raw) || raw.length === 0) throw new CatalogError(400, "informe 'files': [{ kind, name, size, sha256 }]");
@@ -152,7 +152,7 @@ export async function initChunkedUpload(aircraftId: string, body: unknown, deps:
 }
 
 async function loadMeta(aircraftId: string, uploadId: string, deps: CatalogDeps): Promise<UploadMeta> {
-  if (!isCatalogAircraftId(aircraftId)) throw new CatalogError(404, "aeronave desconhecida");
+  if (!isAircraftAssetId(aircraftId)) throw new CatalogError(404, "aeronave desconhecida");
   if (!UPLOAD_ID_RE.test(uploadId)) throw new CatalogError(404, "upload inexistente");
   if (createdAtOf(uploadId) < now(deps) - UPLOAD_TTL_MS) {
     await deleteUpload(deps.storage, uploadId).catch(() => undefined);

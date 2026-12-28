@@ -30,7 +30,12 @@ import {
   type ArticulationDef, type LabConfig,
 } from "@/lib/aircraft/articulation";
 import AnimationLab from "./AnimationLab";
-import CatalogPanel from "./CatalogPanel";
+import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
+import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
+import { createAircraftVisual } from "@/lib/aircraft/factory";
+import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
+import { validateManifest, type ManifestLight, type LightKind } from "@/lib/aircraft/catalog/manifest";
+import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 
 interface Props {
@@ -192,6 +197,24 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [localName, setLocalName] = useState<string | null>(null);
 
   const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat">("hier");
+  // catálogo persistente (GLB do banco + aeronaves novas) e fonte do display
+  const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
+  const [dbSource, setDbSource] = useState<"procedural" | "imported">("imported");
+  const [lights, setLights] = useState<ManifestLight[]>([]);
+  const [importedConfig, setImportedConfig] = useState<ImportedConfig | null>(null);
+  const [configMsg, setConfigMsg] = useState<string | null>(null);
+  const configInputRef = useRef<HTMLInputElement | null>(null);
+  const loadTokenRef = useRef(0);
+  const refreshDbCatalog = useCallback(async () => {
+    const c = await loadCatalog(true);
+    registerCustomSpecs(c.aircraft.filter((a) => a.customSpec).map((a) => ({ id: a.aircraftId, params: a.customSpec! })));
+    setDbCatalog(c.aircraft);
+    return c.aircraft;
+  }, []);
+  useEffect(() => { void refreshDbCatalog(); }, [refreshDbCatalog]);
+  const dbEntry = dbCatalog.find((a) => a.aircraftId === selectedId) ?? null;
+  const dbRef = refFromEntry(dbEntry);
+  const customEntries = dbCatalog.filter((a) => a.customSpec);
 
   // ---------------- laboratório de animações / articulações (PRD 02) ----------------
   const [lab, setLab] = useState<ArticulationDef[]>([]);
@@ -402,7 +425,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   // ---------------- carregar modelo do Registry ----------------
   const loadRegistry = useCallback(async () => {
     const e = engineRef.current;
-    if (!e || !selected) return;
+    if (!e || (!selected && !dbEntry)) return;
+    const token = ++loadTokenRef.current;
     setLoading(true);
     setError(null);
     setWarnings([]);
@@ -411,19 +435,36 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     setSelectedChannel(null);
     setLocalName(null);
     setClipIdx(-1);
-    setAssetAvailable(selected.origin === "procedural" ? true : null);
+    setAssetAvailable(selected?.origin === "procedural" ? true : null);
     try {
-      const available = await checkAvailability(selected);
-      setAssetAvailable(available);
       let visual: AircraftVisualInstance;
-      if (selected.origin === "glb" && selected.config && available) visual = await buildGlbVisual(selected.config, { modelLengthMeters: 14 });
-      else if (selected.origin === "glb") visual = buildProceduralVisual(selected.config?.manifest?.aircraftId === "c172" ? "c172" : "b737");
-      else visual = buildProceduralVisual(selected.specId ?? selected.id);
-      const prev = e.disposeModel;
+      const ref = refFromEntry(dbEntry);
+      if (ref && dbSource === "imported") {
+        // GLB salvo no banco (catálogo persistente) — mesma rota do hangar
+        visual = await createAircraftVisual({ specId: selectedId, imported: ref });
+        setAssetAvailable(true);
+        setLights(ref.manifest.lights ?? []);
+      } else if (selected) {
+        const available = await checkAvailability(selected);
+        setAssetAvailable(available);
+        if (selected.origin === "glb" && selected.config && available) visual = await buildGlbVisual(selected.config, { modelLengthMeters: 14 });
+        else if (selected.origin === "glb") visual = buildProceduralVisual(selected.config?.manifest?.aircraftId === "c172" ? "c172" : "b737");
+        else visual = buildProceduralVisual(selected.specId ?? selected.id);
+        setLights([]);
+      } else {
+        throw new Error("Aeronave nova sem GLB ativo no banco — importe o GLB e salve/ative na aba CATÁLOGO.");
+      }
+      if (token !== loadTokenRef.current) { try { visual.dispose(); } catch { /* noop */ } return; }
+      // troca de aeronave: remove e descarta o modelo anterior ANTES de adicionar
+      // o novo (bug: modelos acumulavam um em cima do outro no display)
+      e.disposeModel?.();
+      e.highlight?.removeFromParent();
+      e.highlight = null;
+      e.selUuid = null;
+      setSelNode(null);
       e.model = visual.group;
       e.visual = visual;
       e.disposeModel = () => {
-        prev?.();
         try { visual.dispose(); } catch { /* noop */ }
         e.scene.remove(visual.group);
       };
@@ -432,7 +473,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       e.box = box;
       e.shadowPlane.position.y = box.min.y - 0.02;
       frame("persp");
-      const res = inspectionOf(visual.group, [], selected.id);
+      const res = inspectionOf(visual.group, [], selectedId);
       setReport(res);
       setChannels(res.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
       setTree(buildTree(visual.group));
@@ -442,7 +483,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       setCalib(1);
       setUnitNote(au.guessed);
       setMatInfo(collectMats(visual.group));
-      setupLab(e, selected.id, visual.group);
+      setupLab(e, selectedId, visual.group);
       setClips([]);
       e.clips = [];
       e.mixer = null;
@@ -452,16 +493,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (token === loadTokenRef.current) setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, frame, applyDisplay, display]);
+  }, [selected, selectedId, dbEntry, dbSource, frame, applyDisplay, display]);
 
   // ---------------- importar arquivo local ----------------
   const importLocal = useCallback(
     async (files: File[]) => {
       const e = engineRef.current;
       if (!e || !files.length) return;
+      const token = ++loadTokenRef.current;
       setLoading(true);
       setError(null);
       setWarnings([]);
@@ -472,10 +514,14 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           setLoadPct(Math.round(p));
           setLoadStage(stage);
         });
+        if (token !== loadTokenRef.current) { disposeImported(res.root); return; }
         setWarnings(res.warnings);
-        // descarta anterior
-        const prev = e.disposeModel;
-        prev?.();
+        // descarta anterior (sem acumular modelos no display)
+        e.disposeModel?.();
+        e.highlight?.removeFromParent();
+        e.highlight = null;
+        e.selUuid = null;
+        setSelNode(null);
         e.visual = null;
         e.model = res.root;
         e.scene.add(res.root);
@@ -505,6 +551,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setReport(rep);
         setChannels(rep.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
         setupLab(e, `imported:${res.name}`, res.root);
+        setLights(detectManifestPoints(res.root, []).lights);
         reindex(e);
         applyDisplay(display);
       } catch (err) {
@@ -595,7 +642,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   useEffect(() => {
     if (mode === "registry") void loadRegistry();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, selectedId]);
+  }, [mode, selectedId, dbSource, dbEntry?.activeVersion]);
 
   // seleção de câmera / controles reagem a toggles
   useEffect(() => {
@@ -887,6 +934,117 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     return out;
   }, [tree]);
 
+  // ---------- configuração em arquivo (salvar / ler do disco) ----------
+  const downloadBlob = (blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+  /** Configuração completa atual (articulações, luzes, escala, orientação, parâmetros). */
+  const currentConfig = useCallback((): ImportedConfig & { schema: string } => {
+    const e = engineRef.current;
+    const labCfg = e?.art
+      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
+      : null;
+    return {
+      schema: "sbvs.aircraft-config",
+      aircraftId: mode === "local" ? importedConfig?.aircraftId ?? selectedId : selectedId,
+      name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
+      lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
+      lights,
+      scale: calib,
+      orientation: importedConfig?.orientation,
+      customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
+    };
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, calib, importedConfig]);
+
+  const exportConfig = useCallback(() => {
+    const cfg = currentConfig();
+    downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
+    setConfigMsg("Configuração exportada (articulações, luzes, escala e parâmetros).");
+  }, [currentConfig]);
+
+  /** GLB + configuração juntos: baixa o modelo e o arquivo de configuração. */
+  const exportGlbWithConfig = useCallback(async () => {
+    const cfg = currentConfig();
+    try {
+      const src = sourceFilesRef.current?.find((f) => /\.glb$/i.test(f.name));
+      if (src) downloadBlob(src, src.name);
+      else if (sourceFilesRef.current?.length) downloadBlob(await packGltf(sourceFilesRef.current), `${(localName ?? "modelo").replace(/\.[^.]+$/, "")}.glb`);
+      else if (dbRef) {
+        const r = await fetch(dbRef.modelUrl);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        downloadBlob(await r.blob(), `${cfg.aircraftId}-v${dbRef.version}.glb`);
+      } else throw new Error("nenhum GLB carregado (importe um arquivo ou carregue o GLB do banco)");
+      downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
+      setConfigMsg("GLB e configuração exportados (dois arquivos).");
+    } catch (err) {
+      setConfigMsg(`Falha ao exportar GLB: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [currentConfig, packGltf, localName, dbRef]);
+
+  /** Lê uma configuração do disco e aplica no modelo atual (sem reconfigurar). */
+  const importConfigFile = useCallback(async (f: File) => {
+    try {
+      const raw = JSON.parse(await f.text()) as Record<string, unknown>;
+      // aceita: arquivo de configuração do Inspector, manifesto do catálogo ou LabConfig
+      let cfg: ImportedConfig;
+      if (raw.schema === "sbvs.aircraft-manifest") {
+        const v = validateManifest(raw);
+        if (!v.ok || !v.manifest) throw new Error(v.errors.slice(0, 3).map((x) => `${x.path}: ${x.message}`).join(" · "));
+        const m = v.manifest;
+        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
+      } else if (Array.isArray(raw.articulations)) {
+        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
+      } else {
+        cfg = raw as ImportedConfig;
+      }
+      if (cfg.lab?.articulations) {
+        setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
+        if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
+      }
+      if (cfg.lights) setLights(cfg.lights);
+      if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale);
+      setImportedConfig(cfg);
+      setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
+      setTab("lab");
+    } catch (err) {
+      setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
+
+  // marcadores dos pontos de luz no display 3D
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e?.model) return;
+    const group = new THREE.Group();
+    group.name = "__light_markers";
+    for (const l of lights) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.09, 10, 8),
+        new THREE.MeshBasicMaterial({ color: l.color ?? "#ffffff", depthTest: false, transparent: true, opacity: 0.95 })
+      );
+      mesh.renderOrder = 999;
+      const node = l.node ? e.model.getObjectByName(l.node) : null;
+      if (node) {
+        e.model.updateMatrixWorld(true);
+        mesh.position.copy(e.model.worldToLocal(node.getWorldPosition(new THREE.Vector3())));
+      } else mesh.position.set(l.position[0], l.position[1], l.position[2]);
+      group.add(mesh);
+    }
+    e.model.add(group);
+    return () => {
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+      });
+    };
+  }, [lights, localName, selectedId, dbSource]);
+
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
       ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
@@ -1002,7 +1160,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           <Wrench size={15} className="shrink-0 text-amber-300" />
           <span className="font-display text-sm font-bold tracking-[0.2em] text-amber-300">INSPECTOR</span>
           <span className="truncate font-display text-sm font-bold text-slate-100">
-            — {mode === "local" ? localName ?? "Importação local" : selected?.name}
+            — {mode === "local" ? localName ?? "Importação local" : selected?.name ?? dbEntry?.name ?? selectedId}
           </span>
           <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${mode === "local" ? "bg-fuchsia-500/20 text-fuchsia-300" : "bg-emerald-500/10 text-emerald-300"}`}>
             {mode === "local" ? "ARQUIVO LOCAL" : "REGISTRY"}
@@ -1065,6 +1223,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       {mode === "registry" && (
         <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-slate-800 bg-slate-950/80 px-4 py-2">
           <Boxes size={13} className="shrink-0 text-slate-500" />
+          {customEntries.map((a) => (
+            <button
+              key={a.aircraftId}
+              onClick={() => setSelectedId(a.aircraftId)}
+              className={`shrink-0 rounded border px-2 py-1 text-[10px] font-bold transition ${
+                selectedId === a.aircraftId ? "border-amber-400/70 bg-amber-400/10 text-amber-300" : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+              }`}
+            >
+              {a.customSpec?.short ?? a.name}
+              <span className="ml-1.5 rounded bg-fuchsia-900/60 px-1 text-[8px] text-fuchsia-300">NOVA</span>
+            </button>
+          ))}
           {catalog.map((c) => (
             <button
               key={c.id}
@@ -1077,6 +1247,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
               <span className={`ml-1.5 rounded px-1 text-[8px] ${c.origin === "glb" ? "bg-sky-900/60 text-sky-400" : "bg-emerald-900/60 text-emerald-400"}`}>{c.origin === "glb" ? "GLB" : "PROC"}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {mode === "registry" && dbRef && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-950/80 px-4 py-1.5 text-[9px] font-bold tracking-widest">
+          <span className="text-slate-500">MODELO NO DISPLAY:</span>
+          {(["imported", "procedural"] as const).map((k) => (
+            <button key={k} onClick={() => setDbSource(k)} className={`rounded border px-2 py-1 transition ${dbSource === k ? "border-amber-400/70 bg-amber-400/10 text-amber-300" : "border-slate-700 text-slate-400 hover:text-slate-200"}`}>
+              {k === "imported" ? `GLB DO BANCO v${dbRef.version}` : "PROCEDURAL"}
+            </button>
+          ))}
+          <span className="font-mono text-[8px] normal-case tracking-normal text-slate-500">{dbRef.manifest.name}</span>
         </div>
       )}
 
@@ -1209,6 +1391,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           <div className="flex shrink-0 items-center gap-1.5 border-b border-slate-800 px-3 py-2">
             <button onClick={rerunDiscovery} className="flex h-7 items-center gap-1.5 rounded bg-emerald-700 px-2 text-[10px] font-bold text-white hover:bg-emerald-600"><RefreshCw size={11} /> RE-ANALISAR</button>
             <button onClick={exportJson} className="flex h-7 items-center gap-1.5 rounded bg-sky-700 px-2 text-[10px] font-bold text-white hover:bg-sky-600"><Download size={11} /> EXPORTAR</button>
+            <button onClick={exportConfig} className="flex h-7 items-center gap-1 rounded bg-violet-700 px-2 text-[9px] font-bold text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
+            <button onClick={() => configInputRef.current?.click()} className="flex h-7 items-center gap-1 rounded bg-violet-900 px-2 text-[9px] font-bold text-violet-200 hover:bg-violet-800" title="Ler uma configuração do disco e aplicar no GLB atual">LER CONFIG</button>
+            <button onClick={() => void exportGlbWithConfig()} className="flex h-7 items-center gap-1 rounded bg-fuchsia-800 px-2 text-[9px] font-bold text-fuchsia-100 hover:bg-fuchsia-700" title="Exportar o GLB junto com a configuração">GLB+CONFIG</button>
           </div>
 
           {/* abas */}
@@ -1223,6 +1408,12 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             ))}
           </div>
 
+          {configMsg && (
+            <div className="shrink-0 border-b border-violet-800/60 bg-violet-950/50 px-3 py-1.5 text-[9px] leading-4 text-violet-200">
+              {configMsg}
+              <button className="ml-2 font-bold text-violet-400" onClick={() => setConfigMsg(null)}>×</button>
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-gutter:stable]">
             {tab === "hier" && (
               <>
@@ -1343,6 +1534,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 stats={stats}
                 clips={clips.map((c) => c.name)}
                 materials={matInfo.map((m) => m.name)}
+                lights={lights}
+                importedConfig={importedConfig}
+                onCatalogChanged={() => void refreshDbCatalog()}
               />
             )}
 
@@ -1353,6 +1547,58 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                     <button className="ml-2 font-bold text-emerald-400" onClick={() => setLabMsg(null)}>×</button>
                   </div>
                 )}
+                <section className="mb-2 rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-amber-300">
+                    <span>PONTOS DE LUZ ({lights.length})</span>
+                    <button
+                      onClick={() => setLights((ls) => [...ls, { id: `luz${ls.length}`, kind: "nav" as LightKind, position: [0, 0, 0], color: "#ffffff", node: null }])}
+                      className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
+                    >+ LUZ</button>
+                  </div>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Posição no referencial do arquivo; os marcadores aparecem no display. Selecione um nó na HIERARQUIA e use “usar nó” para prender a luz nele.</p>
+                  <div className="space-y-1.5">
+                    {lights.map((l, i) => (
+                      <div key={l.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
+                        <div className="flex items-center gap-1">
+                          <input type="color" value={l.color ?? "#ffffff"} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="h-5 w-6 shrink-0 cursor-pointer rounded bg-transparent" />
+                          <select value={l.kind} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: e.target.value as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200">
+                            <option value="nav">navegação</option>
+                            <option value="beacon">beacon</option>
+                            <option value="strobe">strobe</option>
+                            <option value="landing">pouso</option>
+                            <option value="taxi">táxi</option>
+                          </select>
+                          <span className="min-w-0 flex-1 truncate font-mono text-[8px] text-slate-500">{l.node ? `nó: ${l.node}` : "posição livre"}</span>
+                          <button
+                            disabled={!selNode}
+                            onClick={() => selNode && setLights((ls) => ls.map((x, j) => (j === i ? { ...x, node: selNode.name } : x)))}
+                            className="rounded border border-slate-700 px-1 py-0.5 text-[8px] font-bold text-sky-300 disabled:opacity-40"
+                            title="Prender esta luz ao nó selecionado na hierarquia"
+                          >USAR NÓ</button>
+                          <button onClick={() => setLights((ls) => ls.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                        </div>
+                        <div className="mt-1 grid grid-cols-3 gap-1">
+                          {(["X", "Y", "Z"] as const).map((axis, ai) => (
+                            <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
+                              {axis}
+                              <input
+                                type="number" step={0.1} value={l.position[ai]}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => {
+                                  if (j !== i) return x;
+                                  const pos = [...x.position] as [number, number, number];
+                                  pos[ai] = Number(e.target.value) || 0;
+                                  return { ...x, position: pos, node: null };
+                                }))}
+                                className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {lights.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, luzes padrão são geradas pela caixa do modelo. Adicione pontos para posicionar com precisão.</p>}
+                  </div>
+                </section>
                 <AnimationLab
                   lab={lab}
                   onChange={(defs) => { setLab(defs); setManualT((x) => x + 1); }}
@@ -1432,6 +1678,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             setMode("local");
             void importLocal(fs);
           } else setError("A pasta não contém arquivos de modelo (.glb/.gltf).");
+        }}
+      />
+      <input
+        ref={configInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const f = (e.target.files ?? [])[0];
+          e.currentTarget.value = "";
+          if (f) void importConfigFile(f);
         }}
       />
       <input
