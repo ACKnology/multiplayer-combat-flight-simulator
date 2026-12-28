@@ -9,7 +9,7 @@ import type { Snapshot, FlightEngine } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import {
   ChevronUp, Crosshair, Bomb, Flame, Rocket, CircleDot, ArrowDownUp, Anchor, Wind,
-  Camera, Plane, Pause, Play, Sparkles, ShieldQuestion,
+  Camera, Plane, Pause, Play, Sparkles, ShieldQuestion, Mic,
 } from "lucide-react";
 
 export interface VirtualCtlSettings {
@@ -336,6 +336,7 @@ function WeaponButtons({
 export default function VirtualControls({ engineRef, snap, spec, settings, paused, onPause, onCamera }: Props) {
   const [flaresOn, setFlaresOn] = useState(false);
   const [fireOn, setFireOn] = useState(false);
+  const [pttOn, setPttOn] = useState(false);
   const tiltRef = useRef<{ baseBeta: number | null; baseGamma: number | null }>({ baseBeta: null, baseGamma: null });
 
   // modo acelerômetro (mutuamente exclusivo com o manche)
@@ -420,6 +421,21 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
         </div>
       </div>
 
+      {/* ===== PTT do rádio: embaixo, centro, alcance do polegar sem soltar os controles ===== */}
+      <div className="pointer-events-auto absolute bottom-3 left-1/2 z-40 -translate-x-1/2" onPointerDown={stop}>
+            {/* PTT do rádio: segurar p/ transmitir (voz pt-BR), soltar p/ parar */}
+            <button
+              onPointerDown={(e) => { stop(e); setPttOn(true); window.dispatchEvent(new Event("sbvs-ptt-start")); }}
+              onPointerUp={(e) => { stop(e); setPttOn(false); window.dispatchEvent(new Event("sbvs-ptt-end")); }}
+              onPointerCancel={() => { setPttOn(false); window.dispatchEvent(new Event("sbvs-ptt-end")); }}
+              onPointerLeave={() => { if (pttOn) { setPttOn(false); window.dispatchEvent(new Event("sbvs-ptt-end")); } }}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`flex h-[76px] w-[76px] touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] font-black tracking-widest ${pttOn ? "border-red-300 bg-red-600 text-white shadow-[0_0_18px_rgba(255,60,40,0.8)]" : "border-emerald-400/70 bg-slate-950/80 text-emerald-300"}`}
+              aria-label="PTT — segure para falar no rádio">
+              <Mic size={20} /> {pttOn ? "TX…" : "PTT"}
+            </button>
+      </div>
+
       {/* ===== armas + auxiliares (acima da manete) ===== */}
       <div className="pointer-events-none absolute inset-x-0 bottom-[236px] z-30 flex flex-col items-center gap-1.5 px-2">
         <div className="pointer-events-none flex w-full max-w-[440px] items-end justify-between">
@@ -453,7 +469,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
             />
           </div>
           {/* auxiliares direita */}
-          <div className="pointer-events-auto flex flex-col gap-1.5" style={{ order: settings.invertSides ? 1 : 2 }} onPointerDown={stop}>
+          <div className="pointer-events-auto flex flex-col items-center gap-1.5" style={{ order: settings.invertSides ? 1 : 2 }} onPointerDown={stop}>
             <button onPointerDown={(e) => { stop(e); engineRef.current?.toggleBrakeVirtual(); }}
               className={`flex h-9 w-11 flex-col items-center justify-center rounded-lg border text-[7px] font-bold ${
                 snap?.brake ? "border-red-400/70 bg-red-500/20 text-red-300" : "border-slate-600 bg-slate-950/70 text-slate-400"}`}
@@ -479,6 +495,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
           </div>
         </div>
         {fireOn && <div className="pointer-events-none font-mono text-[8px] tracking-widest text-red-400">DISPARANDO…</div>}
+        {pttOn && <div className="pointer-events-none font-mono text-[9px] font-bold tracking-widest text-red-400">● TRANSMITINDO NO RÁDIO…</div>}
       </div>
 
       {/* ===== atalhos de interface (câmera / pausa) ===== */}

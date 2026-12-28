@@ -49,6 +49,7 @@ export interface Snapshot {
   repair: number; towerAlive: boolean; runway: string;
   mouse: { on: boolean; x: number; y: number };
   spoiler: number;
+  speedBrake: number;
   lights: { nav: boolean; beacon: boolean; strobe: boolean; landing: boolean };
   /** guerra declarada (tecla *); false = paz, SAMs não rastreiam nem disparam */
   warDeclared: boolean;
@@ -216,9 +217,12 @@ export class FlightEngine {
   lights = { nav: true, beacon: true, strobe: false, landing: false };
   /** guerra declarada pelo jogador (tecla *) — nasce/renasce em paz (false) */
   warDeclared = false;
-  /** freio aerodinâmico (spoiler/speedbrake) — tecla / ou 9 */
+  /** spoiler (derruba sustentação) — tecla / ou 9 */
   spoiler = false;
   spoilerPos = 0;
+  /** freio aerodinâmico de verdade (speed brake, arrasto forte) — tecla N liga/desliga */
+  speedBrake = false;
+  speedBrakePos = 0;
   /** 0 = sem brilho, 1 = máximo (regulagem do hangar) */
   glare = 0.5;
   // O oceano parte no nível físico do mar; o offset continua disponível para diagnóstico.
@@ -568,7 +572,7 @@ export class FlightEngine {
       `${this.opts.callsign}, bem-vindo a ${ap.name} (${ap.icao}). Pista em uso ${this.layout.activeIdent}, vento ${this.windString}, QNH ${qnh}, ${this.wx.summary.toLowerCase()}. Solicite táxi no Solo ${ap.freqs.gnd}. Segure V para falar ou T para o chat.`,
       "atc"
     );
-    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/N flares/chaff · botão direito/O mouse-controle · A/D olhar lados (cabine) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
+    this.opts.onRadio("SISTEMA", "Solte o freio (B) · ↑/↓ profundor · ←/→ aileron · Q/E ou ,/. leme (TAB acopla) · * declara guerra/cessar-fogo (em paz os SAMs não atiram) · / ou 9 spoiler · N freio aerodinâmico · SHIFT/CTRL potência · F2/Ç liga/desliga motor · G trem · F flaps · Z/X flares/chaff · botão direito/O mouse-controle · A/D olhar lados (cabine) · R radar · M mapa · U ADS-B · Y Live ATC · P painel · J rádio · H ajuda", "system");
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
@@ -677,7 +681,7 @@ export class FlightEngine {
       case "Digit2": if (this.spec.loadout.bomb) this.weapon = "bomb"; break;
       case "Digit3": if (this.spec.loadout.missileIR) this.weapon = "missileIR"; break;
       case "Digit4": if (this.spec.loadout.missileRAD) this.weapon = "missileRAD"; break;
-      case "KeyX": this.fireOnce(); break;
+      case "KeyN": this.toggleSpeedBrake(); break;
       case "KeyO":
         this.setMouseMode(!this.mouseMode);
         break;
@@ -708,7 +712,7 @@ export class FlightEngine {
    * Alterna mouse-controle / mouse normal (tecla O ou botão direito).
    * Ao acionar, a posição ATUAL do cursor vira o zero dos eixos do manche —
    * onde quer que ele esteja, sem guinada/tranco. Contramedidas seguem nas
-   * teclas Z (flares) e N (chaff).
+   * teclas Z (flares) e X (chaff).
    */
   private setMouseMode(on: boolean) {
     this.mouseMode = on;
@@ -718,7 +722,7 @@ export class FlightEngine {
     this.camOrbit.dragging = false;
     if (on) this.mouseZero = { ...this.cursor };
     this.opts.onRadio("SISTEMA", on
-      ? "🖱 Mouse como CONTROLE ativado (zero do manche onde o cursor está) — mova para profundor/aileron; roda = potência; esquerdo = disparar; botão direito ou O volta ao mouse normal. Flares/chaff: Z/N."
+      ? "🖱 Mouse como CONTROLE ativado (zero do manche onde o cursor está) — mova para profundor/aileron; roda = potência; esquerdo = disparar; botão direito ou O volta ao mouse normal. Flares/chaff: Z/X."
       : "🖱 Mouse normal — clique nos painéis, arraste no fundo para orbitar a câmera externa, roda = zoom. Botão direito ou O reativa o mouse-controle.", "system");
   }
   private onKeyUp = (e: KeyboardEvent) => { this.keys.delete(e.code); if (e.code === this.brakeKeyCode) this.brakeKeyCode = null; };
@@ -926,6 +930,15 @@ export class FlightEngine {
     this.opts.onRadio("SISTEMA", msg, "system");
   }
 
+  toggleSpeedBrake() {
+    this.speedBrake = !this.speedBrake;
+    this.initAudio();
+    this.audio?.playSpoiler(this.speedBrake);
+    this.opts.onRadio("SISTEMA",
+      this.speedBrake ? "FREIO AERODINÂMICO ABERTO — arrasto forte (N fecha)" : "Freio aerodinâmico fechado",
+      "system");
+  }
+
   toggleSpoiler() {
     this.spoiler = !this.spoiler;
     this.initAudio();
@@ -933,7 +946,7 @@ export class FlightEngine {
     this.opts.onRadio(
       "SISTEMA",
       this.spoiler
-        ? "SPOILER (freio aerodinâmico) ESTENDIDO — sustentação reduzida, arrasto alto (9 ou /)"
+        ? "SPOILER ESTENDIDO — sustentação reduzida (9 ou /); freio aerodinâmico é o N"
         : "Spoiler recolhido",
       "system"
     );
@@ -1096,7 +1109,7 @@ export class FlightEngine {
       this.weapons.dispenseFlares(this.mountWorld("countermeasure", 0) ?? this.pos, this.vel, this.up(), right, n);
       this.noiseBurst(0.18, 0.2, 1800, "bandpass");
     }
-    if ((k.has("KeyN") || this.virtualChaff) && this.cm.chaff > 0 && this.chaffT <= 0) {
+    if ((k.has("KeyX") || this.virtualChaff) && this.cm.chaff > 0 && this.chaffT <= 0) {
       this.chaffT = 0.45;
       this.cm.chaff -= 1;
       this.netCh += 1;
@@ -1606,6 +1619,7 @@ export class FlightEngine {
 
     // ---- spoiler (freio aerodinâmico): anima, mata sustentação e aumenta fortemente o arrasto
     this.spoilerPos += ((this.spoiler ? 1 : 0) - this.spoilerPos) * Math.min(1, 3.6 * dt);
+    this.speedBrakePos += ((this.speedBrake ? 1 : 0) - this.speedBrakePos) * Math.min(1, 4.5 * dt);
     const sp = this.spoilerPos * clamp(V / (s.stallSpeed * 0.7), 0, 1);
 
     // aerodinâmica por pontos (asa E/D, estabilizador, deriva, fuselagem)
@@ -1681,7 +1695,7 @@ export class FlightEngine {
     this.prevPos.copy(this.pos);
     const ev = stepFlight(flight, s, this.flightParams, m, {
       pitch: this.ctl.pitch, roll: this.ctl.roll, yaw: this.ctl.yaw,
-      thrustN: T, flaps, spoiler: sp, gearPos: this.gearPos,
+      thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
       brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
       controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
@@ -2414,6 +2428,7 @@ export class FlightEngine {
       followHex: this.followHex,
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
       spoiler: this.spoilerPos,
+      speedBrake: this.speedBrakePos,
       lights: { ...this.lights },
       warDeclared: this.warDeclared,
       simMs: this.simMs,

@@ -1478,7 +1478,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
-      {windowsVisible && radioOpen && (
+      {windowsVisible && (
+      <div className={radioOpen ? "" : "hidden"}>
       <RadioPanel
         key={`radio-${windowGen}`}
         messages={msgs} onSend={(c, t) => void sendChat(c, t)} ttsOn={ttsOn} setTtsOn={setTtsOn}
@@ -1487,6 +1488,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         radioStatus={radioStatus}
         onPtt={(o) => engineRef.current?.pttClick(o)}
       />
+      </div>
       )}
 
       {windowsVisible && snap && ready && snap.adsb.on && adsbPanelOpen && (
@@ -1614,13 +1616,13 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["TAB", "Leme + ailerons: acoplados vs. separados"],
               ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
               ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
-              ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO / X", "Disparar arma selecionada"],
-              ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9", "SPOILER — freio aerodinâmico"],
+              ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO", "Disparar arma selecionada"],
+              ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9 · N", "SPOILER (mata sustentação) · FREIO AERODINÂMICO (arrasto forte)"],
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
               ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
-              ["Z / N (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
+              ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC"],

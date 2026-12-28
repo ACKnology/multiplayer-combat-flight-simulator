@@ -62,7 +62,7 @@ export interface PlayerState {
   heat: number;
   onGround: boolean;
   agl: number;
-  /** Paz (guerra não declarada, tecla W) ou proteção inicial: SAMs não rastreiam nem disparam. */
+  /** Paz (guerra não declarada, tecla *) ou proteção inicial: SAMs não rastreiam nem disparam. */
   protected?: boolean;
   g: number;
   radius: number;

@@ -125,7 +125,8 @@ export interface FlightInput {
   pitch: number; roll: number; yaw: number; // −1..1 (sinais no cabeçalho)
   thrustN: number; // empuxo total (N), já com spool/densidade/dano
   flaps: number; // 0..1
-  spoiler: number; // 0..1
+  spoiler: number;
+  speedBrake?: number; // freio aerodinâmico 0..1 (tecla N): arrasto forte, sem matar sustentação // 0..1
   gearPos: number; // 0 recolhido .. 1 baixado
   brake: boolean; // estacionamento (liga/desliga)
   brakeForce?: number; // freio progressivo 0..1 (tecla ; segurada)
@@ -318,11 +319,14 @@ export function stepFlight(
 
     // ---- fuselagem: arrasto parasita + força lateral de derrapagem
     {
-      const cd0 = s.cd0 + (env.waveDrag ?? 0) + (env.gearDrag ?? 0) + (env.flapDrag ?? 0) + (env.damageDrag ?? 0);
+      const sb = clamp(inp.speedBrake ?? 0, 0, 1);
+      const cd0 = s.cd0 + (env.waveDrag ?? 0) + (env.gearDrag ?? 0) + (env.flapDrag ?? 0) + (env.damageDrag ?? 0) + 0.062 * sb;
       const d = q * s.wingArea * cd0;
       const vhat = V > 1 ? v3(vaB.x / V, vaB.y / V, vaB.z / V) : v3(0, 0, -1);
       const side = -q * s.wingArea * 0.35 * Math.sin(beta);
       addForceBody(v3(0, 0, 0.02 * s.length), v3(-d * vhat.x + side, -d * vhat.y, -d * vhat.z));
+      // pétalas do freio aerodinâmico atrás/acima do CG: leve tendência de cabrar
+      if (sb > 0) addForceBody(v3(0, 0.1 * s.length, 0.34 * s.length), v3(0, 0, q * s.wingArea * 0.02 * sb));
     }
 
     // ---- empuxo (linha levemente abaixo do CG)

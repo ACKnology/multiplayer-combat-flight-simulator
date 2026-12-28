@@ -163,9 +163,16 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     const up = (e: KeyboardEvent) => { if (e.code === "KeyV") stopRef.current(); };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    // botão PTT do painel mobile: mesmo sistema de voz da tecla V
+    const pttDown = () => startRef.current();
+    const pttUp = () => stopRef.current();
+    window.addEventListener("sbvs-ptt-start", pttDown);
+    window.addEventListener("sbvs-ptt-end", pttUp);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("sbvs-ptt-start", pttDown);
+      window.removeEventListener("sbvs-ptt-end", pttUp);
     };
   }, []);
 

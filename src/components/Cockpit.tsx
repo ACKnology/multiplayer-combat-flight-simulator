@@ -256,7 +256,7 @@ function Warnings({ snap }: { snap: Snapshot }) {
   if (snap.airspaceWarning) w.push({ txt: "ZONA DE CONTROLE — CHAME A TORRE", color: "#ffd23c" });
   if (snap.fuelPct < 15) w.push({ txt: "COMBUSTÍVEL BAIXO", color: "#ff9a3c" });
   if (snap.threat?.kind === "ir") w.push({ txt: `MÍSSIL IR — FLARES (Z) · ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ff3a2a" });
-  else if (snap.threat?.kind === "radar") w.push({ txt: `MÍSSIL RADAR — CHAFF (N) · ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ff3a2a" });
+  else if (snap.threat?.kind === "radar") w.push({ txt: `MÍSSIL RADAR — CHAFF (X) · ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ff3a2a" });
   else if (snap.threat?.kind === "lock") w.push({ txt: `RWR: ${snap.threat.by} ILUMINANDO — ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ffb02a" });
   if (snap.inCloud > 0.25 && snap.inCB) w.push({ txt: "CUMULONIMBUS — TURBULÊNCIA SEVERA", color: "#fb7185" });
   else if (snap.inCloud > 0.45) w.push({ txt: "VOO POR INSTRUMENTOS (IMC — EM NUVEM)", color: "#7dd3fc" });
@@ -299,6 +299,7 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("TREM", snap.gear ? "▼ BAIXO" : "▲ CIMA")}
       {item("FLAP", `${snap.flaps * 30}°`)}
       {item("SPOIL", `${Math.round(snap.spoiler * 100)}%`, snap.spoiler > 0.05)}
+      {item("F.AERO", `${Math.round(snap.speedBrake * 100)}%`, snap.speedBrake > 0.05)}
       {item("LEME", snap.rudderCoupled ? "ACOPL" : "INDEP")}
       {item("ESTADO", snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ", snap.warDeclared)}
       {item("COMB", `${Math.round(snap.fuelPct)}%`, snap.fuelPct < 15)}
@@ -505,9 +506,9 @@ export default function Cockpit({
               <span className={snap.ammo[w] === 0 ? "text-red-400" : ""}>{snap.ammo[w]}</span>
             </div>
           ))}
-          <span className="ml-1 whitespace-nowrap border-l border-emerald-800 pl-2 text-orange-300" title="Z flares · N chaff">
+          <span className="ml-1 whitespace-nowrap border-l border-emerald-800 pl-2 text-orange-300" title="Z flares · X chaff">
             <span className="text-emerald-500">Z</span> FLR <b className={snap.cm.flare === 0 ? "text-red-400" : ""}>{snap.cm.flare}</b>
-            <span className="ml-1.5 text-emerald-500">N</span> CHF <b className={snap.cm.chaff === 0 ? "text-red-400" : ""}>{snap.cm.chaff}</b>
+            <span className="ml-1.5 text-emerald-500">X</span> CHF <b className={snap.cm.chaff === 0 ? "text-red-400" : ""}>{snap.cm.chaff}</b>
           </span>
           <span className="ml-1 whitespace-nowrap border-l border-emerald-800 pl-2 text-amber-300">PTS {fmt(snap.score)} · ABATES {snap.kills}</span>
         </div>
