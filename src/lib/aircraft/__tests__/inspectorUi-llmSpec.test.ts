@@ -225,3 +225,48 @@ test("limpeza: irrecuperável explica em PT e não aplica nada", () => {
   assert.ok(semJson.error && /não encontrei/.test(semJson.error));
   assert.equal(semJson.cleanedText, undefined); // não apaga a caixa à toa
 });
+
+test("limpeza: entidades numéricas &#x20; + barra de continuação + aspas duplamente escapadas (amostra real)", () => {
+  const cur = baseCustom();
+  // padrão real colado pelo usuário: cada linha termina com barra de
+  // continuação e começa com &#x20; (espaço); aspas internas vêm como \\"
+  const dirty = String.raw`{\
+&#x20; "schema": "sbvs.aircraft-llm-spec",\
+&#x20; "versao": 1,\
+&#x20; "instrucoes": [\
+&#x20;   "Preencha SOMENTE os campos do objeto \\"dados\\", mantendo as chaves."\
+&#x20; ],\\
+&#32; "dados": {\
+&#x20;&#x20; "name": "McDonnell Douglas F-15C Eagle",\
+&#x20;&#x20; "short": "F-15C",\
+&#x20;&#x20; "mass": 30844,\
+&#x20;&#x20; "ceilingFt": 65000,\
+&#x20;&#x20; "desc": "Caça de superioridade aérea &amp; interceptação."\
+&#x20; }\
+}`;
+  const r = applyLlmSpec(cur, dirty);
+  assert.equal(r.error, undefined);
+  assert.equal(r.custom.name, "McDonnell Douglas F-15C Eagle");
+  assert.equal(r.custom.mass, 30844);
+  assert.equal(r.custom.ceilingFt, 65000);
+  assert.equal(r.custom.desc, "Caça de superioridade aérea & interceptação.");
+  // a caixa é substituída pelo JSON limpo: sem entidade, sem barra no fim
+  // da linha, parseável e já formatado
+  assert.ok(r.cleanedText);
+  assert.ok(!r.cleanedText!.includes("&#x20;") && !r.cleanedText!.includes("&#32;"));
+  assert.ok(!/\\[ \t]*$/m.test(r.cleanedText!));
+  const reparsed = JSON.parse(r.cleanedText!) as { dados: { name: string } };
+  assert.equal(reparsed.dados.name, "McDonnell Douglas F-15C Eagle");
+  assert.ok(r.cleaningNotes.some((n) => /entidade/.test(n)));
+  assert.ok(r.cleaningNotes.some((n) => /continuação/.test(n)));
+  // o JSON limpo relê sem nova limpeza
+  assert.equal(cleanLlmSpecText(r.cleanedText!).changed, false);
+});
+
+test("limpeza: JSON limpo com \\\\ legítimo e texto tipo entidade passa intacto", () => {
+  const clean = JSON.stringify({ name: "F-15", desc: "pasta C:\\ &#x20; literal" });
+  const c = cleanLlmSpecText(clean);
+  assert.equal(c.changed, false);
+  assert.deepEqual(c.notes, []);
+  assert.equal(c.text, clean);
+});

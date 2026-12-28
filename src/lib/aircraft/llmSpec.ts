@@ -237,13 +237,56 @@ export function cleanLlmSpecText(raw: string): LlmCleanResult {
   const notes: string[] = [];
   let t = original;
 
+  // JSON que já vem limpo (parseia como objeto) passa intacto, sem notas —
+  // mesmo se tiver \\" legítimo no fim de uma string ou texto tipo &#x20;.
+  try {
+    const parsed: unknown = JSON.parse(original.trim());
+    if (isObj(parsed)) return { text: original.trim(), notes: [], changed: false };
+  } catch { /* sujo: segue para a limpeza */ }
+
   const count = (re: RegExp) => (t.match(re) ?? []).length;
 
-  // entidades HTML de cópia de página/chat
-  if (/&(?:quot|#34|#x22);/i.test(t)) {
-    t = t.replace(/&(?:quot|#34|#x22);/gi, '"').replace(/&(?:#39|#x27|apos);/gi, "'")
-      .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&amp;/gi, "&");
-    notes.push("entidades HTML (&quot; etc.) convertidas");
+  // entidades HTML de cópia de página/chat: nomeadas e numéricas
+  // (&#x20; = espaço, &#32;, &#34; = aspas…), inclusive duplamente codificadas
+  let entities = 0;
+  for (let pass = 0; pass < 3; pass++) {
+    const before = t;
+    t = t.replace(/&#(x[0-9a-fA-F]+|\d+);/g, (m, code: string) => {
+      const cp = code[0] === "x" || code[0] === "X" ? parseInt(code.slice(1), 16) : parseInt(code, 10);
+      if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return m;
+      entities++;
+      return String.fromCodePoint(cp);
+    });
+    t = t.replace(/&(?:quot);/gi, () => { entities++; return '"'; })
+      .replace(/&(?:apos);/gi, () => { entities++; return "'"; })
+      .replace(/&lt;/gi, () => { entities++; return "<"; })
+      .replace(/&gt;/gi, () => { entities++; return ">"; })
+      .replace(/&nbsp;/gi, () => { entities++; return " "; })
+      .replace(/&amp;/gi, () => { entities++; return "&"; });
+    if (t === before) break;
+  }
+  if (entities) notes.push(`entidades HTML convertidas (${entities}, ex.: &#x20; = espaço)`);
+  // barra invertida de continuação no fim da linha (cópia de markdown/chat):
+  // "campo": valor,\  <quebra>  próximo campo — a barra some, a quebra fica
+  const continuations = count(/\\+[ \t]*\r?\n/g);
+  if (continuations) {
+    t = t.replace(/\\+[ \t]*(\r?\n)/g, "$1");
+    notes.push(`${continuations} barra(s) de continuação de linha removida(s)`);
+  }
+  // aspas escapadas em excesso dentro das strings: \\"dados\\" -> \"dados\"
+  const doubleEscaped = count(/\\\\"/g);
+  if (doubleEscaped) {
+    t = t.replace(/\\\\"/g, '\\"');
+    notes.push("aspas escapadas em excesso (\\\\\") corrigidas");
+  }
+  // JSON inteiro escapado como texto (\"name\": ...): se quase toda aspa
+  // vem escapada, desescapa tudo; com poucas escapadas são aspas legítimas
+  // dentro de strings e ficam.
+  const escapedQuotes = count(/\\"/g);
+  const bareQuotes = count(/(?<!\\)"/g);
+  if (escapedQuotes > 0 && escapedQuotes >= bareQuotes) {
+    t = t.replace(/\\"/g, '"');
+    notes.push("aspas escapadas do JSON inteiro corrigidas");
   }
   // BOM, invisíveis, controle, caractere de substituição
   const invis = count(/[\uFEFF\u200B-\u200F\u202A-\u202E\u2060\u00AD\uFFFD]/g);
@@ -314,7 +357,28 @@ export function cleanLlmSpecText(raw: string): LlmCleanResult {
     .replace(/\bNaN\b|\bInfinity\b/g, () => { literals = true; return "null"; }));
   if (literals) notes.push("valores True/False/None/NaN convertidos para JSON");
 
-  const text = t.trim();
+  let text = t.trim();
+  const tryParse = (s: string): unknown => { try { return JSON.parse(s); } catch { return undefined; } };
+  if (notes.length && tryParse(text) === undefined) {
+    // reparos finais, só aceitos se o resultado passar a parsear:
+    // quebra de linha literal dentro de string (valor partido em duas linhas)
+    const joined = text.replace(/\r?\n/g, " ");
+    if (tryParse(joined) !== undefined) {
+      text = joined;
+      notes.push("quebras de linha dentro de textos removidas");
+    } else {
+      const unescaped = text.replace(/\\"/g, '"');
+      if (tryParse(unescaped) !== undefined) {
+        text = unescaped;
+        notes.push("aspas escapadas em excesso corrigidas");
+      }
+    }
+  }
+  // limpo e válido: entrega formatado, p/ a caixa mostrar o JSON legível
+  if (notes.length) {
+    const parsed = tryParse(text);
+    if (isObj(parsed)) text = JSON.stringify(parsed, null, 2);
+  }
   return { text, notes, changed: text !== original.trim() };
 }
 
