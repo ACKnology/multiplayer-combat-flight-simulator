@@ -382,6 +382,9 @@ export class FlightEngine {
     this.scene.add(this.terrain.group);
     this.fx = new FX(this.scene, q);
     this.scars = new Scars(this.scene, q);
+    // crateras sobre pista se recompõem no prazo dos prédios (150 s);
+    // fora da pista ficam no cenário (pedido do Chris, 28/12/2026)
+    this.scars.runwayTest = (x, z) => !!insideRunway(this.layout, x, z, 6);
     this.fx.scars = this.scars;
     this.precip = new Precip(this.scene);
     this.model = buildAircraft(this.spec, opts.callsign);
@@ -2615,6 +2618,7 @@ export class FlightEngine {
     }
 
     this.registry.update(t);
+    this.scars.update(t);
     this.fx.update(dt);
     this.updateCamera(dt, t);
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));

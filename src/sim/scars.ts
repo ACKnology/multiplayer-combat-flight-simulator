@@ -117,15 +117,23 @@ class DecalLayer {
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 2 + order;
   }
-  add(p: THREE.Vector3, nrm: THREE.Vector3, size: number, off = 0.2) {
+  add(p: THREE.Vector3, nrm: THREE.Vector3, size: number, off = 0.2): number {
     this.q.setFromUnitVectors(Z, nrm);
     this.qz.setFromAxisAngle(Z, Math.random() * 6.283);
     this.q.multiply(this.qz);
     this.m.compose(new THREE.Vector3().copy(p).addScaledVector(nrm, off), this.q, new THREE.Vector3(size, size, 1));
-    this.mesh.setMatrixAt(this.idx, this.m);
+    const used = this.idx;
+    this.mesh.setMatrixAt(used, this.m);
     this.idx = (this.idx + 1) % this.max;
     this.n = Math.min(this.n + 1, this.max);
     this.mesh.count = this.n;
+    this.mesh.instanceMatrix.needsUpdate = true;
+    return used;
+  }
+  /** apaga uma instância (escala zero) — recomposição de cratera de pista */
+  hide(idx: number) {
+    this.m.compose(new THREE.Vector3(0, -1000, 0), new THREE.Quaternion(), new THREE.Vector3(0, 0, 0));
+    this.mesh.setMatrixAt(idx, this.m);
     this.mesh.instanceMatrix.needsUpdate = true;
   }
   setBrightness(b: number) {
@@ -142,8 +150,14 @@ export class Scars {
   private scor: DecalLayer;
   private pock: DecalLayer;
   private hole: DecalLayer;
-  /** crateras grandes (bombas) — perigo para o trem de pouso em pistas */
-  bigCraters: { x: number; z: number; r: number }[] = [];
+  /** crateras grandes (bombas) — perigo para o trem de pouso em pistas.
+   *  `expiresAt` só nas DA PISTA: a equipe recompõe no mesmo prazo dos
+   *  prédios destruídos (150 s); fora da pista a cratera fica no cenário. */
+  bigCraters: { x: number; z: number; r: number; expiresAt?: number }[] = [];
+  /** teste "está sobre uma pista?" injetado pelo engine (layout do aeroporto) */
+  runwayTest: ((x: number, z: number) => boolean) | null = null;
+  static readonly RUNWAY_REPAIR_MS = 150000; // = respawnMs dos prédios/estruturas
+  private runwayDecals: { layer: DecalLayer; idx: number; expiresAt: number }[] = [];
   total = 0;
 
   constructor(scene: THREE.Scene, quality: Quality) {
@@ -165,11 +179,15 @@ export class Scars {
     const n = this.normalAt(x, z, Math.max(2, size * 0.2));
     const p = new THREE.Vector3(x, y, z);
     const off = 0.25 + size * 0.012;
-    this.scor.add(p, n, size * 2.3, off);
+    const onRunway = this.runwayTest?.(x, z) ?? false;
+    const expiresAt = onRunway ? performance.now() + Scars.RUNWAY_REPAIR_MS : undefined;
+    const scorIdx = this.scor.add(p, n, size * 2.3, off);
+    if (expiresAt) this.runwayDecals.push({ layer: this.scor, idx: scorIdx, expiresAt });
     if (size >= 8) {
       const dia = size * 0.62;
-      this.crat.add(p, n, dia, off + 0.05);
-      if (size >= 18) this.bigCraters.push({ x, z, r: dia * 0.5 });
+      const cratIdx = this.crat.add(p, n, dia, off + 0.05);
+      if (expiresAt) this.runwayDecals.push({ layer: this.crat, idx: cratIdx, expiresAt });
+      if (size >= 18) this.bigCraters.push({ x, z, r: dia * 0.5, expiresAt });
     }
     // marcas secundárias de estilhaços ao redor
     const nPock = Math.min(26, Math.floor(size * 0.7));
@@ -201,8 +219,27 @@ export class Scars {
   }
 
   craterNear(x: number, z: number, margin: number) {
-    for (const c of this.bigCraters) if ((c.x - x) ** 2 + (c.z - z) ** 2 < (c.r + margin) ** 2) return c;
+    const now = performance.now();
+    for (const c of this.bigCraters) {
+      if (c.expiresAt && now >= c.expiresAt) continue; // pista já recomposta
+      if ((c.x - x) ** 2 + (c.z - z) ** 2 < (c.r + margin) ** 2) return c;
+    }
     return null;
+  }
+
+  /** recompõe crateras DA PISTA vencidas (visual + perigo p/ o trem);
+   *  crateras fora da pista não expiram e ficam no cenário. */
+  update(now: number) {
+    if (this.runwayDecals.length) {
+      this.runwayDecals = this.runwayDecals.filter((d) => {
+        if (now < d.expiresAt) return true;
+        d.layer.hide(d.idx);
+        return false;
+      });
+    }
+    if (this.bigCraters.some((c) => c.expiresAt && now >= c.expiresAt)) {
+      this.bigCraters = this.bigCraters.filter((c) => !c.expiresAt || now < c.expiresAt);
+    }
   }
 
   setBrightness(b: number) {
