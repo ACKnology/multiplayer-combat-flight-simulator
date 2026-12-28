@@ -275,6 +275,7 @@ export class TrafficSystem {
       for (const s of p.model.strobes) s.visible = !onGroundPhase && now % 1200 < 70;
       for (const b of p.model.beacons) b.visible = now % 1000 < 120;
       p.dmg.center.copy(p.pos);
+      p.dmg.vel = p.vel;
       p.dmg.onHit = () => {
         if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
       };

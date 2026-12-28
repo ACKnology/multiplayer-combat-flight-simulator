@@ -864,7 +864,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [glare, setGlareState] = useState(config.glare ?? 0.5);
   /** barra superior: hover/toque no topo revela quando o auto-recolher está ativo */
   const [toolbarHover, setToolbarHover] = useState(false);
-  /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla *) */
+  /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla \\) */
   const [windowsVisible, setWindowsVisible] = useState(true);
   const [toolbarVisible, setToolbarVisible] = useState(true);
   /** incrementado pelo RESET para remontar as janelas nas posições de fábrica */
@@ -1013,7 +1013,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     if (!next) mixerRef.current?.stop();
   }, []);
 
-  /** Comuta a barra superior de botões (tecla *). */
+  /** Comuta a barra superior de botões (tecla \\). */
   const toggleToolbar = useCallback(() => {
     const next = !toolbarVisibleRef.current;
     toolbarVisibleRef.current = next;
@@ -1416,7 +1416,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "Pause" || e.code === "ScrollLock") { e.preventDefault(); togglePause(); }
       if (e.code === "Backquote") { e.preventDefault(); toggleMute(); }
       if (e.code === "Delete") { e.preventDefault(); toggleViews(); }
-      if (e.code === "NumpadMultiply" || e.key === "*" || e.code === "Multiply") { e.preventDefault(); toggleToolbar(); }
+      if (e.key === "\\" || e.key === "|" || e.code === "Backslash" || e.code === "IntlBackslash") { e.preventDefault(); toggleToolbar(); }
       if (e.code === "End") { e.preventDefault(); resetWindows(); }
     };
     window.addEventListener("keydown", h);
@@ -1583,7 +1583,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       ) : (
         <button
           onClick={toggleToolbar}
-          title="Mostrar barra de botões (tecla *)"
+          title="Mostrar barra de botões (tecla \\)"
           aria-label="Mostrar barra de botões"
           className="absolute left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded border border-slate-700 bg-slate-950/85 px-3 py-1.5 text-[10px] font-bold tracking-widest text-slate-400 backdrop-blur transition hover:border-emerald-500 hover:text-emerald-300"
         >
@@ -1610,7 +1610,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-slate-300">
             {([
               ["↑ / ↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["← / →", "Rolar esquerda / direita"],
-              ["Q / E · < / >", "Leme independente (guinada)"], ["W", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
+              ["Q / E · < / >", "Leme independente (guinada)"], ["* (asterisco)", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
               ["TAB", "Leme + ailerons: acoplados vs. separados"],
               ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
               ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
@@ -1620,7 +1620,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
               ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["A / D (cabine)", "Olhar p/ esquerda / direita (cabeça do piloto; soltar volta ao centro)"], ["I", "Inverter profundor"],
-              ["Z / N (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["Backspace · CTRL parado", "Freios das rodas (pouso)"],
+              ["Z / N (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC"],
@@ -1628,7 +1628,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["` (backquote)", "Mutar todos os áudios do simulador"],
               ["Alt+Enter", "Alternar TELA CHEIA (F11 do navegador também funciona)"],
               ["Delete", "VIEWS — comuta a visibilidade das janelas"],
-              ["* (asterisco)", "Comuta a barra de botões superior"],
+              ["\\ / | (contrabarra)", "Comuta a barra de botões superior"],
               ["End", "RESET — restaura posições e estado original das janelas"],
             ] as const).map(([k, d]) => (
               <div key={k} className="flex items-center justify-between gap-2 border-b border-slate-800/60 pb-1">

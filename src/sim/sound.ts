@@ -3,6 +3,9 @@ import type { AircraftSpec } from "./aircraft";
 
 const clamp = THREE.MathUtils.clamp;
 
+/** Superfícies de rolagem distinguíveis pelo ouvido. */
+export type RollSurface = "asphalt" | "grass" | "dirt" | "sand";
+
 export interface AudioParams {
   eng: number; // 0..1 rotação / empuxo efetivo
   ab: boolean; // pós-combustão ativa
@@ -26,8 +29,8 @@ export interface AudioParams {
   isJetOverride?: boolean;
   /** velocidade no solo (m/s) com rodas apoiadas; 0 = sem rolagem (voo/parado) */
   rollSpeed?: number;
-  /** true = asfalto/pista pavimentada; false = terra/areia/grama */
-  rollPaved?: boolean;
+  /** superfície sob as rodas: cada uma com timbre próprio de rolagem */
+  rollSurface?: RollSurface;
 }
 
 /**
@@ -93,7 +96,14 @@ export class FlightAudio {
   private rollRoughSrc: AudioBufferSourceNode;
   private rollRoughFilter: BiquadFilterNode;
   private rollRoughGain: GainNode;
+  private rollTone1: OscillatorNode; // ressonância da borracha (rotação da roda)
+  private rollTone2: OscillatorNode;
+  private rollToneGain: GainNode;
+  private rollGrainSrc: AudioBufferSourceNode; // textura granular do asfalto/cascalho
+  private rollGrainFilter: BiquadFilterNode;
+  private rollGrainGain: GainNode;
   private rollJointDist = 0; // metros desde a última junta do pavimento
+  private rollStoneDist = 0; // metros desde o último estalo de pedra (terra)
   private lastUpdateT = 0;
 
   private pinkBuf: AudioBuffer;
@@ -263,14 +273,18 @@ export class FlightAudio {
     this.avionicsOsc.connect(this.avionicsGain).connect(master);
     this.avionicsOsc.start();
 
-    // ---- 9. Rolagem do pneu: asfalto liso (ruído rosa médio-agudo, contínuo)
-    //         x terra/areia (ruído marrom grave, áspero e irregular).
-    //         As duas camadas rodam sempre; o crossfade é só nos ganhos.
+    // ---- 9. Rolagem do pneu por superfície. Camadas sempre rodando,
+    //         crossfade só nos ganhos/filtros:
+    //         - ruído principal (rosa/marrom) reconfigurado por superfície
+    //         - tom de borracha: harmônicos ligados à rotação da roda
+    //           (frequência sobe com a velocidade) — é o que separa pneu
+    //           de vento, que era a reclamação (ruído liso demais)
+    //         - grão: textura áspera do asfalto / cascalho da terra
     this.rollPavedSrc = this.loopSrc(this.pinkBuf);
     this.rollPavedFilter = ctx.createBiquadFilter();
     this.rollPavedFilter.type = "bandpass";
     this.rollPavedFilter.frequency.value = 800;
-    this.rollPavedFilter.Q.value = 0.65;
+    this.rollPavedFilter.Q.value = 0.9;
     this.rollPavedGain = ctx.createGain();
     this.rollPavedGain.gain.value = 0;
     this.rollPavedSrc.connect(this.rollPavedFilter).connect(this.rollPavedGain).connect(master);
@@ -283,6 +297,33 @@ export class FlightAudio {
     this.rollRoughGain = ctx.createGain();
     this.rollRoughGain.gain.value = 0;
     this.rollRoughSrc.connect(this.rollRoughFilter).connect(this.rollRoughGain).connect(master);
+
+    this.rollToneGain = ctx.createGain();
+    this.rollToneGain.gain.value = 0;
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = "lowpass";
+    toneFilter.frequency.value = 1600;
+    this.rollToneGain.connect(toneFilter).connect(master);
+    this.rollTone1 = ctx.createOscillator();
+    this.rollTone1.type = "triangle";
+    this.rollTone1.frequency.value = 90;
+    this.rollTone2 = ctx.createOscillator();
+    this.rollTone2.type = "sine";
+    this.rollTone2.frequency.value = 182;
+    const tone2Gain = ctx.createGain();
+    tone2Gain.gain.value = 0.45;
+    this.rollTone1.connect(this.rollToneGain);
+    this.rollTone2.connect(tone2Gain).connect(this.rollToneGain);
+    this.rollTone1.start();
+    this.rollTone2.start();
+
+    this.rollGrainSrc = this.loopSrc(this.whiteBuf);
+    this.rollGrainFilter = ctx.createBiquadFilter();
+    this.rollGrainFilter.type = "highpass";
+    this.rollGrainFilter.frequency.value = 2400;
+    this.rollGrainGain = ctx.createGain();
+    this.rollGrainGain.gain.value = 0;
+    this.rollGrainSrc.connect(this.rollGrainFilter).connect(this.rollGrainGain).connect(master);
   }
 
   private loopSrc(buf: AudioBuffer): AudioBufferSourceNode {
@@ -354,8 +395,14 @@ export class FlightAudio {
   }
 
   /** Atualiza todo o áudio contínuo a cada frame (Doppler, cabine/externo, reflexão, vento) */
+  private lastParamT = 0;
   update(p: AudioParams) {
     if (this.disposed) return;
+    // Parâmetros a 30 Hz com rampas: 60 Hz × dezenas de setTargetAtTime/frame
+    // acumulava eventos de automação e cortava o áudio (mau contato). O dt de
+    // rolagem/juntas continua correto (acumula desde a última atualização).
+    if (this.ctx.currentTime - this.lastParamT < 1 / 30) return;
+    this.lastParamT = this.ctx.currentTime;
     if (this.ctx.state === "suspended") void this.ctx.resume();
     const t = this.ctx.currentTime;
     const dt = 0.06;
@@ -449,48 +496,82 @@ export class FlightAudio {
     this.buffetGain.gain.setTargetAtTime(buffetAmt, t, 0.12);
     this.buffetFilter.frequency.setTargetAtTime(160 + p.inCloud * 240 + p.spoilerPos * 180 + gBuffet * 260, t, 0.12);
 
-    // 6. Rolagem do pneu no solo: só com rodas apoiadas e rolando; o timbre
-    //    denuncia a superfície pelo ouvido (asfalto liso x terra/areia áspera)
+    // 6. Rolagem do pneu por superfície — timbre de pneu, não de vento:
+    //    tom de borracha (harmônicos da rotação) + grão + juntas audíveis.
+    //    Antes: ruído rosa liso em volume baixo e junta senoidal fraca
+    //    (vol. máx. ~0,14, abafada pela turbina) — ele não ouvia nada.
     const rollDt = this.lastUpdateT > 0 ? clamp(t - this.lastUpdateT, 0, 0.1) : 0;
     this.lastUpdateT = t;
     const gs = Math.max(0, p.rollSpeed ?? 0);
-    const rollFrac = clamp((gs - 1.2) / 52, 0, 1); // devagar quase nada; corrida de decolagem presente
-    const rollVol = Math.pow(rollFrac, 1.35) * (p.cockpit ? 0.17 : 0.13 * distAtt);
-    const paved = p.rollPaved !== false;
-    // crossfade curto ao trocar de superfície / sair do solo / parar (sem clique)
-    this.rollPavedGain.gain.setTargetAtTime(paved ? rollVol : 0, t, 0.09);
-    // terra/areia: intensidade irregular (terreno), sorteada a cada frame e suavizada
-    const roughJitter = 0.72 + Math.random() * 0.55;
-    this.rollRoughGain.gain.setTargetAtTime(paved ? 0 : rollVol * 1.25 * roughJitter, t, 0.05);
-    // timbre acompanha a velocidade
-    this.rollPavedFilter.frequency.setTargetAtTime(clamp(520 + gs * 16, 520, 2400), t, 0.08);
-    this.rollPavedSrc.playbackRate.setTargetAtTime(clamp(0.8 + gs / 90, 0.8, 1.7) * doppler, t, 0.08);
-    this.rollRoughFilter.frequency.setTargetAtTime(clamp(150 + gs * 4.5, 150, 460), t, 0.08);
-    this.rollRoughSrc.playbackRate.setTargetAtTime(clamp(0.65 + gs / 70, 0.65, 1.8) * doppler, t, 0.05);
-    // batidinhas das juntas do pavimento, ritmadas pela distância percorrida
-    if (paved && gs > 7 && rollDt > 0) {
+    const surf: RollSurface = p.rollSurface ?? "asphalt";
+    const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
+    const rollVol = Math.pow(rollFrac, 1.15) * (p.cockpit ? 0.3 : 0.22 * distAtt);
+    const jitter = 0.78 + Math.random() * 0.44; // irregularidade do terreno
+    // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
+    const wheelHz = gs / (2 * Math.PI * 0.55);
+    const toneHz = clamp(wheelHz * 14, 45, 950) * doppler; // harmônico da banda de rodagem
+    this.rollTone1.frequency.setTargetAtTime(toneHz, t, 0.05);
+    this.rollTone2.frequency.setTargetAtTime(toneHz * 2.02, t, 0.05);
+
+    // ganhos/filtros por superfície (crossfade curto, sem clique)
+    const cfg = {
+      // asfalto: grão presente, tom claro, juntas ritmadas
+      asphalt: { main: 0.75, mainF: clamp(650 + gs * 22, 650, 2600), mainQ: 0.9, rough: 0.25, roughF: 320, tone: 0.34, grain: 0.5, grainF: 2300 },
+      // gramado: abafado e macio, swish irregular, sem tom nem junta
+      grass: { main: 0.55, mainF: clamp(420 + gs * 9, 420, 1100), mainQ: 0.6, rough: 0.7, roughF: 240, tone: 0.05, grain: 0.12, grainF: 1500 },
+      // terra: grave, áspero, cascalho estalando, irregular
+      dirt: { main: 0.35, mainF: clamp(500 + gs * 12, 500, 1500), mainQ: 0.7, rough: 1.25, roughF: clamp(170 + gs * 5, 170, 520), tone: 0.1, grain: 0.42, grainF: 1700 },
+      // areia: muito abafado, surdo, arrastado (sulcando), quase sem grão
+      sand: { main: 0.3, mainF: clamp(330 + gs * 6, 330, 800), mainQ: 0.55, rough: 1.05, roughF: clamp(120 + gs * 3, 120, 300), tone: 0.03, grain: 0.06, grainF: 1100 },
+    }[surf];
+    const irregular = surf === "asphalt" ? 1 : jitter;
+    this.rollPavedGain.gain.setTargetAtTime(rollVol * cfg.main * irregular, t, 0.08);
+    this.rollPavedFilter.frequency.setTargetAtTime(cfg.mainF * doppler, t, 0.08);
+    this.rollPavedFilter.Q.setTargetAtTime(cfg.mainQ, t, 0.08);
+    this.rollPavedSrc.playbackRate.setTargetAtTime(clamp(0.85 + gs / 80, 0.85, 1.8) * doppler, t, 0.08);
+    this.rollRoughGain.gain.setTargetAtTime(rollVol * cfg.rough * irregular, t, 0.06);
+    this.rollRoughFilter.frequency.setTargetAtTime(cfg.roughF * doppler, t, 0.08);
+    this.rollRoughSrc.playbackRate.setTargetAtTime(clamp(0.65 + gs / 65, 0.65, 1.9) * doppler, t, 0.06);
+    this.rollToneGain.gain.setTargetAtTime(rollVol * cfg.tone, t, 0.07);
+    this.rollGrainGain.gain.setTargetAtTime(rollVol * cfg.grain * irregular, t, 0.06);
+    this.rollGrainFilter.frequency.setTargetAtTime(cfg.grainF * doppler, t, 0.08);
+    this.rollGrainSrc.playbackRate.setTargetAtTime(clamp(0.9 + gs / 60, 0.9, 2.0) * doppler, t, 0.06);
+
+    // juntas/frisos do pavimento: a cada 7,5 m, ataque percussivo audível
+    if (surf === "asphalt" && gs > 4 && rollDt > 0) {
       this.rollJointDist += gs * rollDt;
-      if (this.rollJointDist >= 15) {
+      if (this.rollJointDist >= 7.5) {
         this.rollJointDist = 0;
-        this.jointThump(rollVol * 0.85);
+        this.jointThump(clamp(0.16 + rollVol * 1.5, 0, 0.62) * (p.cockpit ? 1 : distAtt));
       }
-    } else if (!paved) this.rollJointDist = 0;
+    } else if (surf !== "asphalt") this.rollJointDist = 0;
+    // terra: estalos de pedra/cascalho ritmados pela distância
+    if (surf === "dirt" && gs > 3 && rollDt > 0) {
+      this.rollStoneDist += gs * rollDt;
+      if (this.rollStoneDist >= 2.2 + Math.random() * 2.5) {
+        this.rollStoneDist = 0;
+        this.noiseBurst(0.045, clamp(0.05 + rollVol * 0.55, 0, 0.3), 1500 + Math.random() * 1600, "bandpass");
+      }
+    } else if (surf !== "dirt") this.rollStoneDist = 0;
   }
 
-  /** Batidinha surda de junta de pavimento (tum... tum... na corrida) */
+  /** Batidinha de junta/friso do pavimento: ataque percussivo + tum grave. */
   private jointThump(vol: number) {
     if (this.disposed || vol <= 0.004) return;
     const t = this.ctx.currentTime;
+    // clique curto do pneu batendo no friso
+    this.noiseBurst(0.03, vol * 0.55, 950, "bandpass");
     const o = this.ctx.createOscillator();
     o.type = "sine";
-    o.frequency.setValueAtTime(96, t);
-    o.frequency.exponentialRampToValueAtTime(48, t + 0.07);
+    o.frequency.setValueAtTime(145, t);
+    o.frequency.exponentialRampToValueAtTime(52, t + 0.09);
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(vol, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
     o.connect(g).connect(this.master);
     o.start(t);
-    o.stop(t + 0.1);
+    o.stop(t + 0.15);
   }
 
   /** Som mecânico: trem de pouso abrindo/fechando (bomba hidráulica + fluxo) */

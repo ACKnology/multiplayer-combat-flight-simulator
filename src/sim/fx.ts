@@ -499,15 +499,19 @@ export class FX {
     }
   }
 
-  /** poeira marrom levantada do solo pelo jato/pressão das asas (1 partícula suave) */
+  /**
+   * Poeira marrom levantada do solo pelo jato/pressão das asas.
+   * Vida LONGA (4–8 s) e arrasto baixo: a nuvem fica suspensa onde foi
+   * levantada e dissipa devagar, como poeira de verdade — não some rápido.
+   */
   groundDust(p: THREE.Vector3, vel: THREE.Vector3, intensity: number) {
     const g = R(0.8, 1.15);
     this.smoke.spawn({
       x: p.x, y: p.y, z: p.z,
-      vx: vel.x + R(-2, 2), vy: R(0.4, 2.4) * (0.5 + intensity), vz: vel.z + R(-2, 2),
-      life: R(1.8, 3.6), s0: R(1.2, 2.4), s1: R(5, 9) * (0.6 + intensity * 0.7),
-      c0: [0.34 * g, 0.26 * g, 0.17 * g, 0.1 + intensity * 0.3], c1: [0.4 * g, 0.32 * g, 0.22 * g, 0],
-      drag: 0.85,
+      vx: vel.x + R(-2, 2), vy: R(0.25, 1.3) * (0.5 + intensity), vz: vel.z + R(-2, 2),
+      life: R(4, 8), s0: R(1.8, 3.2), s1: R(8, 14) * (0.7 + intensity * 0.55),
+      c0: [0.36 * g, 0.27 * g, 0.17 * g, 0.15 + intensity * 0.3], c1: [0.42 * g, 0.34 * g, 0.23 * g, 0],
+      drag: 0.42,
     });
   }
 

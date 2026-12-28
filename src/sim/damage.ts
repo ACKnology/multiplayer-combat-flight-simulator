@@ -10,6 +10,7 @@ export interface Damageable {
   kind: DmgKind;
   team: Team;
   center: THREE.Vector3;
+  vel?: THREE.Vector3; // velocidade atual (colisão com movimento relativo)
   half: THREE.Vector3 | null; // caixa orientada (rotação em Y); null = esfera
   rotY: number;
   radius: number;

@@ -1,0 +1,186 @@
+// Testes do modelo de voo por pontos aerodinâmicos + contato com o solo.
+// Executar: node scripts/test-flight.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { byId, computeMassKg, specFromCustom } from "../aircraft";
+import {
+  deriveParams, stepFlight, stallSpeedAt, clCurve, collisionDamage,
+  type FlightState, type FlightInput, type FlightEnv, type FlightEvents,
+} from "../flightModel";
+
+const env: FlightEnv = { rho: 1.225, wind: { x: 0, y: 0, z: 0 }, groundHeight: () => 0 };
+const baseInp: FlightInput = {
+  pitch: 0, roll: 0, yaw: 0, thrustN: 0, flaps: 0, spoiler: 0, gearPos: 1,
+  brake: false, steer: 0, grip: 1, offroad: false, controlEff: 1, arcade: false,
+};
+const quatPitch = (a: number) => ({ x: Math.sin(a / 2), y: 0, z: 0, w: Math.cos(a / 2) });
+const bankOf = (st: FlightState) => {
+  // rolagem a partir do vetor "direita" do corpo: + = asa direita p/ baixo
+  const q = st.quat;
+  const rx = 1 - 2 * (q.y * q.y + q.z * q.z);
+  const ry = 2 * (q.x * q.y + q.z * q.w);
+  return Math.atan2(-ry, rx);
+};
+const pitchOf = (st: FlightState) => {
+  const q = st.quat;
+  const fy = 2 * (q.y * q.z - q.x * q.w); // componente y do nariz (-z girado) com sinal
+  return Math.asin(Math.max(-1, Math.min(1, -fy)));
+};
+
+function run(
+  specId: string, st: FlightState, seconds: number,
+  inp: (t: number, st: FlightState) => Partial<FlightInput>,
+  massKg?: number,
+): { st: FlightState; ev: FlightEvents; maxBank: number; leftGroundAt: number | null; dist: number } {
+  const spec = byId(specId);
+  const p = deriveParams(spec);
+  const m = massKg ?? computeMassKg(spec, 1, spec.loadout).totalKg;
+  let ev: FlightEvents | null = null;
+  let maxBank = 0, leftGroundAt: number | null = null, liftoffDist = 0;
+  const x0 = st.pos.x, z0 = st.pos.z;
+  const dt = 1 / 60;
+  for (let t = 0; t < seconds; t += dt) {
+    ev = stepFlight(st, spec, p, m, { ...baseInp, ...inp(t, st) }, env, dt);
+    maxBank = Math.max(maxBank, Math.abs(bankOf(st)));
+    if (leftGroundAt === null && !ev.contact && st.pos.y > spec.gearHeight + 1.5) { leftGroundAt = t; liftoffDist = Math.hypot(st.pos.x - x0, st.pos.z - z0); }
+  }
+  return { st, ev: ev!, maxBank, leftGroundAt, dist: liftoffDist || Math.hypot(st.pos.x - x0, st.pos.z - z0) };
+}
+const airState = (v: number, alpha: number, y = 800): FlightState => ({
+  pos: { x: 0, y, z: 0 }, vel: { x: 0, y: 0, z: -v },
+  quat: quatPitch(alpha), omega: { x: 0, y: 0, z: 0 }, trim: -0.085,
+});
+const groundState = (specId: string, v = 0): FlightState => ({
+  pos: { x: 0, y: byId(specId).gearHeight, z: 0 }, vel: { x: 0, y: 0, z: -v },
+  quat: { x: 0, y: 0, z: 0, w: 1 }, omega: { x: 0, y: 0, z: 0 }, trim: -0.085,
+});
+
+test("sustentação ≈ peso em velocidade de cruzeiro (F-16)", () => {
+  const spec = byId("f16");
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const { ev } = run("f16", airState(120, 0.11), 0.1, () => ({ thrustN: 9000, gearPos: 0 }));
+  assert.ok(Math.abs(ev.liftN - m * 9.81) / (m * 9.81) < 0.18,
+    `lift=${Math.round(ev.liftN)} peso=${Math.round(m * 9.81)}`);
+});
+
+test("abaixo da velocidade de estol não sustenta o peso", () => {
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const vs = stallSpeedAt(spec, p, m);
+  assert.ok(vs > 45 && vs < 75, `Vs=${vs.toFixed(1)} m/s`);
+  const { ev } = run("f16", airState(vs * 0.75, spec.aStall), 0.1, () => ({ gearPos: 0 }));
+  assert.ok(ev.liftN < m * 9.81 * 0.8, `lift=${Math.round(ev.liftN)} peso=${Math.round(m * 9.81)}`);
+});
+
+test("estol: CL cai além do ângulo crítico", () => {
+  const spec = byId("f16");
+  const p = deriveParams(spec);
+  const clAtStall = clCurve(spec.aStall, p.clmax, spec.aStall, p.a0, p.aWing);
+  const clDeep = clCurve(spec.aStall + 0.35, p.clmax, spec.aStall, p.a0, p.aWing);
+  assert.ok(clDeep < clAtStall * 0.75, `CL estol=${clAtStall.toFixed(2)} profundo=${clDeep.toFixed(2)}`);
+});
+
+test("aileron gera rolagem no ar", () => {
+  const { st, maxBank } = run("f16", airState(130, 0.06), 1.2,
+    () => ({ roll: 1, thrustN: 12000, gearPos: 0 }));
+  assert.ok(maxBank > 0.5, `bank máx=${maxBank.toFixed(2)} rad`);
+  assert.ok(st.omega.z < 0, "rolando p/ direita (omega.z<0)");
+});
+
+test("TONNEAU NO SOLO é impossível (parado e rolando)", () => {
+  const parado = run("f16", groundState("f16"), 3, () => ({ roll: 1, pitch: 1, thrustN: 0 }));
+  assert.ok(parado.maxBank < 0.05, `parado bank=${parado.maxBank.toFixed(3)}`);
+  assert.ok(parado.ev.contact);
+  const rolando = run("f16", groundState("f16", 32), 4,
+    () => ({ roll: 1, thrustN: 26000 }));
+  assert.ok(rolando.maxBank < 0.14, `rolando bank=${rolando.maxBank.toFixed(3)}`);
+});
+
+test("decolagem F-16: só sai do solo com velocidade de sustentação", () => {
+  let rotSpeed = 0;
+  const r = run("f16", groundState("f16"), 40, (_t, st) => {
+    const v = Math.hypot(st.vel.x, st.vel.z);
+    if (v > 72 && rotSpeed === 0) rotSpeed = v;
+    return { thrustN: 115000, flaps: 0.5, pitch: st.pos.y > 4 ? 0.3 : v > 72 ? 0.85 : 0 };
+  });
+  assert.ok(r.leftGroundAt !== null, "decolou");
+  assert.ok(r.dist < 1600, `distância até sair do solo=${Math.round(r.dist)} m`);
+});
+
+test("puxar sem velocidade/empuxo não decola (peso de verdade)", () => {
+  const r = run("f16", groundState("f16"), 10, () => ({ thrustN: 22000, pitch: 1 }));
+  assert.equal(r.leftGroundAt, null);
+  assert.ok(r.st.pos.y < byId("f16").gearHeight + 2.5, `y=${r.st.pos.y.toFixed(2)}`);
+});
+
+test("impacto vertical alto é detectado como toque duro; suave não", () => {
+  const duro = run("f16", { ...airState(65, 0.08, 26), vel: { x: 0, y: -12, z: -65 } }, 4,
+    () => ({ thrustN: 20000 }));
+  assert.ok(duro.ev.contact);
+  const suave = run("f16", { ...airState(68, 0.1, 14), vel: { x: 0, y: -1.8, z: -68 } }, 5,
+    () => ({ thrustN: 26000, flaps: 0.5 }));
+  assert.ok(suave.ev.contact, "pousou e ficou no solo");
+  assert.ok(Math.abs(suave.st.vel.y) < 1);
+});
+
+test("colisão entre aeronaves: dano cresce com a velocidade relativa", () => {
+  assert.ok(collisionDamage(3) < 20, "encostão de táxi machuca pouco");
+  assert.ok(collisionDamage(12) > 100);
+  assert.ok(collisionDamage(28) > 700, "colisão em voo destrói caça (hp~110)");
+  assert.ok(collisionDamage(20) > collisionDamage(10));
+});
+
+test("táxi com bequilha: guinada suave, contínua, sem saltos", () => {
+  const spec = byId("f16");
+  const st = groundState("f16", 6);
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  let steer = 0, prevYawRate = 0, signFlips = 0, maxYawRate = 0, heading = 0;
+  const dt = 1 / 60;
+  for (let t = 0; t < 7; t += dt) {
+    // mesmo amortecimento do engine: alvo proporcional c/ autoridade por velocidade
+    const gs = Math.hypot(st.vel.x, st.vel.z);
+    const target = 0.85 * Math.max(0.16, Math.min(1, 1.7 / (1 + gs / 7)));
+    steer += Math.max(-2.4 * dt, Math.min(2.4 * dt, target - steer));
+    steer += (target - steer) * Math.min(1, 6 * dt);
+    stepFlight(st, spec, p, m, { ...baseInp, thrustN: 4200, steer }, env, dt);
+    const yr = -st.omega.y; // + = guinando p/ direita
+    if (t > 1 && Math.sign(yr) !== Math.sign(prevYawRate) && Math.abs(yr) > 0.02) signFlips++;
+    prevYawRate = yr;
+    maxYawRate = Math.max(maxYawRate, Math.abs(yr));
+    heading += yr * dt;
+  }
+  assert.ok(heading > 0.45, `virou ${heading.toFixed(2)} rad no táxi`);
+  assert.ok(maxYawRate < 0.65, `taxa de guinada máx=${maxYawRate.toFixed(2)} rad/s`);
+  assert.equal(signFlips, 0, "sem oscilação/saltos de direção");
+});
+
+test("estabilidade longitudinal: perturbação de alfa volta p/ o trim", () => {
+  const r = run("f16", airState(140, 0.3), 3, () => ({ thrustN: 16000, gearPos: 0 }));
+  assert.ok(Math.abs(pitchOf(r.st)) < 0.3, `pitch final=${pitchOf(r.st).toFixed(2)}`);
+});
+
+test("custom-* (F-15 do Inspector): parâmetros e estol sensatos", () => {
+  const spec = specFromCustom("custom-f15", {
+    name: "F-15", short: "F-15", length: 19.4, span: 13, mass: 20000, dryMass: 14300,
+    fuelKg: 6100, wingArea: 56.5, thrust: 130000, abThrust: 210000, stallSpeed: 58,
+    pitchRate: 1.1, rollRate: 3.0, yawRate: 0.6, gearHeight: 2.1, afterburner: true,
+  });
+  const p = deriveParams(spec);
+  const m = computeMassKg(spec, 1, spec.loadout).totalKg;
+  const vs = stallSpeedAt(spec, p, m);
+  assert.ok(vs > 45 && vs < 80, `Vs F-15=${vs.toFixed(1)} m/s (${Math.round(vs * 1.944)} kt)`);
+  assert.ok(p.inertia.y > p.inertia.x && p.tailArea > 5);
+});
+
+test("freio de estacionamento segura parado com empuxo moderado", () => {
+  const r = run("f16", groundState("f16"), 6, () => ({ thrustN: 26000, brake: true }));
+  assert.ok(r.dist < 1.5, `deslocou ${r.dist.toFixed(2)} m com freio aplicado`);
+});
+test("frenagem no pouso para em distância realista", () => {
+  const r = run("f16", groundState("f16", 62), 30,
+    () => ({ thrustN: 2500, brake: true, spoiler: 1 }));
+  assert.ok(Math.hypot(r.st.vel.x, r.st.vel.z) < 0.6, "parou");
+  assert.ok(r.dist > 250 && r.dist < 1100, `distância de frenagem=${Math.round(r.dist)} m`);
+});

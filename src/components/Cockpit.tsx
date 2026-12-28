@@ -450,6 +450,14 @@ export default function Cockpit({
       <GunsightHUD snap={snap} spec={spec} />
       <LightsPanel snap={snap} onToggleLight={onToggleLight} onToggleSpoiler={onToggleSpoiler} onToggleRudder={onToggleRudder} />
       <Warnings snap={snap} />
+      {snap.brakeProg > 0.02 && snap.onGround && (
+        <div className="pointer-events-none absolute left-1/2 top-[26%] z-20 flex -translate-x-1/2 items-center gap-2 rounded bg-slate-950/70 px-3 py-1.5">
+          <span className="text-[10px] font-bold tracking-widest text-amber-300">FREIO {Math.round(snap.brakeProg * 100)}%</span>
+          <div className="h-2 w-36 overflow-hidden rounded bg-slate-800">
+            <div className="h-full bg-amber-400 transition-[width] duration-100" style={{ width: `${snap.brakeProg * 100}%` }} />
+          </div>
+        </div>
+      )}
       {/* efeito de G: grey-out/blackout (+G) e red-out (-G), bordas primeiro */}
       {(() => {
         const g = snap.gForce;
@@ -613,7 +621,7 @@ export default function Cockpit({
           {statusOpen
             ? <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{snap.camera.toUpperCase()}</span>
             : <span className="font-mono text-[10px] font-normal text-slate-300">{snap.callsign} · <span className="text-amber-300">🏆 {fmt(snap.score)} pts</span> · <span style={{ color: hpPct > 0.6 ? "#5aff8a" : hpPct > 0.3 ? "#ffb23c" : "#ff4a3a" }}>INTEG {Math.round(hpPct * 100)}%</span></span>}
-          <button title={snap.warDeclared ? "GUERRA DECLARADA — SAMs podem rastrear/disparar. Clique ou tecla W para cessar-fogo" : "PAZ — SAMs não rastreiam nem disparam. Clique ou tecla W para declarar guerra"}
+          <button title={snap.warDeclared ? "GUERRA DECLARADA — SAMs podem rastrear/disparar. Clique ou tecla * para cessar-fogo" : "PAZ — SAMs não rastreiam nem disparam. Clique ou tecla * para declarar guerra"}
             onClick={() => onToggleWar?.()}
             aria-pressed={snap.warDeclared}
             className={`pointer-events-auto rounded px-1.5 py-0.5 font-mono text-[9px] font-black tracking-wider transition hover:brightness-125 active:scale-95 ${snap.warDeclared ? "animate-pulse bg-red-600/85 text-white" : "bg-emerald-800/70 text-emerald-200"}`}>

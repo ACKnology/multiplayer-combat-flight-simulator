@@ -833,6 +833,8 @@ export class LiveTraffic {
       e.model.group.quaternion.slerp(q, 1 - Math.exp(-3 * dt));
       e.model.group.position.copy(e.pos);
       e.dmg.center.copy(e.pos);
+      e.dmg.vel = e.dmg.vel ?? new THREE.Vector3();
+      e.dmg.vel.set(e.vel.x, e.vsMs, e.vel.z);
       e.dmg.rotY = -e.trackRad;
 
       const parked = e.phase === "parked" || (ground && e.phase === "live" && e.data.gsKt < 2);
