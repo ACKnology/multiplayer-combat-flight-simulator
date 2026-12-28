@@ -1,11 +1,22 @@
-// Identificador da versao publicada, embutido no build.
-// Na Vercel, next.config.ts injeta NEXT_PUBLIC_BUILD_* a partir das
-// variaveis de sistema do deploy (VERCEL_GIT_COMMIT_SHA etc.), entao o
-// identificador muda a cada publicacao e bate com o commit publicado.
-// Fora da Vercel (dev local) cai para "dev".
+// Versao semantica do simulador (major.minor.patch) + identificador da
+// publicacao, exibidos ao lado do nome na tela de abertura do hangar.
+//
+// COMO INCREMENTAR A VERSAO (edite so a constante APP_VERSION abaixo):
+// - patch (2.1.0 -> 2.1.1): correcao de bug, ajuste fino, sem novidade.
+// - minor (2.1.0 -> 2.2.0): funcionalidade nova compativel; zera o patch.
+// - major (2.1.0 -> 3.0.0): mudanca grande/incompativel; zera minor e patch.
+//
+// O hash curto do commit continua ao lado para conferencia exata da
+// publicacao: na Vercel, next.config.ts injeta NEXT_PUBLIC_BUILD_* a partir
+// das variaveis de sistema do deploy (VERCEL_GIT_COMMIT_SHA etc.), entao o
+// hash muda a cada publicacao e bate com o commit publicado.
+// Fora da Vercel (dev local) o hash cai para "dev".
+
+/** Versao semantica atual do simulador. */
+export const APP_VERSION = "2.1.0";
 
 export interface BuildInfo {
-  /** Rotulo curto exibido ao lado do nome, ex.: "v.722514d · teste". */
+  /** Rotulo curto exibido ao lado do nome, ex.: "v2.1.0 · 722514d · teste". */
   label: string;
   /** Texto completo para tooltip, com o SHA inteiro quando houver. */
   title: string;
@@ -15,20 +26,22 @@ export function formatBuildInfo(
   sha: string | undefined,
   ref: string | undefined,
   env: string | undefined,
+  version: string = APP_VERSION,
 ): BuildInfo {
   const cleanSha = (sha ?? "").trim();
   const cleanRef = (ref ?? "").trim();
   const cleanEnv = (env ?? "").trim();
+  const cleanVersion = (version ?? "").trim() || APP_VERSION;
   if (!cleanSha) {
     return {
-      label: "v.dev",
-      title: "Versao de desenvolvimento local (sem commit publicado)",
+      label: `v${cleanVersion} · dev`,
+      title: `Versao ${cleanVersion} · desenvolvimento local (sem commit publicado)`,
     };
   }
   const short = cleanSha.slice(0, 7);
-  const parts = [`v.${short}`];
+  const parts = [`v${cleanVersion}`, short];
   if (cleanRef) parts.push(cleanRef);
-  const titleParts = [`Commit ${cleanSha}`];
+  const titleParts = [`Versao ${cleanVersion}`, `commit ${cleanSha}`];
   if (cleanRef) titleParts.push(`branch ${cleanRef}`);
   if (cleanEnv) titleParts.push(`ambiente ${cleanEnv}`);
   return { label: parts.join(" · "), title: titleParts.join(" · ") };
