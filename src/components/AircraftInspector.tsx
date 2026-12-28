@@ -1318,6 +1318,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     e.model.updateMatrixWorld(true);
     const root = glbRootOf(e.model);
     const blinkers: { obj: THREE.Object3D; kind: string }[] = [];
+    // luz presa a nó acompanha o nó em tempo real (trem abrindo/fechando etc.)
+    const followers: (() => void)[] = [];
     // mesmo brilho das Opções do voo (sbvs-options.lightBrightness, padrão 100%)
     const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
     const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
@@ -1335,6 +1337,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       });
       bulb.position.copy(pos);
       group.add(bulb);
+      if (node) followers.push(() => bulb.position.copy(node.getWorldPosition(new THREE.Vector3())));
       if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector(l.direction);
@@ -1353,9 +1356,20 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
         cone.renderOrder = 999;
         group.add(cone);
+        if (node) followers.push(() => {
+          const pp = node.getWorldPosition(new THREE.Vector3());
+          const dd = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          spot.position.copy(pp);
+          spot.target.position.copy(pp).addScaledVector(dd, 60);
+          cone.position.copy(pp).addScaledVector(dd, coneLen / 2);
+          cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dd);
+        });
       }
     }
     e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
     const iv = window.setInterval(() => {
       const now = performance.now();
       for (const b of blinkers) {
@@ -1363,6 +1377,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       }
     }, 40);
     return () => {
+      cancelAnimationFrame(raf);
       window.clearInterval(iv);
       e.amb.intensity = prev.amb; e.hemi.intensity = prev.hemi; e.key.intensity = prev.key; e.rim.intensity = prev.rim;
       group.removeFromParent();
@@ -1386,6 +1401,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const root = glbRootOf(e.model);
     const back = new THREE.Vector3(0, 0, 1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
     const flames: THREE.Mesh[] = [];
+    const followers: (() => void)[] = []; // exaustão presa a nó segue o nó
     const pw = exhaustPower;
     const ab = pw > 1.02;
     for (const x of exhausts) {
@@ -1414,13 +1430,30 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const glow = new THREE.PointLight(0xff9a40, ab ? 260 : 20 + pw * 90, 26, 1.8);
       glow.position.copy(pos).addScaledVector(back, 0.6);
       group.add(glow);
+      if (node) {
+        const cones = group.children.filter((c) => c !== glow).slice(-4) as THREE.Mesh[];
+        const lens = [flameLen, flameLen * 0.6, 3 + pw * 6, 6 + pw * 16];
+        followers.push(() => {
+          const pp = node.getWorldPosition(new THREE.Vector3());
+          const bb = new THREE.Vector3(0, 0, 1).applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          cones.forEach((cone, ci) => {
+            cone.position.copy(pp).addScaledVector(bb, lens[ci] / 2);
+            cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), bb);
+          });
+          glow.position.copy(pp).addScaledVector(bb, 0.6);
+        });
+      }
     }
     e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
     const iv = window.setInterval(() => {
       const f = 0.92 + Math.random() * 0.16;
       for (const fl of flames) fl.scale.set(1, f, 1);
     }, 50);
     return () => {
+      cancelAnimationFrame(raf);
       window.clearInterval(iv);
       group.removeFromParent();
       group.traverse((o) => {
@@ -1430,45 +1463,106 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     };
   }, [testExhaust, exhaustPower, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
 
-  // marcadores dos pontos de luz no display 3D — posições relativas ao MODELO
-  // (referencial do arquivo GLB), transformadas para a cena: pousar na grid ou
-  // escalar não desloca as luzes configuradas.
+  // Prévia das luzes no display 3D, SEMPRE em tempo real (sem precisar do
+  // TESTAR LUZES): cada ponto é desenhado como a luz de verdade (lente+halo),
+  // então LIGADA, LENTE HDR, HALO e INTENSIDADE mudam na hora ao ajustar.
+  // Antes era só uma esferinha fixa de marcador — mexer nos controles não
+  // mudava nada na vista normal. Desligada vira marcador cinza apagado (o
+  // ponto não some). Com TESTAR LUZES ligado, quem desenha é o teste
+  // (ambiente escuro, piscando, feixe) e esta prévia sai para não duplicar.
   useEffect(() => {
     const e = engineRef.current;
     if (!e?.model) return;
     const group = new THREE.Group();
     group.name = "__light_markers";
+    // As luzes PRÓPRIAS do modelo carregado (manifesto/procedural/nós do GLB)
+    // nascem acesas e ficavam por cima da prévia: desligar/intensidade não
+    // mudava nada, nem no TESTAR LUZES. Com pontos configurados, quem manda
+    // no display é a prévia/teste — esconde as do modelo e restaura ao sair.
+    const hiddenOwn: { obj: THREE.Object3D; vis: boolean }[] = [];
+    if (lights.length || exhausts.length) {
+      const hide = (obj: THREE.Object3D | null | undefined) => {
+        if (obj && obj.visible) { hiddenOwn.push({ obj, vis: obj.visible }); obj.visible = false; }
+      };
+      e.model.traverse((o) => {
+        if (lights.length && (o.name.startsWith("__light_") || o.name === "__light_halo")) hide(o);
+        if (exhausts.length && (o.name === "__afterburner" || o.name === "__nozzle_glow")) hide(o);
+      });
+      const proc = e.visual?.procedural ?? (e.visual as unknown as { engineModel?: { nav: THREE.Object3D[]; beacons: THREE.Object3D[]; strobes: THREE.Object3D[]; landing: THREE.Object3D[] } } | null)?.engineModel;
+      if (lights.length && proc) for (const arr of [proc.nav, proc.beacons, proc.strobes, proc.landing]) for (const o of arr) hide(o);
+    }
     e.model.updateMatrixWorld(true);
     const root = glbRootOf(e.model);
-    for (const l of [...lights.map((x) => ({ ...x, color: x.color ?? "#ffffff", r: 0.09 })), ...exhausts.map((x) => ({ ...x, color: "#ff7a2a", r: 0.16 }))]) {
-      const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(l.r, 10, 8),
-        new THREE.MeshBasicMaterial({ color: l.color, depthTest: false, transparent: true, opacity: 0.95 })
-      );
-      mesh.renderOrder = 999;
-      const node = l.node ? e.model.getObjectByName(l.node) : null;
-      if (node) mesh.position.copy(node.getWorldPosition(new THREE.Vector3()));
-      else mesh.position.copy(root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2])));
-      group.add(mesh);
-      // setinha do feixe (pouso/táxi): mostra para onde a luz aponta
-      const kind = (l as ManifestLight).kind;
-      if (kind === "landing" || kind === "taxi") {
-        const d = lightAimVector((l as ManifestLight).direction);
-        const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
-        const arrow = new THREE.ArrowHelper(dir, mesh.position.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
-        arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
-        group.add(arrow);
+    const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
+    const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
+    const followers: (() => void)[] = []; // luz/exaustão presa a nó segue o nó
+    const nodeObj = (name: string | null | undefined) => (name ? e.model!.getObjectByName(name) : null);
+    const posOf = (node: string | null | undefined, position: [number, number, number]) => {
+      const n = node ? e.model!.getObjectByName(node) : null;
+      return n ? n.getWorldPosition(new THREE.Vector3()) : root.localToWorld(new THREE.Vector3(position[0], position[1], position[2]));
+    };
+    if (!testLights) {
+      for (const l of lights) {
+        const pos = posOf(l.node, l.position);
+        if (l.enabled === false) {
+          const off = new THREE.Mesh(
+            new THREE.SphereGeometry(0.09, 10, 8),
+            new THREE.MeshBasicMaterial({ color: 0x64748b, depthTest: false, transparent: true, opacity: 0.35, wireframe: true })
+          );
+          off.renderOrder = 999;
+          off.position.copy(pos);
+          group.add(off);
+          const offNode = nodeObj(l.node);
+          if (offNode) followers.push(() => off.position.copy(offNode.getWorldPosition(new THREE.Vector3())));
+          continue;
+        }
+        const bulb = aircraftLightGroup({
+          kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+          span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
+        });
+        bulb.position.copy(pos);
+        group.add(bulb);
+        const bulbNode = nodeObj(l.node);
+        if (bulbNode) followers.push(() => bulb.position.copy(bulbNode.getWorldPosition(new THREE.Vector3())));
+        if (l.kind === "landing" || l.kind === "taxi") {
+          const d = lightAimVector(l.direction);
+          const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          const arrow = new THREE.ArrowHelper(dir, pos.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
+          arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+          group.add(arrow);
+          const arrowNode = nodeObj(l.node);
+          if (arrowNode) followers.push(() => arrow.position.copy(arrowNode.getWorldPosition(new THREE.Vector3())));
+        }
       }
     }
+    for (const x of exhausts) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xff7a2a, depthTest: false, transparent: true, opacity: 0.95 })
+      );
+      mesh.renderOrder = 999;
+      mesh.position.copy(posOf(x.node, x.position));
+      group.add(mesh);
+      const exNode = nodeObj(x.node);
+      if (exNode) followers.push(() => mesh.position.copy(exNode.getWorldPosition(new THREE.Vector3())));
+    }
     e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
     return () => {
+      cancelAnimationFrame(raf);
+      for (const h of hiddenOwn) h.obj.visible = h.vis;
       group.removeFromParent();
       group.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) (sp.material as THREE.Material).dispose();
       });
     };
-  }, [lights, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+  }, [lights, exhausts, testLights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
@@ -2119,7 +2213,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. Ajuste com TESTAR LUZES ligado e veja na hora. Posição no referencial do arquivo; os marcadores aparecem no display. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. A prévia no display 3D é em tempo real: ligar/desligar, HDR, halo e intensidade mudam na hora, sem precisar do TESTAR LUZES (ele escurece o ambiente, pisca beacon/strobe e mostra o feixe). Posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca).</p>
                   <button
                     onClick={() => setTestLights((v) => !v)}
                     className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
@@ -2157,7 +2251,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                             </label>
                           ))}
                         </div>
-                        <div className="mt-1 flex items-center gap-1.5" title="Intensidade só desta luz: furtiva bem fraca, comercial bem forte. Multiplica o brilho global das Opções; com TESTAR LUZES ligado, muda na hora.">
+                        <div className="mt-1 flex items-center gap-1.5" title="Intensidade só desta luz: furtiva bem fraca, comercial bem forte. Multiplica o brilho global das Opções; muda na hora na prévia do display 3D.">
                           <span className="shrink-0 font-mono text-[8px] text-slate-500">INTENSIDADE</span>
                           <input
                             type="range" min={0} max={300} step={5}
@@ -2186,7 +2280,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                             LENTE HDR
                           </label>
                         </div>
-                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Com TESTAR LUZES ligado, muda na hora">
+                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Muda na hora na prévia do display 3D">
                           <span className="shrink-0 font-mono text-[8px] text-slate-500">HALO</span>
                           <input
                             type="range" min={0} max={300} step={5}

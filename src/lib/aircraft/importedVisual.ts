@@ -387,6 +387,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       ];
     })();
     const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number }[] = [];
+    // luz/exaustão presa a nó acompanha o nó em tempo real (trem, leme, qualquer
+    // articulação/animação): posição recalculada a cada update, não congelada
+    const boundFollowers: { obj: THREE.Object3D; position: Vec3; node: string; aim?: { position: THREE.Vector3 } }[] = [];
     for (const l of manifestLights) {
       if ((l as { enabled?: boolean }).enabled === false) continue; // desligada no Inspector: não acende no voo
       // MESMA lente HDR + halo do procedural (antes: esferinha cor ≤1 sem halo,
@@ -396,10 +399,14 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node) : v3(l.position));
       mesh.name = `__light_${l.id}`;
       add(mesh);
+      if (m.lights.length && l.node) boundFollowers.push({ obj: mesh, position: l.position, node: l.node });
       (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
       if (l.kind === "landing" || l.kind === "taxi") {
         const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
-        landingAim.push({ position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1 });
+        const aim = { position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1 };
+        landingAim.push(aim);
+        const bf = boundFollowers[boundFollowers.length - 1];
+        if (bf && bf.obj === mesh) bf.aim = aim;
       }
     }
     // pouso primeiro (feixe principal), táxi depois
@@ -424,8 +431,8 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     for (const { ob, kind, color } of namedLights) created.push(attachLightHalo(ob, kind, color, lightSpan));
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
-    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
-    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node), r: len * 0.03 * (e.scale ?? 1), ab: true }));
+    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), pos: e.position, node: e.node, r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
+    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node), pos: e.position, node: e.node, r: len * 0.03 * (e.scale ?? 1), ab: true }));
     for (const e of abPts.length ? abPts : engPts) {
       if (!e.ab) continue;
       const g = new THREE.Group();
@@ -441,6 +448,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       g.visible = false;
       g.name = "__afterburner";
       add(g);
+      if (e.node) boundFollowers.push({ obj: g, position: e.pos, node: e.node });
       abGroups.push(g);
     }
     for (const e of engPts) {
@@ -448,6 +456,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       disc.position.copy(e.p).add(new THREE.Vector3(0, 0, 0.02));
       disc.name = "__nozzle_glow";
       add(disc);
+      if (e.node) boundFollowers.push({ obj: disc, position: e.pos, node: e.node });
       nozzleGlow.push(disc);
     }
 
@@ -564,6 +573,11 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
           mixer.update(dt);
         }
         if (gearNodes.length) for (const g of gearNodes) g.visible = s.gearPos > 0.05;
+        // luz/exaustão presa a nó segue o nó neste quadro (articulação/animação)
+        for (const f of boundFollowers) {
+          f.obj.position.copy(livePoint(f.position, f.node));
+          if (f.aim) f.aim.position.copy(f.obj.position);
+        }
       },
       updateLod(cameraWorld) {
         if (!lods.length) return;

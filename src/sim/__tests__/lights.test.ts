@@ -143,3 +143,37 @@ test("HDR/halo por luz: navegação sem HDR/halo, strobe com tudo; antigo = atua
   assert.equal(Math.max(fc.r, fc.g, fc.b), 0.5);
   assert.equal((fraca.children[1] as THREE.Sprite).scale.x, lightHaloSize("nav", 10) * 0.5);
 });
+
+test("Inspector: prévia das luzes em tempo real na vista normal (regressão)", async () => {
+  // Causa do relato: na vista normal só havia esferinha fixa de marcador;
+  // LIGADA/HDR/HALO/INTENSIDADE só apareciam com TESTAR LUZES ligado.
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync("src/components/AircraftInspector.tsx", "utf8");
+  const preview = src.slice(src.indexOf("Prévia das luzes no display 3D"), src.indexOf("const exportJson"));
+  assert.ok(preview.includes("aircraftLightGroup({"), "prévia desenha lente+halo de verdade");
+  assert.ok(preview.includes("hdr: l.hdr") && preview.includes("haloScale: clampLightHalo(l.halo)"), "HDR e halo propagam");
+  assert.ok(preview.includes("intensity: clampLightIntensity(l.intensity)"), "intensidade propaga");
+  assert.ok(preview.includes("l.enabled === false"), "desligada vira marcador apagado");
+  assert.ok(preview.includes("if (!testLights)"), "prévia ativa sem TESTAR LUZES; teste não duplica");
+  assert.ok(preview.includes("[lights, exhausts, testLights,"), "efeito reage a cada ajuste");
+});
+
+test("luz/exaustão presa a nó acompanha o nó em tempo real (Inspector e voo)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const insp = readFileSync("src/components/AircraftInspector.tsx", "utf8");
+  // prévia, TESTAR LUZES e TESTAR EXAUSTÃO: seguidores por quadro
+  assert.ok((insp.match(/followers\.push/g) ?? []).length >= 5, "seguidores nos três modos");
+  assert.ok(insp.includes("getWorldPosition"), "posição relida do nó a cada quadro");
+  const flight = readFileSync("src/lib/aircraft/importedVisual.ts", "utf8");
+  assert.ok(flight.includes("boundFollowers"), "voo registra luzes/exaustões presas a nó");
+  assert.ok(flight.includes("f.obj.position.copy(livePoint(f.position, f.node))"), "update reposiciona pelo nó");
+  assert.ok(flight.includes("f.aim.position.copy(f.obj.position)"), "feixe de pouso/táxi acompanha");
+});
+
+test("Inspector esconde as luzes próprias do modelo (desligada não continua acesa)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync("src/components/AircraftInspector.tsx", "utf8");
+  assert.ok(src.includes('o.name.startsWith("__light_")'), "luzes do manifesto escondidas");
+  assert.ok(src.includes("hiddenOwn"), "visibilidade restaurada ao sair");
+  assert.ok(src.includes("proc.nav"), "luzes procedurais escondidas");
+});
