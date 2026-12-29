@@ -248,3 +248,78 @@ test("toArticulationState mapeia os estados do motor de voo sem duplicar lógica
   assert.equal(st2.afterburner, 0);
   assert.ok((st2.propeller ?? 0) > 0, "hélice gira pela potência quando não há ângulo acumulado");
 });
+
+test("dois elementos de trem no MESMO nó compõem sem se sobrescrever (F-15: torce + longitudinal)", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const pos0 = node.position.clone(), quat0 = node.quaternion.clone();
+  const e = new ArticulationEngine(g);
+  // sem pivô nos dois: antes o segundo sobrescrevia o quaternion do primeiro
+  e.setDefs([
+    def(node, { id: "long", label: "Trem longitudinal", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90 }),
+    def(node, { id: "torce", label: "Trem torção", channel: "gear", axis: [0, 1, 0], gain: 90, min: 0, max: 90 }),
+  ]);
+  e.update(1 / 60, state({ gear: 1 }));
+  g.updateMatrixWorld(true);
+  const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+  const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+  const expected = qx.clone().multiply(qy); // ordem das defs: longitudinal por fora, torção por dentro
+  assert.ok(node.getWorldQuaternion(new THREE.Quaternion()).angleTo(expected) < 1e-6,
+    "os dois movimentos aparecem compostos");
+  // mexer num elemento (limite) não estraga o outro
+  e.patch("torce", { max: 45, gain: 45 });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01, "longitudinal intacto");
+  assert.ok(Math.abs(e.valueOf("torce") - 45) < 0.01, "torção com novo limite");
+  e.dispose();
+  assert.equal(node.parent, parent);
+  assert.ok(node.position.distanceTo(pos0) < 1e-6 && node.quaternion.angleTo(quat0) < 1e-6, "dispose restaura o nó");
+});
+
+test("dois elementos com pivô no mesmo nó: editar um (estrutural) preserva o outro", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const pos0 = node.position.clone(), quat0 = node.quaternion.clone();
+  const e = new ArticulationEngine(g);
+  e.setDefs([
+    def(node, { id: "long", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90, pivot: [1, 0.5, 0] }),
+    def(node, { id: "torce", channel: "gear", axis: [0, 1, 0], gain: 90, min: 0, max: 90, autoPivot: true }),
+  ]);
+  e.update(1 / 60, state({ gear: 0 }));
+  g.updateMatrixWorld(true);
+  assert.ok(node.getWorldPosition(new THREE.Vector3()).distanceTo(pos0) < 1e-6, "em repouso o nó não salta");
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01 && Math.abs(e.valueOf("torce") - 90) < 0.01);
+  // edição estrutural num elemento (trocar pivô) não pode corromper a cadeia do outro
+  e.patch("torce", { autoPivot: false, pivot: [1, 0, 0] });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01, "longitudinal preservado após edição estrutural do outro");
+  assert.ok(Math.abs(e.valueOf("torce") - 90) < 0.01, "torção preservada");
+  // desligar um mantém o outro funcionando sozinho
+  e.patch("long", { enabled: false });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("torce") - 90) < 0.01, "torção sozinha após desligar o longitudinal");
+  e.dispose();
+  assert.equal(node.parent, parent, "pai original restaurado");
+  assert.ok(node.position.distanceTo(pos0) < 1e-6 && node.quaternion.angleTo(quat0) < 1e-6);
+  let leftovers = 0;
+  g.traverse((o) => { if (o.name.startsWith("__lab_pivot_")) leftovers++; });
+  assert.equal(leftovers, 0, "nenhum grupo-pivô sobrando");
+});
+
+test("misto pivô + sem pivô no mesmo nó compõe e restaura", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const e = new ArticulationEngine(g);
+  e.setDefs([
+    def(node, { id: "a", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90, pivot: [1, 0.5, 0] }),
+    def(node, { id: "b", channel: "gear", axis: [0, 0, 1], gain: 90, min: 0, max: 90 }),
+  ]);
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("a") - 90) < 0.01 && Math.abs(e.valueOf("b") - 90) < 0.01);
+  e.dispose();
+  assert.equal(node.parent, parent);
+});

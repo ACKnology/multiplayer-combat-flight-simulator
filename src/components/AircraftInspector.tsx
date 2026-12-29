@@ -394,6 +394,32 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const grid = new THREE.GridHelper(60, 60, 0x334155, 0x1e293b);
     scene.add(grid);
     const axes = new THREE.AxesHelper(3);
+    // rótulos X/Y/Z nas pontas do eixozinho, cada letra na cor do seu eixo
+    // (cores padrão do AxesHelper), legíveis de qualquer ângulo (sprite)
+    for (const [letter, color, pos] of [
+      ["X", "#ff4444", new THREE.Vector3(3.45, 0, 0)],
+      ["Y", "#44dd44", new THREE.Vector3(0, 3.45, 0)],
+      ["Z", "#4488ff", new THREE.Vector3(0, 0, 3.45)],
+    ] as const) {
+      const cv = document.createElement("canvas");
+      cv.width = cv.height = 128;
+      const cx = cv.getContext("2d")!;
+      cx.font = "bold 96px system-ui, sans-serif";
+      cx.textAlign = "center";
+      cx.textBaseline = "middle";
+      cx.lineWidth = 10;
+      cx.strokeStyle = "rgba(2,6,16,0.9)";
+      cx.strokeText(letter, 64, 68);
+      cx.fillStyle = color;
+      cx.fillText(letter, 64, 68);
+      const tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, opacity: 0.75 }));
+      sprite.position.copy(pos);
+      sprite.scale.setScalar(0.38); // bem discreto, só para identificar o eixo
+      sprite.renderOrder = 999;
+      axes.add(sprite); // acompanha a visibilidade do eixozinho (cockpit/miniatura escondem)
+    }
     scene.add(axes);
     const shadowPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(120, 120).rotateX(-Math.PI / 2),
@@ -501,6 +527,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       shadowPlane.geometry.dispose();
       (shadowPlane.material as THREE.Material).dispose();
       grid.dispose();
+      axes.traverse((o) => {
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) { sp.material.map?.dispose(); sp.material.dispose(); }
+      });
+      axes.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       hostEl.remove();

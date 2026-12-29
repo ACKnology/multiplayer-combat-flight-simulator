@@ -36,6 +36,7 @@ import {
   clampFlybySeconds, flybyAheadM, normalizeSimWeather, simWeatherToWeather, speedMarksKt, vaporConeStrength,
   type SimWeatherSettings,
 } from "./climate";
+import { aboveCloudK } from "./cloudModel";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -741,7 +742,9 @@ export class FlightEngine {
     const w = this.wx;
     const snow = w.snow > 0.05 || (w.tempC < 0.5 && w.precip > 0.05);
     const k = clamp(snow ? Math.max(w.snow / 2.2, w.precip / 4) : w.precip / 14, 0, 1);
-    this.precip.set(snow ? "snow" : "rain", k, this.windVec, w.hail ?? 0);
+    this.precipBase = { mode: snow ? "snow" : "rain", intensity: k, hail: w.hail ?? 0 };
+    this.precipK = -1; // força reaplicar (já escalado pela altitude)
+    this.applyPrecipAltitude();
     this.envDirty = true;
   }
 
@@ -3154,6 +3157,7 @@ export class FlightEngine {
     this.updateLabelScales();
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));
     this.lastCam.copy(this.camera.position);
+    this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB);
@@ -3172,8 +3176,19 @@ export class FlightEngine {
   };
 
   /** mantém a precipitação coerente com o vento atual */
+  private precipBase: { mode: "rain" | "snow"; intensity: number; hail: number } = { mode: "rain", intensity: 0, hail: 0 };
+  private precipK = -1;
+  /** Chuva/neve/granizo são da camada das nuvens: acima do teto, param. */
+  private applyPrecipAltitude() {
+    const k = 1 - aboveCloudK(this.pos.y, this.world.clouds.ceilingM());
+    if (Math.abs(k - this.precipK) < 0.02) return;
+    this.precipK = k;
+    const b = this.precipBase;
+    this.precip.set(b.mode, b.intensity * k, this.windVec, b.hail * k);
+  }
   private applyWeather0() {
-    this.precip.set(this.precip.mode, this.precip.intensity, this.windVec);
+    this.precipK = -1;
+    this.applyPrecipAltitude();
   }
 
   /** Projeta os cones de exaustão p/ a tela e alimenta o passe de refração. */

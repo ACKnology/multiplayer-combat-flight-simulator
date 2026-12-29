@@ -285,3 +285,34 @@ export function seededRng(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+/** Teto absoluto das nuvens (m AGL): nem o maior cumulonimbus passa daqui. */
+export const MAX_CLOUD_TOP_M = 14000;
+
+/**
+ * Teto das nuvens do estado corrente (m AGL): o ponto mais alto que qualquer
+ * camada/célula alcança. Acima dele NÃO há nuvem, névoa de tempestade nem céu
+ * cinza — abre o azul e as nuvens viram mar de algodão embaixo. O topo
+ * explícito do clima simulado manda, mas nunca abaixo do topo real das
+ * células (CB sobe base+~5,2 km, cirrus mora ~9 km) nem acima do teto absoluto.
+ */
+export function cloudCeilingM(st: CloudState, explicitTopM?: number): number {
+  let top = 0;
+  if (st.deck.alpha > 0.02) top = Math.max(top, st.deck.topM);
+  if (st.weights.cb > 0.12) top = Math.max(top, st.baseM + 5200);
+  if (st.weights.cirrus > 0.25) top = Math.max(top, 9000);
+  if (st.weights.cumulus > 0.2) top = Math.max(top, st.baseM + 1500);
+  if (st.weights.stratus > 0.2) top = Math.max(top, st.baseM + 800);
+  if (explicitTopM !== undefined && Number.isFinite(explicitTopM)) top = Math.max(top, explicitTopM);
+  return Math.min(MAX_CLOUD_TOP_M, top);
+}
+
+/**
+ * 0 = dentro/abaixo das nuvens (céu cinza, névoa da tempestade valem);
+ * 1 = bem acima do teto (céu azul aberto). Transição suave ao furar o topo.
+ */
+export function aboveCloudK(yM: number, ceilingM: number): number {
+  if (ceilingM <= 0) return 1;
+  const k = clamp01((yM - (ceilingM - 100)) / 800);
+  return k * k * (3 - 2 * k);
+}

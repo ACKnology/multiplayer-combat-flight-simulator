@@ -157,3 +157,25 @@ test("névoa interna da camada: dentro fecha, acima/abaixo abre, transição sua
   assert.ok(Math.abs(blend.current.deck.baseM - base0) < 1, "base não salta na leitura nova");
   assert.ok(blend.current.deck.coverage < 0.3, "cobertura fecha aos poucos");
 });
+
+test("teto das nuvens: acima dele o céu abre, mesmo na maior tempestade (60 mil pés)", async () => {
+  const { cloudCeilingM, aboveCloudK, MAX_CLOUD_TOP_M, deriveCloudState } = await import("../cloudModel");
+  const base = { cloud: 1, precip: 45, snow: 0, code: 95, thunder: true, windMs: 37, windDir: 120, humidity: 95, tempC: 27, visM: 1800 };
+  // furacão simulado: topo explícito 11 km manda
+  const hurricane = deriveCloudState({ ...base, cloudKind: "cb", cloudBaseM: 350, cloudTopM: 11000 });
+  assert.equal(cloudCeilingM(hurricane, 11000), 11000);
+  // tempestade real (sem topo explícito): CB sobe base + ~5,2 km e para aí
+  const storm = deriveCloudState({ ...base, cloud: 0.9 });
+  const stormTop = cloudCeilingM(storm);
+  assert.ok(stormTop <= storm.baseM + 5200 && stormTop > 3000, `teto da tempestade ${stormTop}`);
+  // nem topo explícito absurdo passa do teto absoluto
+  assert.equal(cloudCeilingM(hurricane, 30000), MAX_CLOUD_TOP_M);
+  // 60 mil pés ≈ 18.288 m: bem acima de qualquer teto -> céu totalmente aberto
+  assert.equal(aboveCloudK(18288, MAX_CLOUD_TOP_M), 1);
+  assert.equal(aboveCloudK(18288, 11000), 1);
+  // dentro/abaixo da camada o cinza continua valendo; furar o topo é suave
+  assert.equal(aboveCloudK(500, 11000), 0);
+  const mid = aboveCloudK(11000, 11000);
+  assert.ok(mid > 0 && mid < 1, "transição ao furar o topo");
+  assert.equal(aboveCloudK(12000, 11000), 1);
+});

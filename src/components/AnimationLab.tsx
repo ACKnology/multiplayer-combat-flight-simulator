@@ -78,7 +78,7 @@ export default function AnimationLab(p: Props) {
   const remove = (id: string) => p.onChange(p.lab.filter((d) => d.id !== id));
   const addCustom = () => {
     const d: ArticulationDef = {
-      id: `art-manual-${Date.now()}`, label: "Nova articulação", channel: "custom",
+      id: `art-manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, label: "Nova articulação", channel: "custom",
       object: flatNodes[1]?.uuid ?? "", objectName: flatNodes[1]?.name ?? "",
       axis: [1, 0, 0], reverse: false, neutral: 0, min: -25, max: 25, slew: 8, gain: 25,
       pivot: null, autoPivot: true, enabled: true, manual: null, confidence: 0, source: "manual",
