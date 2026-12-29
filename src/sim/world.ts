@@ -790,6 +790,20 @@ export function buildWorld(c: {
   const clearFogColor = new THREE.Color(0xa9c1d9);
   let lastCloudCover = 0; // cobertura efetiva p/ céu/estrelas (item 12)
 
+  // Aplica o fator "acima do teto" sobre os valores base/céu-aberto.
+  // setEnvironment roda a cada ~3 s e recalcula os valores base; sem
+  // reaplicar aqui, ele restaurava o domo cinza cheio (e sol/exposição/
+  // lua/glow de embaixo das nuvens) e o update não corrigia, porque acima
+  // do teto o aboveK fica constante em 1 e o teste de mudança não disparava
+  // — o céu azul abria ao furar as nuvens e o cinza voltava segundos depois.
+  function applyAboveCloud(aboveK: number) {
+    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity * (1 - aboveK);
+    sun.intensity = THREE.MathUtils.lerp(baseSunI, clearSunI, aboveK);
+    renderer.toneMappingExposure = THREE.MathUtils.lerp(baseExposure, clearExposure, aboveK);
+    moonMat.opacity = THREE.MathUtils.lerp(baseMoonOpacity, clearMoonOpacity, aboveK);
+    clouds.setSunGlow(THREE.MathUtils.lerp(baseSunGlow, clearSunGlow, aboveK));
+  }
+
   function setEnvironment(date: Date, wx: Weather) {
     lastDate = date;
     lastWx = wx;
@@ -876,6 +890,11 @@ export function buildWorld(c: {
     baseMoonOpacity = dark * (1 - 0.75 * over);
     clearMoonOpacity = dark;
     moonMat.opacity = baseMoonOpacity;
+    // reaplica o fator acima-do-teto vigente sobre os valores recém-
+    // calculados (senão o domo cinza volta a cada recálculo de ambiente)
+    // e invalida o cache p/ o próximo update conferir com a câmera atual
+    applyAboveCloud(lastAboveK < 0 ? 0 : lastAboveK);
+    lastAboveK = -1;
     moon.position.copy(moonDir).multiplyScalar(28000);
     lightMat.color.setScalar(THREE.MathUtils.lerp(2.2, 9, dark));
     winMat.emissiveIntensity = dark * 0.9;
@@ -949,11 +968,7 @@ export function buildWorld(c: {
       const aboveK = aboveCloudK(camera.position.y, clouds.ceilingM());
       if (Math.abs(aboveK - lastAboveK) > 0.005) {
         lastAboveK = aboveK;
-        (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity * (1 - aboveK);
-        sun.intensity = THREE.MathUtils.lerp(baseSunI, clearSunI, aboveK);
-        renderer.toneMappingExposure = THREE.MathUtils.lerp(baseExposure, clearExposure, aboveK);
-        moonMat.opacity = THREE.MathUtils.lerp(baseMoonOpacity, clearMoonOpacity, aboveK);
-        clouds.setSunGlow(THREE.MathUtils.lerp(baseSunGlow, clearSunGlow, aboveK));
+        applyAboveCloud(aboveK);
       }
       const effectiveCover = Math.max(lastCloudCover * (1 - aboveK), inCloud);
       nightSky.setCloudCover(effectiveCover);
