@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as THREE from "three";
 import {
   BLOOM_THRESHOLD, LIGHT_HDR_PEAK, aircraftLightGroup, applyLightBrightness,
-  beaconOnAt, clampLightBrightness, getLightBrightness, lightHdrColor,
+  beaconOnAt, clampLightBrightness, clampLightLens, getLightBrightness, lightHdrColor,
   lightHaloSize, setLightBrightness, strobeOnAt, type AircraftLightKind,
 } from "../models";
 
@@ -61,6 +61,22 @@ test("grupo da luz: lente HDR + halo aditivo do tamanho certo", () => {
   assert.equal(halo.scale.x, lightHaloSize("strobe", 10));
   assert.equal((halo.material as THREE.SpriteMaterial).blending, THREE.AdditiveBlending);
   assert.equal((halo.material as THREE.SpriteMaterial).color.r, 8);
+});
+
+test("tamanho da lente por luz: bolinha maior/menor, clamp 10-400%, antigo = 100%", () => {
+  assert.equal(clampLightLens(undefined), 1);
+  assert.equal(clampLightLens(Number.NaN), 1);
+  assert.equal(clampLightLens(0), 0.1);
+  assert.equal(clampLightLens(99), 4);
+  const raio = (lensScale?: number) => {
+    const g = aircraftLightGroup({ kind: "nav", color: "#ff2a2a", span: 10, bulbRadius: 0.11, lensScale });
+    const geo = (g.children[0] as THREE.Mesh).geometry as THREE.SphereGeometry;
+    return geo.parameters.radius;
+  };
+  assert.ok(Math.abs(raio() - 0.11) < 1e-9, "sem lensSize = raio atual");
+  assert.ok(Math.abs(raio(2) - 0.22) < 1e-9, "200% dobra a bolinha");
+  assert.ok(Math.abs(raio(0.1) - 0.011) < 1e-9, "10% encolhe a bolinha");
+  assert.ok(Math.abs(raio(99) - 0.44) < 1e-9, "acima de 400% ajusta ao limite");
 });
 
 test("brilho: padrão 1 (forte atual), clamp e reaplicação às luzes existentes/futuras", () => {

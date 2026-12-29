@@ -35,7 +35,7 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, lightModeOf, clampLightCone, sanitizeLightFields, clampLightIntensity, clampLightHalo, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type LightMode, type Vec3 } from "@/lib/aircraft/catalog/manifest";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, lightModeOf, clampLightCone, sanitizeLightFields, clampLightIntensity, clampLightHalo, clampLightLens, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type LightMode, type Vec3 } from "@/lib/aircraft/catalog/manifest";
 import { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, nodeLocalQuaternion, nodeLocalDeltaQuaternion, unbindPoint } from "@/lib/aircraft/nodeBinding";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
@@ -1580,7 +1580,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         const bulb = aircraftLightGroup({
           kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
           span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
+          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
         });
         bulb.position.copy(pos);
         group.add(bulb);
@@ -1797,7 +1797,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           const bulb = aircraftLightGroup({
             kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
             span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-            depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
+            depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
           });
           bulb.position.copy(pos);
           group.add(bulb);
@@ -2586,7 +2586,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
-                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso e luz do cockpit — interna, tecla L no voo, ilumina painel/interior do ponto configurado) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. A prévia no display 3D é em tempo real: ligar/desligar, HDR, halo e intensidade mudam na hora, sem precisar do TESTAR LUZES (ele escurece o ambiente, pisca beacon/strobe e mostra o feixe). Posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca): presa ao nó, a luz acompanha o movimento e a rotação dele (ex.: trem recolhendo) na posição exata ajustada — ajustar X/Y/Z atualiza o offset e NÃO desvincula; só o botão SOLTAR DO NÓ desfaz o vínculo.</p>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso e luz do cockpit — interna, tecla L no voo, ilumina painel/interior do ponto configurado) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo), tamanho da lente/bolinha (10–400%) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. A prévia no display 3D é em tempo real: ligar/desligar, HDR, halo e intensidade mudam na hora, sem precisar do TESTAR LUZES (ele escurece o ambiente, pisca beacon/strobe e mostra o feixe). Posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca): presa ao nó, a luz acompanha o movimento e a rotação dele (ex.: trem recolhendo) na posição exata ajustada — ajustar X/Y/Z atualiza o offset e NÃO desvincula; só o botão SOLTAR DO NÓ desfaz o vínculo.</p>
                   <button
                     onClick={() => setTestLights((v) => !v)}
                     className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
@@ -2688,6 +2688,25 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, halo: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
                               className="w-12 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
                               aria-label={`Tamanho do halo da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho da lente (a bolinha colorida) só desta luz: 100% = padrão, 10% bem menor, até 400% bem maior. Muda na hora na prévia do display 3D; halo e brilho não mudam">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">TAMANHO DA LENTE</span>
+                          <input
+                            type="range" min={10} max={400} step={5}
+                            value={Math.round(clampLightLens(l.lensSize) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, lensSize: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-rose-400"
+                            aria-label={`Tamanho da lente da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={10} max={400} step={5}
+                              value={Math.round(clampLightLens(l.lensSize) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, lensSize: Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100 } : x)))}
+                              className="w-12 rounded border border-rose-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-rose-100"
+                              aria-label={`Tamanho da lente da luz ${i + 1} em porcentagem`}
                             />%
                           </span>
                         </div>

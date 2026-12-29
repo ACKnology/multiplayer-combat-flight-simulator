@@ -281,6 +281,11 @@ export function clampLightHalo(v: number | undefined): number {
   return Number.isFinite(v) ? Math.min(3, Math.max(0, v as number)) : 1;
 }
 
+/** tamanho da lente por luz (Inspector): 0,1..4, ausente/inválido = 1 (100%) */
+export function clampLightLens(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(4, Math.max(0.1, v as number)) : 1;
+}
+
 /** diâmetro do halo (m) pela envergadura — mesma proporção do procedural (nav = meia-envergadura × 0,55) */
 export function lightHaloSize(kind: AircraftLightKind, span: number): number {
   const s = Number.isFinite(span) && span > 0 ? span : 10;
@@ -377,13 +382,15 @@ export interface AircraftLightOptions {
   hdr?: boolean;
   /** tamanho do halo (0..3, padrão 1); 0 = sem halo */
   haloScale?: number;
+  /** tamanho da lente/bolinha (0,1..4, padrão 1); multiplica o raio padrão */
+  lensScale?: number;
 }
 
 /** lente HDR + halo aditivo — o halo é o que torna a luz visível a quilômetros */
 export function aircraftLightGroup(o: AircraftLightOptions): THREE.Group {
   const c = lightLensColor(o.kind, o.color, o.hdr !== false);
   const g = new THREE.Group();
-  const r = o.bulbRadius ?? (o.kind === "beacon" ? 0.14 : o.kind === "strobe" || o.kind === "landing" || o.kind === "taxi" ? 0.12 : 0.1);
+  const r = (o.bulbRadius ?? (o.kind === "beacon" ? 0.14 : o.kind === "strobe" || o.kind === "landing" || o.kind === "taxi" ? 0.12 : 0.1)) * clampLightLens(o.lensScale);
   const brightness = o.brightness === undefined ? currentLightBrightness : clampLightBrightness(o.brightness);
   const intensity = clampLightIntensity(o.intensity);
   const lens = light(0, 0, 0, glowMat(...c), r);

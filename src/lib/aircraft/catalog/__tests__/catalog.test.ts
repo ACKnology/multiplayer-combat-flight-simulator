@@ -860,6 +860,28 @@ test("HDR/halo/liga-desliga por luz: persiste, clamp/aviso, inválido/antigo = a
   assert.ok(r2.warnings.length >= 3);
 });
 
+test("tamanho da lente por luz: persiste, clamp/aviso, inválido/antigo = 100%", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pequena", kind: "nav", position: [5, 0, 0], node: null, lensSize: 0.25 },
+    { id: "grande", kind: "strobe", position: [-5, 0, 0], node: null, lensSize: 3.5 },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, lensSize: 99 },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].lensSize, 0.25);
+  assert.equal(r.manifest!.lights[1].lensSize, 3.5);
+  assert.equal(r.manifest!.lights[2].lensSize, 4, "lente acima de 400% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].lensSize, undefined, "antigo sem lensSize = 100%");
+  assert.ok(r.warnings.some((w) => w.path.includes("lensSize")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, lensSize: "grande" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "lensSize inválido não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].lensSize, undefined);
+});
+
 test("vínculo com offset: persiste luz/exaustão/motor, clamp/aviso, inválido/antigo = zero", () => {
   const m = f16Manifest();
   m.lights = [

@@ -143,6 +143,12 @@ export interface ManifestLight {
    */
   halo?: number;
   /**
+   * Tamanho da lente (a bolinha colorida) desta luz: 1 = 100%, padrão dos
+   * manifestos antigos; 0,1 = 10% (bem menor), 4 = 400% (bem maior).
+   * Multiplica o raio padrão pelo tipo; halo e brilho não mudam.
+   */
+  lensSize?: number;
+  /**
    * Luz habilitada (ausente/true = ligada, manifestos antigos). false =
    * desligada no TESTAR LUZES e no voo — testar/configurar uma de cada vez
    * sem apagar o ponto.
@@ -164,6 +170,14 @@ export function clampLightHalo(v: number | undefined | null): number {
   return typeof v === "number" && Number.isFinite(v)
     ? Math.min(LIGHT_HALO.max, Math.max(LIGHT_HALO.min, v))
     : LIGHT_HALO.default;
+}
+
+/** Faixa do tamanho da lente por luz: 10% (bem menor) a 400% (bem maior). */
+export const LIGHT_LENS = { min: 0.1, max: 4, default: 1 } as const;
+export function clampLightLens(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_LENS.max, Math.max(LIGHT_LENS.min, v))
+    : LIGHT_LENS.default;
 }
 
 /** Direção padrão do feixe de pouso/táxi: frente, ~7° para baixo. */
@@ -191,12 +205,13 @@ export function clampLightCone(v: number | undefined | null): number {
 }
 
 /** Campos modo/foco/fonte-invisível saneados (LER CONFIG): inválido = ausente (padrão pelo tipo). */
-export function sanitizeLightFields(raw: unknown): { mode?: LightMode; coneAngle?: number; hideSource?: boolean } {
+export function sanitizeLightFields(raw: unknown): { mode?: LightMode; coneAngle?: number; hideSource?: boolean; lensSize?: number } {
   const o = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
-  const out: { mode?: LightMode; coneAngle?: number; hideSource?: boolean } = {};
+  const out: { mode?: LightMode; coneAngle?: number; hideSource?: boolean; lensSize?: number } = {};
   if (o.mode === "omni" || o.mode === "directional") out.mode = o.mode;
   if (typeof o.coneAngle === "number" && Number.isFinite(o.coneAngle)) out.coneAngle = clampLightCone(o.coneAngle);
   if (typeof o.hideSource === "boolean") out.hideSource = o.hideSource;
+  if (typeof o.lensSize === "number" && Number.isFinite(o.lensSize)) out.lensSize = clampLightLens(o.lensSize);
   return out;
 }
 
@@ -764,6 +779,15 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     if (r.hideSource !== undefined && r.hideSource !== null) {
       if (typeof r.hideSource === "boolean") li.hideSource = r.hideSource;
       else v.warn(`lights[${i}].hideSource`, "fonte invisível inválida — ignorada, vale fonte visível");
+    }
+    if (r.lensSize !== undefined && r.lensSize !== null) {
+      if (typeof r.lensSize === "number" && Number.isFinite(r.lensSize)) {
+        const cl = clampLightLens(r.lensSize);
+        if (cl !== r.lensSize) v.warn(`lights[${i}].lensSize`, "tamanho da lente fora de 0,1..4 (10%..400%) — ajustado ao limite");
+        li.lensSize = cl;
+      } else {
+        v.warn(`lights[${i}].lensSize`, "tamanho da lente inválido — ignorado, vale 100%");
+      }
     }
     return li;
   });
