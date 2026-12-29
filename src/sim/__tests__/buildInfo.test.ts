@@ -6,7 +6,7 @@ import { APP_VERSION, formatBuildInfo } from "../../lib/buildInfo";
 
 test("APP_VERSION e semver major.minor.patch", () => {
   assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
-  assert.equal(APP_VERSION, "2.3.2");
+  assert.equal(APP_VERSION, "2.3.3");
 });
 
 test("commit publicado vira versao + hash curto + branch", () => {
@@ -15,8 +15,8 @@ test("commit publicado vira versao + hash curto + branch", () => {
     "teste",
     "preview",
   );
-  assert.equal(info.label, "v2.3.2 · 722514d · teste");
-  assert.match(info.title, /Versao 2\.3\.2/);
+  assert.equal(info.label, "v2.3.3 · 722514d · teste");
+  assert.match(info.title, /Versao 2\.3\.3/);
   assert.match(info.title, /722514dea82e0f5f10158f888f7acb8946db33f0/);
   assert.match(info.title, /branch teste/);
   assert.match(info.title, /ambiente preview/);
@@ -25,15 +25,15 @@ test("commit publicado vira versao + hash curto + branch", () => {
 test("sem SHA (dev local) mostra versao + dev", () => {
   assert.equal(
     formatBuildInfo(undefined, undefined, undefined).label,
-    "v2.3.2 · dev",
+    "v2.3.3 · dev",
   );
-  assert.equal(formatBuildInfo("", "teste", "preview").label, "v2.3.2 · dev");
-  assert.equal(formatBuildInfo("  ", undefined, undefined).label, "v2.3.2 · dev");
+  assert.equal(formatBuildInfo("", "teste", "preview").label, "v2.3.3 · dev");
+  assert.equal(formatBuildInfo("  ", undefined, undefined).label, "v2.3.3 · dev");
 });
 
 test("SHA sem branch mostra versao + hash curto", () => {
   assert.equal(
     formatBuildInfo("abcdef1234567890", undefined, undefined).label,
-    "v2.3.2 · abcdef1",
+    "v2.3.3 · abcdef1",
   );
 });

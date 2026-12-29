@@ -6,6 +6,7 @@ import { RADIO_PROFILES, RADIO_PROFILE_IDS } from "@/lib/radio/profiles";
 import { txStatusLabel } from "@/lib/radio/text";
 import type { RadioFxSettings } from "@/lib/radio/types";
 import PanelShell from "./PanelShell";
+import FilterableSelect from "./FilterableSelect";
 
 export interface RadioMsg {
   id: number;
@@ -258,12 +259,8 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
           {slider("VOLUME", "volume", 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)}
           <label className="block text-[9px] font-bold tracking-wider text-slate-400">
             VOZ
-            <select value={voice.voiceURI} onChange={(e) => setVoice({ ...voice, voiceURI: e.target.value })} className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] font-normal text-slate-200 outline-none focus:border-emerald-500">
-              <option value="">Automática (pt-BR)</option>
-              {voices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>{v.name} — {v.lang}</option>
-              ))}
-            </select>
+            <FilterableSelect value={voice.voiceURI} onChange={(v) => setVoice({ ...voice, voiceURI: v })} className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] font-normal text-slate-200 outline-none focus:border-emerald-500" ariaLabel="Voz"
+              options={[{ value: "", label: "Automática (pt-BR)" }, ...voices.map((v) => ({ value: v.voiceURI, label: `${v.name} — ${v.lang}` }))]} />
           </label>
           <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={voice.squelch} onChange={(e) => setVoice({ ...voice, squelch: e.target.checked })} className="accent-emerald-500" /> Chiado de rádio</label>

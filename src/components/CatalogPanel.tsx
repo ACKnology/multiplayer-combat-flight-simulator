@@ -21,6 +21,7 @@ import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import type { ModelStats } from "@/lib/aircraft/glbImport";
 import type { Orientation } from "@/lib/aircraft/inspectorUi";
 import { buildLlmSpecExport, applyLlmSpec, cleanLlmSpecText, type LlmImportResult } from "@/lib/aircraft/llmSpec";
+import FilterableSelect from "./FilterableSelect";
 
 const HangarPreview = dynamic(() => import("./HangarPreview"), { ssr: false });
 
@@ -390,15 +391,12 @@ export default function CatalogPanel(p: Props) {
         </div>
         <label className="block">
           <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">AERONAVE ASSOCIADA (dados físicos preservados)</span>
-          <select data-testid="catalog-aircraft" value={aircraftId} onChange={(e) => { setAircraftId(e.target.value); setConfirmDelete(false); if (e.target.value === "__new__") setEntry(null); }} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200">
-            {AIRCRAFT.map((a) => (
-              <option key={a.id} value={a.id}>{a.short} — {a.name}</option>
-            ))}
-            {customEntries.map((a) => (
-              <option key={a.aircraftId} value={a.aircraftId}>{a.customSpec?.short ?? a.name} — {a.name} (nova)</option>
-            ))}
-            <option value="__new__">＋ NOVA AERONAVE (sem procedural)…</option>
-          </select>
+          <FilterableSelect testId="catalog-aircraft" value={aircraftId} onChange={(v) => { setAircraftId(v); setConfirmDelete(false); if (v === "__new__") setEntry(null); }} className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200" ariaLabel="Aeronave associada"
+            options={[
+              ...AIRCRAFT.map((a) => ({ value: a.id, label: `${a.short} — ${a.name}` })),
+              ...customEntries.map((a) => ({ value: a.aircraftId, label: `${a.customSpec?.short ?? a.name} — ${a.name} (nova)` })),
+              { value: "__new__", label: "＋ NOVA AERONAVE (sem procedural)…" },
+            ]} />
         </label>
         {!isNew && (
           <div className="mt-1 font-mono text-[8px] leading-3 text-slate-500">
@@ -410,10 +408,8 @@ export default function CatalogPanel(p: Props) {
           {([["GUINADA (Y)", yaw, setYaw, [0, 90, 180, 270]], ["ARFAGEM (X)", pitch, setPitch, [0, 90, -90, 180]], ["ROLAGEM (Z)", roll, setRoll, [0, 90, -90, 180]]] as const).map(([l, v, set, opts]) => (
             <label key={l} className="block">
               <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{l}</span>
-              <select value={v} onChange={(e) => set(Number(e.target.value))} className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-1 text-[10px] text-slate-200">
-                {opts.map((o) => <option key={o} value={o}>{o}°</option>)}
-                {!opts.includes(v as never) && <option value={v}>{v}° (slider)</option>}
-              </select>
+              <FilterableSelect value={String(v)} onChange={(val) => set(Number(val))} className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-1 text-[10px] text-slate-200" ariaLabel={l}
+                options={[...opts.map((o) => ({ value: String(o), label: `${o}°` })), ...(!opts.includes(v as never) ? [{ value: String(v), label: `${v}° (slider)` }] : [])]} />
             </label>
           ))}
         </div>
@@ -671,11 +667,8 @@ function CustomSpecForm({ custom, setCustom, effectiveId }: { custom: CustomAirc
         {chk("mira", "gunsight")}
         <label className="flex items-center gap-1.5 text-[9px] text-slate-300">
           painel
-          <select value={custom.panel ?? "mfd"} onChange={(e) => set({ panel: e.target.value as CustomAircraftParams["panel"] })} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200">
-            <option value="mfd">MFD</option>
-            <option value="steam">analógico</option>
-            <option value="glass">glass</option>
-          </select>
+          <FilterableSelect value={custom.panel ?? "mfd"} onChange={(v) => set({ panel: v as CustomAircraftParams["panel"] })} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Painel"
+            options={[{ value: "mfd", label: "MFD" }, { value: "steam", label: "analógico" }, { value: "glass", label: "glass" }]} />
         </label>
       </div>
       <label className="block">

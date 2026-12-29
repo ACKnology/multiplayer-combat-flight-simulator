@@ -10,6 +10,7 @@
  * `ArticulationEngine` consumido pela camada visual da simulação.
  */
 import { useMemo, useState, type ReactNode } from "react";
+import FilterableSelect from "./FilterableSelect";
 import type * as THREE from "three";
 import {
   Play, Square, Pause, RotateCcw, Repeat, Plus, Trash2, SlidersHorizontal,
@@ -228,14 +229,13 @@ export default function AnimationLab(p: Props) {
           <span className="text-sky-200">{courseT === null ? "AUTO (comando)" : `${fmt(courseT * 100)}%`}</span>
         </div>
         <div className="flex items-center gap-1.5">
-          <select
+          <FilterableSelect
             value={courseChannel}
-            onChange={(e) => setCourse(e.target.value as LabChannel, courseT ?? 0)}
+            onChange={(v) => setCourse(v as LabChannel, courseT ?? 0)}
             className="shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
-            aria-label="Canal do curso do acionamento"
-          >
-            {STATE_CHANNELS.map((c) => <option key={c} value={c}>{CH_LABEL[c]}</option>)}
-          </select>
+            ariaLabel="Canal do curso do acionamento"
+            options={STATE_CHANNELS.map((c) => ({ value: c, label: CH_LABEL[c] }))}
+          />
           <input
             type="range" min={0} max={100} step={1} value={Math.round((courseT ?? 0) * 100)}
             onChange={(e) => setCourse(courseChannel, Number(e.target.value) / 100)}
@@ -279,22 +279,19 @@ export default function AnimationLab(p: Props) {
                 <div className="space-y-2 border-t border-slate-800 px-2 py-2">
                   {/* objeto + pai */}
                   <Row label={`OBJETO · PAI: ${node?.parent ?? "—"}`}>
-                    <select value={d.object} onChange={(e) => {
-                      const n = flatNodes.find((x) => x.uuid === e.target.value);
-                      patch(d.id, { object: e.target.value, objectName: n?.name ?? "" });
-                    }} className={inputCls}>
-                      <option value="">— selecione um nó —</option>
-                      {flatNodes.map((n) => <option key={n.uuid} value={n.uuid}>{n.name} ({n.kind})</option>)}
-                    </select>
+                    <FilterableSelect value={d.object} onChange={(v) => {
+                      const n = flatNodes.find((x) => x.uuid === v);
+                      patch(d.id, { object: v, objectName: n?.name ?? "" });
+                    }} className={inputCls} ariaLabel="Objeto (nó do GLB)" searchPlaceholder="digite parte do nome do nó… (ex.: gear)"
+                      options={[{ value: "", label: "— selecione um nó —" }, ...flatNodes.map((n) => ({ value: n.uuid, label: `${n.name} (${n.kind})${n.parent && n.parent !== "scene" ? ` · pai: ${n.parent}` : ""}` }))]} />
                     <input value={d.label} onChange={(e) => patch(d.id, { label: e.target.value })} className={`${inputCls} mt-1`} aria-label="Nome da articulação" />
                   </Row>
 
                   {/* comando + escala */}
                   <div className="grid grid-cols-2 gap-1.5">
                     <Row label="COMANDO SBVS">
-                      <select value={d.channel} onChange={(e) => patch(d.id, { channel: e.target.value as LabChannel })} className={inputCls}>
-                        {STATE_CHANNELS.map((c) => <option key={c} value={c}>{CH_LABEL[c]}</option>)}
-                      </select>
+                      <FilterableSelect value={d.channel} onChange={(v) => patch(d.id, { channel: v as LabChannel })} className={inputCls} ariaLabel="Comando SBVS"
+                        options={STATE_CHANNELS.map((c) => ({ value: c, label: CH_LABEL[c] }))} />
                     </Row>
                     <Row label="ESCALA (°)">
                       <input type="number" step={1} value={d.gain} onChange={(e) => patch(d.id, { gain: Number(e.target.value) })} className={numCls} />

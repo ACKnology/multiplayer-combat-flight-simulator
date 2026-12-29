@@ -30,6 +30,7 @@ import {
   type ArticulationDef, type LabConfig,
 } from "@/lib/aircraft/articulation";
 import AnimationLab from "./AnimationLab";
+import FilterableSelect from "./FilterableSelect";
 import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
@@ -292,7 +293,6 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
-  const [nodeFilter, setNodeFilter] = useState("");
   const [testLights, setTestLights] = useState(false);
   const [testExhaust, setTestExhaust] = useState(false);
   /** potência do teste de exaustão: 0,15 marcha lenta · 1 máxima · >1 pós-combustão */
@@ -1358,33 +1358,30 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     return [+wp.x.toFixed(4), +wp.y.toFixed(4), +wp.z.toFixed(4)];
   }, [glbRootOf]);
 
-  /** Caixa de seleção de nó do GLB (com busca) para prender luz/exaustão. */
+  /** Caixa de seleção de nó do GLB (combo com filtro ao digitar) para prender luz/exaustão. */
   const nodePicker = (current: string | null | undefined, onPick: (name: string | null, pos: [number, number, number] | null, uuid: string | null) => void) => {
-    const f = nodeFilter.trim().toLowerCase();
-    const opts = flatNodes.filter((n) => n.name && (!f || n.name.toLowerCase().includes(f) || n.parent.toLowerCase().includes(f)));
+    const opts = flatNodes.filter((n) => n.name);
+    const currentUuid = current ? opts.find((n) => n.name === current)?.uuid ?? "" : "";
     return (
       <div className="mt-1 flex items-center gap-1">
-        <input
-          value={nodeFilter} onChange={(e) => setNodeFilter(e.target.value)} placeholder="buscar nó…"
-          className="w-24 shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200 placeholder:text-slate-600"
-        />
-        <select
-          value={current ?? ""}
-          onChange={(e) => {
-            const uuid = e.target.value;
+        <FilterableSelect
+          value={currentUuid}
+          placeholder={current ? `preso ao nó: ${current}` : "— prender a um nó do GLB —"}
+          searchPlaceholder="digite parte do nome do nó… (ex.: gear)"
+          ariaLabel="Prender a um nó do GLB"
+          onChange={(uuid) => {
             if (!uuid) { onPick(null, null, null); return; }
             const n = flatNodes.find((x) => x.uuid === uuid);
             if (n) onPick(n.name, posOfNode(uuid), uuid);
           }}
           className="min-w-0 flex-1 rounded border border-sky-800 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
-          title="Escolha um nó do GLB para prender este ponto nele: a posição atual é mantida (offset guardado) e ajustar X/Y/Z NÃO desvincula — acompanha o movimento e a rotação do nó"
-        >
-          <option value="">{current ? `preso ao nó: ${current} — soltar (posição livre)` : "— prender a um nó do GLB —"}</option>
-          {opts.map((n) => (
-            <option key={n.uuid} value={n.uuid}>{n.name}{n.parent && n.parent !== "scene" ? `  (${n.parent})` : ""}</option>
-          ))}
-        </select>
-        {opts.length === 0 && <span className="text-[8px] text-amber-300">nenhum nó{flatNodes.length ? " com esse nome" : " no modelo"}</span>}
+          title="Escolha um nó do GLB para prender este ponto nele (digite para filtrar): a posição atual é mantida (offset guardado) e ajustar X/Y/Z NÃO desvincula — acompanha o movimento e a rotação do nó"
+          options={[
+            { value: "", label: current ? `preso ao nó: ${current} — soltar (posição livre)` : "— prender a um nó do GLB —" },
+            ...opts.map((n) => ({ value: n.uuid, label: `${n.name}${n.parent && n.parent !== "scene" ? `  (${n.parent})` : ""}` })),
+          ]}
+        />
+        {opts.length === 0 && <span className="text-[8px] text-amber-300">nenhum nó no modelo</span>}
       </div>
     );
   };
@@ -2599,14 +2596,15 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       <div key={l.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
                         <div className="flex items-center gap-1">
                           <input type="color" value={l.color ?? "#ffffff"} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="h-5 w-6 shrink-0 cursor-pointer rounded bg-transparent" />
-                          <select value={l.kind} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: e.target.value as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200">
-                            <option value="nav">navegação</option>
-                            <option value="beacon">beacon</option>
-                            <option value="strobe">strobe</option>
-                            <option value="landing">pouso</option>
-                            <option value="taxi">táxi</option>
-                            <option value="cockpit">luz do cockpit (L)</option>
-                          </select>
+                          <FilterableSelect value={l.kind} onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: v as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo da luz"
+                            options={[
+                              { value: "nav", label: "navegação" },
+                              { value: "beacon", label: "beacon" },
+                              { value: "strobe", label: "strobe" },
+                              { value: "landing", label: "pouso" },
+                              { value: "taxi", label: "táxi" },
+                              { value: "cockpit", label: "luz do cockpit (L)" },
+                            ]} />
                           <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${l.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{offsetLabel(l)}</span>
                           {l.node && (
                             <button
@@ -2665,15 +2663,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                           </label>
                           <label className="flex items-center gap-1 font-mono text-[8px] text-slate-400" title="OMNI irradia para todos os lados (navegação, beacon, strobe); DIRECIONAL é feixe apontado com direção e foco (pouso, táxi). Padrão pelo tipo">
                             MODO
-                            <select
+                            <FilterableSelect
                               value={lightModeOf(l)}
-                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, mode: e.target.value as LightMode } : x)))}
+                              onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, mode: v as LightMode } : x)))}
                               className="rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
-                              aria-label={`Modo da luz ${i + 1}: omni ou direcional`}
-                            >
-                              <option value="omni">OMNI</option>
-                              <option value="directional">DIRECIONAL</option>
-                            </select>
+                              ariaLabel={`Modo da luz ${i + 1}: omni ou direcional`}
+                              options={[{ value: "omni", label: "OMNI" }, { value: "directional", label: "DIRECIONAL" }]}
+                            />
                           </label>
                         </div>
                         <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Muda na hora na prévia do display 3D">

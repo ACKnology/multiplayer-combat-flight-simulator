@@ -15,6 +15,7 @@ import {
   bestRunway, fetchWeather, fmtLocal, phaseOfDay, solarPosition, startEpoch, windComponents, windKt, windText, type Weather,
 } from "@/sim/weather";
 import ClockWeather from "@/components/ClockWeather";
+import FilterableSelect from "@/components/FilterableSelect";
 import {
   SIM_PRESETS, applySimPreset, editSimWeather, normalizeSimWeather,
   type SimCloudKind, type SimWeatherSettings,
@@ -678,15 +679,16 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                     {slider("TURBULÊNCIA", Math.round(simWx.turbulence * 100), 0, 100, 5, `${Math.round(simWx.turbulence * 100)}%`, (v) => edit({ turbulence: v / 100 }))}
                     <label className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
                       <span className="w-24 shrink-0 font-bold tracking-wide">TIPO DE NUVEM</span>
-                      <select value={simWx.cloudKind} onChange={(e) => edit({ cloudKind: e.target.value as SimCloudKind })}
-                        className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" aria-label="Tipo de nuvem">
-                        <option value="none">nenhuma</option>
-                        <option value="cumulus">cumulus</option>
-                        <option value="stratus">stratus (camada)</option>
-                        <option value="cirrus">cirrus (alta)</option>
-                        <option value="cb">cumulonimbus (CB)</option>
-                        <option value="mixed">misturada (auto)</option>
-                      </select>
+                      <FilterableSelect value={simWx.cloudKind} onChange={(v) => edit({ cloudKind: v as SimCloudKind })}
+                        className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo de nuvem"
+                        options={[
+                          { value: "none", label: "nenhuma" },
+                          { value: "cumulus", label: "cumulus" },
+                          { value: "stratus", label: "stratus (camada)" },
+                          { value: "cirrus", label: "cirrus (alta)" },
+                          { value: "cb", label: "cumulonimbus (CB)" },
+                          { value: "mixed", label: "misturada (auto)" },
+                        ]} />
                     </label>
                     {slider("COBERTURA", Math.round(simWx.cloudCover * 100), 0, 100, 1, `${Math.round(simWx.cloudCover * 100)}%`, (v) => edit({ cloudCover: v / 100 }))}
                     {slider("BASE NUVEM", simWx.cloudBaseM, 60, 4500, 20, `${simWx.cloudBaseM} m`, (v) => edit({ cloudBaseM: v }))}
