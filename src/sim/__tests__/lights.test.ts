@@ -183,3 +183,38 @@ test("Inspector esconde as luzes próprias do modelo (desligada não continua ac
   assert.ok(src.includes("hiddenOwn"), "visibilidade restaurada ao sair");
   assert.ok(src.includes("proc.nav"), "luzes procedurais escondidas");
 });
+
+test("direção da luz vinculada: referência é a pose de repouso (regressão trem recolhido)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const insp = readFileSync("src/components/AircraftInspector.tsx", "utf8");
+  assert.ok(insp.includes("restLocalQuatOf(e.model, e.art, node)"), "TESTAR LUZES usa repouso, não pose do instante");
+  assert.ok(insp.includes("nodeLocalDeltaQuaternion"), "delta no referencial do modelo");
+  assert.ok(!insp.includes("nodeDeltaQuaternion(node, refQuat)"), "sem captura da pose atual");
+  const flight = readFileSync("src/lib/aircraft/importedVisual.ts", "utf8");
+  assert.ok(flight.includes("restLocalQuat"), "voo também referencia o repouso");
+  assert.ok(flight.includes("nodeLocalDeltaQuaternion(n, root, f.refLocalQuat)"), "delta local no voo");
+  const engine = readFileSync("src/sim/engine.ts", "utf8");
+  assert.ok(engine.includes("sp.userData.aim = a"), "feixe segue o ponto vinculado a cada quadro");
+  assert.ok(engine.includes("a.coneAngle"), "foco configurado vira ângulo do spot");
+});
+
+test("OMNI/DIRECIONAL, foco e fonte invisível no Inspector e no voo", async () => {
+  const { readFileSync } = await import("node:fs");
+  const insp = readFileSync("src/components/AircraftInspector.tsx", "utf8");
+  assert.ok(insp.includes("DIRECIONAL") && insp.includes("OMNI"), "escolha de modo por luz");
+  assert.ok(insp.includes("FOCO °"), "foco ajustável");
+  assert.ok(insp.includes("FONTE INVISÍVEL"), "fonte invisível por luz");
+  assert.ok(insp.includes("discreetMarker"), "marcador discreto de edição");
+  assert.ok(insp.includes('lightModeOf(l) === "directional"'), "seta/feixe para qualquer direcional");
+  const flight = readFileSync("src/lib/aircraft/importedVisual.ts", "utf8");
+  assert.ok(flight.includes("hideSource"), "voo esconde a fonte");
+  assert.ok(flight.includes('mode === "directional"'), "efeito direcional qualquer tipo");
+});
+
+test("faixa no curso (keyframes) no laboratório: início/fim + prévia arrastando o curso", async () => {
+  const { readFileSync } = await import("node:fs");
+  const lab = readFileSync("src/components/AnimationLab.tsx", "utf8");
+  assert.ok(lab.includes("FAIXA NO CURSO"), "início/fim por elemento");
+  assert.ok(lab.includes("CURSO DO ACIONAMENTO"), "prévia arrastando o curso");
+  assert.ok(lab.includes("travelToCmd"), "curso vira comando do canal p/ todos os elementos");
+});

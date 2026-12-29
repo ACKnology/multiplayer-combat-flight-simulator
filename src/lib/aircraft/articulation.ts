@@ -61,6 +61,14 @@ export interface ArticulationDef {
   enabled: boolean;
   /** valor manual -1..1 (modo laboratório) */
   manual: number | null;
+  /**
+   * Faixa de atuação dentro do curso do acionamento (keyframes de mecanismos
+   * dependentes): frações 0..1 do curso em que ESTE elemento atua. Ex.:
+   * portas 0–40%, trem 40–75%, trava 75–100%. Fora da faixa o elemento fica
+   * parado no extremo correspondente. Ausente = 0–100% (comportamento atual).
+   */
+  rangeStart?: number;
+  rangeEnd?: number;
   confidence?: number;
   source?: "alias" | "manual" | "preset";
 }
@@ -222,6 +230,34 @@ export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "a
     }
   }
   return out;
+}
+
+/** canais bipolares (-1..1); os demais são curso 0..1 */
+const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder"];
+
+/** faixa de atuação saneada (0..1, fim > início); ausente = curso inteiro */
+export function articulationRange(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd">): { start: number; end: number } {
+  const start = typeof d.rangeStart === "number" && Number.isFinite(d.rangeStart)
+    ? Math.min(0.99, Math.max(0, d.rangeStart)) : 0;
+  const end = typeof d.rangeEnd === "number" && Number.isFinite(d.rangeEnd)
+    ? Math.min(1, Math.max(start + 0.01, d.rangeEnd)) : 1;
+  return { start, end };
+}
+
+/** progresso 0..1 do elemento dentro da sua faixa, dado o curso t (0..1) do acionamento */
+export function rangeProgress(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd">, t: number): number {
+  const { start, end } = articulationRange(d);
+  return clamp((clamp(t, 0, 1) - start) / (end - start), 0, 1);
+}
+
+/** comando do canal → curso 0..1 do acionamento */
+export function cmdToTravel(channel: LabChannel, cmd: number): number {
+  return BIPOLAR_CHANNELS.includes(channel) ? clamp((cmd + 1) / 2, 0, 1) : clamp(cmd, 0, 1);
+}
+
+/** curso 0..1 → comando do canal */
+export function travelToCmd(channel: LabChannel, t: number): number {
+  return BIPOLAR_CHANNELS.includes(channel) ? clamp(t, 0, 1) * 2 - 1 : clamp(t, 0, 1);
 }
 
 function stateValue(ch: LabChannel, s: ArticulationState): number {
@@ -511,24 +547,54 @@ export class ArticulationEngine {
     for (const b of this.bounds.values()) {
       const d = b.def;
       // manual (-1..1) → graus; estado do comando (-1..1 ou 0..1) → graus via gain
-      const cmd = d.manual !== null ? d.manual : stateValue(d.channel, testState);
+      let cmd = d.manual !== null ? d.manual : stateValue(d.channel, testState);
+      // faixa de atuação (keyframes): o elemento só se move dentro da sua
+      // janela do curso; fora dela fica no extremo. Faixa 0–100% = identidade
+      // exata (elementos existentes não mudam nada).
+      const range = articulationRange(d);
+      if (range.start > 0 || range.end < 1) {
+        cmd = travelToCmd(d.channel, rangeProgress(d, cmdToTravel(d.channel, cmd)));
+      }
       const raw = (d.reverse ? -cmd : cmd) * d.gain + d.neutral;
       const lo = Math.min(d.min, d.max) + d.neutral;
       const hi = Math.max(d.min, d.max) + d.neutral;
       const desired = clamp(raw, lo, hi);
       const k = d.slew > 0 ? 1 - Math.exp(-d.slew * dt) : 1;
       b.value = THREE.MathUtils.lerp(b.value, desired, k);
-      if (d.translate) {
-        const off = new THREE.Vector3(...d.translate.vector).normalize().multiplyScalar((b.value / 100) * d.translate.distance);
-        b.node.position.copy(b.basePos).add(off);
-        b.node.quaternion.copy(b.baseQuat);
-      } else {
-        const axis = new THREE.Vector3(...d.axis).normalize();
-        b.q.setFromAxisAngle(axis, (b.value * Math.PI) / 180);
-        b.node.quaternion.copy(b.baseQuat).multiply(b.q);
-        b.node.position.copy(b.basePos);
-      }
+      this.applyValue(b, b.value);
     }
+  }
+
+  /** aplica um valor (graus) a uma articulação ligada, sem mexer no valor guardado */
+  private applyValue(b: Bound, value: number) {
+    const d = b.def;
+    if (d.translate) {
+      const off = new THREE.Vector3(...d.translate.vector).normalize().multiplyScalar((value / 100) * d.translate.distance);
+      b.node.position.copy(b.basePos).add(off);
+      b.node.quaternion.copy(b.baseQuat);
+    } else {
+      const axis = new THREE.Vector3(...d.axis).normalize();
+      b.q.setFromAxisAngle(axis, (value * Math.PI) / 180);
+      b.node.quaternion.copy(b.baseQuat).multiply(b.q);
+      b.node.position.copy(b.basePos);
+    }
+  }
+
+  /**
+   * Quaternion de MUNDO do nó na pose de REPOUSO (modelo como autorado, todas
+   * as articulações zeradas), independente da pose atual. É a referência
+   * correta para girar feixe de luz/chama presos ao nó: capturar a pose do
+   * instante (ex.: prévia remontada com o trem recolhido) fazia a direção
+   * configurada girar junto ao baixar o trem de novo. Não altera a pose
+   * atual: zera, captura e reaplica os valores guardados.
+   */
+  restWorldQuaternion(node: THREE.Object3D): THREE.Quaternion {
+    for (const b of this.bounds.values()) this.applyValue(b, 0);
+    node.updateWorldMatrix(true, false);
+    const q = node.getWorldQuaternion(new THREE.Quaternion());
+    for (const b of this.bounds.values()) this.applyValue(b, b.value);
+    node.updateWorldMatrix(true, false);
+    return q;
   }
 
   /** estado atual por articulação (para o slider refletir) */

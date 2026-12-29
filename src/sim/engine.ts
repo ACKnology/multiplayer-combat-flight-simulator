@@ -330,7 +330,7 @@ export class FlightEngine {
   private lockTarget: Damageable | null = null;
   private remotes = new Map<string, Remote>();
   private abLight: THREE.PointLight;
-  private landLights: THREE.SpotLight[] = [];
+  private landLights: (THREE.SpotLight | THREE.PointLight)[] = [];
   private cockpitPointLights: THREE.PointLight[] = [];
   /** cone de vapor Prandtl–Glauert (asas/fuselagem + bico), procedural */
   private vaporCones: THREE.Mesh[] = [];
@@ -465,17 +465,29 @@ export class FlightEngine {
    * feixe padrão de sempre: nariz, frente e levemente para baixo.
    */
   private aimLandLights(model: AircraftModel) {
-    for (const sp of this.landLights) { sp.removeFromParent(); sp.target.removeFromParent(); }
+    for (const sp of this.landLights) {
+      sp.removeFromParent();
+      if ((sp as THREE.SpotLight).isSpotLight) (sp as THREE.SpotLight).target.removeFromParent();
+    }
     this.landLights = [];
     const aims = model.landingAim?.length
-      ? model.landingAim.slice(0, 4)
+      ? model.landingAim.slice(0, 6)
       : [{ position: new THREE.Vector3(0, -0.6, -this.spec.length * 0.35), direction: new THREE.Vector3(0, -0.12, -1).normalize() }];
     for (const a of aims) {
-      const sp = new THREE.SpotLight(0xfff4e0, 0, 1400, 0.32, 0.5, 1.2);
+      const color = a.color ?? 0xfff4e0;
+      // direcional = feixe (spot) com foco configurado; omni de fonte
+      // invisível = iluminação (point) sem lente/halo
+      const sp: THREE.SpotLight | THREE.PointLight = a.mode === "omni"
+        ? new THREE.PointLight(color, 0, 260, 1.6)
+        : new THREE.SpotLight(color, 0, 1400, Math.min(75, Math.max(3, a.coneAngle ?? 18)) * Math.PI / 180, 0.5, 1.2);
       sp.userData.lightIntensity = Math.min(3, Math.max(0, a.intensity ?? 1));
+      sp.userData.aim = a; // segue posição/direção do ponto (nó do trem etc.) a cada quadro
       sp.position.copy(a.position);
-      sp.target.position.copy(a.position).addScaledVector(a.direction, 500);
-      model.group.add(sp, sp.target);
+      model.group.add(sp);
+      if ((sp as THREE.SpotLight).isSpotLight) {
+        (sp as THREE.SpotLight).target.position.copy(a.position).addScaledVector(a.direction, 500);
+        model.group.add((sp as THREE.SpotLight).target);
+      }
       this.landLights.push(sp);
     }
   }
@@ -2524,7 +2536,24 @@ export class FlightEngine {
       && !this.lostParts.has("gearL") && !this.lostParts.has("gearR") && !this.lostParts.has("gearNose");
     mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
     for (const spPanel of mdl.spoilers) spPanel.rotation.x = this.spoilerPos * 1.02;
-    for (const sp of this.landLights) sp.intensity = this.lights.landing ? 2600 * this.lightBrightness * ((sp.userData.lightIntensity as number | undefined) ?? 1) : 0;
+    for (const sp of this.landLights) {
+      const aim = sp.userData.aim as { position: THREE.Vector3; direction: THREE.Vector3; kind?: string; mode?: string } | undefined;
+      if (aim) {
+        // feixe/iluminação acompanha o ponto vinculado (ex.: trem recolhendo)
+        sp.position.copy(aim.position);
+        if ((sp as THREE.SpotLight).isSpotLight) {
+          (sp as THREE.SpotLight).target.position.copy(aim.position).addScaledVector(aim.direction, 500);
+        }
+      }
+      const kind = aim?.kind ?? "landing";
+      const gate = kind === "nav" ? this.lights.nav
+        : kind === "beacon" ? this.lights.beacon && beaconOnAt(now)
+        : kind === "strobe" ? this.lights.strobe && strobeOnAt(now)
+        : kind === "cockpit" ? this.lights.cockpit
+        : this.lights.landing;
+      const base = aim?.mode === "omni" ? 420 : 2600;
+      sp.intensity = gate ? base * this.lightBrightness * ((sp.userData.lightIntensity as number | undefined) ?? 1) : 0;
+    }
     for (const g of mdl.ab) {
       g.visible = ab;
       if (ab) g.scale.set(1, 1, 0.75 + Math.random() * 0.45);

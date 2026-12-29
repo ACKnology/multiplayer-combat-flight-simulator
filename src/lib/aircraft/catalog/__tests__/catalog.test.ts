@@ -8,7 +8,7 @@ import { join } from "node:path";
 import * as THREE from "three";
 import { ArticulationEngine, suggestArticulations, toArticulationState, type ArticulationDef } from "../../articulation";
 import {
-  validateManifest, manifestFromLab, lightAimVector, labConfigFromManifest, componentsFromArticulations,
+  validateManifest, manifestFromLab, lightAimVector, lightModeOf, clampLightCone, labConfigFromManifest, componentsFromArticulations,
   type AircraftAssetManifest, type ManifestLight,
 } from "../manifest";
 import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
@@ -993,4 +993,51 @@ test("manifesto: luz do cockpit (kind cockpit) valida c/ nó/offset/cor; antigo 
   assert.deepEqual(cl.nodeOffset, [0.1, 0.2, 0.3]);
   assert.equal(cl.intensity, 1.6);
   assert.equal(cl.color, "#ffd2a1");
+});
+
+test("luz OMNI/DIRECIONAL + foco + fonte invisível: persiste, padrão pelo tipo, clamp/aviso", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pouso", kind: "landing", position: [0, -1, -6], node: null },
+    { id: "nav", kind: "nav", position: [5, 0, 0], node: null },
+    { id: "farol", kind: "nav", position: [0, 0, -6], node: null, mode: "directional", coneAngle: 8, hideSource: true, direction: { yaw: 0, pitch: -3 } },
+    { id: "absurda", kind: "strobe", position: [0, 1, 0], node: null, mode: "omni", coneAngle: 999, hideSource: false },
+    { id: "invalida", kind: "beacon", position: [0, 1, 0], node: null, mode: "laser" as never, coneAngle: "fechado" as never, hideSource: "sim" as never },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const [pouso, nav, farol, absurda, invalida] = r.manifest!.lights;
+  assert.equal(lightModeOf(pouso), "directional", "pouso antigo sem modo = direcional");
+  assert.equal(lightModeOf(nav), "omni", "navegação antiga sem modo = omni");
+  assert.equal(pouso.mode, undefined, "manifesto antigo continua igual");
+  assert.equal(farol.mode, "directional");
+  assert.equal(farol.coneAngle, 8);
+  assert.equal(farol.hideSource, true);
+  assert.equal(absurda.coneAngle, 75, "foco absurdo ajusta ao limite");
+  assert.equal(invalida.mode, undefined);
+  assert.equal(invalida.coneAngle, undefined);
+  assert.equal(invalida.hideSource, undefined);
+  assert.ok(r.warnings.some((w) => w.path.includes("mode")));
+  assert.equal(clampLightCone(undefined), 18, "foco padrão = feixe atual");
+  assert.equal(clampLightCone(1), 3);
+});
+
+test("faixa no curso da articulação persiste no manifesto (keyframes), clamp/aviso", () => {
+  const m = f16Manifest();
+  const base = m.lab.articulations[0];
+  m.lab.articulations = [
+    { ...base, id: "portas", rangeStart: 0, rangeEnd: 0.4 },
+    { ...base, id: "trem", rangeStart: 0.4, rangeEnd: 0.75 },
+    { ...base, id: "absurda", rangeStart: 2, rangeEnd: -1 },
+    { ...base, id: "antiga" },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const [portas, trem, absurda, antiga] = r.manifest!.lab.articulations;
+  assert.equal(portas.rangeEnd, 0.4);
+  assert.equal(trem.rangeStart, 0.4);
+  assert.equal(trem.rangeEnd, 0.75);
+  assert.equal(absurda.rangeStart, 0.99);
+  assert.ok((absurda.rangeEnd ?? 0) > (absurda.rangeStart ?? 0), "fim sempre depois do início");
+  assert.equal(antiga.rangeStart, undefined, "antiga sem faixa = curso inteiro");
 });

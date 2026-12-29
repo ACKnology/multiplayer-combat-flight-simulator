@@ -21,8 +21,8 @@ import type { AircraftSpec } from "@/sim/aircraft";
 import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
 import { inspectGlb } from "./catalog/files";
 import { fetchCatalogFileCached, onGlbCacheInvalidate, parseCatalogFileUrl } from "./catalog/glbCache";
-import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector } from "./catalog/manifest";
-import { boundWorldPosition, nodeDeltaQuaternion } from "./nodeBinding";
+import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector, lightModeOf, clampLightCone } from "./catalog/manifest";
+import { boundWorldPosition, nodeLocalQuaternion, nodeLocalDeltaQuaternion } from "./nodeBinding";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
 
@@ -391,7 +391,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         { id: "landing-nose", kind: "landing" as const, color: "#fff4e0", ...at(c.x, b.min.y + (b.max.y - b.min.y) * 0.25, b.min.z) },
       ];
     })();
-    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number }[] = [];
+    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number; kind: AircraftLightKind; mode: "omni" | "directional"; coneAngle: number; color?: string }[] = [];
     // luz/exaustão presa a nó acompanha o nó em tempo real (trem, leme, qualquer
     // articulação/animação): posição (origem + offset local) recalculada a cada
     // update, não congelada; `rotate` gira junto feixe/chama pela rotação do pivô
@@ -401,14 +401,24 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       nodeOffset?: Vec3;
       sinks: ((pt: THREE.Vector3) => void)[];
       rotate?: (delta: THREE.Quaternion) => void;
-      refQuat?: THREE.Quaternion;
+      /** pose de REPOUSO do nó no referencial da aeronave (referência do delta) */
+      refLocalQuat?: THREE.Quaternion;
     }
     const boundFollowers: BoundFollower[] = [];
+    // Referência = pose de repouso (articulações zeradas), NUNCA a pose do
+    // instante da montagem: capturar com o trem recolhido fazia a direção
+    // configurada girar ao baixar de novo (luz apontando para baixo).
+    const restLocalQuat = (n: THREE.Object3D): THREE.Quaternion => {
+      if (!art) return nodeLocalQuaternion(n, root);
+      root.updateWorldMatrix(true, false);
+      const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+      return rootQ.invert().multiply(art.restWorldQuaternion(n));
+    };
     const follow = (position: Vec3, node: string, nodeOffset: Vec3 | undefined, sinks: BoundFollower["sinks"], rotate?: BoundFollower["rotate"]) => {
       const n = nodeOf(node);
       boundFollowers.push({
         position, node, nodeOffset, sinks, rotate,
-        refQuat: rotate && n ? n.getWorldQuaternion(new THREE.Quaternion()) : undefined,
+        refLocalQuat: rotate && n ? restLocalQuat(n) : undefined,
       });
     };
     for (const l of manifestLights) {
@@ -419,40 +429,52 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, intensity: (l as { intensity?: number }).intensity, hdr: (l as { hdr?: boolean }).hdr, haloScale: (l as { halo?: number }).halo });
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node, l.nodeOffset) : v3(l.position));
       mesh.name = `__light_${l.id}`;
+      const mode = lightModeOf(l);
+      const hideSource = l.hideSource === true;
+      // fonte invisível: sem lente/halo, só o efeito (feixe/iluminação abaixo)
+      if (hideSource) mesh.visible = false;
       add(mesh);
       const lightFollower = m.lights.length && l.node
         ? (follow(l.position, l.node, l.nodeOffset, [(pt) => mesh.position.copy(pt)]), boundFollowers[boundFollowers.length - 1])
         : null;
-      if (l.kind === "cockpit") {
+      if (l.kind === "cockpit" && mode === "omni") {
         // luz interna: lente discreta + ponto p/ o PointLight do motor (tecla L)
         mesh.visible = false;
-        cockpitLens.push(mesh);
+        if (!hideSource) cockpitLens.push(mesh);
         const cp = { position: mesh.position.clone(), color: l.color, intensity: (l as { intensity?: number }).intensity ?? 1 };
         cockpitLights.push(cp);
         if (lightFollower) lightFollower.sinks.push((pt) => cp.position.copy(pt));
-      } else {
+      } else if (!hideSource) {
+        // fonte invisível NÃO entra nas listas que o motor liga/desliga por
+        // visibilidade (senão o interruptor ressuscitaria a lente escondida)
         (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
       }
-      if (l.kind === "landing" || l.kind === "taxi") {
+      // efeito: direcional = feixe apontado (qualquer tipo); omni com fonte
+      // invisível = iluminação sem lente. Omni visível = só lente/halo, como antes.
+      if (mode === "directional" || (hideSource && l.kind !== "cockpit")) {
         const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
-        const aim = { position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]), taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1 };
+        const aim = {
+          position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]),
+          taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1,
+          kind: l.kind, mode, coneAngle: clampLightCone(l.coneAngle), color: l.color,
+        };
         landingAim.push(aim);
         if (lightFollower) {
-          // feixe acompanha posição E rotação do pivô (luz no trem que recolhe)
+          // feixe acompanha posição E rotação do pivô (luz no trem que recolhe);
+          // delta já vem no referencial da aeronave, desde a pose de repouso
           const baseDir = aim.direction.clone();
           lightFollower.sinks.push((pt) => aim.position.copy(pt));
           lightFollower.rotate = (delta) => {
-            // delta está no mundo; a direção do feixe vive no referencial da aeronave
-            const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
-            aim.direction.copy(baseDir).applyQuaternion(rootQ.clone().invert().multiply(delta).multiply(rootQ)).normalize();
+            aim.direction.copy(baseDir).applyQuaternion(delta).normalize();
           };
           const n = nodeOf(l.node);
-          if (n) lightFollower.refQuat = n.getWorldQuaternion(new THREE.Quaternion());
+          if (n) lightFollower.refLocalQuat = restLocalQuat(n);
         }
       }
     }
-    // pouso primeiro (feixe principal), táxi depois
-    landingAim.sort((a, b) => Number(a.taxi) - Number(b.taxi));
+    // pouso primeiro (feixe principal), táxi depois, demais efeitos por último
+    const aimRank = (a: (typeof landingAim)[number]) => (a.kind === "landing" ? 0 : a.kind === "taxi" ? 1 : 2);
+    landingAim.sort((a, b) => aimRank(a) - aimRank(b));
     // nós de luz do próprio GLB (nomes padronizados do Blender) obedecem aos
     // mesmos interruptores das procedurais: Luz_Navegacao_*, Luz_Cauda_Branca,
     // Beacon_*, Strobe_* (e pouso/táxi quando houver)
@@ -491,8 +513,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       g.name = "__afterburner";
       add(g);
       if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => g.position.copy(pt)], (delta) => {
-        const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
-        g.quaternion.copy(rootQ.clone().invert().multiply(delta).multiply(rootQ));
+        g.quaternion.copy(delta); // delta no referencial da aeronave, desde o repouso
       });
       abGroups.push(g);
     }
@@ -502,8 +523,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       disc.name = "__nozzle_glow";
       add(disc);
       if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => disc.position.copy(pt).add(new THREE.Vector3(0, 0, 0.02))], (delta) => {
-        const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
-        disc.quaternion.copy(rootQ.clone().invert().multiply(delta).multiply(rootQ));
+        disc.quaternion.copy(delta);
       });
       nozzleGlow.push(disc);
     }
@@ -635,9 +655,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         for (const f of boundFollowers) {
           const pt = livePoint(f.position, f.node, f.nodeOffset);
           for (const sink of f.sinks) sink(pt);
-          if (f.rotate && f.refQuat) {
+          if (f.rotate && f.refLocalQuat) {
             const n = nodeOf(f.node);
-            if (n) f.rotate(nodeDeltaQuaternion(n, f.refQuat));
+            if (n) f.rotate(nodeLocalDeltaQuaternion(n, root, f.refLocalQuat));
           }
         }
       },

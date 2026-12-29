@@ -45,6 +45,8 @@ export type Vec3 = [number, number, number];
 export type HardpointKind = "missileIR" | "missileRAD" | "bomb" | "cannon" | "countermeasure";
 export type EmitterKind = "smoke" | "flame" | "afterburner" | "explosion" | "missileTrail";
 export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi" | "cockpit";
+/** OMNI = irradia para todos os lados (navegação/beacon/strobe); DIRECIONAL = feixe apontado (pouso/táxi). */
+export type LightMode = "omni" | "directional";
 
 export const HARDPOINT_KINDS: HardpointKind[] = ["missileIR", "missileRAD", "bomb", "cannon", "countermeasure"];
 export const EMITTER_KINDS: EmitterKind[] = ["smoke", "flame", "afterburner", "explosion", "missileTrail"];
@@ -111,6 +113,19 @@ export interface ManifestLight {
    */
   direction?: { yaw: number; pitch: number };
   /**
+   * Modo da luz: "omni" (todos os lados) ou "directional" (feixe com
+   * direção/foco). Ausente = padrão pelo tipo (pouso/táxi direcionais,
+   * demais omni) — manifestos antigos funcionam igual.
+   */
+  mode?: LightMode;
+  /** Foco do feixe direcional: semiângulo do cone em graus (3..75). Ausente = 18° (feixe atual de pouso/táxi). */
+  coneAngle?: number;
+  /**
+   * Fonte invisível: esconde lente/halo/marcador e deixa só o efeito
+   * (feixe direcional ou iluminação omni). Ausente/false = fonte visível.
+   */
+  hideSource?: boolean;
+  /**
    * Intensidade própria desta luz (1 = 100%, padrão dos manifestos antigos).
    * Furtiva pode usar ~0,1 (bem fraca); comercial, 2–3 (precisa aparecer).
    * No voo multiplica o brilho global das Opções.
@@ -159,6 +174,30 @@ export function lightAimVector(dir?: { yaw: number; pitch: number } | null): Vec
   const yaw = ((dir?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw) * Math.PI) / 180;
   const pitch = ((dir?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch) * Math.PI) / 180;
   return [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+}
+
+/** Modo efetivo da luz: escolha salva, ou padrão pelo tipo (antigo = atual). */
+export function lightModeOf(l: { kind: LightKind; mode?: LightMode | null }): LightMode {
+  if (l.mode === "omni" || l.mode === "directional") return l.mode;
+  return l.kind === "landing" || l.kind === "taxi" ? "directional" : "omni";
+}
+
+/** Foco do feixe: semiângulo do cone em graus. 18° = feixe atual (0,32 rad). */
+export const LIGHT_CONE = { min: 3, max: 75, default: 18 } as const;
+export function clampLightCone(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_CONE.max, Math.max(LIGHT_CONE.min, v))
+    : LIGHT_CONE.default;
+}
+
+/** Campos modo/foco/fonte-invisível saneados (LER CONFIG): inválido = ausente (padrão pelo tipo). */
+export function sanitizeLightFields(raw: unknown): { mode?: LightMode; coneAngle?: number; hideSource?: boolean } {
+  const o = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  const out: { mode?: LightMode; coneAngle?: number; hideSource?: boolean } = {};
+  if (o.mode === "omni" || o.mode === "directional") out.mode = o.mode;
+  if (typeof o.coneAngle === "number" && Number.isFinite(o.coneAngle)) out.coneAngle = clampLightCone(o.coneAngle);
+  if (typeof o.hideSource === "boolean") out.hideSource = o.hideSource;
+  return out;
 }
 
 /** Limite são p/ olho da cabine e offset de nó (unidades do GLB; cm cabe folgado). */
@@ -432,11 +471,28 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
   const enabled = v.bool(o.enabled, `${path}.enabled`) ?? false;
   if (enabled && !objectName) v.err(`${path}.objectName`, "articulação habilitada sem nome de nó (o uuid não é estável entre carregamentos)");
   const confidence = v.num(o.confidence, `${path}.confidence`, { min: 0, max: 1, optional: true }) ?? undefined;
+  // faixa de atuação no curso (keyframes): ausente = 0–100% (atual); fora da faixa ajusta com aviso
+  let rangeStart: number | undefined;
+  let rangeEnd: number | undefined;
+  if (o.rangeStart !== undefined && o.rangeStart !== null) {
+    if (typeof o.rangeStart === "number" && Number.isFinite(o.rangeStart)) {
+      rangeStart = Math.min(0.99, Math.max(0, o.rangeStart));
+      if (rangeStart !== o.rangeStart) v.warn(`${path}.rangeStart`, "início da faixa fora de 0..99% — ajustado ao limite");
+    } else v.warn(`${path}.rangeStart`, "início da faixa inválido — ignorado, vale 0%");
+  }
+  if (o.rangeEnd !== undefined && o.rangeEnd !== null) {
+    if (typeof o.rangeEnd === "number" && Number.isFinite(o.rangeEnd)) {
+      rangeEnd = Math.min(1, Math.max((rangeStart ?? 0) + 0.01, o.rangeEnd));
+      if (rangeEnd !== o.rangeEnd) v.warn(`${path}.rangeEnd`, "fim da faixa fora do curso — ajustado ao limite");
+    } else v.warn(`${path}.rangeEnd`, "fim da faixa inválido — ignorado, vale 100%");
+  }
   const source = o.source === undefined ? undefined : v.oneOf(o.source, `${path}.source`, ["alias", "manual", "preset"] as const);
   return {
     id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
     ...(translate ? { translate } : {}),
     pivot, autoPivot, enabled, manual: null,
+    ...(rangeStart !== undefined ? { rangeStart } : {}),
+    ...(rangeEnd !== undefined ? { rangeEnd } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
     ...(source ? { source } : {}),
   };
@@ -691,6 +747,23 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     if (r.enabled !== undefined && r.enabled !== null) {
       if (typeof r.enabled === "boolean") li.enabled = r.enabled;
       else v.warn(`lights[${i}].enabled`, "liga/desliga inválido — ignorado, vale ligada");
+    }
+    if (r.mode !== undefined && r.mode !== null) {
+      if (r.mode === "omni" || r.mode === "directional") li.mode = r.mode;
+      else v.warn(`lights[${i}].mode`, "modo inválido — ignorado, vale o padrão pelo tipo (pouso/táxi direcional, demais omni)");
+    }
+    if (r.coneAngle !== undefined && r.coneAngle !== null) {
+      if (typeof r.coneAngle === "number" && Number.isFinite(r.coneAngle)) {
+        const cc = clampLightCone(r.coneAngle);
+        if (cc !== r.coneAngle) v.warn(`lights[${i}].coneAngle`, "foco fora de 3..75 graus — ajustado ao limite");
+        li.coneAngle = cc;
+      } else {
+        v.warn(`lights[${i}].coneAngle`, "foco inválido — ignorado, vale 18 graus");
+      }
+    }
+    if (r.hideSource !== undefined && r.hideSource !== null) {
+      if (typeof r.hideSource === "boolean") li.hideSource = r.hideSource;
+      else v.warn(`lights[${i}].hideSource`, "fonte invisível inválida — ignorada, vale fonte visível");
     }
     return li;
   });

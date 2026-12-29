@@ -47,8 +47,15 @@ export interface AircraftModel {
   cockpitLights?: { position: THREE.Vector3; color?: string; intensity: number }[];
   /** lentes visíveis das luzes do cockpit (acendem com a tecla L) */
   cockpitLens?: THREE.Object3D[];
-  /** feixes de pouso/táxi configurados (posição/direção no referencial da aeronave) */
-  landingAim?: { position: THREE.Vector3; direction: THREE.Vector3; intensity?: number }[];
+  /**
+   * Efeitos de luz configurados (posição/direção no referencial da aeronave):
+   * direcional = feixe (spot) na direção/foco configurados; omni com fonte
+   * invisível = iluminação (point) sem lente/halo. Pouso/táxi vêm primeiro.
+   */
+  landingAim?: {
+    position: THREE.Vector3; direction: THREE.Vector3; intensity?: number;
+    kind?: AircraftLightKind; mode?: "omni" | "directional"; coneAngle?: number; color?: string; taxi?: boolean;
+  }[];
 }
 
 // ---------------- materiais ----------------

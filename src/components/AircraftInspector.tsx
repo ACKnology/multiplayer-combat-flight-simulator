@@ -34,13 +34,37 @@ import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
 import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
-import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, clampLightIntensity, clampLightHalo, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type Vec3 } from "@/lib/aircraft/catalog/manifest";
-import { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, nodeDeltaQuaternion, unbindPoint } from "@/lib/aircraft/nodeBinding";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, lightModeOf, clampLightCone, sanitizeLightFields, clampLightIntensity, clampLightHalo, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type LightMode, type Vec3 } from "@/lib/aircraft/catalog/manifest";
+import { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, nodeLocalQuaternion, nodeLocalDeltaQuaternion, unbindPoint } from "@/lib/aircraft/nodeBinding";
 import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
 import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
 import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
+
+/**
+ * Pose de REPOUSO do nó no referencial do modelo (referência do delta que
+ * gira feixe/chama presos ao nó). Nunca a pose do instante: remontar a
+ * prévia com o trem recolhido e depois baixar girava a direção configurada
+ * junto (luz de pouso apontando para baixo — relato do Chris).
+ */
+function restLocalQuatOf(model: THREE.Object3D, art: ArticulationEngine | null, node: THREE.Object3D): THREE.Quaternion {
+  if (!art) return nodeLocalQuaternion(node, model);
+  model.updateWorldMatrix(true, false);
+  const modelQ = model.getWorldQuaternion(new THREE.Quaternion());
+  return modelQ.invert().multiply(art.restWorldQuaternion(node));
+}
+
+/** marcador discreto de edição p/ fonte invisível (não perder a luz de vista) */
+function discreetMarker(color: number): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.SphereGeometry(0.07, 10, 8),
+    new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.4, wireframe: true })
+  );
+  m.renderOrder = 999;
+  m.name = "__light_source_marker";
+  return m;
+}
 
 interface Props {
   entry?: RegistryEntry | null;
@@ -1475,7 +1499,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       }
       // offset/cabine de arquivo antigo ou editado à mão: saneados de forma
       // tolerante (clamp, inválido = padrão) — nunca quebram a leitura
-      if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset) })));
+      if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })));
       if (cfg.exhausts) setExhausts(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })));
       if (cfg.cockpit) { setCockpit(sanitizeCockpit(cfg.cockpit)); setEyeEstimate(null); }
       if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
@@ -1542,30 +1566,50 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const node = l.node ? e.model.getObjectByName(l.node) : null;
       // vinculado: origem do nó + offset local (posição exata ajustada)
       const pos = node ? boundWorldPosition(node, l.nodeOffset) : root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2]));
-      const refQuat = node ? node.getWorldQuaternion(new THREE.Quaternion()) : null;
+      // referência = pose de REPOUSO do nó (não a pose de agora)
+      const refLocalQuat = node ? restLocalQuatOf(e.model, e.art, node) : null;
+      const lightMode = lightModeOf(l);
+      const hideSource = l.hideSource === true;
       const color = new THREE.Color(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"));
-      // lente HDR + halo iguais ao voo/procedural (antes: esferinha cor <=1
-      // sem halo, abaixo do bloom — TESTAR LUZES parecia fraco)
-      const bulb = aircraftLightGroup({
-        kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
-        span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-        depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
-      });
-      bulb.position.copy(pos);
-      group.add(bulb);
-      if (node) followers.push(() => bulb.position.copy(boundWorldPosition(node, l.nodeOffset)));
-      if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
-      if (l.kind === "landing" || l.kind === "taxi") {
+      if (hideSource) {
+        // fonte invisível: só marcador discreto de edição + efeito
+        const marker = discreetMarker(color.getHex());
+        marker.position.copy(pos);
+        group.add(marker);
+        if (node) followers.push(() => marker.position.copy(boundWorldPosition(node, l.nodeOffset)));
+      } else {
+        // lente HDR + halo iguais ao voo/procedural (antes: esferinha cor <=1
+        // sem halo, abaixo do bloom — TESTAR LUZES parecia fraco)
+        const bulb = aircraftLightGroup({
+          kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+          span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
+        });
+        bulb.position.copy(pos);
+        group.add(bulb);
+        if (node) followers.push(() => bulb.position.copy(boundWorldPosition(node, l.nodeOffset)));
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
+      }
+      if (lightMode === "directional") {
         const d = lightAimVector(l.direction);
-        const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
-        const spot = new THREE.SpotLight(color, 900 * brightness * clampLightIntensity(l.intensity), 220, 0.32, 0.55, 1.4);
+        const baseDir = new THREE.Vector3(d[0], d[1], d[2]);
+        const dirOf = () => {
+          const local = node && refLocalQuat
+            ? baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(node, e.model!, refLocalQuat))
+            : baseDir.clone();
+          return local.applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        };
+        const dir = dirOf();
+        const coneRad = clampLightCone(l.coneAngle) * Math.PI / 180;
+        const spot = new THREE.SpotLight(color, 900 * brightness * clampLightIntensity(l.intensity), 220, coneRad, 0.55, 1.4);
         spot.position.copy(pos);
         spot.target.position.copy(pos).addScaledVector(dir, 60);
         group.add(spot, spot.target);
-        // cone translúcido do feixe
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: spot, kind: l.kind });
+        // cone translúcido do feixe (raio pelo foco configurado)
         const coneLen = 14;
         const cone = new THREE.Mesh(
-          new THREE.ConeGeometry(coneLen * Math.tan(0.32), coneLen, 20, 1, true),
+          new THREE.ConeGeometry(coneLen * Math.tan(Math.min(coneRad, 1.15)), coneLen, 20, 1, true),
           new THREE.MeshBasicMaterial({ color, transparent: true, opacity: Math.min(0.35, 0.10 * clampLightIntensity(l.intensity)), depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
         );
         cone.position.copy(pos).addScaledVector(dir, coneLen / 2);
@@ -1574,14 +1618,21 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         group.add(cone);
         if (node) followers.push(() => {
           const pp = boundWorldPosition(node, l.nodeOffset);
-          // feixe gira junto com o pivô do nó (ex.: luz no trem recolhendo)
-          const dd = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion()))
-            .applyQuaternion(refQuat ? nodeDeltaQuaternion(node, refQuat) : new THREE.Quaternion()).normalize();
+          // feixe gira junto com o pivô do nó, desde a pose de repouso:
+          // nó de volta ao repouso = direção exatamente a configurada
+          const dd = dirOf();
           spot.position.copy(pp);
           spot.target.position.copy(pp).addScaledVector(dd, 60);
           cone.position.copy(pp).addScaledVector(dd, coneLen / 2);
           cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dd);
         });
+      } else if (hideSource) {
+        // omni de fonte invisível: iluminação sem lente/halo
+        const pt = new THREE.PointLight(color, 140 * brightness * clampLightIntensity(l.intensity), 60, 1.6);
+        pt.position.copy(pos);
+        group.add(pt);
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: pt, kind: l.kind });
+        if (node) followers.push(() => pt.position.copy(boundWorldPosition(node, l.nodeOffset)));
       }
     }
     e.scene.add(group);
@@ -1606,7 +1657,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         if (sp.isSprite) (sp.material as THREE.Material).dispose();
       });
     };
-  }, [testLights, lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+  }, [testLights, lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
 
   // TESTAR EXAUSTÃO: chama/heat haze/rastro a partir dos pontos configurados,
   // com potência ajustável (marcha lenta → máxima → pós-combustão).
@@ -1625,7 +1676,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     for (const x of exhausts) {
       const node = x.node ? e.model.getObjectByName(x.node) : null;
       const pos = node ? boundWorldPosition(node, x.nodeOffset) : root.localToWorld(new THREE.Vector3(x.position[0], x.position[1], x.position[2]));
-      const refQuat = node ? node.getWorldQuaternion(new THREE.Quaternion()) : null;
+      const refLocalQuat = node ? restLocalQuatOf(e.model, e.art, node) : null;
       const r = 0.32 * (x.scale ?? 1);
       const mkCone = (radius: number, len: number, color: number, opacity: number, additive = true) => {
         const cone = new THREE.Mesh(
@@ -1654,9 +1705,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         const lens = [flameLen, flameLen * 0.6, 3 + pw * 6, 6 + pw * 16];
         followers.push(() => {
           const pp = boundWorldPosition(node, x.nodeOffset);
-          // chama gira junto com o pivô do nó vinculado
-          const bb = new THREE.Vector3(0, 0, 1).applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion()))
-            .applyQuaternion(refQuat ? nodeDeltaQuaternion(node, refQuat) : new THREE.Quaternion()).normalize();
+          // chama gira junto com o pivô do nó vinculado, desde a pose de repouso
+          const bb = new THREE.Vector3(0, 0, 1)
+            .applyQuaternion(refLocalQuat ? nodeLocalDeltaQuaternion(node, e.model!, refLocalQuat) : new THREE.Quaternion())
+            .applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
           cones.forEach((cone, ci) => {
             cone.position.copy(pp).addScaledVector(bb, lens[ci] / 2);
             cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), bb);
@@ -1682,7 +1734,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
       });
     };
-  }, [testExhaust, exhaustPower, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+  }, [testExhaust, exhaustPower, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
 
   // Prévia das luzes no display 3D, SEMPRE em tempo real (sem precisar do
   // TESTAR LUZES): cada ponto é desenhado como a luz de verdade (lente+halo),
@@ -1737,28 +1789,42 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           if (offNode) followers.push(() => off.position.copy(boundWorldPosition(offNode, l.nodeOffset)));
           continue;
         }
-        const bulb = aircraftLightGroup({
-          kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
-          span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
-          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
-        });
-        bulb.position.copy(pos);
-        group.add(bulb);
-        const bulbNode = nodeObj(l.node);
-        if (bulbNode) followers.push(() => bulb.position.copy(boundWorldPosition(bulbNode, l.nodeOffset)));
-        if (l.kind === "landing" || l.kind === "taxi") {
+        if (l.hideSource === true) {
+          // fonte invisível: marcador discreto de edição (não perder de vista)
+          const marker = discreetMarker(new THREE.Color(l.color ?? "#ffffff").getHex());
+          marker.position.copy(pos);
+          group.add(marker);
+          const markerNode = nodeObj(l.node);
+          if (markerNode) followers.push(() => marker.position.copy(boundWorldPosition(markerNode, l.nodeOffset)));
+        } else {
+          const bulb = aircraftLightGroup({
+            kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+            span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+            depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo),
+          });
+          bulb.position.copy(pos);
+          group.add(bulb);
+          const bulbNode = nodeObj(l.node);
+          if (bulbNode) followers.push(() => bulb.position.copy(boundWorldPosition(bulbNode, l.nodeOffset)));
+        }
+        if (lightModeOf(l) === "directional") {
           const d = lightAimVector(l.direction);
-          const dir = new THREE.Vector3(d[0], d[1], d[2]).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
-          const arrow = new THREE.ArrowHelper(dir, pos.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
+          const baseDir = new THREE.Vector3(d[0], d[1], d[2]);
+          const arrowNode = nodeObj(l.node);
+          const refLocalQuat = arrowNode ? restLocalQuatOf(e.model, e.art, arrowNode) : null;
+          const dirOf = () => {
+            const local = arrowNode && refLocalQuat
+              ? baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(arrowNode, e.model!, refLocalQuat))
+              : baseDir.clone();
+            return local.applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          };
+          const arrow = new THREE.ArrowHelper(dirOf(), pos.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
           arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
           group.add(arrow);
-          const arrowNode = nodeObj(l.node);
           if (arrowNode) {
-            const refQuat = arrowNode.getWorldQuaternion(new THREE.Quaternion());
-            const baseDir = dir.clone();
             followers.push(() => {
               arrow.position.copy(boundWorldPosition(arrowNode, l.nodeOffset));
-              arrow.setDirection(baseDir.clone().applyQuaternion(nodeDeltaQuaternion(arrowNode, refQuat)).normalize());
+              arrow.setDirection(dirOf());
             });
           }
         }
@@ -1807,7 +1873,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         if (sp.isSprite) (sp.material as THREE.Material).dispose();
       });
     };
-  }, [lights, exhausts, testLights, cockpit, eyeEstimate, cockpitView, localName, selectedId, dbSource, calib, groundTick, glbRootOf]);
+  }, [lights, exhausts, testLights, cockpit, eyeEstimate, cockpitView, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
@@ -2593,6 +2659,22 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                             <input type="checkbox" checked={l.hdr !== false} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, hdr: e.target.checked } : x)))} className="accent-amber-400" aria-label={`Lente HDR da luz ${i + 1}`} />
                             LENTE HDR
                           </label>
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Fonte invisível: esconde lente/halo e deixa só o efeito (feixe ou iluminação). No Inspector fica um marcador discreto de edição para não perder a luz de vista">
+                            <input type="checkbox" checked={l.hideSource === true} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, hideSource: e.target.checked } : x)))} className="accent-sky-400" aria-label={`Fonte invisível da luz ${i + 1}`} />
+                            FONTE INVISÍVEL
+                          </label>
+                          <label className="flex items-center gap-1 font-mono text-[8px] text-slate-400" title="OMNI irradia para todos os lados (navegação, beacon, strobe); DIRECIONAL é feixe apontado com direção e foco (pouso, táxi). Padrão pelo tipo">
+                            MODO
+                            <select
+                              value={lightModeOf(l)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, mode: e.target.value as LightMode } : x)))}
+                              className="rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                              aria-label={`Modo da luz ${i + 1}: omni ou direcional`}
+                            >
+                              <option value="omni">OMNI</option>
+                              <option value="directional">DIRECIONAL</option>
+                            </select>
+                          </label>
                         </div>
                         <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Muda na hora na prévia do display 3D">
                           <span className="shrink-0 font-mono text-[8px] text-slate-500">HALO</span>
@@ -2613,7 +2695,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                             />%
                           </span>
                         </div>
-                        {(l.kind === "landing" || l.kind === "taxi") && (
+                        {lightModeOf(l) === "directional" && (
                           <div className="mt-1 grid grid-cols-2 gap-1">
                             {([["GUINADA °", "yaw", -180, 180], ["INCLINAÇÃO °", "pitch", -90, 90]] as const).map(([label, key, mn, mx]) => (
                               <label key={key} className="flex items-center gap-1 font-mono text-[8px] text-slate-500" title={key === "yaw" ? "0 = frente; positivo = direita; negativo = esquerda" : "0 = horizontal; negativo = para baixo; positivo = para cima"}>
@@ -2626,7 +2708,24 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                                 />
                               </label>
                             ))}
-                            <p className="col-span-2 text-[8px] leading-3 text-slate-500">Direção do feixe: guinada 0 = frente (+ direita), inclinação negativa = para baixo. A setinha no display mostra para onde aponta.</p>
+                            <div className="col-span-2 flex items-center gap-1.5" title="Foco do feixe: semiângulo do cone em graus — menor = feixe mais fechado/concentrado, maior = mais aberto. Padrão 18°">
+                              <span className="shrink-0 font-mono text-[8px] text-slate-500">FOCO °</span>
+                              <input
+                                type="range" min={3} max={75} step={1}
+                                value={clampLightCone(l.coneAngle)}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, coneAngle: Number(e.target.value) } : x)))}
+                                className="min-w-0 flex-1 accent-amber-400"
+                                aria-label={`Foco do feixe da luz ${i + 1} em graus`}
+                              />
+                              <input
+                                type="number" min={3} max={75} step={1}
+                                value={clampLightCone(l.coneAngle)}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, coneAngle: Math.max(3, Math.min(75, Number(e.target.value) || 18)) } : x)))}
+                                className="w-12 shrink-0 rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                                aria-label={`Foco do feixe da luz ${i + 1} em graus (número)`}
+                              />
+                            </div>
+                            <p className="col-span-2 text-[8px] leading-3 text-slate-500">Direção do feixe: guinada 0 = frente (+ direita), inclinação negativa = para baixo. Foco menor = cone mais fechado. A setinha no display mostra para onde aponta.</p>
                           </div>
                         )}
                       </div>

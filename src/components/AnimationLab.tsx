@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   LAB_GROUPS, STATE_CHANNELS, TEST_COMMANDS, presetArticulations, suggestArticulations,
+  articulationRange, travelToCmd,
   type ArticulationDef, type ArticulationEngine, type LabChannel, type LabConfig,
 } from "@/lib/aircraft/articulation";
 
@@ -68,6 +69,10 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 export default function AnimationLab(p: Props) {
   const [openIds, setOpenIds] = useState<Set<string>>(new Set());
   const [manualVals, setManualVals] = useState<Record<string, number>>({});
+  // prévia do curso do acionamento (keyframes): arrastar move TODOS os
+  // elementos do canal juntos, cada um só dentro da sua faixa
+  const [courseChannel, setCourseChannel] = useState<LabChannel>("gear");
+  const [courseT, setCourseT] = useState<number | null>(null);
   const [testKey, setTestKey] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
 
@@ -113,6 +118,21 @@ export default function AnimationLab(p: Props) {
       return n;
     });
     p.getArt()?.setManual(d.id, null);
+  };
+
+  const setCourse = (channel: LabChannel, t: number) => {
+    setCourseChannel(channel);
+    setCourseT(t);
+    const cmd = travelToCmd(channel, t);
+    for (const d of p.lab) {
+      if (d.channel !== channel) continue;
+      setManualVals((s) => ({ ...s, [d.id]: cmd }));
+      p.getArt()?.setManual(d.id, cmd);
+    }
+  };
+  const clearCourse = () => {
+    setCourseT(null);
+    for (const d of p.lab) if (d.channel === courseChannel) clearManual(d);
   };
 
   const runTest = (cmd: (typeof TEST_COMMANDS)[number]) => {
@@ -199,6 +219,34 @@ export default function AnimationLab(p: Props) {
         <button onClick={addCustom} className={`${btn} flex-1`}><Plus size={11} /> ADICIONAR</button>
         <button onClick={() => { p.onChange([]); p.setPreset("none"); p.getArt()?.stopSequence(); setTestKey(null); }} className={`${btn} flex-1`}><Trash2 size={11} /> LIMPAR</button>
         <button onClick={() => p.setShowPivots(!p.showPivots)} className={`${btn} flex-1 ${p.showPivots ? activeBtn : ""}`} title="Visualizar centro de rotação"><LocateFixed size={11} /> PIVÔS</button>
+      </div>
+
+      {/* prévia do curso: arrastar e ver a sequência dos mecanismos dependentes */}
+      <div className="mb-2 rounded border border-sky-800/60 bg-sky-950/30 p-1.5">
+        <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
+          <span className="text-sky-300">CURSO DO ACIONAMENTO (prévia da sequência)</span>
+          <span className="text-sky-200">{courseT === null ? "AUTO (comando)" : `${fmt(courseT * 100)}%`}</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <select
+            value={courseChannel}
+            onChange={(e) => setCourse(e.target.value as LabChannel, courseT ?? 0)}
+            className="shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+            aria-label="Canal do curso do acionamento"
+          >
+            {STATE_CHANNELS.map((c) => <option key={c} value={c}>{CH_LABEL[c]}</option>)}
+          </select>
+          <input
+            type="range" min={0} max={100} step={1} value={Math.round((courseT ?? 0) * 100)}
+            onChange={(e) => setCourse(courseChannel, Number(e.target.value) / 100)}
+            className="min-w-0 flex-1 accent-sky-400"
+            aria-label="Curso do acionamento em porcentagem"
+          />
+          {courseT !== null && (
+            <button onClick={clearCourse} className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-sky-400">VOLTAR AO COMANDO</button>
+          )}
+        </div>
+        <p className="mt-1 text-[8px] leading-3 text-slate-500">Arraste o curso: cada elemento do canal só atua dentro da sua faixa (início–fim abaixo), na ordem dos keyframes — igual no voo.</p>
       </div>
 
       {p.lab.length === 0 && (
@@ -313,6 +361,53 @@ export default function AnimationLab(p: Props) {
                   <label className="flex items-center gap-2 text-[9px] text-slate-400">
                     <input type="checkbox" checked={!!d.translate} onChange={(e) => patch(d.id, { translate: e.target.checked ? { vector: [0, -1, 0], distance: 3 } : undefined })} className="accent-emerald-500" /> translação linear (amortecedor/trem) em vez de rotação
                   </label>
+
+                  {/* faixa de atuação no curso (keyframes de mecanismos dependentes) */}
+                  <div className="rounded border border-sky-800/50 bg-slate-950/60 p-1.5">
+                    <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
+                      <span className="text-sky-300">FAIXA NO CURSO (keyframes)</span>
+                      <span className="text-sky-200">{fmt(articulationRange(d).start * 100)}% – {fmt(articulationRange(d).end * 100)}%</span>
+                    </div>
+                    <div className="relative mb-1.5 h-2 rounded bg-slate-800" aria-hidden>
+                      <div
+                        className="absolute top-0 h-2 rounded bg-sky-400/80"
+                        style={{ left: `${articulationRange(d).start * 100}%`, width: `${(articulationRange(d).end - articulationRange(d).start) * 100}%` }}
+                      />
+                      {courseT !== null && d.channel === courseChannel && (
+                        <div className="absolute top-[-2px] h-3 w-0.5 bg-amber-300" style={{ left: `${courseT * 100}%` }} />
+                      )}
+                    </div>
+                    {([["INÍCIO %", "rangeStart", articulationRange(d).start], ["FIM %", "rangeEnd", articulationRange(d).end]] as const).map(([label, key, val]) => (
+                      <div key={key} className="flex items-center gap-1.5">
+                        <span className="w-14 shrink-0 font-mono text-[8px] text-slate-500">{label}</span>
+                        <input
+                          type="range" min={0} max={100} step={1} value={Math.round(val * 100)}
+                          onChange={(e) => {
+                            const v = Number(e.target.value) / 100;
+                            const r = articulationRange(d);
+                            patch(d.id, key === "rangeStart"
+                              ? { rangeStart: Math.min(v, r.end - 0.01) }
+                              : { rangeEnd: Math.max(v, r.start + 0.01) });
+                          }}
+                          className="min-w-0 flex-1 accent-sky-400"
+                          aria-label={`${label} da faixa de ${d.label}`}
+                        />
+                        <input
+                          type="number" min={0} max={100} step={1} value={Math.round(val * 100)}
+                          onChange={(e) => {
+                            const v = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100;
+                            const r = articulationRange(d);
+                            patch(d.id, key === "rangeStart"
+                              ? { rangeStart: Math.min(v, r.end - 0.01) }
+                              : { rangeEnd: Math.max(v, r.start + 0.01) });
+                          }}
+                          className="w-12 shrink-0 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
+                          aria-label={`${label} da faixa de ${d.label} (número)`}
+                        />
+                      </div>
+                    ))}
+                    <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes.</p>
+                  </div>
 
                   {/* slider manual */}
                   <div className="rounded border border-slate-800 bg-slate-950/60 p-1.5">

@@ -111,9 +111,40 @@ export function unbindPoint<T extends BoundPoint>(
  * Rotação que o pivô sofreu desde a pose de referência (quaternion de mundo
  * capturado na montagem): Δ = qAtual · qReferência⁻¹. Serve para girar junto
  * o feixe da luz de pouso/táxi e a chama da exaustão presas ao nó.
+ *
+ * ATENÇÃO à referência: ela tem de ser a pose de REPOUSO do nó (modelo como
+ * autorado, articulações zeradas — ver ArticulationEngine.restWorldQuaternion),
+ * nunca a pose do instante em que a prévia/teste montou. Capturar com o trem
+ * recolhido e depois baixar aplicava o delta recolhido→baixado sobre a
+ * direção configurada: a luz de pouso que apontava para a frente passava a
+ * apontar para baixo (relato do Chris).
  */
 export function nodeDeltaQuaternion(node: THREE.Object3D, referenceWorldQuat: THREE.Quaternion): THREE.Quaternion {
   node.updateWorldMatrix(true, false);
   const q = node.getWorldQuaternion(new THREE.Quaternion());
   return q.multiply(referenceWorldQuat.clone().invert());
+}
+
+/** Quaternion do nó no referencial de `root` (aeronave/modelo), sem a rotação do root no mundo. */
+export function nodeLocalQuaternion(node: THREE.Object3D, root: THREE.Object3D): THREE.Quaternion {
+  node.updateWorldMatrix(true, false);
+  root.updateWorldMatrix(true, false);
+  const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+  return rootQ.invert().multiply(node.getWorldQuaternion(new THREE.Quaternion()));
+}
+
+/**
+ * Delta de rotação do nó desde a pose de repouso, NO REFERENCIAL DA
+ * AERONAVE: Δ = qLocalAtual · qLocalRepouso⁻¹. É o que gira o feixe/chama
+ * (direção configurada no referencial da aeronave) sem vazar a rotação da
+ * aeronave no mundo (proa/arfagem/rolagem) para dentro da direção — e,
+ * quando o nó volta à pose de repouso, Δ = identidade e a direção volta
+ * EXATAMENTE à configurada.
+ */
+export function nodeLocalDeltaQuaternion(
+  node: THREE.Object3D,
+  root: THREE.Object3D,
+  referenceLocalQuat: THREE.Quaternion
+): THREE.Quaternion {
+  return nodeLocalQuaternion(node, root).multiply(referenceLocalQuat.clone().invert());
 }
