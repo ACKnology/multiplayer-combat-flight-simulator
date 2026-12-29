@@ -42,6 +42,7 @@ import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureA
 import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
+import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
 
 /**
  * Pose de REPOUSO do nó no referencial do modelo (referência do delta que
@@ -64,6 +65,22 @@ function discreetMarker(color: number): THREE.Mesh {
   );
   m.renderOrder = 999;
   m.name = "__light_source_marker";
+  return m;
+}
+
+/** Etiqueta de clique-para-selecionar num marcador do display (luz/exaustão/olho). */
+function tagPick(obj: THREE.Object3D, tag: PickTag): void {
+  obj.traverse((o) => { o.userData.inspectorPick = tag; });
+}
+
+/** Anel âmbar em volta do objeto selecionado pelo clique no cenário. */
+function pickRing(radius = 0.34): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.SphereGeometry(radius, 18, 12),
+    new THREE.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false, transparent: true, opacity: 0.9, wireframe: true })
+  );
+  m.renderOrder = 1002;
+  m.name = "__pick_ring";
   return m;
 }
 
@@ -293,6 +310,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
+  /** objeto selecionado clicando no cenário 3D (abre o quadrinho dele no painel) */
+  const [picked, setPicked] = useState<InspectorPick | null>(null);
+  /** articulação a expandir/rolar no AnimationLab (nonce p/ repetir o clique) */
+  const [focusArt, setFocusArt] = useState<{ id: string; nonce: number } | null>(null);
+  /** handler de clique no canvas (atualizado a cada render; o engine monta 1×) */
+  const pickAtRef = useRef<((clientX: number, clientY: number) => void) | null>(null);
   const [testLights, setTestLights] = useState(false);
   const [testExhaust, setTestExhaust] = useState(false);
   /** potência do teste de exaustão: 0,15 marcha lenta · 1 máxima · >1 pós-combustão */
@@ -495,6 +518,21 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     e.hostH = () => hostEl.clientHeight || 1;
     window.addEventListener("resize", resize);
 
+    // clique-para-selecionar: apertou e soltou quase sem andar = clique no
+    // objeto; arrastou = orbit (OrbitControls continua dono do arrasto)
+    let downAt: { x: number; y: number; t: number; button: number } | null = null;
+    const onPointerDown = (ev: PointerEvent) => { downAt = { x: ev.clientX, y: ev.clientY, t: performance.now(), button: ev.button }; };
+    const onPointerUp = (ev: PointerEvent) => {
+      const d = downAt;
+      downAt = null;
+      if (!d || d.button !== 0 || ev.button !== 0) return;
+      if (isClickGesture(d.x, d.y, d.t, ev.clientX, ev.clientY, performance.now())) {
+        pickAtRef.current?.(ev.clientX, ev.clientY);
+      }
+    };
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointerup", onPointerUp);
+
     const loop = () => {
       e.raf = requestAnimationFrame(loop);
       const dt = Math.min(0.05, e.clock.getDelta());
@@ -539,6 +577,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", resize);
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointerup", onPointerUp);
       cancelAnimationFrame(e.raf);
       if (e.testIv) window.clearInterval(e.testIv);
       e.controls.dispose();
@@ -1558,7 +1598,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     // mesmo brilho das Opções do voo (sbvs-options.lightBrightness, padrão 100%)
     const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
     const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
-    for (const l of lights) {
+    for (const [li, l] of lights.entries()) {
       if (l.enabled === false) continue; // desligada: testar uma de cada vez
       const node = l.node ? e.model.getObjectByName(l.node) : null;
       // vinculado: origem do nó + offset local (posição exata ajustada)
@@ -1572,6 +1612,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         // fonte invisível: só marcador discreto de edição + efeito
         const marker = discreetMarker(color.getHex());
         marker.position.copy(pos);
+        tagPick(marker, { kind: "light", index: li });
         group.add(marker);
         if (node) followers.push(() => marker.position.copy(boundWorldPosition(node, l.nodeOffset)));
       } else {
@@ -1583,6 +1624,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
         });
         bulb.position.copy(pos);
+        tagPick(bulb, { kind: "light", index: li });
         group.add(bulb);
         if (node) followers.push(() => bulb.position.copy(boundWorldPosition(node, l.nodeOffset)));
         if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
@@ -1612,6 +1654,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         cone.position.copy(pos).addScaledVector(dir, coneLen / 2);
         cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
         cone.renderOrder = 999;
+        tagPick(cone, { kind: "light", index: li });
         group.add(cone);
         if (node) followers.push(() => {
           const pp = boundWorldPosition(node, l.nodeOffset);
@@ -1670,7 +1713,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const followers: (() => void)[] = []; // exaustão presa a nó segue o nó
     const pw = exhaustPower;
     const ab = pw > 1.02;
-    for (const x of exhausts) {
+    for (const [xi, x] of exhausts.entries()) {
       const node = x.node ? e.model.getObjectByName(x.node) : null;
       const pos = node ? boundWorldPosition(node, x.nodeOffset) : root.localToWorld(new THREE.Vector3(x.position[0], x.position[1], x.position[2]));
       const refLocalQuat = node ? restLocalQuatOf(e.model, e.art, node) : null;
@@ -1683,6 +1726,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         cone.position.copy(pos).addScaledVector(back, len / 2);
         cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), back);
         cone.renderOrder = 998;
+        tagPick(cone, { kind: "exhaust", index: xi });
         group.add(cone);
         return cone;
       };
@@ -1772,7 +1816,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       return n ? boundWorldPosition(n, point.nodeOffset) : root.localToWorld(new THREE.Vector3(point.position[0], point.position[1], point.position[2]));
     };
     if (!testLights) {
-      for (const l of lights) {
+      for (const [li, l] of lights.entries()) {
         const pos = posOf(l);
         if (l.enabled === false) {
           const off = new THREE.Mesh(
@@ -1781,6 +1825,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           );
           off.renderOrder = 999;
           off.position.copy(pos);
+          tagPick(off, { kind: "light", index: li });
           group.add(off);
           const offNode = nodeObj(l.node);
           if (offNode) followers.push(() => off.position.copy(boundWorldPosition(offNode, l.nodeOffset)));
@@ -1790,6 +1835,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           // fonte invisível: marcador discreto de edição (não perder de vista)
           const marker = discreetMarker(new THREE.Color(l.color ?? "#ffffff").getHex());
           marker.position.copy(pos);
+          tagPick(marker, { kind: "light", index: li });
           group.add(marker);
           const markerNode = nodeObj(l.node);
           if (markerNode) followers.push(() => marker.position.copy(boundWorldPosition(markerNode, l.nodeOffset)));
@@ -1800,6 +1846,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
           });
           bulb.position.copy(pos);
+          tagPick(bulb, { kind: "light", index: li });
           group.add(bulb);
           const bulbNode = nodeObj(l.node);
           if (bulbNode) followers.push(() => bulb.position.copy(boundWorldPosition(bulbNode, l.nodeOffset)));
@@ -1817,6 +1864,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           };
           const arrow = new THREE.ArrowHelper(dirOf(), pos.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
           arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+          tagPick(arrow, { kind: "light", index: li });
           group.add(arrow);
           if (arrowNode) {
             followers.push(() => {
@@ -1827,13 +1875,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         }
       }
     }
-    for (const x of exhausts) {
+    for (const [xi, x] of exhausts.entries()) {
       const mesh = new THREE.Mesh(
         new THREE.SphereGeometry(0.16, 10, 8),
         new THREE.MeshBasicMaterial({ color: 0xff7a2a, depthTest: false, transparent: true, opacity: 0.95 })
       );
       mesh.renderOrder = 999;
       mesh.position.copy(posOf(x));
+      tagPick(mesh, { kind: "exhaust", index: xi });
       group.add(mesh);
       const exNode = nodeObj(x.node);
       if (exNode) followers.push(() => mesh.position.copy(boundWorldPosition(exNode, x.nodeOffset)));
@@ -1849,11 +1898,30 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       );
       eyeMesh.renderOrder = 1001;
       eyeMesh.position.copy(eyePos);
+      tagPick(eyeMesh, { kind: "cockpit" });
       group.add(eyeMesh);
       const look = new THREE.Vector3(0, 0, -1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion()));
       const eyeArrow = new THREE.ArrowHelper(look, eyePos.clone(), 1.6, 0x22d3ee, 0.4, 0.22);
       eyeArrow.traverse((o) => { o.renderOrder = 1001; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+      tagPick(eyeArrow, { kind: "cockpit" });
       group.add(eyeArrow);
+    }
+    // anel âmbar no objeto selecionado pelo clique (destaque visual)
+    if (picked && (picked.kind === "light" || picked.kind === "exhaust" || picked.kind === "cockpit")) {
+      const ring = pickRing(picked.kind === "cockpit" ? 0.3 : 0.36);
+      const place = () => {
+        if (picked.kind === "light" && lights[picked.index ?? -1]) ring.position.copy(posOf(lights[picked.index ?? 0]));
+        else if (picked.kind === "exhaust" && exhausts[picked.index ?? -1]) ring.position.copy(posOf(exhausts[picked.index ?? 0]));
+        else if (picked.kind === "cockpit" && (cockpit.eye ?? eyeEstimate)) {
+          const ep = (cockpit.eye ?? eyeEstimate)!;
+          ring.position.copy(root.localToWorld(new THREE.Vector3(ep[0], ep[1], ep[2])));
+        }
+        const pulse = 1 + Math.sin(performance.now() / 220) * 0.12;
+        ring.scale.setScalar(pulse);
+      };
+      place();
+      group.add(ring);
+      followers.push(place);
     }
     e.scene.add(group);
     let raf = 0;
@@ -1870,7 +1938,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         if (sp.isSprite) (sp.material as THREE.Material).dispose();
       });
     };
-  }, [lights, exhausts, testLights, cockpit, eyeEstimate, cockpitView, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
+  }, [lights, exhausts, testLights, cockpit, eyeEstimate, cockpitView, picked, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
@@ -1922,6 +1990,105 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     }
     setSelNode({ uuid: id, name, kind });
   };
+  /** Seleciona o nó sem alternar (clique no cenário sempre seleciona). */
+  const selectNodeForce = (obj: THREE.Object3D) => {
+    const e = engineRef.current;
+    if (!e) return;
+    e.selUuid = obj.uuid;
+    if (!e.highlight) {
+      e.highlight = new THREE.BoxHelper(obj, 0xf59e0b);
+      e.scene.add(e.highlight);
+    } else {
+      e.highlight.setFromObject(obj);
+    }
+    e.highlight.visible = !e.cockpitCam;
+    setSelNode({ uuid: obj.uuid, name: obj.name || `(${obj.type})`, kind: kindOf(obj) });
+  };
+
+  /** Rola o painel até o quadrinho do objeto clicado (após trocar de aba). */
+  const scrollPanelTo = (pick: InspectorPick) => {
+    const id = pickAnchorId(pick);
+    window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 90);
+  };
+
+  /**
+   * Clique no cenário 3D: abre direto as opções do objeto clicado.
+   * Marcadores (luz/exaustão/olho) têm prioridade — são desenhados por cima
+   * (depthTest desligado), então clicar neles vale mesmo atrás da fuselagem.
+   * Peça da aeronave: articulação correspondente (subindo pelos ancestrais)
+   * ou, sem articulação, o nó selecionado na hierarquia.
+   */
+  const pickAt = (clientX: number, clientY: number) => {
+    const e = engineRef.current;
+    if (!e?.model || e.cockpitCam) return;
+    const rect = e.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const ray = new THREE.Raycaster();
+    ray.params.Line.threshold = 0.02;
+    ray.params.Points.threshold = 0.02;
+    ray.setFromCamera(ndc, e.active === "persp" ? e.persp : e.ortho);
+    const skip = new Set<THREE.Object3D>([e.grid, e.axes, e.shadowPlane, ...(e.highlight ? [e.highlight] : [])]);
+    const hits = ray.intersectObjects(e.scene.children, true).filter((h) => {
+      // só malhas visíveis: sprite de halo/rótulo e linha não roubam o clique
+      if (!(h.object as THREE.Mesh).isMesh) return false;
+      for (let o: THREE.Object3D | null = h.object; o; o = o.parent) {
+        if (skip.has(o) || !o.visible) return false;
+      }
+      return true;
+    });
+    if (!hits.length) return;
+    const chainOf = (obj: THREE.Object3D) => {
+      const chain: THREE.Object3D[] = [];
+      for (let o: THREE.Object3D | null = obj; o && o !== e.scene; o = o.parent) chain.push(o);
+      return chain;
+    };
+    // 1) marcador etiquetado (luz/exaustão/olho) em qualquer hit
+    for (const h of hits) {
+      const tag = resolvePickTag(chainOf(h.object).map((o) => o.userData.inspectorPick));
+      if (!tag) continue;
+      const pick: InspectorPick = tag.kind === "cockpit" ? { kind: "cockpit" } : { kind: tag.kind, index: tag.index };
+      setPicked(pick);
+      setTab("lab");
+      if (pick.kind === "cockpit") ensureEyeEstimate();
+      scrollPanelTo(pick);
+      return;
+    }
+    // 2) peça da aeronave: articulação mais próxima subindo os ancestrais
+    const modelHit = hits.find((h) => chainOf(h.object).includes(e.model!));
+    if (!modelHit) return;
+    const chain = chainOf(modelHit.object);
+    const art = findArticulationForChain(lab, chain.map((o) => ({ uuid: o.uuid, name: o.name })));
+    if (art) {
+      const nodeObj = chain.find((o) => o.uuid === art.object || (art.objectName && o.name === art.objectName)) ?? modelHit.object;
+      selectNodeForce(nodeObj);
+      const pick: InspectorPick = { kind: "articulation", id: art.id, nodeUuid: nodeObj.uuid, nodeName: nodeObj.name };
+      setPicked(pick);
+      setTab("lab");
+      setFocusArt({ id: art.id, nonce: Date.now() });
+      scrollPanelTo(pick);
+      return;
+    }
+    // 3) sem articulação: seleciona o nó clicado na hierarquia (expandindo os pais)
+    const obj = modelHit.object;
+    selectNodeForce(obj);
+    const pick: InspectorPick = { kind: "node", nodeUuid: obj.uuid, nodeName: obj.name };
+    setPicked(pick);
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (const o of chain) next.add(o.uuid);
+      return next;
+    });
+    setTab("hier");
+    scrollPanelTo(pick);
+  };
+  pickAtRef.current = pickAt;
+
   const toggleVisible = (id: string) => {
     const e = engineRef.current;
     const obj = e?.scene.getObjectByProperty("uuid", id);
@@ -1961,7 +2128,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const isSel = selNode?.uuid === n.id;
     return (
       <div key={n.id} style={{ paddingLeft: depth * 10 }}>
-        <div className={`flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-mono transition ${isSel ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`}>
+        <div id={`insp-node-${n.id}`} className={`flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-mono transition ${isSel ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`}>
           <button className="flex min-w-0 flex-1 items-center gap-1 text-left" onClick={() => (hasKids ? toggleNode(n.id) : undefined)}>
             {hasKids ? (open ? <ChevronDown size={10} /> : <ChevronRight size={10} />) : <span className="w-2.5" />}
           </button>
@@ -2098,6 +2265,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOn(false); }}
           onDrop={(e) => void onDrop(e)}
         >
+          <div className="pointer-events-none absolute bottom-2 left-2 z-10 rounded border border-slate-800 bg-slate-950/80 px-2 py-1 font-mono text-[8px] text-slate-400 backdrop-blur">
+            clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
+          </div>
           {/* toolbar de visualização (topo do viewport) */}
           <div className="absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px]">
             {(
@@ -2523,7 +2693,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     <button className="ml-2 font-bold text-emerald-400" onClick={() => setLabMsg(null)}>×</button>
                   </div>
                 )}
-                <section className="mb-2 rounded-lg border border-cyan-900/60 bg-slate-900/40 p-2.5" data-testid="cockpit-camera-section">
+                <section id="insp-cockpit-camera" className={`mb-2 rounded-lg border bg-slate-900/40 p-2.5 transition ${picked?.kind === "cockpit" ? "border-cyan-300 ring-2 ring-cyan-400/60" : "border-cyan-900/60"}`} data-testid="cockpit-camera-section">
                   <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-cyan-300">
                     <span>CÂMERA DO COCKPIT (olho do piloto)</span>
                     <button
@@ -2593,7 +2763,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   >{testLights ? "■ DESLIGAR TESTE DE LUZES" : "💡 TESTAR LUZES (como no voo)"}</button>
                   <div className="space-y-1.5">
                     {lights.map((l, i) => (
-                      <div key={l.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
+                      <div key={l.id + i} id={`insp-light-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "light" && picked.index === i ? "border-amber-300 ring-2 ring-amber-400/60" : "border-slate-800"}`}>
                         <div className="flex items-center gap-1">
                           <input type="color" value={l.color ?? "#ffffff"} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="h-5 w-6 shrink-0 cursor-pointer rounded bg-transparent" />
                           <FilterableSelect value={l.kind} onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: v as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo da luz"
@@ -2770,7 +2940,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   )}
                   <div className="space-y-1.5">
                     {exhausts.map((x, i) => (
-                      <div key={x.id + i} className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
+                      <div key={x.id + i} id={`insp-exhaust-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "exhaust" && picked.index === i ? "border-orange-300 ring-2 ring-orange-400/60" : "border-slate-800"}`}>
                         <div className="flex items-center gap-1">
                           <span className="h-3 w-3 shrink-0 rounded-full bg-orange-500" />
                           <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${x.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{offsetLabel(x)}</span>
@@ -2824,6 +2994,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   setPreset={setLabPreset}
                   onSave={saveLab}
                   onMessage={setLabMsg}
+                  focusArt={focusArt}
                 />
               </>
             )}

@@ -9,7 +9,7 @@
  * Nenhuma física nova: apenas calibração visual, usando o MESMO
  * `ArticulationEngine` consumido pela camada visual da simulação.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import FilterableSelect from "./FilterableSelect";
 import type * as THREE from "three";
 import {
@@ -44,6 +44,8 @@ interface Props {
   getModel: () => THREE.Object3D | null;
   onSave: (useInSim: boolean) => void;
   onMessage: (s: string) => void;
+  /** articulação clicada no cenário 3D: expandir e rolar até o quadrinho dela */
+  focusArt?: { id: string; nonce: number } | null;
 }
 
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d });
@@ -76,6 +78,18 @@ export default function AnimationLab(p: Props) {
   const [courseT, setCourseT] = useState<number | null>(null);
   const [testKey, setTestKey] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
+
+  // clique na peça no cenário: expande o quadrinho da articulação e rola até ele
+  useEffect(() => {
+    if (!p.focusArt) return;
+    const { id } = p.focusArt;
+    setOpenIds((s) => new Set(s).add(id));
+    const t = window.setTimeout(() => {
+      document.getElementById(`insp-art-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.focusArt?.id, p.focusArt?.nonce]);
 
   const flatNodes = useMemo(() => p.nodes, [p.nodes]);
   const patch = (id: string, o: Partial<ArticulationDef>) => {
@@ -261,7 +275,7 @@ export default function AnimationLab(p: Props) {
           const manual = manualVals[d.id];
           const node = flatNodes.find((n) => n.uuid === d.object);
           return (
-            <div key={d.id} className={`rounded-md border ${open ? "border-emerald-500/50 bg-emerald-500/5" : "border-slate-800 bg-slate-950/50"}`}>
+            <div key={d.id} id={`insp-art-${d.id}`} className={`rounded-md border transition ${p.focusArt?.id === d.id ? "border-amber-300 ring-2 ring-amber-400/60" : open ? "border-emerald-500/50 bg-emerald-500/5" : "border-slate-800 bg-slate-950/50"}`}>
               <div className="flex items-center gap-1 px-2 py-1.5">
                 <button onClick={() => togg(d.id)} className="text-slate-500 hover:text-slate-200">{open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}</button>
                 <button onClick={() => patch(d.id, { enabled: !d.enabled })} title={d.enabled ? "Desativar" : "Ativar"}
