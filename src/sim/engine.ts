@@ -18,6 +18,7 @@ import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic"
 import { Precip } from "./precip";
 import { FlightAudio, type RollSurface } from "./sound";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
+import { geometryFromTriangles, type AircraftGeometry } from "./aircraftGeometry";
 import {
   classifyImpact, aeroDamage, stepOverspeed, PART_LABEL, BREAKUP_PARTS,
   explosionSize, explosionThreshold, fireIntensity,
@@ -35,6 +36,7 @@ import {
   clampFlybySeconds, flybyAheadM, normalizeSimWeather, simWeatherToWeather, speedMarksKt, vaporConeStrength,
   type SimWeatherSettings,
 } from "./climate";
+import { aboveCloudK } from "./cloudModel";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -71,6 +73,9 @@ export interface Snapshot {
   lights: { nav: boolean; beacon: boolean; strobe: boolean; landing: boolean; cockpit: boolean };
   /** guerra declarada (tecla *); false = paz, SAMs não rastreiam nem disparam */
   warDeclared: boolean;
+  /** física pelo formato da malha (branch fisica-formato) + valores derivados */
+  shapePhysics: boolean;
+  shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
   massKg: number; fuelKg: number; weaponsKg: number;
@@ -359,6 +364,11 @@ export class FlightEngine {
   private weaponShedStage = 0;
   /** modelo de voo por pontos aerodinâmicos (flightModel.ts) */
   private flightParams: FlightParams;
+  /** física pelo formato: parâmetros da ficha x derivados da malha 3D */
+  shapePhysics = true;
+  private shapeParams: FlightParams | null = null;
+  private baseParams: FlightParams | null = null;
+  private shapeGeometry: AircraftGeometry | null = null;
   private omega = { x: 0, y: 0, z: 0 }; // velocidade angular no corpo (rad/s)
   private steerAngle = 0; // ângulo amortecido da bequilha (-1..1)
   private trimState = -0.085; // incidência do estabilizador (compensador automático)
@@ -427,6 +437,8 @@ export class FlightEngine {
     this.aimLandLights(this.model);
     this.buildVaporCones();
     this.aimCockpitLights(this.model);
+    this.baseParams = this.flightParams;
+    this.refreshShapeGeometry("procedural");
     // PRD 03: o procedural já está na cena (nunca bloqueia); o GLB importado troca
     // apenas a representação visual quando termina de carregar.
     if (opts.importedVisual) void this.loadImportedVisual(opts.importedVisual);
@@ -566,8 +578,9 @@ export class FlightEngine {
     this.scene.add(nm.group);
     this.model = nm;
     this.imported = res.imported;
+    this.refreshShapeGeometry("glb");
     const i = res.imported.info;
-    this.opts.onRadio("SISTEMA", `✈ Modelo 3D importado v${ref.version} em uso (${i.boundArticulations}/${i.articulations} articulações). Física e parâmetros do ${this.spec.short} inalterados.`, "system");
+    this.opts.onRadio("SISTEMA", `✈ Modelo 3D importado v${ref.version} em uso (${i.boundArticulations}/${i.articulations} articulações). Física pelo formato ${this.shapePhysics && this.shapeGeometry ? "recalculada da malha do GLB" : "desligada/sem geometria: ficha do " + this.spec.short}.`, "system");
   }
 
   /** Estado visual atual (diagnóstico/testes). */
@@ -729,7 +742,9 @@ export class FlightEngine {
     const w = this.wx;
     const snow = w.snow > 0.05 || (w.tempC < 0.5 && w.precip > 0.05);
     const k = clamp(snow ? Math.max(w.snow / 2.2, w.precip / 4) : w.precip / 14, 0, 1);
-    this.precip.set(snow ? "snow" : "rain", k, this.windVec, w.hail ?? 0);
+    this.precipBase = { mode: snow ? "snow" : "rain", intensity: k, hail: w.hail ?? 0 };
+    this.precipK = -1; // força reaplicar (já escalado pela altitude)
+    this.applyPrecipAltitude();
     this.envDirty = true;
   }
 
@@ -1195,6 +1210,63 @@ export class FlightEngine {
     this.dynamicNearFar = o.dynamicNearFar;
     if (!this.dynamicNearFar) { this.camera.near = 0.8; this.camera.far = 46000; this.camera.updateProjectionMatrix(); }
     if (this.ready) this.world.setWaterPolygonOffset(this.waterPolygonOffset);
+  }
+
+  /** Liga/desliga a física pelo formato no mesmo voo (comparação A/B). */
+  setShapePhysics(on: boolean) {
+    this.shapePhysics = on;
+    this.flightParams = on && this.shapeParams ? this.shapeParams : (this.baseParams ?? deriveParams(this.spec));
+  }
+
+  /**
+   * Extrai a geometria grosseira das malhas do modelo atual (procedural ou
+   * GLB) e deriva os parâmetros físicos dela. Lojas/armamento, trem, luzes
+   * e efeitos ficam fora; o resto da malha é o formato da aeronave.
+   */
+  private refreshShapeGeometry(source: "glb" | "procedural") {
+    try {
+      const skip = new Set<THREE.Object3D>();
+      const addSkip = (o: THREE.Object3D | null | undefined) => { if (o) o.traverse((c) => skip.add(c)); };
+      addSkip(this.model.gear);
+      for (const arr of [this.model.stores.bomb, this.model.stores.missileIR, this.model.stores.missileRAD, this.model.ab, this.model.spoilers]) arr.forEach(addSkip);
+      this.model.group.updateMatrixWorld(true);
+      const inv = new THREE.Matrix4().copy(this.model.group.matrixWorld).invert();
+      const m = new THREE.Matrix4(), v = new THREE.Vector3();
+      const chunks: number[] = [];
+      const skipName = /^__|gear|wheel|tire|tyre|strut|light|beacon|strobe|nav_|afterburner|nozzle|propeller|store|missile|bomb|label|halo|vapor/i;
+      let triCount = 0;
+      this.model.group.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh || skip.has(o) || skipName.test(o.name || "")) return;
+        const pos = mesh.geometry?.getAttribute("position");
+        if (!pos) return;
+        const idx = mesh.geometry.getIndex();
+        const total = idx ? idx.count / 3 : pos.count / 3;
+        const stride = Math.max(1, Math.floor(total / 40000));
+        m.multiplyMatrices(inv, mesh.matrixWorld);
+        for (let t = 0; t < total; t += stride) {
+          for (let k = 0; k < 3; k++) {
+            const vi = idx ? idx.getX(t * 3 + k) : t * 3 + k;
+            v.fromBufferAttribute(pos, vi).applyMatrix4(m);
+            chunks.push(v.x, v.y, v.z);
+          }
+          triCount++;
+          if (triCount > 160000) return;
+        }
+      });
+      const geo = geometryFromTriangles(chunks, this.spec, this.model.exhausts, source);
+      this.shapeGeometry = geo;
+      this.shapeParams = geo ? deriveParams(this.spec, geo) : null;
+      if (this.shapePhysics && this.shapeParams) this.flightParams = this.shapeParams;
+      if (geo) {
+        this.opts.onRadio("SISTEMA", `📐 Física pelo formato (${source === "glb" ? "GLB" : "procedural"}): CG a ${Math.round(geo.cgStation * 100)}% do comprimento, asa ${geo.wingArea.toFixed(1)} m², empenagem ${geo.tailArea.toFixed(1)} m² a ${geo.tailZ.toFixed(1)} m do CG, centro de sustentação ${geo.wingZ.toFixed(2)} m atrás do CG. Desligue em Opções p/ comparar com a ficha.`, "system");
+      }
+    } catch {
+      this.shapeGeometry = null;
+      this.shapeParams = null;
+      if (!this.shapePhysics || !this.baseParams) return;
+      this.flightParams = this.baseParams;
+    }
   }
 
   setLabels(on: boolean) {
@@ -3085,6 +3157,7 @@ export class FlightEngine {
     this.updateLabelScales();
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));
     this.lastCam.copy(this.camera.position);
+    this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB);
@@ -3103,8 +3176,19 @@ export class FlightEngine {
   };
 
   /** mantém a precipitação coerente com o vento atual */
+  private precipBase: { mode: "rain" | "snow"; intensity: number; hail: number } = { mode: "rain", intensity: 0, hail: 0 };
+  private precipK = -1;
+  /** Chuva/neve/granizo são da camada das nuvens: acima do teto, param. */
+  private applyPrecipAltitude() {
+    const k = 1 - aboveCloudK(this.pos.y, this.world.clouds.ceilingM());
+    if (Math.abs(k - this.precipK) < 0.02) return;
+    this.precipK = k;
+    const b = this.precipBase;
+    this.precip.set(b.mode, b.intensity * k, this.windVec, b.hail * k);
+  }
   private applyWeather0() {
-    this.precip.set(this.precip.mode, this.precip.intensity, this.windVec);
+    this.precipK = -1;
+    this.applyPrecipAltitude();
   }
 
   /** Projeta os cones de exaustão p/ a tela e alimenta o passe de refração. */
@@ -3237,6 +3321,16 @@ export class FlightEngine {
       speedBrake: this.speedBrakePos,
       lights: { ...this.lights },
       warDeclared: this.warDeclared,
+      shapePhysics: this.shapePhysics,
+      shapeGeo: this.shapeGeometry ? {
+        source: this.shapeGeometry.source,
+        cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
+        wingArea: Math.round(this.shapeGeometry.wingArea * 10) / 10,
+        tailArea: Math.round(this.shapeGeometry.tailArea * 10) / 10,
+        wingArmM: Math.round(this.shapeGeometry.wingZ * 100) / 100,
+        tailArmM: Math.round(this.shapeGeometry.tailZ * 10) / 10,
+        thrustYM: Math.round(this.shapeGeometry.thrustY * 100) / 100,
+      } : null,
       simMs: this.simMs,
       timeScale: this.timeScale,
       sunEl: this.world.state.elev,

@@ -7,6 +7,7 @@ import { NightLights } from "./nightLights";
 import type { DamageRegistry, Damageable, Team } from "./damage";
 import { type FX } from "./fx";
 import { CloudField } from "./clouds";
+import { aboveCloudK } from "./cloudModel";
 import { byId } from "./aircraft";
 import { buildAircraft } from "./models";
 import type { Scars } from "./scars";
@@ -781,6 +782,12 @@ export function buildWorld(c: {
 
   let lastDate = new Date();
   let lastWx: Weather = wx0;
+  // valores "embaixo das nuvens" e "céu aberto" p/ interpolar ao furar o
+  // teto das nuvens (acima dele o cinza da tempestade não pode seguir)
+  let baseOverOpacity = 0, baseSunI = 0, clearSunI = 0;
+  let baseExposure = 0.5, clearExposure = 0.5, baseMoonOpacity = 0, clearMoonOpacity = 0;
+  let baseSunGlow = 0, clearSunGlow = 0, lastAboveK = -1;
+  const clearFogColor = new THREE.Color(0xa9c1d9);
   let lastCloudCover = 0; // cobertura efetiva p/ céu/estrelas (item 12)
 
   function setEnvironment(date: Date, wx: Weather) {
@@ -806,19 +813,24 @@ export function buildWorld(c: {
       u.sunPosition.value.copy(sunDir);
     }
     // overcast fecha o céu por completo (opacidade 1); parcial só embacia
-    (overDome.material as THREE.MeshBasicMaterial).opacity = wx.cloud >= 0.97 ? 1 : over * 0.55 * (0.25 + 0.75 * daylight);
+    baseOverOpacity = wx.cloud >= 0.97 ? 1 : over * 0.55 * (0.25 + 0.75 * daylight);
+    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity;
     (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x0d1119, 0xc3ccd4, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
 
     // luz direcional: Sol ou Lua
-    const sunI = 2.1 * smooth(-1, 14, elev) * (1 - 0.82 * over);
+    const sunClearI = 2.1 * smooth(-1, 14, elev);
+    const sunI = sunClearI * (1 - 0.82 * over);
     const moonI = 0.5 * dark * (1 - 0.5 * over);
+    clearSunI = Math.max(sunClearI, 0.5 * dark) * (0.55 + 0.45 * glare);
     if (sunI >= moonI) {
       sun.color.copy(mixC(0xfff3e4, 0xff9c55, warm));
       sun.intensity = sunI * (0.55 + 0.45 * glare);
+      baseSunI = sun.intensity;
       lightDir.copy(sunDir);
     } else {
       sun.color.set(0x9db4e0);
       sun.intensity = moonI;
+      baseSunI = moonI;
       lightDir.copy(moonDir);
     }
     hemi.color.copy(mixC(0x20304f, 0xa7c3e6, daylight));
@@ -829,6 +841,7 @@ export function buildWorld(c: {
     // névoa: cor do horizonte + visibilidade real
     const dayFog = mixC(0x9db6cc, 0xd1a283, warm);
     const fogC = mixC(0x070b18, 0x070b18, 0).lerp(dayFog, daylight);
+    clearFogColor.copy(fogC); // horizonte de céu aberto (sem o cinza do overcast)
     fogC.lerp(mixC(0x05070c, 0xaebac4, daylight), over * 0.45);
     (scene.fog as THREE.FogExp2).color.copy(fogC);
     (scene.background as THREE.Color).copy(fogC);
@@ -837,7 +850,9 @@ export function buildWorld(c: {
     st.baseFogDensity = baseDens;
     st.baseFogColor.copy(fogC);
     (scene.fog as THREE.FogExp2).density = baseDens;
-    renderer.toneMappingExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (1 + 0.25 * over) * (0.78 + 0.22 * glare);
+    clearExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (0.78 + 0.22 * glare);
+    baseExposure = clearExposure * (1 + 0.25 * over);
+    renderer.toneMappingExposure = baseExposure;
 
     // nuvens dinâmicas: a cor é a LUZ que bate nelas (sol/hemisfério pela
     // hora) — branco de dia, quente no crepúsculo, escura à noite (sem luz
@@ -845,7 +860,9 @@ export function buildWorld(c: {
     // CB (shade por puff em clouds.ts); raio acende por dentro à parte.
     cloudTintC.copy(mixC(0x11182a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.55);
     clouds.setWeather(wx);
-    clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over), lightDir, daylight * (1 - over * 0.7));
+    baseSunGlow = daylight * (1 - over * 0.7);
+    clearSunGlow = daylight;
+    clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over), lightDir, baseSunGlow);
 
     // noite: estrelas/planetas reais (posição pela data/hora e lat/lon do
     // aeroporto; cobertura de nuvens esconde proporcionalmente, overcast
@@ -856,7 +873,9 @@ export function buildWorld(c: {
     // sempre visível: em altitude alta as brilhantes aparecem mesmo de dia
     // (o shader decide pela magnitude limite); a Lua segue só à noite
     nightGroup.visible = true;
-    moonMat.opacity = dark * (1 - 0.75 * over);
+    baseMoonOpacity = dark * (1 - 0.75 * over);
+    clearMoonOpacity = dark;
+    moonMat.opacity = baseMoonOpacity;
     moon.position.copy(moonDir).multiplyScalar(28000);
     lightMat.color.setScalar(THREE.MathUtils.lerp(2.2, 9, dark));
     winMat.emissiveIntensity = dark * 0.9;
@@ -925,7 +944,18 @@ export function buildWorld(c: {
       const altitudeM = ap.elevM + camera.position.y;
       skyDome.setAltitude(altitudeM);
       nightSky.setAtmosphere(sunDir, altitudeM);
-      const effectiveCover = Math.max(lastCloudCover, inCloud);
+      // teto das nuvens: acima dele o cinza/névoa da tempestade acaba e o
+      // céu azul abre (nem o maior CB passa do teto — ver cloudCeilingM)
+      const aboveK = aboveCloudK(camera.position.y, clouds.ceilingM());
+      if (Math.abs(aboveK - lastAboveK) > 0.005) {
+        lastAboveK = aboveK;
+        (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity * (1 - aboveK);
+        sun.intensity = THREE.MathUtils.lerp(baseSunI, clearSunI, aboveK);
+        renderer.toneMappingExposure = THREE.MathUtils.lerp(baseExposure, clearExposure, aboveK);
+        moonMat.opacity = THREE.MathUtils.lerp(baseMoonOpacity, clearMoonOpacity, aboveK);
+        clouds.setSunGlow(THREE.MathUtils.lerp(baseSunGlow, clearSunGlow, aboveK));
+      }
+      const effectiveCover = Math.max(lastCloudCover * (1 - aboveK), inCloud);
       nightSky.setCloudCover(effectiveCover);
       skyDome.setCloudCover(effectiveCover);
       if (nightLights) {
@@ -943,9 +973,12 @@ export function buildWorld(c: {
         fog.color.copy(cloudFogC);
         (scene.background as THREE.Color).copy(cloudFogC);
       } else {
-        fog.density = st.baseFogDensity;
-        fog.color.copy(st.baseFogColor);
-        (scene.background as THREE.Color).copy(st.baseFogColor);
+        // névoa/haze é da camada baixa: afina com a altitude e some acima
+        // do teto das nuvens; a cor volta ao horizonte azul de céu aberto
+        const thinK = Math.exp(-Math.max(0, camera.position.y) / 6500);
+        fog.density = st.baseFogDensity * thinK * (1 - aboveK * 0.92);
+        fog.color.copy(st.baseFogColor).lerp(clearFogColor, aboveK);
+        (scene.background as THREE.Color).copy(fog.color);
       }
       if (waterNormal) {
         waterNormal.offset.x += dt * 0.012;

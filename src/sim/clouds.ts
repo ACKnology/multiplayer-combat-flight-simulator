@@ -3,7 +3,7 @@ import type { Quality } from "./terrain";
 import type { Weather } from "./weather";
 import {
   deriveCloudState, targetCellCount, puffsPerCell, maxPuffs, pickKind,
-  recyclePoint, seededRng, CloudStateBlend, layerFogDensity,
+  recyclePoint, seededRng, CloudStateBlend, layerFogDensity, cloudCeilingM,
   type CloudKind, type CloudState,
 } from "./cloudModel";
 
@@ -324,7 +324,14 @@ export class CloudField {
           a *= uCoverage >= 0.97 ? 1.0 : uAlpha * opacity;
           if (a < 0.004) discard;
           float top = gl_FrontFacing ? 1.0 : 0.0; // de cima branquinho, de baixo cinza claro
-          float shade = mix(0.8, 1.14, top) * (0.88 + 0.3 * detail + 0.12 * n);
+          // relevo de algodão amontoado visto de cima: montinhos de ruído em
+          // duas escalas + encosta voltada ao sol clareando (não tapete reto)
+          float mound = fbm(xz / 950.0 + 7.3);
+          float moundFine = fbm(xz / 300.0 + 3.1);
+          vec2 sunXZ = normalize(uSunDir.xz + vec2(0.001));
+          float moundSun = fbm((xz + sunXZ * 700.0) / 950.0 + 7.3);
+          float relief = 0.82 + 0.42 * mound + 0.16 * moundFine + 0.35 * (moundSun - mound);
+          float shade = mix(0.8 * (0.9 + 0.2 * detail), 1.14 * relief, top) * (0.92 + 0.16 * n);
           vec3 col = vec3(shade * 0.97, shade, shade * 1.05) * tint;
           vec3 toFrag = normalize(vWorld - cameraPosition);
           col += vec3(1.0, 0.82, 0.62) * pow(max(dot(toFrag, uSunDir), 0.0), 5.0) * uSunGlow * 0.5;
@@ -381,6 +388,17 @@ export class CloudField {
     if (pos) this.flashPos.copy(pos);
     this.flashK = Math.max(0, Math.min(1.4, strength));
     this.deckUniforms.uFlash.value = this.flashK * 0.55;
+  }
+
+  /** Teto das nuvens (m AGL): acima dele o céu abre (ver cloudCeilingM). */
+  ceilingM(): number {
+    return cloudCeilingM(this.blend.current, this.wx.cloudTopM);
+  }
+
+  /** Brilho do sol nas nuvens (volta ao furar o teto da camada). */
+  setSunGlow(k: number) {
+    this.uniforms.uSunGlow.value = clamp(k, 0, 1);
+    this.deckUniforms.uSunGlow.value = clamp(k, 0, 1);
   }
 
   /** Posições das células CB (p/ o raio nascer dentro da tempestade). */

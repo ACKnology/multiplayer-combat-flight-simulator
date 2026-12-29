@@ -34,6 +34,8 @@
  * a direita. Módulo puro (sem THREE) para ser testável em node.
  */
 
+import type { AircraftGeometry } from "./aircraftGeometry";
+
 export interface Vec3 { x: number; y: number; z: number }
 export interface Quat { x: number; y: number; z: number; w: number }
 
@@ -61,33 +63,55 @@ export interface FlightParams {
   inertia: Vec3; // por kg de massa (multiplicar pela massa atual)
   elevMax: number; ailMax: number; rudMax: number; // deflexões equivalentes (rad)
   qAuth: number; // pressão dinâmica onde a autoridade começa a ser limitada (FBW)
+  // ---- física pelo formato (branch fisica-formato; ausente = ficha)
+  wingArea: number; // área efetiva (medida na malha quando há geometria)
+  wingY: number; tailY: number; finY: number; finZ: number;
+  thrustY: number; thrustZ: number; // linha de empuxo vs CG
+  cd0: number; // arrasto parasita efetivo (área frontal da malha ajusta)
+  trimBias: number; // incidência extra do estabilizador p/ equilibrar o momento da asa
+  geometry: AircraftGeometry | null;
 }
 
 /** Parâmetros derivados da spec — fórmulas documentadas no cabeçalho. */
-export function deriveParams(s: FlightSpec): FlightParams {
+export function deriveParams(s: FlightSpec, geo?: AircraftGeometry | null): FlightParams {
+  const wingArea = geo?.wingArea ?? s.wingArea;
   // CLmax calibrado para que, na massa de referência e ao nível do mar,
   // a sustentação máxima iguale o peso um pouco abaixo da stallSpeed
   // declarada (fator 1,22 como no modelo antigo).
-  const clmax = clamp(((2 * s.mass * 9.81) / (1.225 * s.stallSpeed ** 2 * s.wingArea)) * 1.45, 0.9, 2.9) // vórtice de strake/LERX dos caças: CLmax real ~2;
+  const clmax = clamp(((2 * s.mass * 9.81) / (1.225 * s.stallSpeed ** 2 * wingArea)) * 1.45, 0.9, 2.9) // vórtice de strake/LERX dos caças: CLmax real ~2;
   const a0 = -0.012;
   const aWing = clmax / Math.max(0.12, s.aStall - a0);
   const kxx = 0.12 * s.span, kyy = 0.20 * s.length; // inércia um pouco menor: resposta viva, sem virar pena
   return {
     clmax, aWing, a0,
-    kInd: 1 / (Math.PI * 0.8 * (s.span ** 2 / s.wingArea)),
-    tailArea: 0.24 * s.wingArea,
-    finArea: 0.15 * s.wingArea,
-    wingZ: 0.0, // estabilidade relaxada tipo FBW (servo estabiliza) // centro aerodinâmico da asa levemente atrás do CG
-    tailZ: 0.40 * s.length,
-    wingX: 0.30 * s.span, // ponto de aplicação de cada semiasa
+    kInd: 1 / (Math.PI * 0.8 * (s.span ** 2 / wingArea)),
+    tailArea: geo?.tailArea ?? 0.24 * wingArea,
+    finArea: geo?.finArea ?? 0.15 * wingArea,
+    wingZ: geo?.wingZ ?? 0.0, // sem geometria: estabilidade relaxada FBW; com formato: centro aerodinâmico medido atrás do CG
+    tailZ: geo?.tailZ ?? 0.40 * s.length,
+    wingX: geo?.wingX ?? 0.30 * s.span, // ponto de aplicação de cada semiasa
     gearTrack: clamp(0.26 * s.span, 1.4, 6.2),
     noseGearZ: -0.32 * s.length,
     mainGearZ: 0.06 * s.length, // trem principal atrás do CG: o peso segura o nariz
-    inertia: v3(kxx * kxx, kyy * kyy, (kxx * kxx + kyy * kyy) * 0.95),
+    inertia: geo ? v3(geo.gyro.x ** 2, geo.gyro.y ** 2, geo.gyro.z ** 2) : v3(kxx * kxx, kyy * kyy, (kxx * kxx + kyy * kyy) * 0.95),
     elevMax: 0.22 * clamp(s.pitchRate / 1.1, 0.55, 1.3),
     ailMax: 0.14 * clamp(s.rollRate / 3.0, 0.5, 1.25),
     rudMax: 0.42 * clamp(s.yawRate / 0.6, 0.6, 1.3),
     qAuth: 0.5 * 1.225 * (2.6 * s.stallSpeed) ** 2,
+    wingArea,
+    wingY: geo?.wingY ?? 0.02 * s.length,
+    tailY: geo?.tailY ?? 0.04 * s.length,
+    finY: geo?.finY ?? 0.09 * s.length,
+    finZ: geo?.finZ ?? 0.40 * s.length,
+    thrustY: geo?.thrustY ?? -0.1,
+    thrustZ: geo?.thrustZ ?? 0.2 * s.length,
+    // área frontal medida ajusta o parasita sem sair da faixa da ficha
+    cd0: geo ? clamp(s.cd0 * clamp((geo.frontalArea / wingArea) / 0.09, 0.75, 1.45), 0.012, 0.05) : s.cd0,
+    // trim que equilibra, em cruzeiro (CL~0,25), o momento da sustentação
+    // da asa atrás do CG: empenagem gera força p/ baixo proporcional ao
+    // braço da asa sobre o braço dela (aTail negativo = downforce)
+    trimBias: geo ? clamp(-(0.25 * wingArea * geo.wingZ) / Math.max(1, 2.0 * (geo.tailArea) * geo.tailZ), -0.09, 0) : 0,
+    geometry: geo ?? null,
   };
 }
 
@@ -120,7 +144,7 @@ export function stallWarning(o: { alpha: number; aStall: number; forwardAirspeed
 /** Velocidade de estol (m/s) para uma massa, flap e densidade dados. */
 export function stallSpeedAt(s: FlightSpec, p: FlightParams, massKg: number, flaps = 0, rho = 1.225): number {
   const cl = p.clmax * (1 + 0.28 * flaps);
-  return Math.sqrt((2 * massKg * 9.81) / (rho * s.wingArea * cl));
+  return Math.sqrt((2 * massKg * 9.81) / (rho * p.wingArea * cl));
 }
 
 /**
@@ -337,7 +361,7 @@ export function stepFlight(
     // ---- asas (esquerda/direita): sustentação, arrasto, aileron diferencial, diedro
     let liftTotal = 0;
     for (const side of [-1, 1]) {
-      const r = v3(side * p.wingX, 0.02 * s.length, p.wingZ);
+      const r = v3(side * p.wingX, p.wingY, p.wingZ);
       const vb = localAir(r);
       const uu = -vb.z;
       const sp2 = uu * uu + vb.y * vb.y;
@@ -352,14 +376,19 @@ export function stepFlight(
       let cl = clCurve(aLoc, clmax, aStall, a0, aWing);
       cl *= (1 - 0.55 * inp.spoiler) * groundEffect * (env.liftFactor ?? 1) * liftFac;
       const cd = cdCurve(cl, aLoc, aStall, p.kInd * (2 - groundEffect)) + 0.1 * inp.spoiler;
-      const L = qp * (s.wingArea / 2) * cl;
-      const D = qp * (s.wingArea / 2) * cd;
+      const L = qp * (p.wingArea / 2) * cl;
+      const D = qp * (p.wingArea / 2) * cd;
       liftTotal += L;
       const spd = Math.max(1e-6, Math.sqrt(sp2));
       // sustentação ⊥ ao escoamento no plano y-z; arrasto contra o movimento
       fB.x = 0;
-      fB.y = (L * uu - D * -vb.y) / spd;
-      fB.z = (L * -vb.y + D * uu) / spd;
+      // eixos do vento (formato): sustentação ⊥ à velocidade e arrasto
+      // contra ela. O modelo da ficha gira os dois pelo sinal oposto
+      // (sustentação ⊥ ao nariz), o que achata o planeio e segura o
+      // mergulho; mantido fora do modo formato p/ comparação A/B.
+      const wSign = p.geometry ? -1 : 1;
+      fB.y = (L * uu - wSign * D * -vb.y) / spd;
+      fB.z = (wSign * L * -vb.y + D * uu) / spd;
       addForceBody(r, fB);
       if (side === 1) ev.stalled = stallWarning({ alpha, aStall, forwardAirspeed: u, stallSpeed: s.stallSpeed, contact: ev.contact, arcade: inp.arcade });
     }
@@ -367,7 +396,7 @@ export function stepFlight(
 
     // ---- estabilizador horizontal + profundor (downwash reduz o alfa local)
     {
-      const r = v3(0, 0.04 * s.length, p.tailZ);
+      const r = v3(0, p.tailY, p.tailZ);
       const vb = localAir(r);
       // sopro da hélice mantém o profundor vivo em baixa velocidade
       const wash = s.propeller ? clamp(inp.thrustN / Math.max(1, massKg * G), 0, 0.6) * 14 : 0;
@@ -386,26 +415,31 @@ export function stepFlight(
         // esse G — sem passar muito do limite nem enfiar o nariz no estol
         // sangrando energia à toa. Em baixa velocidade o teto vira o alfa
         // de sustentação máxima (corner speed emerge da física).
-        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
+        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * p.wingArea);
         const alphaCap = clamp(a0 + clNeed / aWing, 0.1, aStall * 0.92);
         dElev *= clamp((alphaCap + 0.035 - alpha) / 0.07, -0.6, 1); // passou do teto: empurra de volta
       }
-      const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim - dElev * 0.78;
+      const aTail = Math.atan2(-vb.y, uu) * 0.65 + st.trim + p.trimBias - dElev * 0.78;
       const aT = 2.0; // inclinação do estabilizador (menor alongamento que a asa)
       const clT = clamp(aT * aTail, -1.3, 1.3) * (0.25 + 0.75 * (inp.dmg?.elevEff ?? 1));
       const L = qp * p.tailArea * clT;
       const D = qp * p.tailArea * (0.01 + 0.09 * clT * clT);
       const spd = Math.max(1e-6, Math.sqrt(sp2));
       fB.x = 0;
-      fB.y = (L * uu - D * -vb.y) / spd;
-      fB.z = (L * -vb.y + D * uu) / spd;
+      // eixos do vento (formato): sustentação ⊥ à velocidade e arrasto
+      // contra ela. O modelo da ficha gira os dois pelo sinal oposto
+      // (sustentação ⊥ ao nariz), o que achata o planeio e segura o
+      // mergulho; mantido fora do modo formato p/ comparação A/B.
+      const wSign = p.geometry ? -1 : 1;
+      fB.y = (L * uu - wSign * D * -vb.y) / spd;
+      fB.z = (wSign * L * -vb.y + D * uu) / spd;
       addForceBody(r, fB);
       liftTotal += L;
     }
 
     // ---- deriva + leme: força lateral (cata-vento + comando)
     {
-      const r = v3(0, 0.09 * s.length, p.tailZ);
+      const r = v3(0, p.finY, p.finZ);
       const vb = localAir(r);
       const uu = -vb.z;
       const qp = 0.5 * env.rho * (uu * uu + vb.x * vb.x);
@@ -419,17 +453,17 @@ export function stepFlight(
     // ---- fuselagem: arrasto parasita + força lateral de derrapagem
     {
       const sb = clamp(inp.speedBrake ?? 0, 0, 1);
-      const cd0 = s.cd0 + (env.waveDrag ?? 0) + (env.gearDrag ?? 0) + (env.flapDrag ?? 0) + (env.damageDrag ?? 0) + 0.062 * sb;
-      const d = q * s.wingArea * cd0;
+      const cd0 = p.cd0 + (env.waveDrag ?? 0) + (env.gearDrag ?? 0) + (env.flapDrag ?? 0) + (env.damageDrag ?? 0) + 0.062 * sb;
+      const d = q * p.wingArea * cd0;
       const vhat = V > 1 ? v3(vaB.x / V, vaB.y / V, vaB.z / V) : v3(0, 0, -1);
-      const side = -q * s.wingArea * 0.35 * Math.sin(beta);
+      const side = -q * p.wingArea * 0.35 * Math.sin(beta);
       addForceBody(v3(0, 0, 0.02 * s.length), v3(-d * vhat.x + side, -d * vhat.y, -d * vhat.z));
       // pétalas do freio aerodinâmico atrás/acima do CG: leve tendência de cabrar
-      if (sb > 0) addForceBody(v3(0, 0.1 * s.length, 0.34 * s.length), v3(0, 0, q * s.wingArea * 0.02 * sb));
+      if (sb > 0) addForceBody(v3(0, 0.1 * s.length, 0.34 * s.length), v3(0, 0, q * p.wingArea * 0.02 * sb));
     }
 
     // ---- empuxo (linha levemente abaixo do CG)
-    addForceBody(v3(0, -0.1, 0.2 * s.length), v3(0, 0, -inp.thrustN));
+    addForceBody(v3(0, p.thrustY, p.thrustZ), v3(0, 0, -inp.thrustN));
 
     // ---- amortecimento angular residual (o grosso emerge dos pontos)
     const dampK = clamp(V / (2 * s.stallSpeed), 0, 1.4) * (inp.arcade ? 1.8 : 1);
@@ -467,6 +501,23 @@ export function stepFlight(
       let trimRate = 0;
       if (u > Math.max(8, s.stallSpeed * 0.35)) {
         trimRate = clamp(0.6 * (gammaTgt - gamma), -0.22, 0.22);
+        // FÍSICA PELO FORMATO sem empuxo: segurar trajetória nivelada sem
+        // motor só sangra velocidade até o mush (caixa de papelão). Como no
+        // avião real compensado, mãos-fora segura o ALFA de melhor planeio
+        // (CL ótimo = √(cd0/kInd)): o nariz baixa, altitude vira velocidade
+        // e a descida assenta estável. Com empuxo, volta o flight-path hold.
+        if (p.geometry && inp.thrustN < massKg * G * 0.06) {
+          const clOpt = Math.sqrt(Math.max(0.004, p.cd0) / Math.max(0.02, p.kInd));
+          const alphaOpt = clamp(a0 + clOpt / aWing + trimPilot * 0.03, 0.03, aStall * 0.45);
+          // velocidade de melhor planeio manda: abaixo dela o nariz baixa
+          // (troca altitude por velocidade), acima pode aliviar — sem isso
+          // segurar a trajetória sangra velocidade até o mush
+          const vOpt = Math.sqrt((2 * massKg * G) / (Math.max(0.2, env.rho) * p.wingArea * clOpt));
+          // descida íngreme demais já com velocidade de planeio: alivia o
+          // nariz p/ a sustentação curvar a trajetória de volta (fugoide)
+          const steep = V > vOpt * 0.92 ? 0.9 * Math.max(0, -0.14 - gamma) : 0;
+          trimRate = clamp(-1.2 * (alpha - alphaOpt) - 0.006 * (vOpt - V) + steep, -0.4, 0.3);
+        }
         // teto macio de alfa mãos-fora (flap permite mais, p/ aproximação)
         const alphaSoft = aStall * (0.3 + 0.18 * inp.flaps) + trimPilot * 0.03;
         if (alpha > alphaSoft) {
@@ -500,7 +551,7 @@ export function stepFlight(
       // taxa comandada também respeita o alfa do G limite (senão o servo
       // enfia o nariz no estol e sangra energia mesmo com o profundor limitado)
       if (!inp.arcade && s.gLimit >= 7.5 && pitchDes > 0) {
-        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * s.wingArea);
+        const clNeed = (s.gLimit * 1.12 * massKg * G) / Math.max(1, q * p.wingArea);
         const alphaCap = clamp(a0 + clNeed / aWing, 0.1, aStall * 0.92);
         pitchDes = alpha > alphaCap ? Math.max(-0.5, -(alpha - alphaCap) * 2.2) : pitchDes * clamp((alphaCap + 0.02 - alpha) / 0.03, 0, 1);
       }
