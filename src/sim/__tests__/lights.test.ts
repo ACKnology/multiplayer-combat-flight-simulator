@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as THREE from "three";
 import {
   BLOOM_THRESHOLD, LIGHT_HDR_PEAK, aircraftLightGroup, applyLightBrightness,
-  beaconOnAt, clampLightBrightness, clampLightLens, getLightBrightness, lightHdrColor,
+  beaconOnAt, clampLightBrightness, gearGatedLightOn, clampLightLens, getLightBrightness, lightHdrColor,
   lightHaloSize, setLightBrightness, strobeOnAt, type AircraftLightKind,
 } from "../models";
 
@@ -233,4 +233,20 @@ test("faixa no curso (keyframes) no laboratório: início/fim + prévia arrastan
   assert.ok(lab.includes("FAIXA NO CURSO"), "início/fim por elemento");
   assert.ok(lab.includes("CURSO DO ACIONAMENTO"), "prévia arrastando o curso");
   assert.ok(lab.includes("travelToCmd"), "curso vira comando do canal p/ todos os elementos");
+});
+
+test("pouso/táxi apaga com o trem recolhido e volta ao baixar, respeitando o interruptor", () => {
+  for (const kind of ["landing", "taxi"] as const) {
+    assert.equal(gearGatedLightOn(kind, true, 1), true, `${kind} trem baixado`);
+    assert.equal(gearGatedLightOn(kind, true, 0), false, `${kind} trem recolhido apaga`);
+    assert.equal(gearGatedLightOn(kind, true, 0.5), false, `${kind} meio do curso ainda recolhido`);
+    assert.equal(gearGatedLightOn(kind, true, 0.51), true, `${kind} baixando volta`);
+    assert.equal(gearGatedLightOn(kind, false, 1), false, `${kind} interruptor desligado não religa`);
+    assert.equal(gearGatedLightOn(kind, false, 0), false);
+    assert.equal(gearGatedLightOn(kind, true, 0, true), true, `${kind} trem fixo nunca apaga`);
+  }
+  for (const kind of ["nav", "beacon", "strobe", "cockpit"] as const) {
+    assert.equal(gearGatedLightOn(kind, true, 0), true, `${kind} não depende do trem`);
+    assert.equal(gearGatedLightOn(kind, false, 1), false);
+  }
 });

@@ -429,6 +429,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, intensity: (l as { intensity?: number }).intensity, hdr: (l as { hdr?: boolean }).hdr, haloScale: (l as { halo?: number }).halo, lensScale: (l as { lensSize?: number }).lensSize });
       mesh.position.copy(m.lights.length ? livePoint(l.position, l.node, l.nodeOffset) : v3(l.position));
       mesh.name = `__light_${l.id}`;
+      mesh.userData.lightKind = l.kind;
       const mode = lightModeOf(l);
       const hideSource = l.hideSource === true;
       // fonte invisível: sem lente/halo, só o efeito (feixe/iluminação abaixo)
@@ -492,7 +493,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     // halo procedural nos nós do GLB (a lente do arquivo sozinha não passa do bloom);
     // registrado em `created` p/ o dispose liberar o material do sprite
     root.updateMatrixWorld(true);
-    for (const { ob, kind, color } of namedLights) created.push(attachLightHalo(ob, kind, color, lightSpan));
+    for (const { ob, kind, color } of namedLights) { ob.userData.lightKind = kind; created.push(attachLightHalo(ob, kind, color, lightSpan)); }
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
     const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node, e.nodeOffset), pos: e.position, node: e.node, nodeOffset: e.nodeOffset, r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));

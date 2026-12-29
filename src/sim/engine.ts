@@ -5,7 +5,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
-import { applyLightBrightness, beaconOnAt, buildAircraft, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, type AircraftModel } from "./models";
+import { applyLightBrightness, beaconOnAt, buildAircraft, gearGatedLightOn, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, type AircraftLightKind, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
 import { GeoFrame, type MapProvider } from "./geo";
@@ -2545,12 +2545,13 @@ export class FlightEngine {
           (sp as THREE.SpotLight).target.position.copy(aim.position).addScaledVector(aim.direction, 500);
         }
       }
-      const kind = aim?.kind ?? "landing";
+      const kind = (aim?.kind ?? "landing") as AircraftLightKind;
       const gate = kind === "nav" ? this.lights.nav
         : kind === "beacon" ? this.lights.beacon && beaconOnAt(now)
         : kind === "strobe" ? this.lights.strobe && strobeOnAt(now)
         : kind === "cockpit" ? this.lights.cockpit
-        : this.lights.landing;
+        // pouso/táxi: apaga com o trem recolhido, volta ao baixar (se o interruptor estiver ligado)
+        : gearGatedLightOn(kind, this.lights.landing, this.gearPos, s.fixedGear);
       const base = aim?.mode === "omni" ? 420 : 2600;
       sp.intensity = gate ? base * this.lightBrightness * ((sp.userData.lightIntensity as number | undefined) ?? 1) : 0;
     }
@@ -2567,7 +2568,10 @@ export class FlightEngine {
     for (const b of mdl.beacons) b.visible = this.lights.beacon && beaconOnAt(now);
     const strobeOn = this.lights.strobe && strobeOnAt(now);
     for (const st of mdl.strobes) st.visible = strobeOn;
-    for (const l of mdl.landing) l.visible = this.lights.landing;
+    for (const l of mdl.landing) {
+      const kind = (l.userData.lightKind ?? "landing") as AircraftLightKind;
+      l.visible = gearGatedLightOn(kind, this.lights.landing, this.gearPos, s.fixedGear);
+    }
     // luz do cockpit (L): ponto(s) configurado(s) ou padrão; lente acompanha
     for (const pl of this.cockpitPointLights) {
       const pt = pl.userData.cockpitPoint as { position: THREE.Vector3 } | undefined;

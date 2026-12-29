@@ -310,6 +310,18 @@ export function beaconOnAt(nowMs: number): boolean {
   return ((nowMs % 1100) + 1100) % 1100 < 140;
 }
 
+/**
+ * Luz de pouso/táxi só acende com o trem baixado (gearPos > 0,5, mesmo
+ * critério de gearDown): recolheu o trem, apaga sozinha; baixou, volta —
+ * mas só se o interruptor do piloto estiver ligado (desligou, não religa).
+ * Trem fixo nunca recolhe, então nunca apaga por isso. Outros tipos
+ * (nav/beacon/strobe/cockpit) não são afetados pelo trem.
+ */
+export function gearGatedLightOn(kind: AircraftLightKind, switchOn: boolean, gearPos: number, fixedGear = false): boolean {
+  if (kind !== "landing" && kind !== "taxi") return switchOn;
+  return switchOn && (fixedGear || gearPos > 0.5);
+}
+
 /** brilho das luzes das aeronaves (Opções): 1 = forte atual do procedural */
 export const LIGHT_BRIGHTNESS = { min: 0.1, max: 2, default: 1 } as const;
 export function clampLightBrightness(v: number | undefined): number {
@@ -528,6 +540,7 @@ class Builder {
     this.m.landingLight = ll;
     // lente de pouso/táxi + halos dianteiros (visíveis também fora do trem)
     const beam = new THREE.Group();
+    beam.userData.lightKind = "landing";
     beam.add(lamp(legs[0][0], -h * 0.45, legs[0][1] - 0.2, [9, 9, 8], 3.2, 0.13));
     beam.add(lamp(0, 0.2, -this.span() * 0.32, [9, 9, 8], 2.6, 0.12));
     this.g.add(beam);
