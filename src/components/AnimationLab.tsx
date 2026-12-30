@@ -6,6 +6,10 @@
  * B. Articulações procedurais: objeto, pai, pivô (auto/manual + centro visível),
  *    eixo, sentido, neutro, mín/máx, atuação, ganho, escala, slider, posições
  *    predefinidas, testes individuais/combinados, presets e persistência.
+ * C. Modo SIMPLES (calibração por poses): girar a peça e marcar as poses
+ *    extremas com nomes do canal (BAIXADO/RECOLHIDO…); neutro/mín/máx/
+ *    ganho/invertido são calculados por poseCalibration.ts. O modo
+ *    CLÁSSICO mantém os campos numéricos de sempre, intactos.
  * Nenhuma física nova: apenas calibração visual, usando o MESMO
  * `ArticulationEngine` consumido pela camada visual da simulação.
  */
@@ -21,6 +25,9 @@ import {
   articulationRange, travelToCmd,
   type ArticulationDef, type ArticulationEngine, type LabChannel, type LabConfig,
 } from "@/lib/aircraft/articulation";
+import {
+  POSE_LABELS, calibrationFromPoses, posesFromDef, cmdStart, cmdEnd,
+} from "@/lib/aircraft/poseCalibration";
 
 interface Props {
   lab: ArticulationDef[];
@@ -69,6 +76,18 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** estado de uma calibração por poses em andamento (por articulação) */
+interface CalibState {
+  /** def original, restaurada no cancelar e fonte de slew/faixa no aplicar */
+  backup: ArticulationDef;
+  /** ângulo atual do slider, graus relativos à pose autorada do modelo */
+  angleDeg: number;
+  startDeg: number | null;
+  endDeg: number | null;
+  /** qual pose é a pose de repouso do modelo (marcada em 0°) */
+  restPose: "start" | "end" | null;
+}
+
 export default function AnimationLab(p: Props) {
   const [openIds, setOpenIds] = useState<Set<string>>(new Set());
   const [manualVals, setManualVals] = useState<Record<string, number>>({});
@@ -78,6 +97,15 @@ export default function AnimationLab(p: Props) {
   const [courseT, setCourseT] = useState<number | null>(null);
   const [testKey, setTestKey] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
+  // SIMPLES = calibração por poses; CLÁSSICO = campos numéricos de sempre
+  const [labMode, setLabMode] = useState<"simples" | "classico">(() => {
+    try { return localStorage.getItem("sbvs-lab-mode") === "classico" ? "classico" : "simples"; }
+    catch { return "simples"; }
+  });
+  const [calibs, setCalibs] = useState<Record<string, CalibState>>({});
+  useEffect(() => {
+    try { localStorage.setItem("sbvs-lab-mode", labMode); } catch { /* sem storage */ }
+  }, [labMode]);
 
   // clique na peça no cenário: expande o quadrinho da articulação e rola até ele
   useEffect(() => {
@@ -150,6 +178,72 @@ export default function AnimationLab(p: Props) {
     for (const d of p.lab) if (d.channel === courseChannel) clearManual(d);
   };
 
+  // ---------------- calibração por poses (modo simples) ----------------
+  // Durante a calibração a def vira uma "sonda" (neutro 0, ganho 180,
+  // mín -180, máx 180, faixa inteira, slew instantâneo): assim o slider
+  // manual -1..1 gira a peça de -180° a +180° relativos à pose autorada,
+  // sem o clamp/ganho da config atual impedir alcançar a pose. A def
+  // original fica em backup e volta no cancelar; no aplicar, só
+  // neutro/mín/máx/ganho/invertido mudam (slew e faixa são preservados).
+  const startCalib = (d: ArticulationDef) => {
+    setCalibs((s) => ({ ...s, [d.id]: { backup: d, angleDeg: 0, startDeg: null, endDeg: null, restPose: null } }));
+    patch(d.id, { neutral: 0, min: -180, max: 180, gain: 180, reverse: false, slew: 0, rangeStart: 0, rangeEnd: 1 });
+    setManual(d, 0);
+  };
+  const moveCalib = (d: ArticulationDef, deg: number) => {
+    setCalibs((s) => (s[d.id] ? { ...s, [d.id]: { ...s[d.id], angleDeg: deg } } : s));
+    setManual(d, deg / 180);
+  };
+  const markRestPose = (d: ArticulationDef, which: "start" | "end") => {
+    // a pose autorada do modelo é 0° por definição: marcar sem girar
+    setCalibs((s) => (s[d.id]
+      ? { ...s, [d.id]: { ...s[d.id], restPose: which, ...(which === "start" ? { startDeg: 0 } : { endDeg: 0 }) } }
+      : s));
+  };
+  const markPose = (d: ArticulationDef, which: "start" | "end") => {
+    setCalibs((s) => (s[d.id]
+      ? { ...s, [d.id]: { ...s[d.id], ...(which === "start" ? { startDeg: s[d.id].angleDeg } : { endDeg: s[d.id].angleDeg }) } }
+      : s));
+  };
+  const endCalib = (d: ArticulationDef, apply: boolean) => {
+    const c = calibs[d.id];
+    if (!c) return;
+    if (apply && c.startDeg !== null && c.endDeg !== null) {
+      patch(d.id, {
+        ...calibrationFromPoses(d.channel, c.startDeg, c.endDeg),
+        slew: c.backup.slew, rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+      });
+      const [a, b] = POSE_LABELS[d.channel];
+      p.onMessage(`${d.label}: calibrado por poses (${a} ${fmt(c.startDeg)}° · ${b} ${fmt(c.endDeg)}°). Confira com as prévias e salve a sessão.`);
+    } else {
+      patch(d.id, {
+        neutral: c.backup.neutral, min: c.backup.min, max: c.backup.max,
+        gain: c.backup.gain, reverse: c.backup.reverse, slew: c.backup.slew,
+        rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+      });
+    }
+    clearManual(d);
+    setCalibs((s) => { const n = { ...s }; delete n[d.id]; return n; });
+  };
+  const switchMode = (m: "simples" | "classico") => {
+    // trocar de modo no meio de calibrações cancela e restaura as defs
+    // (um único onChange: patch em loop sobrescreveria as restaurações)
+    if (Object.keys(calibs).length) {
+      p.onChange(p.lab.map((d) => {
+        const c = calibs[d.id];
+        if (!c) return d;
+        clearManual(d);
+        return {
+          ...d, neutral: c.backup.neutral, min: c.backup.min, max: c.backup.max,
+          gain: c.backup.gain, reverse: c.backup.reverse, slew: c.backup.slew,
+          rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+        };
+      }));
+      setCalibs({});
+    }
+    setLabMode(m);
+  };
+
   const runTest = (cmd: (typeof TEST_COMMANDS)[number]) => {
     const art = p.getArt();
     if (!art) return p.onMessage("Carregue um modelo e configure as articulações.");
@@ -172,6 +266,106 @@ export default function AnimationLab(p: Props) {
       else n.add(id);
       return n;
     });
+
+  // ---------------- painel do modo simples (calibração por poses) ----------------
+  const renderSimple = (d: ArticulationDef) => {
+    const [startLabel, endLabel] = POSE_LABELS[d.channel];
+    const c = calibs[d.id];
+    const manual = manualVals[d.id];
+    if (d.translate || d.channel === "propeller") {
+      return (
+        <div className="rounded border border-slate-800 bg-slate-950/60 p-2 text-[9px] leading-4 text-slate-500">
+          {d.translate
+            ? "Esta articulação usa translação linear — calibre no modo CLÁSSICO."
+            : "Hélice gira continuamente — não tem poses extremas; use o modo CLÁSSICO."}
+        </div>
+      );
+    }
+    if (!c) {
+      const [a, b] = posesFromDef(d);
+      const r = articulationRange(d);
+      return (
+        <div className="space-y-1.5 rounded border border-emerald-800/50 bg-slate-950/60 p-2">
+          <div className="flex items-center justify-between font-mono text-[9px]">
+            <span className="text-emerald-300">POSES ATUAIS</span>
+            <span className="text-slate-400">{startLabel} {fmt(a)}° · {endLabel} {fmt(b)}°</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            <button onClick={() => setManual(d, cmdStart(d.channel))} className={btn}>PRÉVIA: {startLabel}</button>
+            <button onClick={() => setManual(d, cmdEnd(d.channel))} className={btn}>PRÉVIA: {endLabel}</button>
+          </div>
+          {manual !== undefined && (
+            <button onClick={() => clearManual(d)} className={`${btn} w-full`}>VOLTAR AO COMANDO</button>
+          )}
+          <button onClick={() => startCalib(d)} className={`${btn} ${activeBtn} w-full`}>
+            CALIBRAR POR POSES
+          </button>
+          {(r.start > 0 || r.end < 1) && (
+            <p className="text-[8px] leading-3 text-sky-300/80">
+              Faixa no curso (keyframes): {fmt(r.start * 100)}%–{fmt(r.end * 100)}% — editar no modo CLÁSSICO.
+            </p>
+          )}
+          <p className="text-[8px] leading-3 text-slate-600">
+            Graus relativos à pose em que o modelo foi autorado no GLB (repouso = 0°).
+          </p>
+        </div>
+      );
+    }
+    const bothMarked = c.startDeg !== null && c.endDeg !== null;
+    const samePose = bothMarked && c.startDeg === c.endDeg;
+    return (
+      <div className="space-y-2 rounded border border-amber-500/50 bg-amber-500/5 p-2">
+        <div>
+          <div className="mb-1 text-[9px] font-bold tracking-wide text-amber-200">
+            1 · A POSE ATUAL DO MODELO (sem girar) É:
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            <button onClick={() => markRestPose(d, "start")} className={`${btn} ${c.restPose === "start" ? activeBtn : ""}`}>{startLabel}</button>
+            <button onClick={() => markRestPose(d, "end")} className={`${btn} ${c.restPose === "end" ? activeBtn : ""}`}>{endLabel}</button>
+          </div>
+        </div>
+        <div>
+          <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
+            <span className="font-bold tracking-wide text-amber-200">2 · GIRE A PEÇA ATÉ A OUTRA POSE</span>
+            <span className="text-amber-300">{fmt(c.angleDeg)}°</span>
+          </div>
+          <input type="range" min={-180} max={180} step={1} value={c.angleDeg}
+            onChange={(e) => moveCalib(d, Number(e.target.value))}
+            className="w-full accent-amber-400" aria-label={`Girar ${d.label} em graus`} />
+          <div className="grid grid-cols-2 gap-1">
+            <button onClick={() => markPose(d, "start")} className={`${btn} ${c.startDeg !== null ? activeBtn : ""}`}>
+              MARCAR COMO {startLabel}{c.startDeg !== null ? ` (${fmt(c.startDeg)}°)` : ""}
+            </button>
+            <button onClick={() => markPose(d, "end")} className={`${btn} ${c.endDeg !== null ? activeBtn : ""}`}>
+              MARCAR COMO {endLabel}{c.endDeg !== null ? ` (${fmt(c.endDeg)}°)` : ""}
+            </button>
+          </div>
+        </div>
+        {bothMarked && (
+          <div className="grid grid-cols-2 gap-1">
+            <button onClick={() => moveCalib(d, c.startDeg ?? 0)} className={btn}>PRÉVIA: {startLabel}</button>
+            <button onClick={() => moveCalib(d, c.endDeg ?? 0)} className={btn}>PRÉVIA: {endLabel}</button>
+          </div>
+        )}
+        {samePose && (
+          <p className="text-[8px] leading-3 text-red-300">
+            As duas poses estão no mesmo ângulo — gire a peça e marque a outra pose.
+          </p>
+        )}
+        <div className="grid grid-cols-2 gap-1">
+          <button onClick={() => endCalib(d, true)} disabled={!bothMarked || samePose}
+            className={`${btn} ${bothMarked && !samePose ? activeBtn : "opacity-40"}`}>
+            APLICAR CALIBRAÇÃO
+          </button>
+          <button onClick={() => endCalib(d, false)} className={btn}>CANCELAR</button>
+        </div>
+        <p className="text-[8px] leading-3 text-slate-500">
+          Não salve a sessão durante a calibração. Ao aplicar, neutro/mín/máx/ganho/invertido
+          são calculados das poses; faixa de keyframes e atuação são preservadas.
+        </p>
+      </div>
+    );
+  };
 
   // --------------------------- seção A: clips ---------------------------
   const clipSection = (
@@ -221,6 +415,14 @@ export default function AnimationLab(p: Props) {
       <div className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-emerald-300">
         <SlidersHorizontal size={12} /> B · ARTICULAÇÕES PROCEDURAIS
         <span className="ml-auto font-mono text-[9px] text-slate-500">{p.lab.filter((d) => d.enabled && d.object).length}/{p.lab.length} ativas</span>
+      </div>
+
+      {/* modo de calibração: poses (simples) ou números (clássico) */}
+      <div className="mb-2 grid grid-cols-2 gap-1" role="tablist" aria-label="Modo de calibração">
+        <button onClick={() => switchMode("simples")} role="tab" aria-selected={labMode === "simples"}
+          className={`${btn} ${labMode === "simples" ? activeBtn : ""}`}>SIMPLES · POR POSES</button>
+        <button onClick={() => switchMode("classico")} role="tab" aria-selected={labMode === "classico"}
+          className={`${btn} ${labMode === "classico" ? activeBtn : ""}`}>CLÁSSICO · NÚMEROS</button>
       </div>
 
       {/* presets */}
@@ -302,18 +504,20 @@ export default function AnimationLab(p: Props) {
                   </Row>
 
                   {/* comando + escala */}
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className={`grid gap-1.5 ${labMode === "classico" ? "grid-cols-2" : "grid-cols-1"}`}>
                     <Row label="COMANDO SBVS">
                       <FilterableSelect value={d.channel} onChange={(v) => patch(d.id, { channel: v as LabChannel })} className={inputCls} ariaLabel="Comando SBVS"
                         options={STATE_CHANNELS.map((c) => ({ value: c, label: CH_LABEL[c] }))} />
                     </Row>
-                    <Row label="ESCALA (°)">
-                      <input type="number" step={1} value={d.gain} onChange={(e) => patch(d.id, { gain: Number(e.target.value) })} className={numCls} />
-                    </Row>
+                    {labMode === "classico" && (
+                      <Row label="ESCALA (°)">
+                        <input type="number" step={1} value={d.gain} onChange={(e) => patch(d.id, { gain: Number(e.target.value) })} className={numCls} />
+                      </Row>
+                    )}
                   </div>
 
                   {/* eixo + sentido */}
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className={`grid gap-1.5 ${labMode === "classico" ? "grid-cols-2" : "grid-cols-1"}`}>
                     <Row label="EIXO DE ROTAÇÃO">
                       <div className="flex gap-1">
                         {(["X", "Y", "Z"] as const).map((ax, i) => (
@@ -325,14 +529,18 @@ export default function AnimationLab(p: Props) {
                         ))}
                       </div>
                     </Row>
-                    <Row label="SENTIDO">
-                      <button onClick={() => patch(d.id, { reverse: !d.reverse })} className={`${btn} w-full ${d.reverse ? activeBtn : ""}`}>
-                        {d.reverse ? "INVERTIDO" : "POSITIVO"}
-                      </button>
-                    </Row>
+                    {labMode === "classico" && (
+                      <Row label="SENTIDO">
+                        <button onClick={() => patch(d.id, { reverse: !d.reverse })} className={`${btn} w-full ${d.reverse ? activeBtn : ""}`}>
+                          {d.reverse ? "INVERTIDO" : "POSITIVO"}
+                        </button>
+                      </Row>
+                    )}
                   </div>
 
-                  {/* neutro / min / max / slew */}
+                  {/* simples: calibração por poses; clássico: neutro / min / max / slew */}
+                  {labMode === "simples" && renderSimple(d)}
+                  {labMode === "classico" && (
                   <div className="grid grid-cols-4 gap-1">
                     {(["neutral", "min", "max", "slew"] as const).map((k) => (
                       <Row key={k} label={k === "neutral" ? "NEUTRO°" : k === "slew" ? "ATUAÇÃO/s" : k === "min" ? "MÍN°" : "MÁX°"}>
@@ -340,6 +548,7 @@ export default function AnimationLab(p: Props) {
                       </Row>
                     ))}
                   </div>
+                  )}
 
                   {/* pivô */}
                   <div className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
@@ -369,11 +578,14 @@ export default function AnimationLab(p: Props) {
                   </div>
 
                   {/* translação linear (trem) */}
+                  {labMode === "classico" && (
                   <label className="flex items-center gap-2 text-[9px] text-slate-400">
                     <input type="checkbox" checked={!!d.translate} onChange={(e) => patch(d.id, { translate: e.target.checked ? { vector: [0, -1, 0], distance: 3 } : undefined })} className="accent-emerald-500" /> translação linear (amortecedor/trem) em vez de rotação
                   </label>
+                  )}
 
-                  {/* faixa de atuação no curso (keyframes de mecanismos dependentes) */}
+                  {/* faixa de atuação no curso (keyframes) — editar no clássico */}
+                  {labMode === "classico" && (
                   <div className="rounded border border-sky-800/50 bg-slate-950/60 p-1.5">
                     <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
                       <span className="text-sky-300">FAIXA NO CURSO (keyframes)</span>
@@ -419,8 +631,10 @@ export default function AnimationLab(p: Props) {
                     ))}
                     <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes.</p>
                   </div>
+                  )}
 
-                  {/* slider manual */}
+                  {/* slider manual — clássico */}
+                  {labMode === "classico" && (
                   <div className="rounded border border-slate-800 bg-slate-950/60 p-1.5">
                     <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
                       <span className="text-slate-500">TESTE MANUAL</span>
@@ -437,6 +651,7 @@ export default function AnimationLab(p: Props) {
                       <button onClick={() => clearManual(d)} className={`${btn} mt-1 w-full`}>VOLTAR AO COMANDO</button>
                     )}
                   </div>
+                  )}
                 </div>
               )}
             </div>
