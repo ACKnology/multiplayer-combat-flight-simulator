@@ -61,6 +61,14 @@ export interface ArticulationDef {
   enabled: boolean;
   /** valor manual -1..1 (modo laboratório) */
   manual: number | null;
+  /**
+   * Faixa de atuação dentro do curso do acionamento (keyframes de mecanismos
+   * dependentes): frações 0..1 do curso em que ESTE elemento atua. Ex.:
+   * portas 0–40%, trem 40–75%, trava 75–100%. Fora da faixa o elemento fica
+   * parado no extremo correspondente. Ausente = 0–100% (comportamento atual).
+   */
+  rangeStart?: number;
+  rangeEnd?: number;
   confidence?: number;
   source?: "alias" | "manual" | "preset";
 }
@@ -145,7 +153,7 @@ export const STATE_CHANNELS: LabChannel[] = [
 const clamp = THREE.MathUtils.clamp;
 
 let uid = 0;
-const nextId = () => `art-${++uid}`;
+const nextId = () => `art-${++uid}-${Math.random().toString(36).slice(2, 8)}`;
 
 function defFromGroup(
   g: (typeof LAB_GROUPS)[number],
@@ -175,7 +183,10 @@ export function suggestArticulations(root: THREE.Object3D): ArticulationDef[] {
   const out: ArticulationDef[] = [];
   const used = new Set<string>();
   root.traverse((o) => {
-    if (!o.name) return;
+    // nós sintéticos do visual (__afterburner, __light_*, __gear_proxy…) não
+    // existem no arquivo GLB: nunca viram articulação (senão o manifesto salvo
+    // referencia um nó inexistente e a versão nasce inválida no catálogo)
+    if (!o.name || o.name.startsWith("__")) return;
     for (const g of LAB_GROUPS) {
       if (used.has(o.uuid)) break;
       const nm = canon(o.name);
@@ -203,7 +214,7 @@ export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "a
   const out: ArticulationDef[] = [];
   const byKey = new Map(LAB_GROUPS.map((g) => [g.key, g]));
   const nodes: THREE.Object3D[] = [];
-  root.traverse((o) => nodes.push(o));
+  root.traverse((o) => { if (!o.name.startsWith("__")) nodes.push(o); });
   for (const k of keys) {
     const g = byKey.get(k);
     if (!g) continue;
@@ -221,6 +232,34 @@ export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "a
   return out;
 }
 
+/** canais bipolares (-1..1); os demais são curso 0..1 */
+const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder"];
+
+/** faixa de atuação saneada (0..1, fim > início); ausente = curso inteiro */
+export function articulationRange(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd">): { start: number; end: number } {
+  const start = typeof d.rangeStart === "number" && Number.isFinite(d.rangeStart)
+    ? Math.min(0.99, Math.max(0, d.rangeStart)) : 0;
+  const end = typeof d.rangeEnd === "number" && Number.isFinite(d.rangeEnd)
+    ? Math.min(1, Math.max(start + 0.01, d.rangeEnd)) : 1;
+  return { start, end };
+}
+
+/** progresso 0..1 do elemento dentro da sua faixa, dado o curso t (0..1) do acionamento */
+export function rangeProgress(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd">, t: number): number {
+  const { start, end } = articulationRange(d);
+  return clamp((clamp(t, 0, 1) - start) / (end - start), 0, 1);
+}
+
+/** comando do canal → curso 0..1 do acionamento */
+export function cmdToTravel(channel: LabChannel, cmd: number): number {
+  return BIPOLAR_CHANNELS.includes(channel) ? clamp((cmd + 1) / 2, 0, 1) : clamp(cmd, 0, 1);
+}
+
+/** curso 0..1 → comando do canal */
+export function travelToCmd(channel: LabChannel, t: number): number {
+  return BIPOLAR_CHANNELS.includes(channel) ? clamp(t, 0, 1) * 2 - 1 : clamp(t, 0, 1);
+}
+
 function stateValue(ch: LabChannel, s: ArticulationState): number {
   const v = (s as Record<string, number | undefined>)[ch] ?? 0;
   return v;
@@ -228,25 +267,51 @@ function stateValue(ch: LabChannel, s: ArticulationState): number {
 
 interface Bound {
   def: ArticulationDef;
+  /** alvo que recebe a rotação/translação: o nó (def única sem pivô) ou o grupo-pivô da def */
   node: THREE.Object3D;
   pivotGroup: THREE.Group | null;
-  origParent: THREE.Object3D | null;
-  origQuat: THREE.Quaternion;
-  origPos: THREE.Vector3;
+  /** uuid do nó original (chave do grupo de defs que compartilham o mesmo nó) */
+  groupKey: string;
   baseQuat: THREE.Quaternion;
   basePos: THREE.Vector3;
   q: THREE.Quaternion;
-  value: number; // -1..1 current
+  value: number; // graus atuais
 }
+
+interface NodeGroup {
+  node: THREE.Object3D;
+  origParent: THREE.Object3D | null;
+  origPos: THREE.Vector3;
+  origQuat: THREE.Quaternion;
+  origScale: THREE.Vector3;
+  wraps: THREE.Group[];
+}
+
+const cloneDef = (d: ArticulationDef): ArticulationDef => ({
+  ...d,
+  axis: [...d.axis] as [number, number, number],
+  pivot: d.pivot ? [...d.pivot] as [number, number, number] : null,
+  translate: d.translate
+    ? { vector: [...d.translate.vector] as [number, number, number], distance: d.translate.distance }
+    : undefined,
+});
 
 /**
  * Motor de articulações. Construído sobre a árvore carregada; `dispose()` restaura
  * pais/quaternions/posições — nenhuma alteração destrutiva na geometria.
+ *
+ * Várias defs podem apontar para o MESMO nó (ex.: trem traseiro do F-15: uma
+ * girando no próprio eixo para guardar o pneu de lado, outra no movimento
+ * longitudinal). Nesse caso cada def ganha seu próprio grupo-pivô, encadeados
+ * na ordem das defs (a primeira é a mais externa), e os movimentos compõem em
+ * vez de se sobrescreverem. Editar uma def reconstrói só a cadeia daquele nó,
+ * preservando valores e as demais defs.
  */
 export class ArticulationEngine {
   root: THREE.Object3D;
   defs: ArticulationDef[] = [];
   private bounds = new Map<string, Bound>();
+  private groups = new Map<string, NodeGroup>();
   private pivotMarkers: THREE.Object3D[] = [];
   private seq: { channels: LabChannel[]; t: number; dur: number; combo: boolean } | null = null;
 
@@ -256,45 +321,91 @@ export class ArticulationEngine {
 
   setDefs(defs: ArticulationDef[]) {
     this.unbindAll();
-    this.defs = defs.map((d) => ({ ...d, axis: [...d.axis] as [number, number, number] }));
+    this.defs = defs.map(cloneDef);
     this.rebind();
   }
 
-  private rebind() {
+  private resolve(d: ArticulationDef): THREE.Object3D | null {
+    if (!d.object) return null;
+    return this.root.getObjectByProperty("uuid", d.object) ?? this.root.getObjectByName(d.objectName) ?? null;
+  }
+
+  /** (re)constrói as cadeias dos nós indicados (ou de todos, sem argumento) */
+  private rebind(onlyKeys?: Set<string>, savedValues?: Map<string, number>) {
+    const byNode = new Map<string, { node: THREE.Object3D; defs: ArticulationDef[] }>();
     for (const d of this.defs) {
       if (!d.enabled || !d.object) continue;
-      const node = this.root.getObjectByProperty("uuid", d.object) ?? this.root.getObjectByName(d.objectName);
+      const node = this.resolve(d);
       if (!node) continue;
-      let pivotGroup: THREE.Group | null = null;
-      let target = node;
-      const origParent = node.parent;
-      const origQuat = node.quaternion.clone();
-      const origPos = node.position.clone();
-      if (d.pivot || d.autoPivot) {
-        const parent = node.parent ?? this.root;
-        parent.updateWorldMatrix(true, false);
-        const wrap = new THREE.Group();
-        wrap.name = `__lab_pivot_${d.objectName}`;
-        if (d.pivot) wrap.position.set(...d.pivot);
-        else {
-          const b = new THREE.Box3().setFromObject(node);
-          const c = b.getCenter(new THREE.Vector3());
-          parent.worldToLocal(c);
-          wrap.position.copy(c);
-        }
-        parent.add(wrap);
-        wrap.updateWorldMatrix(true, false);
-        wrap.attach(node); // preserva transformação mundial
-        pivotGroup = wrap;
-        target = wrap;
-      }
-      const baseQuat = target.quaternion.clone();
-      const basePos = target.position.clone();
-      this.bounds.set(d.id, {
-        def: d, node: target, pivotGroup, origParent, origQuat, origPos,
-        baseQuat, basePos, q: new THREE.Quaternion(), value: 0,
-      });
+      if (onlyKeys && !onlyKeys.has(node.uuid)) continue;
+      const g = byNode.get(node.uuid) ?? { node, defs: [] };
+      g.defs.push(d);
+      byNode.set(node.uuid, g);
     }
+    for (const { node, defs } of byNode.values()) this.bindGroup(node, defs, savedValues);
+  }
+
+  private bindGroup(node: THREE.Object3D, defs: ArticulationDef[], savedValues?: Map<string, number>) {
+    const origParent = node.parent;
+    const group: NodeGroup = {
+      node, origParent,
+      origPos: node.position.clone(),
+      origQuat: node.quaternion.clone(),
+      origScale: node.scale.clone(),
+      wraps: [],
+    };
+    this.groups.set(node.uuid, group);
+    const parent = origParent ?? this.root;
+    const multi = defs.length > 1;
+
+    // def única sem pivô: gira o próprio nó (comportamento histórico)
+    if (!multi && !defs[0].pivot && !defs[0].autoPivot) {
+      const d = defs[0];
+      this.bounds.set(d.id, {
+        def: d, node, pivotGroup: null, groupKey: node.uuid,
+        baseQuat: node.quaternion.clone(), basePos: node.position.clone(),
+        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0,
+      });
+      return;
+    }
+
+    // Transformação desejada de cada grupo-pivô no espaço do pai original, em
+    // repouso: pivô manual/auto = posição do pivô com orientação neutra (eixo
+    // no espaço do pai); sem pivô = a própria transformação do nó (eixo local).
+    parent.updateWorldMatrix(true, false);
+    const desired = defs.map((d) => {
+      if (d.pivot) {
+        return new THREE.Matrix4().compose(
+          new THREE.Vector3(...d.pivot), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1));
+      }
+      if (d.autoPivot) {
+        const c = new THREE.Box3().setFromObject(node).getCenter(new THREE.Vector3());
+        parent.worldToLocal(c);
+        return new THREE.Matrix4().compose(c, new THREE.Quaternion(), new THREE.Vector3(1, 1, 1));
+      }
+      return new THREE.Matrix4().compose(group.origPos, group.origQuat, new THREE.Vector3(1, 1, 1));
+    });
+
+    // encadeia os grupos-pivô: local de cada um = inv(desejado anterior) · desejado
+    let prev = new THREE.Matrix4();
+    let container: THREE.Object3D = parent;
+    defs.forEach((d, i) => {
+      const wrap = new THREE.Group();
+      wrap.name = `__lab_pivot_${d.objectName}`;
+      const local = prev.clone().invert().multiply(desired[i]);
+      local.decompose(wrap.position, wrap.quaternion, wrap.scale);
+      container.add(wrap);
+      group.wraps.push(wrap);
+      this.bounds.set(d.id, {
+        def: d, node: wrap, pivotGroup: wrap, groupKey: node.uuid,
+        baseQuat: wrap.quaternion.clone(), basePos: wrap.position.clone(),
+        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0,
+      });
+      prev = desired[i];
+      container = wrap;
+    });
+    container.updateWorldMatrix(true, false);
+    container.attach(node); // preserva a transformação mundial do nó
   }
 
   /** atualiza uma def sem reconstruir tudo (slider em tempo real) */
@@ -307,66 +418,52 @@ export class ArticulationEngine {
       (patch.pivot !== undefined && JSON.stringify(patch.pivot) !== JSON.stringify(d.pivot)) ||
       (patch.autoPivot !== undefined && patch.autoPivot !== d.autoPivot) ||
       (patch.enabled !== undefined && patch.enabled !== d.enabled);
+    // nós afetados ANTES de aplicar: o grupo atual da def e o grupo de destino
+    const affected = new Set<string>();
+    if (structural) {
+      const cur = this.bounds.get(id);
+      if (cur) affected.add(cur.groupKey);
+      const before = this.resolve(d);
+      if (before) affected.add(before.uuid);
+    }
     const prevManual = d.manual;
     Object.assign(d, patch);
+    if (patch.axis) d.axis = [...patch.axis] as [number, number, number];
+    if (patch.pivot) d.pivot = [...patch.pivot] as [number, number, number];
+    if (patch.translate) d.translate = { vector: [...patch.translate.vector] as [number, number, number], distance: patch.translate.distance };
     d.manual = patch.manual !== undefined ? patch.manual : prevManual;
     if (structural) {
-      this.unbind(id);
-      this.rebindOne(d);
-    }
-  }
-
-  private rebindOne(d: ArticulationDef) {
-    const node = this.root.getObjectByProperty("uuid", d.object) ?? this.root.getObjectByName(d.objectName);
-    if (!node || !d.enabled || !d.object) return;
-    let pivotGroup: THREE.Group | null = null;
-    let target: THREE.Object3D = node;
-    const origParent = node.parent;
-    const origQuat = node.quaternion.clone();
-    const origPos = node.position.clone();
-    if (d.pivot || d.autoPivot) {
-      const parent = node.parent ?? this.root;
-      parent.updateWorldMatrix(true, false);
-      const wrap = new THREE.Group();
-      wrap.name = `__lab_pivot_${d.objectName}`;
-      if (d.pivot) wrap.position.set(...d.pivot);
-      else {
-        const c = new THREE.Box3().setFromObject(node).getCenter(new THREE.Vector3());
-        parent.worldToLocal(c);
-        wrap.position.copy(c);
+      const dest = this.resolve(d);
+      if (dest) affected.add(dest.uuid);
+      const saved = new Map<string, number>();
+      for (const key of affected) {
+        for (const [bid, b] of this.bounds) if (b.groupKey === key) saved.set(bid, b.value);
+        this.unbindGroup(key);
       }
-      parent.add(wrap);
-      wrap.updateWorldMatrix(true, false);
-      wrap.attach(node);
-      pivotGroup = wrap;
-      target = wrap;
+      this.rebind(affected, saved);
     }
-    this.bounds.set(d.id, {
-      def: d, node: target, pivotGroup, origParent, origQuat, origPos,
-      baseQuat: target.quaternion.clone(), basePos: target.position.clone(),
-      q: new THREE.Quaternion(), value: 0,
-    });
   }
 
-  private unbind(id: string) {
-    const b = this.bounds.get(id);
-    if (!b) return;
-    if (b.pivotGroup && b.origParent) {
-      const child = b.pivotGroup.children[0] ?? b.node; // nó original
-      b.origParent.attach(child); // preserva transformação mundial
-      b.pivotGroup.removeFromParent();
-      // devolve os valores LOCAIS originais do nó (attach pode tê-los alterado)
-      child.quaternion.copy(b.origQuat);
-      child.position.copy(b.origPos);
-    } else {
-      b.node.quaternion.copy(b.baseQuat);
-      b.node.position.copy(b.basePos);
+  /** desfaz a cadeia de um nó, devolvendo-o ao pai/transformação originais */
+  private unbindGroup(key: string) {
+    const group = this.groups.get(key);
+    if (!group) return;
+    const { node, origParent } = group;
+    if (group.wraps.length && origParent) {
+      origParent.attach(node); // sai da cadeia preservando o mundo…
+      group.wraps[0].removeFromParent();
     }
-    this.bounds.delete(id);
+    // …e volta exatamente aos valores locais originais
+    node.position.copy(group.origPos);
+    node.quaternion.copy(group.origQuat);
+    node.scale.copy(group.origScale);
+    for (const [bid, b] of [...this.bounds]) if (b.groupKey === key) this.bounds.delete(bid);
+    this.groups.delete(key);
   }
 
   private unbindAll() {
-    for (const id of [...this.bounds.keys()]) this.unbind(id);
+    for (const key of [...this.groups.keys()]) this.unbindGroup(key);
+    this.bounds.clear();
     this.clearMarkers();
   }
 
@@ -375,7 +472,7 @@ export class ArticulationEngine {
     this.clearMarkers();
     if (!on) return;
     for (const b of this.bounds.values()) {
-      if (!b.pivotGroup) continue;
+      if (!b.pivotGroup || !(b.def.pivot || b.def.autoPivot)) continue;
       const m = new THREE.Mesh(
         new THREE.SphereGeometry(0.06, 10, 8),
         new THREE.MeshBasicMaterial({ color: 0xfbbf24, depthTest: false })
@@ -450,24 +547,54 @@ export class ArticulationEngine {
     for (const b of this.bounds.values()) {
       const d = b.def;
       // manual (-1..1) → graus; estado do comando (-1..1 ou 0..1) → graus via gain
-      const cmd = d.manual !== null ? d.manual : stateValue(d.channel, testState);
+      let cmd = d.manual !== null ? d.manual : stateValue(d.channel, testState);
+      // faixa de atuação (keyframes): o elemento só se move dentro da sua
+      // janela do curso; fora dela fica no extremo. Faixa 0–100% = identidade
+      // exata (elementos existentes não mudam nada).
+      const range = articulationRange(d);
+      if (range.start > 0 || range.end < 1) {
+        cmd = travelToCmd(d.channel, rangeProgress(d, cmdToTravel(d.channel, cmd)));
+      }
       const raw = (d.reverse ? -cmd : cmd) * d.gain + d.neutral;
       const lo = Math.min(d.min, d.max) + d.neutral;
       const hi = Math.max(d.min, d.max) + d.neutral;
       const desired = clamp(raw, lo, hi);
       const k = d.slew > 0 ? 1 - Math.exp(-d.slew * dt) : 1;
       b.value = THREE.MathUtils.lerp(b.value, desired, k);
-      if (d.translate) {
-        const off = new THREE.Vector3(...d.translate.vector).normalize().multiplyScalar((b.value / 100) * d.translate.distance);
-        b.node.position.copy(b.basePos).add(off);
-        b.node.quaternion.copy(b.baseQuat);
-      } else {
-        const axis = new THREE.Vector3(...d.axis).normalize();
-        b.q.setFromAxisAngle(axis, (b.value * Math.PI) / 180);
-        b.node.quaternion.copy(b.baseQuat).multiply(b.q);
-        b.node.position.copy(b.basePos);
-      }
+      this.applyValue(b, b.value);
     }
+  }
+
+  /** aplica um valor (graus) a uma articulação ligada, sem mexer no valor guardado */
+  private applyValue(b: Bound, value: number) {
+    const d = b.def;
+    if (d.translate) {
+      const off = new THREE.Vector3(...d.translate.vector).normalize().multiplyScalar((value / 100) * d.translate.distance);
+      b.node.position.copy(b.basePos).add(off);
+      b.node.quaternion.copy(b.baseQuat);
+    } else {
+      const axis = new THREE.Vector3(...d.axis).normalize();
+      b.q.setFromAxisAngle(axis, (value * Math.PI) / 180);
+      b.node.quaternion.copy(b.baseQuat).multiply(b.q);
+      b.node.position.copy(b.basePos);
+    }
+  }
+
+  /**
+   * Quaternion de MUNDO do nó na pose de REPOUSO (modelo como autorado, todas
+   * as articulações zeradas), independente da pose atual. É a referência
+   * correta para girar feixe de luz/chama presos ao nó: capturar a pose do
+   * instante (ex.: prévia remontada com o trem recolhido) fazia a direção
+   * configurada girar junto ao baixar o trem de novo. Não altera a pose
+   * atual: zera, captura e reaplica os valores guardados.
+   */
+  restWorldQuaternion(node: THREE.Object3D): THREE.Quaternion {
+    for (const b of this.bounds.values()) this.applyValue(b, 0);
+    node.updateWorldMatrix(true, false);
+    const q = node.getWorldQuaternion(new THREE.Quaternion());
+    for (const b of this.bounds.values()) this.applyValue(b, b.value);
+    node.updateWorldMatrix(true, false);
+    return q;
   }
 
   /** estado atual por articulação (para o slider refletir) */

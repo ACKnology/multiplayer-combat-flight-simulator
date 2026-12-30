@@ -18,6 +18,7 @@ export interface AdsbAircraft {
   onGround: boolean;
   category: string;
   squawk: string;
+  seenSec: number; // idade da posição reportada (s)
 }
 
 interface CacheEntry { t: number; aircraft: AdsbAircraft[]; source: string; total: number }
@@ -44,7 +45,7 @@ async function fromAdsbFi(lat: number, lon: number, distNm: number): Promise<Ads
     list.push({
       hex: str(a.hex), flight: str(a.flight), reg: str(a.r), type: str(a.t), desc: str(a.desc),
       lat: a.lat, lon: a.lon, altFt, gsKt: num(a.gs), trackDeg: num(a.track),
-      vsFpm: num(a.baro_rate, num(a.geom_rate)), onGround: ground, category: str(a.category), squawk: str(a.squawk),
+      vsFpm: num(a.baro_rate, num(a.geom_rate)), onGround: ground, category: str(a.category), squawk: str(a.squawk), seenSec: num(a.seen_pos, num(a.seen)),
     });
   }
   return list;
@@ -66,7 +67,7 @@ async function fromOpenSky(lat: number, lon: number, distNm: number): Promise<Ad
       hex: str(s[0]), flight: str(s[1]), reg: "", type: "", desc: str(s[2]),
       lat: s[6], lon: s[5], altFt: altM * 3.28084, gsKt: num(s[9]) * 1.94384,
       trackDeg: num(s[10]), vsFpm: num(s[11]) * 196.85, onGround: Boolean(s[8]),
-      category: "", squawk: str(s[14]),
+      category: "", squawk: str(s[14]), seenSec: Math.max(0, Date.now() / 1000 - num(s[3], Date.now() / 1000)),
     });
   }
   return list;
@@ -81,7 +82,7 @@ export async function GET(req: NextRequest) {
   }
   const key = `${lat.toFixed(1)},${lon.toFixed(1)},${distNm}`;
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.t < 5000) {
+  if (hit && Date.now() - hit.t < 2500) {
     return NextResponse.json({ ...hit, ageMs: Date.now() - hit.t });
   }
   let aircraft: AdsbAircraft[] | null = null;

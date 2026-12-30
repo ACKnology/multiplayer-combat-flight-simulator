@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
-import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves } from "lucide-react";
+import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb } from "lucide-react";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -13,6 +13,17 @@ export interface SimOptions {
   waterPolygonOffset: boolean;
   dynamicNearFar: boolean;
   logDepthBuffer: boolean;
+  /** ATC ao vivo de torre real (Broadcastify): serviço externo, exige chave de API
+      e cobre pouquíssimas torres; desligado por padrão, sem chamadas nem áudio. */
+  liveAtc: boolean;
+  /** brilho das luzes das aeronaves (nav/beacon/strobe/pouso): 1 = forte atual
+      das procedurais/NPCs; vale procedural, GLB/custom e NPCs no voo */
+  lightBrightness: number;
+  /** tempo da câmera flyby (s, 2–10, padrão 3): vê vir e espera ir igual */
+  flybySeconds: number;
+  /** física pelo formato da malha 3D (CG/sustentação/empenagem medidos);
+      nesta branch de experimento nasce LIGADA, desligar compara com a ficha */
+  shapePhysics: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -20,10 +31,14 @@ export const DEFAULT_OPTIONS: SimOptions = {
   showVirtualControls: false,
   invertHands: false,
   controlMode: "stick",
-  oceanOffset: 0.9,
-  waterPolygonOffset: true,
+  oceanOffset: 0.3,
+  waterPolygonOffset: false,
   dynamicNearFar: false,
   logDepthBuffer: false,
+  liveAtc: false,
+  lightBrightness: 1,
+  flybySeconds: 3,
+  shapePhysics: true,
 };
 
 interface Props {
@@ -121,6 +136,26 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <input type="range" min={0} max={1} step={0.05} value={glare} onChange={(e) => setGlare(Number(e.target.value))} className="w-full accent-amber-400" aria-label="Brilho do sol" />
         </div>
 
+        {/* brilho das luzes das aeronaves */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Lightbulb size={11} /> BRILHO DAS LUZES DAS AERONAVES</span>
+            <span className="font-mono text-[10px] text-amber-300">{Math.round((options.lightBrightness ?? 1) * 100)}%</span>
+          </div>
+          <input type="range" min={0.1} max={2} step={0.05} value={options.lightBrightness ?? 1} onChange={(e) => set({ lightBrightness: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Brilho das luzes das aeronaves" />
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual.</p>
+        </div>
+
+        {/* tempo de flyby */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="text-[10px] font-bold tracking-widest text-slate-400">TEMPO DE FLYBY (CÂMERA DE PASSAGEM)</span>
+            <span className="font-mono text-[10px] text-amber-300">{(options.flybySeconds ?? 3).toFixed(1)} s</span>
+          </div>
+          <input type="range" min={2} max={10} step={0.5} value={options.flybySeconds ?? 3} onChange={(e) => set({ flybySeconds: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Tempo de flyby em segundos" />
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">A câmera fica à frente a velocidade × esse tempo: vê a aeronave vir por esse tempo e espera ir pelo mesmo tempo antes de reposicionar.</p>
+        </div>
+
         {/* nível do oceano */}
         <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
@@ -131,10 +166,18 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
 
+        <Toggle on={options.shapePhysics ?? true} onClick={() => set({ shapePhysics: !(options.shapePhysics ?? true) })}
+          label="Física pelo formato da aeronave" hint={snap?.shapeGeo
+            ? `CG a ${snap.shapeGeo.cgStationPct}% do comprimento · asa ${snap.shapeGeo.wingArea} m² · empenagem ${snap.shapeGeo.tailArea} m² a ${snap.shapeGeo.tailArmM} m do CG · sustentação ${snap.shapeGeo.wingArmM} m atrás do CG (${snap.shapeGeo.source}). Desligado = física só pela ficha, p/ comparar no mesmo voo`
+            : "Mede CG, asa, empenagem e linha de empuxo na malha 3D (GLB/procedural). Desligado = física só pela ficha"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
           label="Near/Far dinâmico da câmera" hint="Ajusta a precisão de profundidade conforme a altitude" />
+
+        {/* ATC ao vivo (torre real, serviço externo) */}
+        <Toggle on={options.liveAtc} onClick={() => set({ liveAtc: !options.liveAtc })}
+          label="ATC ao vivo (torre real)" hint="Ouvir torre real via Broadcastify: exige chave de API e cobre poucas torres. Desligado, não chama o serviço nem toca áudio; o rádio/PTT do simulador não muda" />
 
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
@@ -176,7 +219,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
 
         <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2 text-[9px] leading-4 text-slate-500">
           <span className="flex items-center gap-1 font-bold text-slate-400"><Sparkles size={10} /> Dica</span>
-          O manche virtual envia exatamente os mesmos comandos do teclado (A/D, W/S), sem interferir na câmera.
+          O manche virtual envia exatamente os mesmos comandos do teclado (setas ↑↓←→), sem interferir na câmera.
           No desktop, tudo continua funcionando pelas teclas.
         </div>
       </div>

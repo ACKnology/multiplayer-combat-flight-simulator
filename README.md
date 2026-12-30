@@ -60,9 +60,10 @@ Variáveis opcionais: `GOOGLE_MAPS_API_KEY` (terreno Google Satélite) e `BROADC
 
 | Tecla | Ação |
 |---|---|
-| `W/S` ou `↑/↓` | Profundor |
-| `A/D` ou `←/→` | Rolagem |
+| `↑/↓` | Profundor |
+| `←/→` | Rolagem |
 | `Q/E` | Leme |
+| `W` | Declarar guerra / cessar-fogo (em paz os SAMs não atiram) |
 | `Shift / Ctrl` | Potência + / − |
 | `G` · `F` · `B` | Trem · Flaps · Freio |
 | `1`–`4` · `Espaço` | Escolher arma · Disparar |
@@ -93,3 +94,5 @@ Modelos 3D de terceiros sob licença CC BY 4.0 — atribuições em [`public/air
 ---
 
 Desenvolvido por **Christiano D'Avila Medeiros**.
+
+<!-- branch de testes: preview em sbvs-teste.vercel.app -->

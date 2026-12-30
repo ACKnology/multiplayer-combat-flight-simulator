@@ -47,6 +47,19 @@ test("suggestArticulations reconhece aliases e atribui confiança", () => {
   assert.equal(found.find((d) => d.objectName === "Aileron_R")?.reverse, true);
 });
 
+test("nós sintéticos do visual (__afterburner etc.) nunca viram articulação", () => {
+  const g = model();
+  for (const n of ["__afterburner", "__light_nav", "__gear_proxy", "__nozzle_glow"]) {
+    const o = new THREE.Group(); o.name = n; g.add(o);
+  }
+  const found = suggestArticulations(g);
+  assert.ok(found.every((d) => !d.objectName.startsWith("__")), JSON.stringify(found.map((d) => d.objectName)));
+  const preset = presetArticulations(g, "fighter");
+  assert.ok(preset.every((d) => !d.objectName.startsWith("__")));
+  const ab = preset.find((d) => d.channel === "afterburner")!;
+  assert.equal(ab.enabled, false, "sem nó real de pós-combustão, fica espaço manual desabilitado");
+});
+
 test("presets cobrem os 3 perfis e não exigem que todos os nós existam", () => {
   const g = model();
   for (const k of ["fighter", "airliner", "propeller"] as const) {
@@ -234,4 +247,139 @@ test("toArticulationState mapeia os estados do motor de voo sem duplicar lógica
   }, 0.5);
   assert.equal(st2.afterburner, 0);
   assert.ok((st2.propeller ?? 0) > 0, "hélice gira pela potência quando não há ângulo acumulado");
+});
+
+test("dois elementos de trem no MESMO nó compõem sem se sobrescrever (F-15: torce + longitudinal)", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const pos0 = node.position.clone(), quat0 = node.quaternion.clone();
+  const e = new ArticulationEngine(g);
+  // sem pivô nos dois: antes o segundo sobrescrevia o quaternion do primeiro
+  e.setDefs([
+    def(node, { id: "long", label: "Trem longitudinal", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90 }),
+    def(node, { id: "torce", label: "Trem torção", channel: "gear", axis: [0, 1, 0], gain: 90, min: 0, max: 90 }),
+  ]);
+  e.update(1 / 60, state({ gear: 1 }));
+  g.updateMatrixWorld(true);
+  const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+  const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+  const expected = qx.clone().multiply(qy); // ordem das defs: longitudinal por fora, torção por dentro
+  assert.ok(node.getWorldQuaternion(new THREE.Quaternion()).angleTo(expected) < 1e-6,
+    "os dois movimentos aparecem compostos");
+  // mexer num elemento (limite) não estraga o outro
+  e.patch("torce", { max: 45, gain: 45 });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01, "longitudinal intacto");
+  assert.ok(Math.abs(e.valueOf("torce") - 45) < 0.01, "torção com novo limite");
+  e.dispose();
+  assert.equal(node.parent, parent);
+  assert.ok(node.position.distanceTo(pos0) < 1e-6 && node.quaternion.angleTo(quat0) < 1e-6, "dispose restaura o nó");
+});
+
+test("dois elementos com pivô no mesmo nó: editar um (estrutural) preserva o outro", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const pos0 = node.position.clone(), quat0 = node.quaternion.clone();
+  const e = new ArticulationEngine(g);
+  e.setDefs([
+    def(node, { id: "long", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90, pivot: [1, 0.5, 0] }),
+    def(node, { id: "torce", channel: "gear", axis: [0, 1, 0], gain: 90, min: 0, max: 90, autoPivot: true }),
+  ]);
+  e.update(1 / 60, state({ gear: 0 }));
+  g.updateMatrixWorld(true);
+  assert.ok(node.getWorldPosition(new THREE.Vector3()).distanceTo(pos0) < 1e-6, "em repouso o nó não salta");
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01 && Math.abs(e.valueOf("torce") - 90) < 0.01);
+  // edição estrutural num elemento (trocar pivô) não pode corromper a cadeia do outro
+  e.patch("torce", { autoPivot: false, pivot: [1, 0, 0] });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("long") - 90) < 0.01, "longitudinal preservado após edição estrutural do outro");
+  assert.ok(Math.abs(e.valueOf("torce") - 90) < 0.01, "torção preservada");
+  // desligar um mantém o outro funcionando sozinho
+  e.patch("long", { enabled: false });
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("torce") - 90) < 0.01, "torção sozinha após desligar o longitudinal");
+  e.dispose();
+  assert.equal(node.parent, parent, "pai original restaurado");
+  assert.ok(node.position.distanceTo(pos0) < 1e-6 && node.quaternion.angleTo(quat0) < 1e-6);
+  let leftovers = 0;
+  g.traverse((o) => { if (o.name.startsWith("__lab_pivot_")) leftovers++; });
+  assert.equal(leftovers, 0, "nenhum grupo-pivô sobrando");
+});
+
+test("misto pivô + sem pivô no mesmo nó compõe e restaura", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const parent = node.parent!;
+  const e = new ArticulationEngine(g);
+  e.setDefs([
+    def(node, { id: "a", channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90, pivot: [1, 0.5, 0] }),
+    def(node, { id: "b", channel: "gear", axis: [0, 0, 1], gain: 90, min: 0, max: 90 }),
+  ]);
+  e.update(1 / 60, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("a") - 90) < 0.01 && Math.abs(e.valueOf("b") - 90) < 0.01);
+  e.dispose();
+  assert.equal(node.parent, parent);
+});
+
+test("restWorldQuaternion: referência é o repouso, mesmo capturada com o trem recolhido (regressão luz de pouso)", async () => {
+  const { nodeLocalDeltaQuaternion, nodeLocalQuaternion } = await import("../nodeBinding");
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const e = new ArticulationEngine(g);
+  // trem: gear=1 baixado (0°), gear=0 recolhido (90° no eixo X)
+  e.setDefs([def(node, { channel: "gear", axis: [1, 0, 0], gain: -90, min: -90, max: 0, neutral: 90 })]);
+  const root = new THREE.Group();
+  root.add(g);
+  root.rotation.y = 0.7; // aeronave com proa qualquer: não pode vazar p/ direção
+  const baseDir = new THREE.Vector3(0, -0.12, -1).normalize(); // frente, levemente p/ baixo
+  // baixa, recolhe e captura a referência COM O TREM RECOLHIDO (prévia remontada)
+  e.update(1, state({ gear: 1 }));
+  e.update(1, state({ gear: 0 }));
+  const refLocal = root.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(e.restWorldQuaternion(node));
+  // capturar a referência não mexe na pose atual (continua recolhido)
+  assert.ok(Math.abs(e.valueOf("a1") - 90) < 0.01, "pose atual preservada (recolhido)");
+  // baixa de novo: direção volta EXATAMENTE à configurada (frente, não p/ baixo)
+  e.update(1, state({ gear: 1 }));
+  const dirDown = baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(node, root, refLocal));
+  assert.ok(dirDown.distanceTo(baseDir) < 1e-6, `baixado deveria apontar p/ frente: ${dirDown.toArray()}`);
+  // recolhido: feixe gira junto com o trem (90° no eixo configurado)
+  e.update(1, state({ gear: 0 }));
+  const dirUp = baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(node, root, refLocal));
+  assert.ok(Math.abs(dirUp.y) > 0.98, `recolhido o feixe acompanha o trem: ${dirUp.toArray()}`);
+  // e baixando outra vez volta ao exato (sem acumular)
+  e.update(1, state({ gear: 1 }));
+  const dirDown2 = baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(node, root, refLocal));
+  assert.ok(dirDown2.distanceTo(baseDir) < 1e-6);
+  void nodeLocalQuaternion;
+});
+
+test("faixa no curso (keyframes): sequência 0–40 / 40–75 / 75–100, padrão = identidade", async () => {
+  const { rangeProgress, articulationRange } = await import("../articulation");
+  assert.deepEqual(articulationRange({}), { start: 0, end: 1 });
+  assert.equal(rangeProgress({ rangeStart: 0.4, rangeEnd: 0.75 }, 0.2), 0);
+  assert.ok(Math.abs(rangeProgress({ rangeStart: 0.4, rangeEnd: 0.75 }, 0.575) - 0.5) < 1e-9);
+  assert.equal(rangeProgress({ rangeStart: 0.4, rangeEnd: 0.75 }, 0.9), 1);
+
+  const g = model();
+  const mk = (name: string, id: string, rangeStart: number, rangeEnd: number) =>
+    def(g.getObjectByName(name)!, { id, channel: "gear", axis: [1, 0, 0], gain: 90, min: 0, max: 90, rangeStart, rangeEnd });
+  const e = new ArticulationEngine(g);
+  e.setDefs([mk("Gear_Nose", "portas", 0, 0.4), mk("Elevator", "trem", 0.4, 0.75), mk("Rudder", "trava", 0.75, 1)]);
+  const at = (t: number) => { e.update(1, state({ gear: t })); return [e.valueOf("portas"), e.valueOf("trem"), e.valueOf("trava")]; };
+  assert.deepEqual(at(0).map(Math.round), [0, 0, 0]);
+  assert.deepEqual(at(0.4).map(Math.round), [90, 0, 0], "40%: portas terminaram, trem nem começou");
+  const mid = at(0.575).map(Math.round);
+  assert.deepEqual(mid, [90, 45, 0], "57,5%: trem no meio da sua faixa");
+  assert.deepEqual(at(1).map(Math.round), [90, 90, 90]);
+  assert.deepEqual(at(0.2).map(Math.round), [45, 0, 0], "voltando: só as portas se mexem");
+
+  // sem faixa: comportamento idêntico ao de antes (inclusive manual negativo)
+  const e2 = new ArticulationEngine(g);
+  const node = g.getObjectByName("Gear_Nose")!;
+  e2.setDefs([def(node, { channel: "gear", gain: 90, min: 0, max: 90 })]);
+  e2.update(1, state({ gear: 0.5 }));
+  assert.ok(Math.abs(e2.valueOf("a1") - 45) < 0.01);
 });

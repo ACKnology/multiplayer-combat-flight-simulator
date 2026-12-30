@@ -3,8 +3,10 @@
  * Toda falha é capturada e devolvida como diagnóstico: o hangar e o simulador
  * nunca são bloqueados (fallback procedural).
  */
-import type { AircraftAssetManifest, CatalogAircraftId, ValidationIssue } from "./manifest";
+import type { AircraftAssetManifest, ValidationIssue } from "./manifest";
+import type { CustomAircraftParams } from "@/sim/aircraft";
 import { CHUNKED_UPLOAD_THRESHOLD, runPool, TransferError, withRetry } from "./transfer";
+import { invalidateGlbCache, rememberActiveVersion, rememberCatalogChecksum } from "./glbCache";
 
 export interface VersionSummaryDto {
   version: number;
@@ -23,6 +25,7 @@ export interface VersionSummaryDto {
 export interface CatalogEntryDto {
   aircraftId: string;
   name: string;
+  customSpec?: CustomAircraftParams;
   activeVersion: number | null;
   latestVersion: number;
   updatedAt: string | null;
@@ -38,7 +41,7 @@ export interface CatalogDto {
 
 /** Referência a um modelo importado pronta para o factory (sem caminhos do cliente). */
 export interface ImportedModelRef {
-  aircraftId: CatalogAircraftId;
+  aircraftId: string;
   version: number;
   modelUrl: string;
   thumbnailUrl: string | null;
@@ -53,9 +56,12 @@ export const fileUrl = (aircraftId: string, version: number, file: string) => `$
 export function refFromEntry(e: CatalogEntryDto | null | undefined): ImportedModelRef | null {
   if (!e?.active?.manifest || e.activeVersion === null) return null;
   const v = e.activeVersion;
+  // metadados leves p/ a chave do cache persistente do GLB (glbCache.ts)
+  rememberActiveVersion(e.aircraftId, v);
+  rememberCatalogChecksum(e.aircraftId, v, "model.glb", e.active.checksum);
   const m = e.active.manifest;
   return {
-    aircraftId: e.aircraftId as CatalogAircraftId,
+    aircraftId: e.aircraftId,
     version: v,
     modelUrl: fileUrl(e.aircraftId, v, "model.glb"),
     thumbnailUrl: m.thumbnail ? fileUrl(e.aircraftId, v, m.thumbnail) : null,
@@ -82,12 +88,20 @@ let catalogPromise: Promise<CatalogDto> | null = null;
 /** Catálogo (memoizado por sessão de página; `force` relê). Nunca lança. */
 export function loadCatalog(force = false): Promise<CatalogDto> {
   if (!catalogPromise || force) {
-    catalogPromise = fetchJson<CatalogDto>(API, { cache: "no-store", timeoutMs: 8000 }).catch((e: unknown) => {
-      const error = e instanceof Error ? (e.name === "AbortError" ? "tempo esgotado" : e.message) : String(e);
-      console.warn(`[catalog] indisponível: ${error} — usando modelos procedurais`);
-      catalogPromise = null;
-      return { ok: false, aircraft: [], error };
-    });
+    catalogPromise = fetchJson<CatalogDto>(API, { cache: "no-store", timeoutMs: 8000 })
+      .then((c) => {
+        for (const a of c.aircraft ?? []) {
+          rememberActiveVersion(a.aircraftId, a.activeVersion);
+          if (a.activeVersion !== null) rememberCatalogChecksum(a.aircraftId, a.activeVersion, "model.glb", a.active?.checksum);
+        }
+        return c;
+      })
+      .catch((e: unknown) => {
+        const error = e instanceof Error ? (e.name === "AbortError" ? "tempo esgotado" : e.message) : String(e);
+        console.warn(`[catalog] indisponível: ${error} — usando modelos procedurais`);
+        catalogPromise = null;
+        return { ok: false, aircraft: [], error };
+      });
   }
   return catalogPromise;
 }
@@ -161,7 +175,19 @@ export interface UploadProgress {
  * Cria uma nova versão em rascunho. Acima de ~3,5 MB usa o upload em partes
  * (corpos de requisição na Vercel são limitados a 4,5 MB); abaixo, o multipart único.
  */
-export async function uploadVersion(aircraftId: CatalogAircraftId, files: UploadFiles, opts: { onProgress?: (p: UploadProgress) => void; forceChunked?: boolean } = {}): Promise<VersionSummaryDto> {
+/**
+ * Salvar uma versão nova invalida qualquer byte guardado DAQUELA versão
+ * (número reaproveitado após exclusão nunca serve GLB/textura velhos) e
+ * registra o checksum p/ a chave do cache. A versão ativa anterior continua
+ * em cache até a nova ser ativada.
+ */
+async function afterSaveVersion(aircraftId: string, v: VersionSummaryDto): Promise<VersionSummaryDto> {
+  rememberCatalogChecksum(aircraftId, v.version, "model.glb", v.checksum);
+  await invalidateGlbCache(aircraftId, { version: v.version });
+  return v;
+}
+
+export async function uploadVersion(aircraftId: string, files: UploadFiles, opts: { onProgress?: (p: UploadProgress) => void; forceChunked?: boolean } = {}): Promise<VersionSummaryDto> {
   const manifestText = JSON.stringify(files.manifest);
   const total = files.model.size + (files.thumbnail?.size ?? 0) + (files.textures ?? []).reduce((a, t) => a + t.blob.size, 0) + manifestText.length;
   if (opts.forceChunked || total > CHUNKED_UPLOAD_THRESHOLD) return uploadVersionChunked(aircraftId, files, manifestText, opts.onProgress);
@@ -172,7 +198,7 @@ export async function uploadVersion(aircraftId: CatalogAircraftId, files: Upload
   for (const t of files.textures ?? []) fd.append("textures", t.blob, t.name);
   const d = await fetchJson<{ version: VersionSummaryDto }>(`${API}/${aircraftId}/versions`, { method: "POST", body: fd, headers: adminHeaders(), timeoutMs: 300000 });
   opts.onProgress?.({ sent: total, total, chunksDone: 1, chunksTotal: 1, phase: "complete" });
-  return d.version;
+  return afterSaveVersion(aircraftId, d.version);
 }
 
 async function sha256Blob(b: Blob): Promise<string> {
@@ -197,7 +223,7 @@ async function sendJson<T>(url: string, init: RequestInit, timeoutMs: number): P
 }
 
 /** Upload em partes: init → PUT de cada parte (concorrência 2, até 3 tentativas) → complete. */
-export async function uploadVersionChunked(aircraftId: CatalogAircraftId, files: UploadFiles, manifestText: string, onProgress?: (p: UploadProgress) => void): Promise<VersionSummaryDto> {
+export async function uploadVersionChunked(aircraftId: string, files: UploadFiles, manifestText: string, onProgress?: (p: UploadProgress) => void): Promise<VersionSummaryDto> {
   const blobs: { kind: "model" | "thumbnail" | "texture"; name: string; blob: Blob }[] = [{ kind: "model", name: files.modelName, blob: files.model }];
   if (files.thumbnail) blobs.push({ kind: "thumbnail", name: files.thumbnail.type === "image/png" ? "thumbnail.png" : "thumbnail.webp", blob: files.thumbnail });
   for (const t of files.textures ?? []) blobs.push({ kind: "texture", name: t.name, blob: t.blob });
@@ -227,26 +253,52 @@ export async function uploadVersionChunked(aircraftId: CatalogAircraftId, files:
   onProgress?.({ sent, total, chunksDone: done, chunksTotal: jobs.length, phase: "complete" });
   // complete não é repetido em 5xx: pode já ter criado a versão (evita duplicar)
   const d = await sendJson<{ version: VersionSummaryDto }>(`${API}/${aircraftId}/uploads/${init.uploadId}/complete`, { method: "POST", headers: json, body: JSON.stringify({ manifest: manifestText }) }, 300000);
-  return d.version;
+  return afterSaveVersion(aircraftId, d.version);
 }
 export async function validateVersionRemote(aircraftId: string, version: number): Promise<VersionSummaryDto> {
   return (await fetchJson<{ result: VersionSummaryDto }>(`${API}/${aircraftId}/versions/${version}/validate`, { method: "POST", headers: adminHeaders(), timeoutMs: 120000 })).result;
 }
+/** Ativar/rollback: a ativa muda → cache das outras versões da aeronave sai. */
+async function afterActivate(entry: CatalogEntryDto): Promise<CatalogEntryDto> {
+  rememberActiveVersion(entry.aircraftId, entry.activeVersion);
+  if (entry.activeVersion !== null) {
+    rememberCatalogChecksum(entry.aircraftId, entry.activeVersion, "model.glb", entry.active?.checksum);
+    await invalidateGlbCache(entry.aircraftId, { keepVersion: entry.activeVersion });
+  } else {
+    await invalidateGlbCache(entry.aircraftId);
+  }
+  return entry;
+}
 export async function activateVersionRemote(aircraftId: string, version: number): Promise<CatalogEntryDto> {
-  return (await fetchJson<{ result: CatalogEntryDto }>(`${API}/${aircraftId}/versions/${version}/activate`, { method: "POST", headers: adminHeaders() })).result;
+  return afterActivate((await fetchJson<{ result: CatalogEntryDto }>(`${API}/${aircraftId}/versions/${version}/activate`, { method: "POST", headers: adminHeaders() })).result);
 }
 export async function rollbackRemote(aircraftId: string): Promise<CatalogEntryDto> {
-  return (await fetchJson<{ result: CatalogEntryDto }>(`${API}/${aircraftId}/rollback`, { method: "POST", headers: adminHeaders() })).result;
+  return afterActivate((await fetchJson<{ result: CatalogEntryDto }>(`${API}/${aircraftId}/rollback`, { method: "POST", headers: adminHeaders() })).result);
 }
 export async function getEntry(aircraftId: string): Promise<CatalogEntryDto> {
   return (await fetchJson<{ entry: CatalogEntryDto }>(`${API}/${aircraftId}`, { cache: "no-store" })).entry;
 }
 /** Referência a QUALQUER versão (inclusive não ativa) — "TESTAR VERSÃO". */
-export async function versionRef(aircraftId: CatalogAircraftId, version: number): Promise<ImportedModelRef> {
+export async function versionRef(aircraftId: string, version: number): Promise<ImportedModelRef> {
   const d = await fetchJson<{ summary: VersionSummaryDto; manifest: AircraftAssetManifest }>(`${API}/${aircraftId}/versions/${version}`, { cache: "no-store" });
+  rememberCatalogChecksum(aircraftId, version, "model.glb", d.summary.checksum);
   return {
     aircraftId, version, modelUrl: fileUrl(aircraftId, version, "model.glb"),
     thumbnailUrl: d.manifest?.thumbnail ? fileUrl(aircraftId, version, d.manifest.thumbnail) : null,
     manifest: d.manifest, checksum: d.summary.checksum,
   };
+}
+
+/** Exclui UMA versão do catálogo (admin). Ativa com outras disponíveis: bloqueada no servidor. */
+export async function deleteVersionRemote(aircraftId: string, version: number): Promise<{ aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number }> {
+  const r = (await fetchJson<{ result: { aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number } }>(`${API}/${aircraftId}/versions/${version}`, { method: "DELETE", headers: adminHeaders(), timeoutMs: 120000 })).result;
+  await invalidateGlbCache(aircraftId, { version });
+  return r;
+}
+
+/** Exclui a aeronave do catálogo/banco (admin). Nas existentes remove só o GLB. */
+export async function deleteAircraftRemote(aircraftId: string): Promise<{ aircraftId: string; deleted: boolean; custom: boolean }> {
+  const r = (await fetchJson<{ result: { aircraftId: string; deleted: boolean; custom: boolean } }>(`${API}/${aircraftId}`, { method: "DELETE", headers: adminHeaders(), timeoutMs: 120000 })).result;
+  await invalidateGlbCache(aircraftId);
+  return r;
 }

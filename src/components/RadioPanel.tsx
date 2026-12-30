@@ -6,6 +6,7 @@ import { RADIO_PROFILES, RADIO_PROFILE_IDS } from "@/lib/radio/profiles";
 import { txStatusLabel } from "@/lib/radio/text";
 import type { RadioFxSettings } from "@/lib/radio/types";
 import PanelShell from "./PanelShell";
+import FilterableSelect from "./FilterableSelect";
 
 export interface RadioMsg {
   id: number;
@@ -14,6 +15,10 @@ export interface RadioMsg {
   text: string;
   kind: "pilot" | "atc" | "system";
   playerId?: string;
+  /** prioridade na fila de rádio: jogador > torre do jogador > ADS-B */
+  prio?: "player" | "tower" | "adsb";
+  /** tráfego ADS-B: piloto com voz masculina própria / torre rate 2.0 */
+  adsbHex?: string;
 }
 
 export interface VoiceSettings {
@@ -23,12 +28,14 @@ export interface VoiceSettings {
   voiceURI: string;
   squelch: boolean;
   pilots: boolean;
-  /** Efeitos de rádio aeronáutico aplicados ao áudio do TTS (opcional, OFF por padrão) */
+  /** Sintetização de voz processada (efeitos de rádio). Mutuamente exclusiva com o TTS nativo. */
   radioFx: RadioFxSettings;
+  /** TTS nativo do navegador. Exclusivo com a sintetização: ligar um desliga o outro. */
+  ttsOn?: boolean;
 }
 
 export const DEFAULT_VOICE: VoiceSettings = {
-  rate: 1.1,
+  rate: 2.0, // Chris: velocidade máxima consistente (torre e pilotos)
   pitch: 0.92,
   volume: 1,
   voiceURI: "",
@@ -62,6 +69,8 @@ interface Props {
   radioStatus?: string;
   /** sons de PTT (abertura/fechamento do canal) */
   onPtt?: (open: boolean) => void;
+  /** aeronave perdida: Enter renasce (motor), não abre o chat */
+  crashed?: boolean;
 }
 
 type SpeechRecognitionLike = {
@@ -71,7 +80,7 @@ type SpeechRecognitionLike = {
   start: () => void; stop: () => void;
 };
 
-export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioStatus = "idle", onPtt }: Props) {
+export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioStatus = "idle", onPtt, crashed = false }: Props) {
   const [advanced, setAdvanced] = useState(false);
   const [channel, setChannel] = useState<string>("ground");
   const [text, setText] = useState("");
@@ -146,13 +155,17 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
   stopRef.current = stopPTT;
   const pttRef = useRef(onPtt);
   pttRef.current = onPtt;
+  const crashedRef = useRef(crashed);
+  crashedRef.current = crashed;
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "KeyV" && !e.repeat) startRef.current();
-      if (e.code === "KeyT") {
+      // Enter abre o chat (só no voo, sem digitar em outro campo; caído,
+      // Enter renasce). T agora alterna tags, L a luz do cockpit.
+      if (e.code === "Enter" && !e.repeat && !crashedRef.current) {
         e.preventDefault();
         setOpen(true);
         setTimeout(() => inputRef.current?.focus(), 30);
@@ -161,9 +174,16 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     const up = (e: KeyboardEvent) => { if (e.code === "KeyV") stopRef.current(); };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    // botão PTT do painel mobile: mesmo sistema de voz da tecla V
+    const pttDown = () => startRef.current();
+    const pttUp = () => stopRef.current();
+    window.addEventListener("sbvs-ptt-start", pttDown);
+    window.addEventListener("sbvs-ptt-end", pttUp);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("sbvs-ptt-start", pttDown);
+      window.removeEventListener("sbvs-ptt-end", pttUp);
     };
   }, []);
 
@@ -180,6 +200,13 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     if (!t) return;
     onSend(channel, t);
     setText("");
+  };
+  /** Enter no campo: com mensagem envia e fecha; vazio só fecha. Nos dois
+      casos tira o foco (blur) p/ o teclado voltar a controlar o simulador. */
+  const enterInChat = () => {
+    if (text.trim()) send();
+    setOpen(false);
+    inputRef.current?.blur();
   };
 
   const slider = (label: string, key: "rate" | "pitch" | "volume", min: number, max: number, step: number, fmt: (v: number) => string) => (
@@ -219,7 +246,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
       headerRight={
         <>
           <button onClick={() => setSettings(!settings)} title="Configurações de voz" className={`rounded p-1 transition hover:bg-white/10 ${settings ? "text-emerald-300" : "text-emerald-500/70"}`}><Settings2 size={14} /></button>
-          <button onClick={() => setTtsOn(!ttsOn)} title={ttsOn ? "Silenciar voz" : "Ativar voz"} className={`rounded p-1 transition hover:bg-white/10 ${ttsOn ? "text-emerald-300" : "text-emerald-500/60"}`}>
+          <button onClick={() => setTtsOn(!ttsOn)} title={ttsOn ? "TTS ligado (voz nativa) — clique para desligar" : "Ligar TTS (voz nativa; desliga a sintetização)"} className={`rounded p-1 transition hover:bg-white/10 ${ttsOn ? "text-emerald-300" : "text-emerald-500/60"}`}>
             {ttsOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>
         </>
@@ -232,12 +259,8 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
           {slider("VOLUME", "volume", 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)}
           <label className="block text-[9px] font-bold tracking-wider text-slate-400">
             VOZ
-            <select value={voice.voiceURI} onChange={(e) => setVoice({ ...voice, voiceURI: e.target.value })} className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] font-normal text-slate-200 outline-none focus:border-emerald-500">
-              <option value="">Automática (pt-BR)</option>
-              {voices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>{v.name} — {v.lang}</option>
-              ))}
-            </select>
+            <FilterableSelect value={voice.voiceURI} onChange={(v) => setVoice({ ...voice, voiceURI: v })} className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] font-normal text-slate-200 outline-none focus:border-emerald-500" ariaLabel="Voz"
+              options={[{ value: "", label: "Automática (pt-BR)" }, ...voices.map((v) => ({ value: v.voiceURI, label: `${v.name} — ${v.lang}` }))]} />
           </label>
           <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={voice.squelch} onChange={(e) => setVoice({ ...voice, squelch: e.target.checked })} className="accent-emerald-500" /> Chiado de rádio</label>
@@ -263,7 +286,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
 
             <div className="mt-1 flex items-center justify-between gap-1 font-mono text-[8px] text-slate-500" data-radio-status={radioStatus}>
               <span className="flex items-center gap-1"><Activity size={9} /> {txStatusLabel(radioStatus, RADIO_PROFILES[fx.profile]?.label)}</span>
-              <span>{fx.enabled ? "voz processada" : "TTS original (sem efeitos)"}</span>
+              <span>{fx.enabled ? "sintetização de voz ligada · TTS desligado" : ttsOn ? "TTS ligado · sintetização desligada" : "voz desligada"}</span>
             </div>
 
             {fx.enabled && (
@@ -348,11 +371,11 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
         </button>
         <input
           ref={inputRef} value={text} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") send(); if (e.key === "Escape") (e.target as HTMLInputElement).blur(); e.stopPropagation(); }}
-          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (T)`}
+          onKeyDown={(e) => { if (e.key === "Enter") enterInChat(); if (e.key === "Escape") { setOpen(false); (e.target as HTMLInputElement).blur(); } e.stopPropagation(); }}
+          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (Enter envia e fecha)`}
           className="h-8 flex-1 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-emerald-500"
         />
-        <button onClick={send} className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
+        <button onClick={() => { send(); inputRef.current?.blur(); }} title="Enviar (Enter envia e fecha)" className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
       </div>
 
       <div className="flex items-center gap-2 border-t border-slate-800 bg-slate-900/50 px-3 py-1.5">

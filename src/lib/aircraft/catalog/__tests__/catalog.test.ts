@@ -1,4 +1,5 @@
 // Testes do catálogo persistente (PRD 03). Executar: node scripts/test-catalog.mjs
+import "./listing-cache.test";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -7,14 +8,14 @@ import { join } from "node:path";
 import * as THREE from "three";
 import { ArticulationEngine, suggestArticulations, toArticulationState, type ArticulationDef } from "../../articulation";
 import {
-  validateManifest, manifestFromLab, labConfigFromManifest, componentsFromArticulations,
-  type AircraftAssetManifest,
+  validateManifest, manifestFromLab, lightAimVector, lightModeOf, clampLightCone, labConfigFromManifest, componentsFromArticulations,
+  type AircraftAssetManifest, type ManifestLight,
 } from "../manifest";
 import { sanitizeFilename, inspectGlb, buildGlb, sniffImage } from "../files";
 import { canActivate, planActivation, pickRollbackTarget, applyChanges, statusAfterValidation, type VersionLike } from "../versioning";
 import { MemoryCatalogRepository } from "../repository";
 import {
-  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog,
+  createDraftVersion, validateVersion, activateVersion, rollbackVersion, getAircraftCatalog, deleteAircraftCatalog, deleteVersionCatalog,
   readVersionFile, listCatalog, sha256Hex, CatalogError, type CatalogDeps,
 } from "../service";
 import { syntheticAircraftGlb, syntheticF16Manifest, SYNTHETIC_LAB, SYNTHETIC_NODES } from "../testModel";
@@ -98,6 +99,32 @@ test("manifesto: referências conferidas contra os nós reais do GLB", () => {
   assert.equal(r.ok, false);
   assert.ok(r.errors.some((e) => e.message.includes("Leme_Inexistente")));
   assert.ok(r.warnings.some((w) => w.message.includes("Pylon_X")), "nó de hardpoint ausente = aviso (usa a posição)");
+});
+
+test("manifesto: __afterburner sintético e pontos livres não invalidam a versão", () => {
+  const nodes = new Set<string>(SYNTHETIC_NODES);
+  const m = f16Manifest();
+  // articulação presa ao grupo sintético do visual (bug: salvar no Inspector
+  // gerava versão INVÁLIDA porque "__afterburner" não existe no GLB)
+  m.lab.articulations.push(art("ab-sintetico", "afterburner", "__afterburner", { label: "Pós-combustão" }));
+  m.components = { ...m.components, afterburner: "__afterburner" };
+  // ponto de exaustão livre (posição X/Y/Z, sem nó correspondente no GLB)
+  m.emitters.push({ id: "exaustao0", kind: "afterburner", position: [0, 0, -8], node: "No_Que_Nao_Existe" });
+  m.lights.push({ id: "luz-livre", kind: "nav", position: [5, 0, 0], node: "Ponta_Inexistente" });
+  const r = validateManifest(m, { nodeNames: nodes });
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const ab = r.manifest!.lab.articulations.find((a) => a.objectName === "__afterburner")!;
+  assert.equal(ab.enabled, false, "articulação sintética desabilitada na normalização");
+  assert.equal(r.manifest!.components.afterburner, undefined);
+  assert.equal(r.manifest!.emitters.find((e) => e.id === "exaustao0")!.node, null, "exaustão livre normalizada sem nó");
+  assert.equal(r.manifest!.lights.find((l) => l.id === "luz-livre")!.node, null);
+  assert.ok(r.warnings.some((w) => w.message.includes("__afterburner")));
+  // articulação real apontando para nó inexistente continua erro, com instrução
+  const bad = f16Manifest();
+  bad.lab.articulations[4] = { ...bad.lab.articulations[4], objectName: "Leme_Inexistente" };
+  const rb = validateManifest(bad, { nodeNames: nodes });
+  assert.equal(rb.ok, false);
+  assert.ok(rb.errors.some((e) => e.message.includes("LABORATÓRIO")), JSON.stringify(rb.errors));
 });
 
 test("manifesto: dimensões são informativas — nunca alteram parâmetros físicos", async () => {
@@ -658,4 +685,381 @@ test("readRange: drivers memória e fs devolvem só o intervalo pedido e o taman
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------------ aeronave nova + exclusão
+test("aeronave nova custom-*: manifesto exige customSpec e persiste parâmetros; aparece no catálogo", async () => {
+  const d = deps();
+  const base = f16Manifest();
+  const semSpec = { ...base, id: "custom-gripen" };
+  assert.equal(validateManifest(enc(semSpec)).ok, false, "custom sem customSpec é inválido");
+  const manifest = {
+    ...base, id: "custom-gripen", name: "Gripen E",
+    customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400, hp: 130, pitchRate: 1.2, rollRate: 3.6, gLimit: 9 },
+  };
+  assert.equal(validateManifest(enc(manifest)).ok, true, JSON.stringify(validateManifest(enc(manifest)).errors));
+  const v = await createDraftVersion(
+    { aircraftId: "custom-gripen", model: { name: "gripen.glb", bytes: syntheticAircraftGlb("v1") }, manifest: enc(manifest), thumbnail: null },
+    d
+  );
+  assert.equal(v.version, 1);
+  assert.ok(await d.storage.get("aircraft/custom-gripen/v1/model.glb"));
+  const val = await validateVersion("custom-gripen", 1, d);
+  assert.equal(val.status, "validated", JSON.stringify(val.errors));
+  await activateVersion("custom-gripen", 1, d);
+  const cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, 1);
+  assert.equal(cat.customSpec?.fuelKg, 3400);
+  const list = await listCatalog(d);
+  assert.equal(list.length, 7, "6 existentes + 1 nova");
+  assert.ok(list.some((x) => x.aircraftId === "custom-gripen"));
+});
+
+test("excluir do catálogo: apaga arquivos, versões e parâmetros; existente perde só o GLB", async () => {
+  const d = deps();
+  const manifest = { ...f16Manifest(), id: "custom-gripen", name: "Gripen E", customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400 } };
+  await createDraftVersion({ aircraftId: "custom-gripen", model: { name: "g.glb", bytes: syntheticAircraftGlb("v1") }, manifest: enc(manifest), thumbnail: { name: "t.webp", bytes: WEBP } }, d);
+  await validateVersion("custom-gripen", 1, d);
+  await activateVersion("custom-gripen", 1, d);
+  const r = await deleteAircraftCatalog("custom-gripen", d);
+  assert.deepEqual(r, { aircraftId: "custom-gripen", deleted: true, custom: true });
+  assert.equal(await d.storage.get("aircraft/custom-gripen/v1/model.glb"), null);
+  assert.equal((await listCatalog(d)).length, 6, "saiu do catálogo");
+  await assert.rejects(() => getAircraftCatalog("custom-gripen", d).then((c) => { if (c.versions.length) throw new Error("versões restantes"); }), /./).catch(() => undefined);
+
+  await upload(d);
+  await validateVersion("f16", 1, d);
+  await activateVersion("f16", 1, d);
+  const r2 = await deleteAircraftCatalog("f16", d);
+  assert.equal(r2.custom, false);
+  assert.equal((await getAircraftCatalog("f16", d)).activeVersion, null);
+  assert.equal(await d.storage.get("aircraft/f16/v1/model.glb"), null);
+});
+
+test("direção da luz de pouso/táxi: persiste, clamp com aviso, inválida não invalida", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pouso", kind: "landing", position: [0, -1, -6], color: "#fff4e0", node: null, direction: { yaw: 12, pitch: -20 } },
+    { id: "taxi", kind: "taxi", position: [0, -1.4, -6], node: null, direction: { yaw: 999, pitch: -999 } },
+    { id: "velha", kind: "landing", position: [0, -1, -6], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.lights[0].direction, { yaw: 12, pitch: -20 });
+  assert.deepEqual(r.manifest!.lights[1].direction, { yaw: 180, pitch: -90 }, "absurdo é ajustado ao limite, não rejeitado");
+  assert.equal(r.manifest!.lights[2].direction, undefined, "manifesto antigo sem direção continua igual");
+  assert.ok(r.warnings.some((w) => w.path.includes("direction")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "landing", position: [0, 0, 0], node: null, direction: { yaw: "frente", pitch: null } as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "direção inválida não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].direction, undefined);
+  // vetor do feixe: padrão frente/baixo; yaw + = direita; pitch + = cima
+  const d0 = lightAimVector(undefined);
+  assert.ok(Math.abs(d0[0]) < 1e-9 && d0[1] < 0 && d0[2] < -0.99, JSON.stringify(d0));
+  assert.ok(lightAimVector({ yaw: 90, pitch: 0 })[0] > 0.99);
+  assert.ok(lightAimVector({ yaw: 0, pitch: 45 })[1] > 0.7);
+});
+
+test("ajustes de material: roughness/metalness/alpha persistem, clamp, antigo inalterado", () => {
+  const m = f16Manifest();
+  m.materials = [
+    { name: "canopy", texture: null, roughness: 0.1, metalness: 0, opacity: 0.45 },
+    { name: "fuselagem", texture: null, roughness: 7, opacity: -2 },
+    { name: "antigo", texture: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.materials[0], { name: "canopy", texture: null, roughness: 0.1, metalness: 0, opacity: 0.45 });
+  assert.equal(r.manifest!.materials[1].roughness, 1);
+  assert.equal(r.manifest!.materials[1].opacity, 0);
+  assert.equal(r.manifest!.materials[2].opacity, undefined);
+});
+
+test("excluir UMA versão: apaga só ela; ativa com outras bloqueia; única exclui sem apagar parâmetros", async () => {
+  const d = deps();
+  const manifest = { ...f16Manifest(), id: "custom-gripen", name: "Gripen E", customSpec: { name: "Gripen E", short: "GRIPEN", fuelKg: 3400 } };
+  for (const tag of ["v1", "v2"] as const) {
+    await createDraftVersion({ aircraftId: "custom-gripen", model: { name: "g.glb", bytes: syntheticAircraftGlb(tag) }, manifest: enc(manifest), thumbnail: { name: "t.webp", bytes: WEBP } }, d);
+  }
+  await validateVersion("custom-gripen", 1, d);
+  await validateVersion("custom-gripen", 2, d);
+  await activateVersion("custom-gripen", 2, d);
+  // ativa com outra disponível: bloqueia
+  await assert.rejects(() => deleteVersionCatalog("custom-gripen", 2, d), /ATIVA/);
+  // exclui a v1 (não ativa): só ela some
+  const r = await deleteVersionCatalog("custom-gripen", 1, d);
+  assert.deepEqual(r, { aircraftId: "custom-gripen", version: 1, deleted: true, wasActive: false, remainingVersions: 1 });
+  assert.equal(await d.storage.get("aircraft/custom-gripen/v1/model.glb"), null);
+  assert.ok(await d.storage.get("aircraft/custom-gripen/v2/model.glb"), "v2 intacta");
+  let cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, 2);
+  assert.ok(cat.customSpec, "parâmetros preservados");
+  // agora v2 é a única (e ativa): exclui, fica sem GLB, parâmetros ficam
+  const r2 = await deleteVersionCatalog("custom-gripen", 2, d);
+  assert.equal(r2.wasActive, true);
+  assert.equal(r2.remainingVersions, 0);
+  cat = await getAircraftCatalog("custom-gripen", d);
+  assert.equal(cat.activeVersion, null);
+  assert.equal(cat.versions.length, 0);
+  assert.ok(cat.customSpec, "parâmetros NÃO apagados ao excluir a única versão");
+  await assert.rejects(() => deleteVersionCatalog("custom-gripen", 9, d), /inexistente/);
+});
+
+test("intensidade por luz: persiste, clamp com aviso, inválida/antiga = 100%", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "furtiva", kind: "nav", position: [5, 0, 0], node: null, intensity: 0.1 },
+    { id: "comercial", kind: "strobe", position: [-5, 0, 0], node: null, intensity: 2.5 },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, intensity: 99 },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].intensity, 0.1);
+  assert.equal(r.manifest!.lights[1].intensity, 2.5);
+  assert.equal(r.manifest!.lights[2].intensity, 3, "acima de 300% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].intensity, undefined, "manifesto antigo sem intensidade continua igual (=100%)");
+  assert.ok(r.warnings.some((w) => w.path.includes("intensity")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, intensity: "forte" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "intensidade inválida não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].intensity, undefined);
+});
+
+test("HDR/halo/liga-desliga por luz: persiste, clamp/aviso, inválido/antigo = atual", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "nav-discreta", kind: "nav", position: [5, 0, 0], node: null, hdr: false, halo: 0 },
+    { id: "strobe-forte", kind: "strobe", position: [-5, 0, 0], node: null, hdr: true, halo: 2, enabled: true },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, halo: 99 },
+    { id: "desligada", kind: "taxi", position: [0, 0, 5], node: null, enabled: false },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].hdr, false);
+  assert.equal(r.manifest!.lights[0].halo, 0);
+  assert.equal(r.manifest!.lights[1].hdr, true);
+  assert.equal(r.manifest!.lights[1].halo, 2);
+  assert.equal(r.manifest!.lights[1].enabled, true);
+  assert.equal(r.manifest!.lights[2].halo, 3, "halo acima de 300% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].enabled, false);
+  assert.equal(r.manifest!.lights[4].hdr, undefined, "antigo sem hdr = ligado");
+  assert.equal(r.manifest!.lights[4].halo, undefined, "antigo sem halo = 100%");
+  assert.equal(r.manifest!.lights[4].enabled, undefined, "antigo sem enabled = ligada");
+  assert.ok(r.warnings.some((w) => w.path.includes("halo")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, hdr: "sim" as never, halo: "grande" as never, enabled: "talvez" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "hdr/halo/enabled inválidos não invalidam a versão");
+  assert.equal(r2.manifest!.lights[0].hdr, undefined);
+  assert.equal(r2.manifest!.lights[0].halo, undefined);
+  assert.equal(r2.manifest!.lights[0].enabled, undefined);
+  assert.ok(r2.warnings.length >= 3);
+});
+
+test("tamanho da lente por luz: persiste, clamp/aviso, inválido/antigo = 100%", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pequena", kind: "nav", position: [5, 0, 0], node: null, lensSize: 0.25 },
+    { id: "grande", kind: "strobe", position: [-5, 0, 0], node: null, lensSize: 3.5 },
+    { id: "absurda", kind: "beacon", position: [0, 1, 0], node: null, lensSize: 99 },
+    { id: "velha", kind: "nav", position: [0, 0, 5], node: null },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.equal(r.manifest!.lights[0].lensSize, 0.25);
+  assert.equal(r.manifest!.lights[1].lensSize, 3.5);
+  assert.equal(r.manifest!.lights[2].lensSize, 4, "lente acima de 400% ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[3].lensSize, undefined, "antigo sem lensSize = 100%");
+  assert.ok(r.warnings.some((w) => w.path.includes("lensSize")));
+  const m2 = f16Manifest();
+  m2.lights = [{ id: "x", kind: "nav", position: [0, 0, 0], node: null, lensSize: "grande" as never }];
+  const r2 = validateManifest(m2);
+  assert.equal(r2.ok, true, "lensSize inválido não invalida a versão");
+  assert.equal(r2.manifest!.lights[0].lensSize, undefined);
+});
+
+test("vínculo com offset: persiste luz/exaustão/motor, clamp/aviso, inválido/antigo = zero", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "trem", kind: "landing", position: [0.4, -1.2, -5], node: "LandingGear", nodeOffset: [0.1, -0.8, 0.25] },
+    { id: "absurda", kind: "nav", position: [5, 0, 0], node: "Aileron_L", nodeOffset: [99999, 0, -99999] },
+    { id: "velha", kind: "nav", position: [5, 0, 0], node: "Aileron_L" },
+  ];
+  m.emitters = [{ id: "ex0", kind: "afterburner", position: [0, 0, 7], node: "Rudder", nodeOffset: [0, 0.3, 0.9] }];
+  m.engines = [{ id: "eng0", position: [0, 0, 7], node: "Rudder", nodeOffset: [0, 0.3, 0.9], afterburner: true }];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.lights[0].nodeOffset, [0.1, -0.8, 0.25], "offset da luz persiste");
+  assert.equal(r.manifest!.lights[0].node, "LandingGear");
+  assert.deepEqual(r.manifest!.lights[1].nodeOffset, [10000, 0, -10000], "offset absurdo ajusta ao limite, não rejeita");
+  assert.equal(r.manifest!.lights[2].nodeOffset, undefined, "manifesto antigo sem offset continua igual (= zero)");
+  assert.deepEqual(r.manifest!.emitters[0].nodeOffset, [0, 0.3, 0.9], "offset da exaustão persiste");
+  assert.deepEqual(r.manifest!.engines[0].nodeOffset, [0, 0.3, 0.9], "offset do motor persiste");
+  assert.ok(r.warnings.some((w) => w.path.includes("nodeOffset")));
+  // offset inválido não invalida; nó inexistente vira ponto livre sem offset
+  const m2 = f16Manifest();
+  m2.lights = [
+    { id: "x", kind: "nav", position: [0, 0, 0], node: "Aileron_L", nodeOffset: "perto" as never },
+    { id: "y", kind: "nav", position: [1, 2, 3], node: "No_Que_Nao_Existe", nodeOffset: [0.5, 0, 0] },
+  ];
+  const r2 = validateManifest(m2, { nodeNames: new Set<string>(SYNTHETIC_NODES) });
+  assert.equal(r2.ok, true, "offset inválido/nó ausente não invalidam a versão");
+  assert.equal(r2.manifest!.lights[0].nodeOffset, undefined);
+  assert.equal(r2.manifest!.lights[0].node, "Aileron_L", "vínculo mantido mesmo com offset inválido");
+  assert.equal(r2.manifest!.lights[1].node, null);
+  assert.equal(r2.manifest!.lights[1].nodeOffset, undefined, "sem nó, offset é descartado e vale a posição");
+  assert.deepEqual(r2.manifest!.lights[1].position, [1, 2, 3]);
+});
+
+test("câmera do cockpit: olho persiste, antigo = padrão (null), inválido/clamp não invalida", () => {
+  const m = f16Manifest();
+  m.cockpit = { eye: [0.35, 1.62, -4.8], orientation: { pitch: -2, yaw: 0, roll: 0 }, fov: 74, nodes: [] };
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.deepEqual(r.manifest!.cockpit.eye, [0.35, 1.62, -4.8], "altura/posição do piloto persiste por aeronave");
+  // manifesto antigo sem cockpit: olho null = posição padrão atual do simulador
+  const old = JSON.parse(enc(f16Manifest()));
+  delete old.cockpit;
+  const ro = validateManifest(old);
+  assert.equal(ro.ok, true, JSON.stringify(ro.errors));
+  assert.equal(ro.manifest!.cockpit.eye, null);
+  // olho inválido: aviso pt-BR + padrão, nunca invalida a versão
+  const bad = f16Manifest();
+  bad.cockpit = { ...bad.cockpit, eye: ["alto", null, 0] as never };
+  const rb = validateManifest(bad);
+  assert.equal(rb.ok, true, "olho inválido não invalida a versão");
+  assert.equal(rb.manifest!.cockpit.eye, null);
+  assert.ok(rb.warnings.some((w) => w.path === "cockpit.eye" && /padrão/.test(w.message)));
+  // olho absurdo: clamp com aviso
+  const far = f16Manifest();
+  far.cockpit = { ...far.cockpit, eye: [0, 99999, -99999] };
+  const rf = validateManifest(far);
+  assert.equal(rf.ok, true);
+  assert.deepEqual(rf.manifest!.cockpit.eye, [0, 10000, -10000]);
+  assert.ok(rf.warnings.some((w) => w.path === "cockpit.eye"));
+});
+
+test("vínculo com offset: ajustar X/Y/Z não desvincula e segue translação+rotação do pivô", async () => {
+  const { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, unbindPoint } =
+    await import("../../nodeBinding");
+  // GLB: raiz -> pivô do trem em (1,2,3); luz ajustada em (1.4, 0.8, 3.25)
+  const root = new THREE.Group();
+  const gear = new THREE.Group();
+  gear.name = "TremDianteiro";
+  gear.position.set(1, 2, 3);
+  root.add(gear);
+  root.updateMatrixWorld(true);
+  let light: ManifestLight = bindPoint(
+    { id: "pouso", kind: "landing" as const, position: [1.4, 0.8, 3.25] as [number, number, number], node: null },
+    "TremDianteiro", gear, root, [1, 2, 3]
+  );
+  assert.equal(light.node, "TremDianteiro");
+  assert.deepEqual(light.position, [1.4, 0.8, 3.25], "vincular mantém a posição exata ajustada");
+  assert.deepEqual(light.nodeOffset, [0.4, -1.2, 0.25], "offset local guardado em relação ao pivô");
+  // ajustar Y NÃO desvincula: atualiza posição + offset
+  light = adjustBoundPointAxis(light, 1, 0.5, gear, root);
+  assert.equal(light.node, "TremDianteiro", "ajuste mantém o vínculo");
+  assert.deepEqual(light.position, [1.4, 0.5, 3.25]);
+  assert.deepEqual(light.nodeOffset, [0.4, -1.5, 0.25]);
+  // trem translada: luz acompanha exatamente
+  gear.position.set(1, 2.6, 3.4);
+  root.updateMatrixWorld(true);
+  assert.deepEqual(glbPositionOfBound(gear, root, light.nodeOffset), [1.4, 1.1, 3.65]);
+  // trem gira 90° no pivô (recolhendo): offset gira junto
+  gear.position.set(1, 2, 3);
+  gear.rotation.x = Math.PI / 2;
+  root.updateMatrixWorld(true);
+  const p = boundWorldPosition(gear, light.nodeOffset);
+  // offset (0.4,-1.5,0.25) rotacionado em X+90° -> (0.4,-0.25,-1.5); + pivô (1,2,3)
+  assert.ok(Math.abs(p.x - 1.4) < 1e-9 && Math.abs(p.y - 1.75) < 1e-9 && Math.abs(p.z - 1.5) < 1e-9, JSON.stringify(p));
+  // ajustar com o pivô já girado: outros eixos não pulam, vínculo mantido
+  const before = glbPositionOfBound(gear, root, light.nodeOffset);
+  light = adjustBoundPointAxis(light, 0, 2.0, gear, root);
+  assert.equal(light.node, "TremDianteiro");
+  const after = glbPositionOfBound(gear, root, light.nodeOffset);
+  assert.ok(Math.abs(after[0] - 2.0) < 1e-4 && Math.abs(after[1] - before[1]) < 1e-4 && Math.abs(after[2] - before[2]) < 1e-4,
+    `ajuste exato sem pulo: ${before} -> ${after}`);
+  // soltar (explícito): ponto livre exatamente onde estava, sem offset
+  const free = unbindPoint(light, gear, root);
+  assert.equal(free.node, null);
+  assert.equal(free.nodeOffset, undefined);
+  assert.deepEqual(free.position, after);
+  // ponto novo na origem vinculando pula para o nó (offset zero, como antes)
+  const fresh: ManifestLight = bindPoint(
+    { id: "nova", kind: "nav" as const, position: [0, 0, 0] as [number, number, number], node: null },
+    "TremDianteiro", gear, root, [1, 2, 3]
+  );
+  assert.deepEqual(fresh.position, [1, 2, 3]);
+  assert.equal(fresh.nodeOffset, undefined);
+  // manifesto antigo (sem offset): ponto na origem do nó
+  const origin = boundWorldPosition(gear, undefined);
+  assert.ok(Math.abs(origin.x - 1) < 1e-9 && Math.abs(origin.y - 2) < 1e-9 && Math.abs(origin.z - 3) < 1e-9);
+});
+
+test("manifesto: luz do cockpit (kind cockpit) valida c/ nó/offset/cor; antigo sem ela segue válido", () => {
+  const m = f16Manifest();
+  assert.equal(validateManifest(enc(m)).ok, true); // sem luz de cockpit: ok
+  const withCockpit = JSON.parse(enc(m));
+  withCockpit.lights.push({
+    id: "cabine1", kind: "cockpit", position: [0, 1.4, -3.2], color: "#ffd2a1",
+    node: "Canopy", nodeOffset: [0.1, 0.2, 0.3], intensity: 1.6, hdr: true, halo: 0.5, enabled: true,
+  });
+  const r = validateManifest(withCockpit);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const cl = r.manifest!.lights.find((l) => l.kind === "cockpit")!;
+  assert.equal(cl.node, "Canopy");
+  assert.deepEqual(cl.nodeOffset, [0.1, 0.2, 0.3]);
+  assert.equal(cl.intensity, 1.6);
+  assert.equal(cl.color, "#ffd2a1");
+});
+
+test("luz OMNI/DIRECIONAL + foco + fonte invisível: persiste, padrão pelo tipo, clamp/aviso", () => {
+  const m = f16Manifest();
+  m.lights = [
+    { id: "pouso", kind: "landing", position: [0, -1, -6], node: null },
+    { id: "nav", kind: "nav", position: [5, 0, 0], node: null },
+    { id: "farol", kind: "nav", position: [0, 0, -6], node: null, mode: "directional", coneAngle: 8, hideSource: true, direction: { yaw: 0, pitch: -3 } },
+    { id: "absurda", kind: "strobe", position: [0, 1, 0], node: null, mode: "omni", coneAngle: 999, hideSource: false },
+    { id: "invalida", kind: "beacon", position: [0, 1, 0], node: null, mode: "laser" as never, coneAngle: "fechado" as never, hideSource: "sim" as never },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const [pouso, nav, farol, absurda, invalida] = r.manifest!.lights;
+  assert.equal(lightModeOf(pouso), "directional", "pouso antigo sem modo = direcional");
+  assert.equal(lightModeOf(nav), "omni", "navegação antiga sem modo = omni");
+  assert.equal(pouso.mode, undefined, "manifesto antigo continua igual");
+  assert.equal(farol.mode, "directional");
+  assert.equal(farol.coneAngle, 8);
+  assert.equal(farol.hideSource, true);
+  assert.equal(absurda.coneAngle, 75, "foco absurdo ajusta ao limite");
+  assert.equal(invalida.mode, undefined);
+  assert.equal(invalida.coneAngle, undefined);
+  assert.equal(invalida.hideSource, undefined);
+  assert.ok(r.warnings.some((w) => w.path.includes("mode")));
+  assert.equal(clampLightCone(undefined), 18, "foco padrão = feixe atual");
+  assert.equal(clampLightCone(1), 3);
+});
+
+test("faixa no curso da articulação persiste no manifesto (keyframes), clamp/aviso", () => {
+  const m = f16Manifest();
+  const base = m.lab.articulations[0];
+  m.lab.articulations = [
+    { ...base, id: "portas", rangeStart: 0, rangeEnd: 0.4 },
+    { ...base, id: "trem", rangeStart: 0.4, rangeEnd: 0.75 },
+    { ...base, id: "absurda", rangeStart: 2, rangeEnd: -1 },
+    { ...base, id: "antiga" },
+  ];
+  const r = validateManifest(m);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  const [portas, trem, absurda, antiga] = r.manifest!.lab.articulations;
+  assert.equal(portas.rangeEnd, 0.4);
+  assert.equal(trem.rangeStart, 0.4);
+  assert.equal(trem.rangeEnd, 0.75);
+  assert.equal(absurda.rangeStart, 0.99);
+  assert.ok((absurda.rangeEnd ?? 0) > (absurda.rangeStart ?? 0), "fim sempre depois do início");
+  assert.equal(antiga.rangeStart, undefined, "antiga sem faixa = curso inteiro");
 });

@@ -5,6 +5,7 @@ import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
+import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
 
 type Phase = "hold" | "lineup" | "takeoff" | "climb" | "crosswind" | "downwind" | "base" | "final" | "flare" | "rollout" | "exit" | "taxiback";
 
@@ -35,6 +36,7 @@ export interface TrafficPlane {
   respawnAt: number;
   spin: number;
   dmg: Damageable;
+  shedStage: number;
 }
 
 export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean }
@@ -84,7 +86,7 @@ export class TrafficSystem {
       const plane: TrafficPlane = {
         id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: new THREE.Quaternion(), bank: 0, prevHdg: 0,
         wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
-        dmg: null as unknown as Damageable,
+        dmg: null as unknown as Damageable, shedStage: 0,
       };
       plane.dmg = registry.add({
         id: plane.id, name: callsign, kind: "aircraft", team: "friendly", center: pos.clone(), radius: spec.span * 0.42,
@@ -143,8 +145,40 @@ export class TrafficSystem {
     p.state = "falling";
     p.spin = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random());
     p.label.visible = false;
-    this.fx.explosion(p.pos.clone(), p.spec.span * 0.45);
-    this.fx.burn(p.pos, Math.max(2.5, p.spec.span * 0.12), 25000, () => (p.state === "falling" ? p.pos : null));
+    // NPC despedaça igual ao jogador: explosão proporcional ao
+    // combustível da aeronave (spec; NPC voa de tanque cheio) e peças
+    // independentes caindo (asa, cabine, trem p/ os lados)
+    const fuelKg = p.spec.fuelKg;
+    this.fx.explosion(p.pos.clone(), Math.max(12, explosionSize(p.spec.span, fuelKg, Math.max(38, p.vel.length())) * 0.55));
+    this.fx.breakBurst(p.pos.clone(), p.spec.span * 1.2, p.vel);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(p.quat);
+    for (const sep of [
+      right.clone().multiplyScalar(-8).addScaledVector(up, 3),
+      right.clone().multiplyScalar(8).addScaledVector(up, 3),
+      up.clone().multiplyScalar(6),
+      right.clone().multiplyScalar(-10),
+      right.clone().multiplyScalar(10),
+    ]) {
+      this.fx.dropWreck({
+        obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.88).add(sep),
+        quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+      });
+    }
+    // destroço em chamas com rastro longo; no solo explode só se
+    // velocidade × combustível condizentes (senão fogo/fumaça; água splash)
+    this.fx.dropWreck({
+      obj: p.model.group, pos: p.pos, vel: p.vel, quat: p.quat, span: p.spec.span,
+      impactBlast: (speed) => speed >= explosionThreshold(fuelKg, "nose")
+        ? explosionSize(p.spec.span, fuelKg, speed) : 0,
+      fire: fireIntensity(fuelKg, 55),
+      onImpact: (at, _gy, _water, speed) => {
+        if (speed >= explosionThreshold(fuelKg, "nose")) {
+          this.registry.explode(at, Math.max(35, explosionSize(p.spec.span, fuelKg, speed) * 0.9), 180, "blast", false, performance.now());
+        }
+      },
+      onDone: () => { p.state = "dead"; p.respawnAt = performance.now() + 75000; },
+    });
     this.queueRadio(p, [["TWR", `Atenção todas as estações: ${p.callsign} atingido! Emergência no setor, equipes de resgate acionadas.`]], performance.now());
   }
 
@@ -212,29 +246,12 @@ export class TrafficSystem {
           p.label.visible = this.labels;
           p.dmg.alive = true;
           p.dmg.hp = p.dmg.maxHp;
+          p.shedStage = 0;
           p.bank = 0;
         }
         continue;
       }
-      if (p.state === "falling") {
-        p.vel.y -= 9.81 * dt;
-        p.vel.multiplyScalar(1 - 0.08 * dt);
-        p.pos.addScaledVector(p.vel, dt);
-        this.orient(p, dt);
-        p.model.group.position.copy(p.pos);
-        p.model.group.quaternion.copy(p.quat);
-        const gy = groundHeight(p.pos.x, p.pos.z);
-        if (p.pos.y <= gy + 1) {
-          p.state = "dead";
-          p.respawnAt = now + 75000;
-          p.model.group.visible = false;
-          const at = p.pos.clone().setY(gy + 2);
-          this.fx.explosion(at, p.spec.span * 0.9, { groundY: gy });
-          this.fx.burn(at, p.spec.span * 0.2, 45000);
-          this.registry.explode(at, 35, 160, "blast", false, now);
-        }
-        continue;
-      }
+      if (p.state === "falling") continue; // queda/rastro/impacto a cargo do FX (dropWreck)
 
       const wp = p.wps[p.wpIndex];
       const onGroundPhase = GROUND.includes(wp.phase);
@@ -288,8 +305,19 @@ export class TrafficSystem {
       for (const s of p.model.strobes) s.visible = !onGroundPhase && now % 1200 < 70;
       for (const b of p.model.beacons) b.visible = now % 1000 < 120;
       p.dmg.center.copy(p.pos);
+      p.dmg.vel = p.vel;
       p.dmg.onHit = () => {
         if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+        // acerto de arma arranca peça do NPC (fragmento caindo, sem fogo)
+        const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
+        if (stage > p.shedStage && p.dmg.hp > 0 && p.state === "ok") {
+          p.shedStage = stage;
+          this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
+          this.fx.dropWreck({
+            obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9),
+            quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+          });
+        }
       };
     }
   }

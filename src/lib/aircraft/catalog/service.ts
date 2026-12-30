@@ -9,7 +9,7 @@ import { readRange, type StorageDriver } from "@/lib/storage/types";
 import { assetKey, contentTypeOf, isAssetFile } from "@/lib/storage/keys";
 import { byId } from "@/sim/aircraft";
 import { extOf, IMAGE_MIME, inspectGlb, sanitizeFilename, sniffImage } from "./files";
-import { isCatalogAircraftId, validateManifest, CATALOG_AIRCRAFT_IDS, MANIFEST_LIMITS, type AircraftAssetManifest, type ValidationIssue } from "./manifest";
+import { isAircraftAssetId, isCustomAircraftId, validateManifest, CATALOG_AIRCRAFT_IDS, MANIFEST_LIMITS, type AircraftAssetManifest, type ValidationIssue } from "./manifest";
 import type { CatalogRepository, VersionRow } from "./repository";
 import { canActivate, canValidate, pickRollbackTarget, planActivation, statusAfterValidation, type VersionLike } from "./versioning";
 
@@ -95,7 +95,7 @@ export function summarize(v: VersionRow): VersionSummary {
 const asLike = (v: VersionRow): VersionLike => ({ version: v.version, status: v.status, activatedAt: v.activatedAt ? v.activatedAt.getTime() : null });
 
 function requireAircraft(id: string) {
-  if (!isCatalogAircraftId(id)) throw new CatalogError(404, `aeronave desconhecida — use uma das existentes: ${CATALOG_AIRCRAFT_IDS.join(", ")}`);
+  if (!isAircraftAssetId(id)) throw new CatalogError(404, `aeronave desconhecida — use uma das existentes (${CATALOG_AIRCRAFT_IDS.join(", ")}) ou uma nova (custom-<nome>)`);
   return id;
 }
 
@@ -153,8 +153,16 @@ export async function createDraftVersion(input: UploadInput, deps: CatalogDeps):
   }
 
   const checksum = sha256Hex(input.model.bytes);
-  const spec = byId(aircraftId);
-  const asset = await deps.repo.ensureAsset(aircraftId, spec.name);
+  // aeronave nova: os parâmetros vêm no manifesto e são persistidos junto
+  const parsed = validateManifest(manifestObj);
+  if (isCustomAircraftId(aircraftId)) {
+    if (!parsed.manifest?.customSpec) throw new CatalogError(400, "aeronave nova exige customSpec no manifesto (nome, modelo, tanque, armadura, manobrabilidade…)");
+    await deps.repo.upsertCustomSpec(aircraftId, parsed.manifest.customSpec);
+  }
+  const displayName = isCustomAircraftId(aircraftId)
+    ? parsed.manifest?.customSpec?.name ?? (typeof manifestObj.name === "string" ? manifestObj.name : aircraftId)
+    : byId(aircraftId).name;
+  const asset = await deps.repo.ensureAsset(aircraftId, displayName);
 
   // campos controlados pelo servidor (o cliente não escolhe caminhos/ids)
   const keysFor = (version: number) => ({
@@ -287,6 +295,8 @@ export async function rollbackVersion(aircraftId: string, deps: CatalogDeps) {
 export interface AircraftCatalogEntry {
   aircraftId: string;
   name: string;
+  /** parâmetros de voo quando é aeronave nova (custom-*) */
+  customSpec?: import("@/sim/aircraft").CustomAircraftParams;
   activeVersion: number | null;
   latestVersion: number;
   updatedAt: string | null;
@@ -296,14 +306,16 @@ export interface AircraftCatalogEntry {
 
 export async function getAircraftCatalog(aircraftId: string, deps: CatalogDeps): Promise<AircraftCatalogEntry> {
   requireAircraft(aircraftId);
-  const spec = byId(aircraftId);
   const asset = await deps.repo.getAsset(aircraftId);
-  if (!asset) return { aircraftId, name: spec.name, activeVersion: null, latestVersion: 0, updatedAt: null, active: null, versions: [] };
+  const custom = isCustomAircraftId(aircraftId) ? (await deps.repo.listCustomSpecs()).find((c) => c.id === aircraftId) : undefined;
+  const name = custom?.name ?? asset?.name ?? byId(aircraftId).name;
+  if (!asset) return { aircraftId, name, activeVersion: null, latestVersion: 0, updatedAt: null, active: null, versions: [], ...(custom ? { customSpec: custom.params } : {}) };
   const versions = await deps.repo.listVersions(asset.id);
   const act = versions.find((v) => v.status === "active" && v.version === asset.activeVersion) ?? null;
   return {
     aircraftId,
-    name: spec.name,
+    name,
+    ...(custom ? { customSpec: custom.params } : {}),
     activeVersion: act ? act.version : null,
     latestVersion: asset.version,
     updatedAt: asset.updatedAt.toISOString(),
@@ -313,7 +325,59 @@ export async function getAircraftCatalog(aircraftId: string, deps: CatalogDeps):
 }
 
 export async function listCatalog(deps: CatalogDeps): Promise<AircraftCatalogEntry[]> {
-  return Promise.all(CATALOG_AIRCRAFT_IDS.map((id) => getAircraftCatalog(id, deps)));
+  const custom = await deps.repo.listCustomSpecs().catch(() => []);
+  const ids = [...CATALOG_AIRCRAFT_IDS, ...custom.map((c) => c.id)];
+  return Promise.all(ids.map((id) => getAircraftCatalog(id, deps)));
+}
+
+/**
+ * Exclui a aeronave do catálogo: apaga os arquivos de todas as versões, o
+ * registro e (se for aeronave nova) os parâmetros. Nas aeronaves existentes
+ * remove só o modelo GLB do banco — o procedural continua no simulador.
+ */
+export async function deleteAircraftCatalog(aircraftId: string, deps: CatalogDeps): Promise<{ aircraftId: string; deleted: boolean; custom: boolean }> {
+  requireAircraft(aircraftId);
+  const asset = await deps.repo.getAsset(aircraftId);
+  const custom = isCustomAircraftId(aircraftId);
+  if (asset) {
+    const versions = await deps.repo.listVersions(asset.id);
+    const keys = new Set<string>();
+    for (const v of versions) {
+      keys.add(v.storageKey);
+      keys.add(v.manifestKey);
+      if (v.thumbnailKey) keys.add(v.thumbnailKey);
+      for (const t of v.textures) keys.add(assetKey(aircraftId, v.version, `textures/${t}`));
+    }
+    for (const k of keys) await deps.storage.delete(k).catch(() => undefined);
+    await deps.repo.deleteAsset(aircraftId);
+  }
+  if (custom) await deps.repo.deleteCustomSpec(aircraftId);
+  return { aircraftId, deleted: Boolean(asset) || custom, custom };
+}
+
+/**
+ * Exclui UMA versão do catálogo: apaga só os arquivos dela (GLB, manifesto,
+ * miniatura e texturas) e a linha da versão. Outras versões e os parâmetros
+ * custom-* ficam intactos.
+ * Segurança: versão ATIVA com outras versões disponíveis é BLOQUEADA — ative
+ * outra antes, para o hangar nunca ficar sem modelo em silêncio. Se for a
+ * única versão (ativa ou não), exclui e a aeronave fica sem GLB: nas
+ * existentes o procedural continua; nas custom-* ela sai do hangar até
+ * salvar/ativar de novo, mas os parâmetros NÃO são apagados.
+ */
+export async function deleteVersionCatalog(aircraftId: string, version: number, deps: CatalogDeps): Promise<{ aircraftId: string; version: number; deleted: true; wasActive: boolean; remainingVersions: number }> {
+  const { asset, row } = await loadVersion(aircraftId, version, deps);
+  const versions = await deps.repo.listVersions(asset.id);
+  const wasActive = asset.activeVersion === version || row.status === "active";
+  if (wasActive && versions.length > 1) {
+    throw new CatalogError(409, `a versão ${version} está ATIVA — ative outra versão antes de excluí-la, para a aeronave não ficar sem modelo no hangar`);
+  }
+  const keys = new Set<string>([row.storageKey, row.manifestKey]);
+  if (row.thumbnailKey) keys.add(row.thumbnailKey);
+  for (const t of row.textures) keys.add(assetKey(aircraftId, version, `textures/${t}`));
+  for (const k of keys) await deps.storage.delete(k).catch(() => undefined);
+  await deps.repo.deleteVersion(asset.id, version);
+  return { aircraftId, version, deleted: true, wasActive, remainingVersions: versions.length - 1 };
 }
 
 /** Manifesto de uma versão específica (para "TESTAR VERSÃO"). */

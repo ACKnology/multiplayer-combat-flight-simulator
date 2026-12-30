@@ -16,12 +16,13 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 import { clone as skeletonClone } from "three/examples/jsm/utils/SkeletonUtils.js";
-import type { AircraftModel } from "@/sim/models";
+import { aircraftLightGroup, attachLightHalo, type AircraftLightKind, type AircraftModel } from "@/sim/models";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { ArticulationEngine, toArticulationState, type FlightVisualState } from "./articulation";
 import { inspectGlb } from "./catalog/files";
-import { fetchInParts } from "./catalog/transfer";
-import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3 } from "./catalog/manifest";
+import { fetchCatalogFileCached, onGlbCacheInvalidate, parseCatalogFileUrl } from "./catalog/glbCache";
+import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector, lightModeOf, clampLightCone } from "./catalog/manifest";
+import { boundWorldPosition, nodeLocalQuaternion, nodeLocalDeltaQuaternion } from "./nodeBinding";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
 
@@ -36,7 +37,7 @@ async function externalTextureUrls(glb: ArrayBuffer, base: string): Promise<Map<
   for (const uri of uris) {
     const full = base + uri;
     if (out.has(full)) continue;
-    const bytes = await fetchInParts(full);
+    const bytes = await fetchCatalogFileCached(full);
     out.set(full, URL.createObjectURL(new Blob([bytes])));
   }
   return out;
@@ -56,7 +57,9 @@ function fetchBytes(url: string, onProgress?: (p: number) => void, signal?: Abor
   const p = (async () => {
     // arquivos do catálogo passam por Function: na Vercel a resposta é limitada a
     // 4,5 MB → baixa em partes de 3,5 MiB (`?part=n`) e concatena
-    if (isCatalogUrl(url)) return fetchInParts(url, { onProgress, signal });
+    // catálogo: Cache Storage persistente por aeronave+versão+checksum;
+    // na falta, download em partes de 3,5 MiB (glbCache.ts)
+    if (isCatalogUrl(url)) return fetchCatalogFileCached(url, { onProgress, signal });
     const r = await fetch(url, { signal });
     if (!r.ok) throw new Error(`HTTP ${r.status} ao baixar o modelo`);
     const total = Number(r.headers.get("content-length") ?? 0);
@@ -92,6 +95,28 @@ interface ParsedEntry {
   downscaled: number;
 }
 const parsed = new Map<string, Promise<ParsedEntry>>();
+/** cenas removidas do mapa por invalidação mas ainda em uso: descartadas no release */
+const orphanedParsed = new Map<string, Promise<ParsedEntry>>();
+
+// Salvar/ativar/excluir no catálogo invalida também a memória desta sessão:
+// sem isto, bytes/cena da versão antiga (ou de número reaproveitado) seriam
+// servidos sem passar pelo cache persistente.
+onGlbCacheInvalidate((aircraftId, scope) => {
+  const hit = (url: string) => {
+    const ref = parseCatalogFileUrl(url);
+    if (!ref || ref.aircraftId !== aircraftId) return false;
+    if (scope.version !== undefined && ref.version !== scope.version) return false;
+    if (scope.keepVersion !== undefined && ref.version === scope.keepVersion) return false;
+    return true;
+  };
+  for (const url of [...bytesCache.keys()]) if (hit(url)) bytesCache.delete(url);
+  for (const key of [...parsed.keys()]) {
+    if (hit(key.replace(/#\d+$/, ""))) {
+      orphanedParsed.set(key, parsed.get(key)!);
+      parsed.delete(key);
+    }
+  }
+});
 
 function disposeDeep(root: THREE.Object3D) {
   const geos = new Set<THREE.BufferGeometry>();
@@ -164,12 +189,15 @@ async function acquire(url: string, maxTex: number, onProgress?: (p: number) => 
 
 function release(url: string, maxTex: number) {
   const key = `${url}#${maxTex}`;
-  const p = parsed.get(key);
+  // órfã primeiro: é a instância mais antiga daquele URL
+  const orphan = orphanedParsed.get(key);
+  const p = orphan ?? parsed.get(key);
   if (!p) return;
   void p.then((e) => {
     e.refs--;
     if (e.refs <= 0) {
-      parsed.delete(key);
+      if (orphan) orphanedParsed.delete(key);
+      else parsed.delete(key);
       disposeDeep(e.scene);
     }
   });
@@ -276,11 +304,13 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     /** ponto do referencial do GLB → referencial da aeronave (root local) */
     const toAircraft = (p: Vec3) => root.worldToLocal(scene.localToWorld(v3(p)));
     const nodeOf = (name?: string | null) => (name ? scene.getObjectByName(name) ?? null : null);
-    const livePoint = (p: Vec3, node: string | null | undefined) => {
+    // ponto vinculado: origem do nó + offset LOCAL (acompanha translação e
+    // rotação do pivô); sem offset (manifesto antigo) = origem do nó, como antes
+    const livePoint = (p: Vec3, node: string | null | undefined, nodeOffset?: Vec3) => {
       const n = nodeOf(node);
       if (!n) return toAircraft(p);
       root.updateMatrixWorld(true);
-      return root.worldToLocal(n.getWorldPosition(new THREE.Vector3()));
+      return root.worldToLocal(boundWorldPosition(n, nodeOffset));
     };
 
     // ---------- articulações (mesmo motor do laboratório)
@@ -305,6 +335,31 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       }
     }
 
+    // ajustes de material do Inspector (roughness/metalness/alpha por nome);
+    // clona antes de mexer para não contaminar o cache compartilhado
+    const matOverrides = new Map((m.materials ?? []).filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, x]));
+    if (matOverrides.size) {
+      scene.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const apply = (mat: THREE.Material) => {
+          const ov = matOverrides.get(mat.name);
+          if (!ov) return mat;
+          const c = mat.clone() as THREE.MeshStandardMaterial;
+          if (ov.roughness !== undefined && typeof c.roughness === "number") c.roughness = ov.roughness;
+          if (ov.metalness !== undefined && typeof c.metalness === "number") c.metalness = ov.metalness;
+          if (ov.opacity !== undefined) {
+            c.opacity = ov.opacity;
+            c.transparent = ov.opacity < 1 || mat.transparent;
+            c.depthWrite = ov.opacity < 1 ? false : mat.depthWrite;
+          }
+          c.needsUpdate = true;
+          return c;
+        };
+        mesh.material = Array.isArray(mesh.material) ? mesh.material.map(apply) : apply(mesh.material);
+      });
+    }
+
     // ---------- adaptador AircraftModel
     const created: THREE.Object3D[] = [];
     const add = (ob: THREE.Object3D) => {
@@ -315,17 +370,134 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     const len = Math.max(1, m.dimensions.length || spec.length);
     const bulb = THREE.MathUtils.clamp(len * 0.012, 0.08, 0.35);
     const lights = { nav: [] as THREE.Object3D[], beacons: [] as THREE.Object3D[], strobes: [] as THREE.Object3D[], landing: [] as THREE.Object3D[] };
-    for (const l of m.lights) {
-      const mesh = new THREE.Mesh(new THREE.SphereGeometry(l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, 10, 8), glowMat(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : "#ffffff")));
-      mesh.position.copy(livePoint(l.position, l.node));
-      mesh.name = `__light_${l.id}`;
-      add(mesh);
-      (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+    const cockpitLights: { position: THREE.Vector3; color?: string; intensity: number }[] = [];
+    const cockpitLens: THREE.Object3D[] = [];
+    // Sem pontos de luz no manifesto: luzes procedurais padrão pela caixa do
+    // modelo (pontas de asa, cauda, dorso, nariz) — nunca ficam escondidas.
+    // O usuário pode reposicionar cada ponto no Inspector (aba LABORATÓRIO).
+    const lightBox = new THREE.Box3().setFromObject(align);
+    const lightSpan = lightBox.getSize(new THREE.Vector3()).x || spec.span;
+    const manifestLights: typeof m.lights = m.lights.length ? m.lights : (() => {
+      const b = lightBox;
+      const c = b.getCenter(new THREE.Vector3());
+      const at = (x: number, y: number, z: number) => ({ position: [x, y, z] as [number, number, number], node: null });
+      return [
+        { id: "nav-left", kind: "nav" as const, color: "#ff2a2a", ...at(b.min.x, c.y, c.z) },
+        { id: "nav-right", kind: "nav" as const, color: "#22ff55", ...at(b.max.x, c.y, c.z) },
+        { id: "nav-tail", kind: "nav" as const, color: "#ffffff", ...at(c.x, c.y, b.max.z) },
+        { id: "beacon-top", kind: "beacon" as const, color: "#ff3b1f", ...at(c.x, b.max.y, c.z) },
+        { id: "strobe-left", kind: "strobe" as const, color: "#ffffff", ...at(b.min.x, c.y, c.z) },
+        { id: "strobe-right", kind: "strobe" as const, color: "#ffffff", ...at(b.max.x, c.y, c.z) },
+        { id: "landing-nose", kind: "landing" as const, color: "#fff4e0", ...at(c.x, b.min.y + (b.max.y - b.min.y) * 0.25, b.min.z) },
+      ];
+    })();
+    const landingAim: { position: THREE.Vector3; direction: THREE.Vector3; taxi: boolean; intensity: number; kind: AircraftLightKind; mode: "omni" | "directional"; coneAngle: number; color?: string }[] = [];
+    // luz/exaustão presa a nó acompanha o nó em tempo real (trem, leme, qualquer
+    // articulação/animação): posição (origem + offset local) recalculada a cada
+    // update, não congelada; `rotate` gira junto feixe/chama pela rotação do pivô
+    interface BoundFollower {
+      position: Vec3;
+      node: string;
+      nodeOffset?: Vec3;
+      sinks: ((pt: THREE.Vector3) => void)[];
+      rotate?: (delta: THREE.Quaternion) => void;
+      /** pose de REPOUSO do nó no referencial da aeronave (referência do delta) */
+      refLocalQuat?: THREE.Quaternion;
     }
+    const boundFollowers: BoundFollower[] = [];
+    // Referência = pose de repouso (articulações zeradas), NUNCA a pose do
+    // instante da montagem: capturar com o trem recolhido fazia a direção
+    // configurada girar ao baixar de novo (luz apontando para baixo).
+    const restLocalQuat = (n: THREE.Object3D): THREE.Quaternion => {
+      if (!art) return nodeLocalQuaternion(n, root);
+      root.updateWorldMatrix(true, false);
+      const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+      return rootQ.invert().multiply(art.restWorldQuaternion(n));
+    };
+    const follow = (position: Vec3, node: string, nodeOffset: Vec3 | undefined, sinks: BoundFollower["sinks"], rotate?: BoundFollower["rotate"]) => {
+      const n = nodeOf(node);
+      boundFollowers.push({
+        position, node, nodeOffset, sinks, rotate,
+        refLocalQuat: rotate && n ? restLocalQuat(n) : undefined,
+      });
+    };
+    for (const l of manifestLights) {
+      if ((l as { enabled?: boolean }).enabled === false) continue; // desligada no Inspector: não acende no voo
+      // MESMA lente HDR + halo do procedural (antes: esferinha cor ≤1 sem halo,
+      // abaixo do limiar do bloom — strobe piscava invisível)
+      const color = l.color ?? (l.kind === "nav" && /left|esq/i.test(l.id) ? "#ff2a2a" : l.kind === "nav" && /right|dir/i.test(l.id) ? "#22ff55" : undefined);
+      const mesh = aircraftLightGroup({ kind: l.kind, color, span: lightSpan, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? bulb * 1.4 : bulb, intensity: (l as { intensity?: number }).intensity, hdr: (l as { hdr?: boolean }).hdr, haloScale: (l as { halo?: number }).halo, lensScale: (l as { lensSize?: number }).lensSize });
+      mesh.position.copy(m.lights.length ? livePoint(l.position, l.node, l.nodeOffset) : v3(l.position));
+      mesh.name = `__light_${l.id}`;
+      mesh.userData.lightKind = l.kind;
+      const mode = lightModeOf(l);
+      const hideSource = l.hideSource === true;
+      // fonte invisível: sem lente/halo, só o efeito (feixe/iluminação abaixo)
+      if (hideSource) mesh.visible = false;
+      add(mesh);
+      const lightFollower = m.lights.length && l.node
+        ? (follow(l.position, l.node, l.nodeOffset, [(pt) => mesh.position.copy(pt)]), boundFollowers[boundFollowers.length - 1])
+        : null;
+      if (l.kind === "cockpit" && mode === "omni") {
+        // luz interna: lente discreta + ponto p/ o PointLight do motor (tecla L)
+        mesh.visible = false;
+        if (!hideSource) cockpitLens.push(mesh);
+        const cp = { position: mesh.position.clone(), color: l.color, intensity: (l as { intensity?: number }).intensity ?? 1 };
+        cockpitLights.push(cp);
+        if (lightFollower) lightFollower.sinks.push((pt) => cp.position.copy(pt));
+      } else if (!hideSource) {
+        // fonte invisível NÃO entra nas listas que o motor liga/desliga por
+        // visibilidade (senão o interruptor ressuscitaria a lente escondida)
+        (l.kind === "nav" ? lights.nav : l.kind === "beacon" ? lights.beacons : l.kind === "strobe" ? lights.strobes : lights.landing).push(mesh);
+      }
+      // efeito: direcional = feixe apontado (qualquer tipo); omni com fonte
+      // invisível = iluminação sem lente. Omni visível = só lente/halo, como antes.
+      if (mode === "directional" || (hideSource && l.kind !== "cockpit")) {
+        const d = lightAimVector((l as { direction?: { yaw: number; pitch: number } }).direction);
+        const aim = {
+          position: mesh.position.clone(), direction: new THREE.Vector3(d[0], d[1], d[2]),
+          taxi: l.kind === "taxi", intensity: (l as { intensity?: number }).intensity ?? 1,
+          kind: l.kind, mode, coneAngle: clampLightCone(l.coneAngle), color: l.color,
+        };
+        landingAim.push(aim);
+        if (lightFollower) {
+          // feixe acompanha posição E rotação do pivô (luz no trem que recolhe);
+          // delta já vem no referencial da aeronave, desde a pose de repouso
+          const baseDir = aim.direction.clone();
+          lightFollower.sinks.push((pt) => aim.position.copy(pt));
+          lightFollower.rotate = (delta) => {
+            aim.direction.copy(baseDir).applyQuaternion(delta).normalize();
+          };
+          const n = nodeOf(l.node);
+          if (n) lightFollower.refLocalQuat = restLocalQuat(n);
+        }
+      }
+    }
+    // pouso primeiro (feixe principal), táxi depois, demais efeitos por último
+    const aimRank = (a: (typeof landingAim)[number]) => (a.kind === "landing" ? 0 : a.kind === "taxi" ? 1 : 2);
+    landingAim.sort((a, b) => aimRank(a) - aimRank(b));
+    // nós de luz do próprio GLB (nomes padronizados do Blender) obedecem aos
+    // mesmos interruptores das procedurais: Luz_Navegacao_*, Luz_Cauda_Branca,
+    // Beacon_*, Strobe_* (e pouso/táxi quando houver)
+    const namedLights: { ob: THREE.Object3D; kind: AircraftLightKind; color?: string }[] = [];
+    scene.traverse((ob) => {
+      const n = ob.name;
+      if (!n || n.startsWith("__")) return;
+      if (/^(luz_)?navegacao_|^luz_cauda|^nav[_-]/i.test(n)) {
+        lights.nav.push(ob);
+        namedLights.push({ ob, kind: "nav", color: /esq|left/i.test(n) ? "#ff2a2a" : /dir|right/i.test(n) ? "#22ff55" : "#ffffff" });
+      } else if (/^beacon[_-]/i.test(n)) { lights.beacons.push(ob); namedLights.push({ ob, kind: "beacon" }); }
+      else if (/^strobe[_-]/i.test(n)) { lights.strobes.push(ob); namedLights.push({ ob, kind: "strobe" }); }
+      else if (/^(luz_)?(pouso|taxi|landing)[_-]/i.test(n)) { lights.landing.push(ob); namedLights.push({ ob, kind: /taxi/i.test(n) ? "taxi" : "landing" }); }
+    });
+    // halo procedural nos nós do GLB (a lente do arquivo sozinha não passa do bloom);
+    // registrado em `created` p/ o dispose liberar o material do sprite
+    root.updateMatrixWorld(true);
+    for (const { ob, kind, color } of namedLights) { ob.userData.lightKind = kind; created.push(attachLightHalo(ob, kind, color, lightSpan)); }
     const abGroups: THREE.Group[] = [];
     const nozzleGlow: THREE.Mesh[] = [];
-    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node), r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
-    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node), r: len * 0.03 * (e.scale ?? 1), ab: true }));
+    const engPts = m.engines.map((e) => ({ p: livePoint(e.position, e.node, e.nodeOffset), pos: e.position, node: e.node, nodeOffset: e.nodeOffset, r: (e.radius ?? len * 0.03) * m.scale, ab: e.afterburner ?? spec.afterburner }));
+    const abPts = m.emitters.filter((e) => e.kind === "afterburner").map((e) => ({ p: livePoint(e.position, e.node, e.nodeOffset), pos: e.position, node: e.node, nodeOffset: e.nodeOffset, r: len * 0.03 * (e.scale ?? 1), ab: true }));
     for (const e of abPts.length ? abPts : engPts) {
       if (!e.ab) continue;
       const g = new THREE.Group();
@@ -341,6 +513,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       g.visible = false;
       g.name = "__afterburner";
       add(g);
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => g.position.copy(pt)], (delta) => {
+        g.quaternion.copy(delta); // delta no referencial da aeronave, desde o repouso
+      });
       abGroups.push(g);
     }
     for (const e of engPts) {
@@ -348,6 +523,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       disc.position.copy(e.p).add(new THREE.Vector3(0, 0, 0.02));
       disc.name = "__nozzle_glow";
       add(disc);
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => disc.position.copy(pt).add(new THREE.Vector3(0, 0, 0.02))], (delta) => {
+        disc.quaternion.copy(delta);
+      });
       nozzleGlow.push(disc);
     }
 
@@ -372,9 +550,18 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
     }
 
     // pontos de efeitos: fumaça/chamas de dano saem dos emissores (ou dos motores)
-    const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => toAircraft(e.position));
+    const fxPts = m.emitters.filter((e) => e.kind === "smoke" || e.kind === "flame").map((e) => livePoint(e.position, e.node, e.nodeOffset));
     const box = new THREE.Box3().setFromObject(align);
-    const exhausts = fxPts.length ? fxPts : engPts.length ? engPts.map((e) => e.p.clone()) : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    // âncora de exaustão (heat haze, chama, rastro): pontos configurados no
+    // Inspector (emitters "afterburner") > motores detectados > fumaça > caixa
+    // âncoras de exaustão (heat haze/rastro no motor de voo) são os MESMOS
+    // Vector3 de model.exhausts: se o ponto é vinculado, o follower atualiza
+    // a âncora junto — antes era clone congelado e o efeito ficava parado
+    const exhaustSrc = abPts.length ? abPts : engPts;
+    const exhausts = exhaustSrc.length ? exhaustSrc.map((e) => e.p.clone()) : fxPts.length ? fxPts : [new THREE.Vector3(0, box.getCenter(new THREE.Vector3()).y, box.max.z)];
+    exhaustSrc.forEach((e, i) => {
+      if (e.node) follow(e.pos, e.node, e.nodeOffset, [(pt) => exhausts[i].copy(pt)]);
+    });
     const wingtips = [new THREE.Vector3(box.min.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2), new THREE.Vector3(box.max.x, (box.min.y + box.max.y) / 2, (box.min.z + box.max.z) / 2)];
 
     // trem: o motor anima o `gear` procedural por escala — aqui é um grupo neutro
@@ -400,6 +587,9 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       wingtips,
       exhausts,
       landingLight: null,
+      landingAim,
+      cockpitLights,
+      cockpitLens,
     };
 
     // ---------- montagens (armas/efeitos)
@@ -421,7 +611,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
         const list = m.emitters.filter((e) => e.kind === kind);
         if (!list.length) return null;
         const e = list[Math.abs(n) % list.length];
-        return livePoint(e.position, e.node);
+        return livePoint(e.position, e.node, e.nodeOffset);
       },
     };
 
@@ -461,6 +651,16 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
           mixer.update(dt);
         }
         if (gearNodes.length) for (const g of gearNodes) g.visible = s.gearPos > 0.05;
+        // luz/exaustão presa a nó segue o nó neste quadro (articulação/animação),
+        // na posição exata do offset local; feixe/chama giram com o pivô
+        for (const f of boundFollowers) {
+          const pt = livePoint(f.position, f.node, f.nodeOffset);
+          for (const sink of f.sinks) sink(pt);
+          if (f.rotate && f.refLocalQuat) {
+            const n = nodeOf(f.node);
+            if (n) f.rotate(nodeLocalDeltaQuaternion(n, root, f.refLocalQuat));
+          }
+        }
       },
       updateLod(cameraWorld) {
         if (!lods.length) return;
@@ -499,7 +699,7 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
             if (mm.isMesh) {
               mm.geometry.dispose();
               (mm.material as THREE.Material).dispose();
-            }
+            } else if ((x as THREE.Sprite).isSprite) ((x as THREE.Sprite).material as THREE.Material).dispose();
           });
         }
         storeMat.dispose();

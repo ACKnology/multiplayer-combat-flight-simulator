@@ -54,7 +54,6 @@ interface Mover {
   cx: number; cz: number; r: number; ang: number; speed: number; alt: number; air: boolean;
 }
 
-interface Wreck { pos: THREE.Vector3; vel: THREE.Vector3; alive: boolean }
 
 export interface PlayerState {
   pos: THREE.Vector3;
@@ -63,6 +62,8 @@ export interface PlayerState {
   heat: number;
   onGround: boolean;
   agl: number;
+  /** Paz (guerra não declarada, tecla *) ou proteção inicial: SAMs não rastreiam nem disparam. */
+  protected?: boolean;
   g: number;
   radius: number;
 }
@@ -87,7 +88,6 @@ export class WeaponSystem {
   private sams: { d: Damageable; cd: number; tracking: boolean }[] = [];
   private decoyId = 1;
   private movers: Mover[] = [];
-  private wrecks: Wreck[] = [];
   private tracerGeo = new THREE.CylinderGeometry(0.08, 0.08, 10, 5).rotateX(Math.PI / 2);
   private tracerMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(9, 6.5, 2.2) });
   private bombGeo = new THREE.CapsuleGeometry(0.21, 1.5, 4, 10).rotateX(Math.PI / 2);
@@ -249,13 +249,15 @@ export class WeaponSystem {
         id: `drone-${i}`, name: `DRONE HOSTIL ${i + 1}`, kind: "drone", team: "hostile", center: new THREE.Vector3(),
         radius: 5.5, hp: 40, points: 500, heat: 1, respawnMs: 50000,
         onDestroyed: () => {
-          g.visible = false;
           this.fx.explosion(d.center.clone(), 9);
-          const w: Wreck = { pos: d.center.clone(), vel: new THREE.Vector3(0, -5, 0), alive: true };
-          this.wrecks.push(w);
-          this.fx.burn(w.pos, 2.5, 20000, () => (w.alive ? w.pos : null));
+          const vel = new THREE.Vector3(0, 0, -1).applyQuaternion(g.quaternion).multiplyScalar(45);
+          vel.y = -4;
+          this.fx.dropWreck({
+            obj: g, pos: d.center.clone(), vel, quat: g.quaternion, span: 10,
+            onImpact: (at) => this.registry.explode(at, 26, 120, "blast", false, performance.now()),
+          });
         },
-        onRespawn: () => { g.visible = true; },
+        onRespawn: () => { this.fx.cancelWreck(g); g.visible = true; },
       });
       this.movers.push({ d, obj: g, cx: tc.x, cz: tc.z, r: 1800 + i * 700, ang: i * 2.1, speed: 45 / (1800 + i * 700), alt, air: true });
     }
@@ -474,6 +476,12 @@ export class WeaponSystem {
     this.cb.onThreat(`⚠ ${d.name} lançou um míssil ${type === "ir" ? "IR (calor) — solte FLARES (Z)" : "guiado por RADAR — solte CHAFF (N)"}!`);
   }
 
+  /** Cessar-fogo: SAMs param de rastrear e mísseis já em voo perdem a guiagem. */
+  standDown() {
+    for (const s of this.sams) s.tracking = false;
+    for (const t of this.threats) t.lost = true;
+  }
+
   private removeThreat(i: number) {
     this.scene.remove(this.threats[i].mesh);
     this.threats.splice(i, 1);
@@ -485,8 +493,8 @@ export class WeaponSystem {
       s.tracking = false;
       if (!s.d.alive || !player.alive) continue;
       const dist = s.d.center.distanceTo(player.pos);
-      s.tracking = dist < 8000 && !player.onGround && player.agl > 25;
-      s.cd -= dt;
+      s.tracking = dist < 8000 && !player.onGround && player.agl > 25 && !player.protected;
+      if (s.tracking) s.cd -= dt; // em paz/protegido o cooldown congela (sem tiro instantâneo ao declarar guerra)
       if (s.tracking && s.cd <= 0 && dist > 700) {
         s.cd = 13 + Math.random() * 8;
         this.launchThreat(s.d, Math.random() < 0.5 ? "ir" : "radar");
@@ -598,17 +606,6 @@ export class WeaponSystem {
         m.d.center.set(x, y + (m.d.half?.y ?? 4), z);
       }
     }
-    for (const w of this.wrecks) {
-      if (!w.alive) continue;
-      w.vel.y -= 9.81 * dt;
-      w.pos.addScaledVector(w.vel, dt);
-      const gy = groundHeight(w.pos.x, w.pos.z);
-      if (w.pos.y <= gy) {
-        w.alive = false;
-        this.fx.explosion(w.pos.clone().setY(gy + 2), 12, { groundY: gy });
-      }
-    }
-    this.wrecks = this.wrecks.filter((w) => w.alive);
 
     this.updateDecoys(dt);
     this.updateThreats(dt, now, player);

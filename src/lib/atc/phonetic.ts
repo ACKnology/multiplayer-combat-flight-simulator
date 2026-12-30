@@ -56,6 +56,10 @@ export function icaoSpeech(text: string): string {
   // QNH / pressão com dígitos
   out = out.replace(/\bQ\s?N\s?H\s+(\d{3,4})\b/gi, (_m, d: string) => `Q N H ${digitsToWords(d)}`);
 
+  // pista com lado: 10L → "um zero esquerda", 28R → "dois oito direita", 02C → centro
+  out = out.replace(/\b(\d{2})([LRC])\b/g, (_m, d: string, side: string) =>
+    `${digitsToWords(d)} ${side === "L" ? "esquerda" : side === "R" ? "direita" : "centro"}`);
+
   // frequências (118.10 / 121.90 / 132.75)
   out = out.replace(/\b(\d{2,3})\.(\d{2})\b/g, (_m, a: string, b: string) => `${digitsToWords(a)} ponto ${digitsToWords(b)}`);
 
@@ -102,6 +106,8 @@ export function icaoCallsign(callsign: string): string {
       const mixed = part.match(/^([A-Za-z]{3,4})(\d{1,4})$/);
       if (mixed) return `${lettersToPhonetic(mixed[1])} ${digitsToWords(mixed[2])}`;
       if (/^[A-Z]{3,4}$/.test(part)) return lettersToPhonetic(part);
+      // matrícula: PT-SOL → "Papa Tango Sierra Oscar Lima"
+      if (/^[A-Z]{2}-[A-Z]{3}$/.test(part)) return lettersToPhonetic(part.replace("-", ""));
       // palavra comum (com acento ou não) → capitalização natural para a leitura
       return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
     })

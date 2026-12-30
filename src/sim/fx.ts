@@ -1,5 +1,6 @@
 import * as THREE from "three";
-import type { Quality } from "./terrain";
+import { groundHeight, isWater, type Quality } from "./terrain";
+import { terrainGradient, slopeSlideAccel } from "./flightModel";
 import type { Scars } from "./scars";
 
 function canvasTex(size: number, draw: (c: CanvasRenderingContext2D, s: number) => void): THREE.CanvasTexture {
@@ -125,6 +126,7 @@ export class ParticleLayer {
         attribute vec3 iPos; attribute float iSize; attribute vec4 iCol; attribute float iRot;
         varying vec2 vUv; varying vec4 vCol;
         #include <fog_pars_vertex>
+        #include <logdepthbuf_pars_vertex>
         void main() {
           vUv = uv; vCol = iCol;
           vec4 mvPosition = modelViewMatrix * vec4(iPos, 1.0);
@@ -132,13 +134,16 @@ export class ParticleLayer {
           vec2 p = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
           mvPosition.xy += p * iSize;
           gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
           #include <fog_vertex>
         }`,
       fragmentShader: /* glsl */ `
         uniform sampler2D map; uniform vec3 tint; uniform float opacity;
         varying vec2 vUv; varying vec4 vCol;
         #include <fog_pars_fragment>
+        #include <logdepthbuf_pars_fragment>
         void main() {
+          #include <logdepthbuf_fragment>
           vec4 t = texture2D(map, vUv);
           gl_FragColor = vec4(vCol.rgb * t.rgb * tint, vCol.a * t.a * opacity);
           if (gl_FragColor.a < 0.004) discard;
@@ -220,6 +225,116 @@ interface Emitter {
 
 const R = (a: number, b: number) => a + Math.random() * (b - a);
 
+interface RibbonOpts { color: [number, number, number]; life: number; width0: number; width1: number; alpha: number; spacing: number; max: number }
+
+/** Fita contínua semitransparente (condensação / fumaça de exaustão) — sem bolotinhas. */
+class CondensationRibbon {
+  readonly mesh: THREE.Mesh;
+  private o: RibbonOpts;
+  private pts: { p: THREE.Vector3; side: THREE.Vector3; age: number; str: number }[] = [];
+  private posAttr: THREE.BufferAttribute;
+  private alphaAttr: THREE.BufferAttribute;
+  private edgeAttr: THREE.BufferAttribute;
+  constructor(o: RibbonOpts = { color: [1.05, 1.06, 1.08], life: 1.7, width0: 0.22, width1: 1.72, alpha: 0.55, spacing: 1.2, max: 140 }) {
+    this.o = o;
+    const geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2 * 3), 3);
+    this.alphaAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
+    this.edgeAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
+    for (let i = 0; i < o.max; i++) { this.edgeAttr.setX(i * 2, -1); this.edgeAttr.setX(i * 2 + 1, 1); }
+    const idx: number[] = [];
+    for (let i = 0; i < o.max - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+    geo.setIndex(idx);
+    geo.setAttribute("position", this.posAttr);
+    geo.setAttribute("aAlpha", this.alphaAttr);
+    geo.setAttribute("aEdge", this.edgeAttr);
+    geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      vertexShader: "attribute float aAlpha; attribute float aEdge; varying float vA; varying float vE;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
+      uniforms: { uColor: { value: new THREE.Vector3(...o.color) } },
+      fragmentShader: "uniform vec3 uColor; varying float vA; varying float vE;\n#include <logdepthbuf_pars_fragment>\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); gl_FragColor=vec4(uColor, vA*edge*edge); }",
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 5;
+  }
+  /** head=null: só envelhece a cauda. side: direção lateral da fita (normalizada). */
+  push(head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing = this.o.spacing) {
+    if (head && strength > 0.02) {
+      const last = this.pts[0];
+      if (!last || last.p.distanceToSquared(head) > spacing * spacing) {
+        this.pts.unshift({ p: head.clone(), side: side.clone(), age: 0, str: strength });
+        if (this.pts.length > this.o.max) this.pts.pop();
+      } else { last.str = Math.max(last.str, strength); }
+    }
+  }
+  update(dt: number) {
+    const LIFE = this.o.life;
+    for (let i = this.pts.length - 1; i >= 0; i--) { this.pts[i].age += dt; if (this.pts[i].age > LIFE) this.pts.splice(i, 1); }
+    const n = this.pts.length;
+    for (let i = 0; i < n; i++) {
+      const q = this.pts[i], k = q.age / LIFE;
+      const w = this.o.width0 + k * (this.o.width1 - this.o.width0);
+      const a = q.str * this.o.alpha * Math.pow(1 - k, 1.4) * Math.min(1, q.age * 6 + 0.25);
+      this.posAttr.setXYZ(i * 2, q.p.x - q.side.x * w, q.p.y - q.side.y * w, q.p.z - q.side.z * w);
+      this.posAttr.setXYZ(i * 2 + 1, q.p.x + q.side.x * w, q.p.y + q.side.y * w, q.p.z + q.side.z * w);
+      this.alphaAttr.setX(i * 2, a); this.alphaAttr.setX(i * 2 + 1, a);
+    }
+    this.mesh.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6));
+    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true;
+    this.mesh.visible = n > 1;
+  }
+}
+
+export interface WreckOpts {
+  /** modelo 3D adotado pelo destroço (some no impacto; onDone devolve ao dono/pool). null = carcaça genérica escurecida. */
+  obj?: THREE.Object3D | null;
+  /** posição inicial — usada por referência (o destroço a atualiza); passe clone se não quiser compartilhar */
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  quat?: THREE.Quaternion;
+  span: number;
+  /** explosão de impacto já disparada pelo FX; aqui entra dano em área etc. */
+  onImpact?: (at: THREE.Vector3, groundY: number, water: boolean, speed: number) => void;
+  onDone?: () => void;
+  /** peça desprendida: cai girando SEM fogo/explosão (só splash/poeira no impacto) */
+  quiet?: boolean;
+  /** tamanho da explosão ao bater no solo, pela velocidade de impacto e
+   *  pelo combustível (damageModel.explosionSize); 0 = NÃO explode —
+   *  despedaça com fogo/fumaça (ou splash, na água). Omitido = legado. */
+  impactBlast?: (speed: number, water: boolean) => number;
+  /** intensidade do incêndio do destroço 0..1 quando não explode */
+  fire?: number;
+}
+
+interface WreckBody {
+  obj: THREE.Object3D; own: boolean; pos: THREE.Vector3; vel: THREE.Vector3;
+  quat: THREE.Quaternion; axis: THREE.Vector3; spin: number; span: number;
+  acc: number; age: number; minor: boolean; quiet?: boolean;
+  onImpact?: WreckOpts["onImpact"]; onDone?: () => void;
+  /** já bateu e está deslizando/rolando morro abaixo (plano inclinado) */
+  sliding?: boolean; slideT?: number;
+  impactBlast?: WreckOpts["impactBlast"]; fire?: number;
+}
+
+const MAX_WRECKS = 6; // destroços principais simultâneos (performance)
+const wreckMat = new THREE.MeshStandardMaterial({ color: 0x1a1714, roughness: 0.95, metalness: 0.3 });
+const chunkGeo = new THREE.BoxGeometry(1, 0.45, 1.6);
+
+/** carcaça genérica escurecida (fuselagem + asa) quando não dá para adotar o modelo */
+function genericWreck(span: number): THREE.Group {
+  const g = new THREE.Group();
+  const fus = new THREE.Mesh(new THREE.CapsuleGeometry(span * 0.07, span * 0.62, 4, 8).rotateX(Math.PI / 2), wreckMat);
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(span, span * 0.02, span * 0.16), wreckMat);
+  wing.position.z = span * 0.05;
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(span * 0.34, span * 0.02, span * 0.1), wreckMat);
+  tail.position.z = span * 0.38;
+  g.add(fus, wing, tail);
+  g.traverse((o) => { if ((o as THREE.Mesh).isMesh) o.castShadow = true; });
+  return g;
+}
+
 export class FX {
   readonly fire: ParticleLayer;
   readonly smoke: ParticleLayer;
@@ -232,6 +347,9 @@ export class FX {
   private ringGeo = new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2);
   private rings: { m: THREE.Mesh; t: number; max: number; size: number }[] = [];
   private emitters: Emitter[] = [];
+  private ribbons: CondensationRibbon[] = [];
+  private exhaustRibbons: CondensationRibbon[] = [];
+  private wrecks: WreckBody[] = [];
   private maxDecals: number;
 
   constructor(scene: THREE.Scene, quality: Quality) {
@@ -271,19 +389,20 @@ export class FX {
 
   explosion(p: THREE.Vector3, size: number, o: { groundY?: number; water?: boolean } = {}) {
     this.flash(p, size);
+    const nS = size > 70 ? 1.9 : size > 42 ? 1.45 : 1; // explosãozona: mais partículas, não só maiores
     // núcleo
     this.fire.spawn({ x: p.x, y: p.y, z: p.z, life: 0.2, s0: size * 1.1, s1: size * 2.4, c0: [9, 7, 5, 1], c1: [3, 1.5, 0.6, 0] });
     // bola de fogo
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.2, 0.9) * size);
+    for (let i = 0; i < 32 * nS; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.2, 1.0) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) * 0.8 + size * 0.15, vz: v.z,
-        life: R(0.5, 1.15), s0: size * R(0.35, 0.6), s1: size * R(1.0, 1.7),
+        life: R(0.7, 1.6), s0: size * R(0.4, 0.75), s1: size * R(1.3, 2.3),
         c0: [5, 2.4, 0.7, 1], c1: [1.4, 0.25, 0.05, 0], drag: 2.2,
       });
     }
     // brasas
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 34 * nS; i++) {
       const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.6, 1.6) * size);
       this.fire.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.4, vz: v.z, life: R(0.9, 2.0),
@@ -291,18 +410,18 @@ export class FX {
       });
     }
     // fumaça
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.1, 0.45) * size);
+    for (let i = 0; i < 32 * nS; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.1, 0.5) * size);
       const g = R(0.08, 0.16);
       this.smoke.spawn({
         x: p.x + v.x * 0.5, y: p.y + v.y * 0.5, z: p.z + v.z * 0.5, vx: v.x, vy: Math.abs(v.y) * 0.5 + size * 0.12, vz: v.z,
-        life: R(3, 6.5), s0: size * R(0.5, 0.8), s1: size * R(2.2, 3.4), c0: [g, g * 0.95, g * 0.9, 0.85], c1: [0.42, 0.4, 0.38, 0],
+        life: R(4, 9), s0: size * R(0.6, 1.0), s1: size * R(2.8, 4.4), c0: [g, g * 0.95, g * 0.9, 0.85], c1: [0.42, 0.4, 0.38, 0],
         drag: 0.7, grav: -1.2,
       });
     }
     // destroços
-    for (let i = 0; i < 16; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.5, 1.4) * size);
+    for (let i = 0; i < 40 * nS; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(R(0.5, 1.7) * size);
       this.smoke.spawn({
         x: p.x, y: p.y, z: p.z, vx: v.x, vy: Math.abs(v.y) + size * 0.5, vz: v.z, life: R(1.4, 2.6),
         s0: R(0.5, 1.6), s1: R(0.4, 1.2), c0: [0.05, 0.045, 0.04, 1], c1: [0.05, 0.045, 0.04, 0.9], grav: 9.8, drag: 0.15, rotV: R(-6, 6),
@@ -353,10 +472,102 @@ export class FX {
     }
   }
 
+  /**
+   * SPLASH de água (queda/amerissagem): coluna branca enorme proporcional
+   * à intensidade (0..1), sem fogo — cair na água não explode.
+   */
+  splash(p: THREE.Vector3, size: number, intensity: number) {
+    const n = Math.round(18 + intensity * 46);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, rr = Math.random() * size * 0.45;
+      this.smoke.spawn({
+        x: p.x + Math.cos(a) * rr, y: p.y, z: p.z + Math.sin(a) * rr,
+        vx: Math.cos(a) * R(1, 6) * (0.4 + intensity) + R(-2, 2),
+        vy: R(6, 15) * (0.45 + intensity * 1.15),
+        vz: Math.sin(a) * R(1, 6) * (0.4 + intensity) + R(-2, 2),
+        life: R(1.2, 2.6), s0: size * R(0.16, 0.34), s1: size * R(0.55, 1.05),
+        c0: [2.3, 2.4, 2.5, 0.92], c1: [1.65, 1.75, 1.85, 0], grav: 9.8, drag: 0.32,
+      });
+    }
+    // névoa baixa espalhando
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      this.smoke.spawn({
+        x: p.x, y: p.y + 0.6, z: p.z,
+        vx: Math.cos(a) * size * (0.7 + intensity), vy: R(0.5, 2), vz: Math.sin(a) * size * (0.7 + intensity),
+        life: R(1.6, 2.8), s0: size * 0.35, s1: size * 1.25,
+        c0: [1.9, 2.0, 2.1, 0.55], c1: [1.6, 1.7, 1.8, 0], drag: 1.5,
+      });
+    }
+  }
+
+  /** estilhaços/fragmentos de quebra estrutural (sem fogo) */
+  breakBurst(p: THREE.Vector3, size: number, vel: THREE.Vector3) {
+    for (let i = 0; i < 14; i++) {
+      this.smoke.spawn({
+        x: p.x, y: p.y, z: p.z,
+        vx: vel.x * 0.7 + R(-9, 9), vy: vel.y * 0.5 + R(-2, 7), vz: vel.z * 0.7 + R(-9, 9),
+        life: R(0.9, 2.0), s0: R(0.35, 1.1) * size * 0.14, s1: R(0.3, 0.8),
+        c0: [0.32, 0.33, 0.35, 1], c1: [0.2, 0.2, 0.2, 0.85], grav: 9.8, drag: 0.25, rotV: R(-9, 9),
+      });
+    }
+    this.spark(p);
+  }
+
   /** rastro de míssil */
   trail(p: THREE.Vector3) {
     this.smoke.spawn({ x: p.x, y: p.y, z: p.z, vx: R(-0.5, 0.5), vy: R(0, 1), vz: R(-0.5, 0.5), life: R(2.2, 3.4), s0: 1.4, s1: R(6, 9), c0: [2.0, 2.0, 2.0, 0.55], c1: [1.4, 1.4, 1.45, 0], drag: 0.5 });
     this.fire.spawn({ x: p.x, y: p.y, z: p.z, life: 0.07, s0: 1.8, s1: 0.8, c0: [9, 5, 2, 1], c1: [4, 1, 0.2, 0] });
+  }
+
+  /** condensação em linha numa ponta de asa (idx 0/1); head=null apaga suave */
+  condensation(idx: number, head: THREE.Vector3 | null, side: THREE.Vector3, strength: number) {
+    while (this.ribbons.length <= idx) { const r = new CondensationRibbon(); this.ribbons.push(r); this.scene.add(r.mesh); }
+    this.ribbons[idx].push(head, side, strength);
+  }
+
+  /**
+   * Rastro contínuo e suave de fumaça marrom de queima de combustível atrás
+   * da exaustão (fita cruzada: duas fitas por exaustão, sem bolotinhas).
+   * Fica no caminho percorrido e dissipa em ~8 s. strength ~0..1.6 conforme
+   * empuxo/potência; widthScale acompanha o porte da turbina.
+   */
+  exhaustTrail(idx: number, head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing: number, widthScale = 1) {
+    while (this.exhaustRibbons.length <= idx) {
+      const r = new CondensationRibbon({ color: [0.32, 0.24, 0.16], life: 8, width0: 0.35 * widthScale, width1: 5.5 * widthScale, alpha: 0.16, spacing: 2.5, max: 240 });
+      this.exhaustRibbons.push(r);
+      this.scene.add(r.mesh);
+    }
+    this.exhaustRibbons[idx].push(head, side, strength, spacing);
+  }
+
+  /** vaporzinho branco leve do pneu no toque do pouso (intensity 0..1) */
+  tireSmoke(p: THREE.Vector3, intensity: number, back: THREE.Vector3) {
+    const n = Math.round(2 + intensity * 6);
+    for (let i = 0; i < n; i++) {
+      this.smoke.spawn({
+        x: p.x + R(-0.5, 0.5), y: p.y + R(0, 0.35), z: p.z + R(-0.5, 0.5),
+        vx: back.x * R(2, 7) + R(-1.5, 1.5), vy: R(0.6, 2.2), vz: back.z * R(2, 7) + R(-1.5, 1.5),
+        life: R(0.55, 1.1), s0: R(0.5, 0.9), s1: R(1.6, 2.8) * (0.6 + intensity * 0.6),
+        c0: [1.6, 1.6, 1.6, 0.2 + intensity * 0.3], c1: [1.35, 1.35, 1.35, 0], drag: 1.1,
+      });
+    }
+  }
+
+  /**
+   * Poeira marrom levantada do solo pelo jato/pressão das asas.
+   * Vida LONGA (4–8 s) e arrasto baixo: a nuvem fica suspensa onde foi
+   * levantada e dissipa devagar, como poeira de verdade — não some rápido.
+   */
+  groundDust(p: THREE.Vector3, vel: THREE.Vector3, intensity: number) {
+    const g = R(0.8, 1.15);
+    this.smoke.spawn({
+      x: p.x, y: p.y, z: p.z,
+      vx: vel.x + R(-2, 2), vy: R(0.25, 1.3) * (0.5 + intensity), vz: vel.z + R(-2, 2),
+      life: R(4, 8), s0: R(1.8, 3.2), s1: R(8, 14) * (0.7 + intensity * 0.55),
+      c0: [0.36 * g, 0.27 * g, 0.17 * g, 0.15 + intensity * 0.3], c1: [0.42 * g, 0.34 * g, 0.23 * g, 0],
+      drag: 0.42,
+    });
   }
 
   /** fumaça genérica (motor danificado, vórtices, etc.) */
@@ -371,6 +582,197 @@ export class FX {
   /** foco de incêndio persistente */
   burn(p: THREE.Vector3, size: number, ms: number, follow?: () => THREE.Vector3 | null, smokeOnly = false) {
     this.emitters.push({ pos: p.clone(), until: performance.now() + ms, size, acc: 0, smokeOnly, follow });
+  }
+
+  /** coluna de fumaça densa e persistente (impacto no solo) */
+  smokeColumn(p: THREE.Vector3, size: number, burnMs = 45000) {
+    this.burn(p.clone(), Math.max(3, size * 0.55), burnMs);
+    for (let i = 0; i < 26; i++) {
+      const g = R(0.05, 0.13);
+      this.smoke.spawn({
+        x: p.x + R(-0.25, 0.25) * size, y: p.y + R(0, 0.4) * size, z: p.z + R(-0.25, 0.25) * size,
+        vx: R(-2, 2) + 1.5, vy: R(7, 17), vz: R(-2, 2),
+        life: R(8, 15), s0: size * R(0.5, 0.9), s1: size * R(2.6, 4.2),
+        c0: [g, g, g, 0.9], c1: [0.36, 0.35, 0.34, 0], drag: 0.22, grav: -0.55,
+      });
+    }
+  }
+
+  /**
+   * Destroço em queda: aeronave destruída no céu não some — explode, cai
+   * pegando fogo com rastro de fumaça bem longo, tombando, e ao bater no
+   * chão explode de novo (bem grande) com coluna de fumaça persistente.
+   * Vale para jogador, IA, ADS-B, remoto e drone (modelo adotado ou genérico).
+   */
+  dropWreck(o: WreckOpts) {
+    const mains = this.wrecks.filter((w) => !w.minor);
+    if (mains.length >= MAX_WRECKS) this.finishWreck(mains[0], false);
+    const own = !o.obj;
+    const obj = o.obj ?? genericWreck(o.span);
+    if (own) this.scene.add(obj);
+    obj.visible = true;
+    obj.position.copy(o.pos);
+    const quat = o.quat?.clone() ?? obj.quaternion.clone();
+    obj.quaternion.copy(quat);
+    this.wrecks.push({
+      obj, own, pos: o.pos, vel: o.vel.clone(), quat,
+      axis: new THREE.Vector3().randomDirection(),
+      spin: R(0.7, 1.9) * (Math.random() < 0.5 ? -1 : 1),
+      span: o.span, acc: 0, age: 0, minor: !!o.quiet, quiet: o.quiet, onImpact: o.onImpact, onDone: o.onDone,
+      impactBlast: o.impactBlast, fire: o.fire,
+    });
+    if (o.quiet) return; // peça solta: sem pedaços extras nem rastro de fogo
+    // pedaços menores se soltando (asa/motor) com rastro próprio
+    for (let i = 0; i < 4; i++) {
+      const chunk = new THREE.Mesh(chunkGeo, wreckMat);
+      const cs = o.span * R(0.1, 0.22);
+      chunk.scale.setScalar(cs);
+      chunk.castShadow = true;
+      const cp = o.pos.clone().add(new THREE.Vector3().randomDirection().multiplyScalar(o.span * 0.25));
+      chunk.position.copy(cp);
+      this.scene.add(chunk);
+      this.wrecks.push({
+        obj: chunk, own: true, pos: cp,
+        vel: o.vel.clone().multiplyScalar(R(0.75, 1.02)).add(new THREE.Vector3().randomDirection().multiplyScalar(R(4, 14))),
+        quat: new THREE.Quaternion().random(), axis: new THREE.Vector3().randomDirection(),
+        spin: R(2, 5), span: cs * 2, acc: Math.random() * 4, age: 0, minor: true,
+      });
+    }
+  }
+
+  /** cancela o destroço desse objeto sem explosão (ex.: dono renasceu antes do impacto) */
+  cancelWreck(obj: THREE.Object3D) {
+    const w = this.wrecks.find((x) => x.obj === obj);
+    if (w) this.finishWreck(w, false);
+  }
+
+  private finishWreck(w: WreckBody, impact: boolean) {
+    const i = this.wrecks.indexOf(w);
+    if (i >= 0) this.wrecks.splice(i, 1);
+    if (impact) this.impactEffects(w);
+    if (w.own) this.scene.remove(w.obj);
+    else w.obj.visible = false;
+    w.onDone?.();
+  }
+
+  /** explosão/fogo/splash/poeira do impacto (sem remover o corpo: em
+   *  encosta ele ainda desliza morro abaixo depois disto) */
+  private impactEffects(w: WreckBody) {
+      const gy = groundHeight(w.pos.x, w.pos.z);
+      const water = isWater(w.pos.x, w.pos.z);
+      const at = w.pos.clone().setY(gy + Math.max(1.5, w.span * 0.1));
+      if (w.quiet) {
+        // peça que caiu: splash se for água, poeira se for terra — sem explosão
+        if (water) this.splash(at, Math.max(3, w.span * 0.8), 0.4);
+        else this.dust(at, false);
+      } else if (w.minor) {
+        this.explosion(at, Math.max(4, w.span * 0.7), water ? { water: true } : { groundY: gy });
+      } else if (w.impactBlast) {
+        // desfecho proporcional a velocidade × combustível (damageModel):
+        // explosãozona quando condizente; senão despedaça com fogo/fumaça;
+        // na água, splash — nunca explode
+        const blast = water ? 0 : w.impactBlast(w.vel.length(), water);
+        if (blast > 0) {
+          this.explosion(at, blast, { groundY: gy });
+          this.explosion(at.clone().add(new THREE.Vector3(R(-6, 6), w.span * 0.25, R(-6, 6))), blast * 0.55, { groundY: gy });
+          this.smokeColumn(at, Math.max(12, blast * 0.7), 65000);
+          this.burn(at, Math.max(4, w.span * 0.35), 55000);
+        } else if (water) {
+          this.splash(at, Math.max(10, w.span * 0.9), 0.85);
+        } else {
+          const fire = w.fire ?? 0.7;
+          this.dust(at, false);
+          this.breakBurst(at, w.span * 1.2, w.vel);
+          if (fire > 0.08) this.burn(at, Math.max(2.5, w.span * (0.14 + fire * 0.3)), 30000 + fire * 35000);
+          this.smokeColumn(at, Math.max(7, w.span * (0.4 + fire * 0.7)), 30000 + fire * 35000);
+        }
+      } else {
+        // legado (sem classificação): explosão bem grande + muita fumaça
+        this.explosion(at, Math.max(20, w.span * 1.5), water ? { water: true } : { groundY: gy });
+        this.explosion(at.clone().add(new THREE.Vector3(R(-6, 6), w.span * 0.25, R(-6, 6))), Math.max(14, w.span * 1.0), water ? { water: true } : { groundY: gy });
+        if (!water) this.smokeColumn(at, Math.max(10, w.span * 0.8), 55000);
+        else this.burn(at, 5, 25000);
+      }
+      w.onImpact?.(at, gy, water, w.vel.length());
+  }
+
+  /** destroço/peça apoiado em encosta: g·sinθ morro abaixo − atrito,
+   *  rolando, seguindo o terreno, até o atrito segurar (ou sair da encosta) */
+  private slideWreck(w: WreckBody, dt: number) {
+    w.slideT = (w.slideT ?? 0) + dt;
+    const { gx, gz } = terrainGradient(groundHeight, w.pos.x, w.pos.z, 3);
+    const mu = w.quiet ? 0.38 : 0.45; // peça solta desliza um pouco mais
+    const acc = slopeSlideAccel(gx, gz, w.vel.x, w.vel.z, mu);
+    const sp0 = Math.hypot(w.vel.x, w.vel.z);
+    if ((!acc.sliding && sp0 < 0.4) || (w.slideT ?? 0) > 14 || isWater(w.pos.x, w.pos.z)) {
+      this.finishWreck(w, false); // assentou: some como antes (fogo fica no impacto)
+      return;
+    }
+    w.vel.x += acc.ax * dt;
+    w.vel.z += acc.az * dt;
+    w.vel.y = 0;
+    const sp = Math.hypot(w.vel.x, w.vel.z);
+    if (sp > 20) { w.vel.x *= 20 / sp; w.vel.z *= 20 / sp; } // tombamento não vira trenó
+    w.pos.x += w.vel.x * dt;
+    w.pos.z += w.vel.z * dt;
+    w.pos.y = groundHeight(w.pos.x, w.pos.z) + Math.max(0.6, w.span * 0.07);
+    if (sp > 0.1) {
+      // rola em torno do eixo horizontal perpendicular ao movimento
+      const axis = new THREE.Vector3(w.vel.z / sp, 0, -w.vel.x / sp);
+      const radius = Math.max(0.6, w.span * 0.12);
+      w.quat.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, (sp * dt) / radius));
+    }
+    w.obj.position.copy(w.pos);
+    w.obj.quaternion.copy(w.quat);
+    if (!w.quiet && sp > 1) this.flame(w.pos, Math.max(1.2, w.span * 0.18));
+    if (sp > 2.5 && Math.random() < dt * 8) this.dust(w.pos, false);
+  }
+
+  private updateWrecks(dt: number) {
+    for (const w of [...this.wrecks]) {
+      if (!this.wrecks.includes(w)) continue; // já finalizado por callback/cap
+      w.age += dt;
+      if (w.sliding) { this.slideWreck(w, dt); continue; }
+      // gravidade + arrasto (velocidade terminal ~75 m/s, horizontal sangra)
+      w.vel.y = Math.max(-78, w.vel.y - 9.81 * dt);
+      const damp = Math.exp(-(w.minor ? 0.22 : 0.1) * dt);
+      w.vel.x *= damp; w.vel.z *= damp;
+      w.pos.addScaledVector(w.vel, dt);
+      w.quat.multiply(new THREE.Quaternion().setFromAxisAngle(w.axis, w.spin * dt));
+      w.obj.position.copy(w.pos);
+      w.obj.quaternion.copy(w.quat);
+      // fogo + rastro de fumaça bem longo (partículas de vida longa, por distância)
+      if (!w.quiet) w.acc += w.vel.length() * dt;
+      const step = w.minor ? 7 : Math.max(2.6, w.span * 0.11);
+      while (w.acc >= step) {
+        w.acc -= step;
+        const g = R(0.05, 0.12);
+        this.smoke.spawn({
+          x: w.pos.x + R(-0.06, 0.06) * w.span, y: w.pos.y + R(-0.04, 0.08) * w.span, z: w.pos.z + R(-0.06, 0.06) * w.span,
+          vx: w.vel.x * 0.06 + R(-1, 1), vy: R(0.5, 2.5), vz: w.vel.z * 0.06 + R(-1, 1),
+          life: R(9, 15), s0: Math.max(1.6, w.span * 0.2), s1: Math.max(7, w.span * 1.15),
+          c0: [g, g * 0.97, g * 0.94, 0.82], c1: [0.4, 0.39, 0.38, 0], drag: 0.32, grav: -0.22,
+        });
+        this.flame(w.pos, Math.max(1.6, w.span * 0.24));
+        if (!w.minor) this.flame(w.pos, Math.max(1.2, w.span * 0.16));
+      }
+      const gy = groundHeight(w.pos.x, w.pos.z);
+      if (w.pos.y <= gy + Math.max(0.6, w.span * 0.07) || w.age > 180) {
+        // PLANO INCLINADO: em encosta (não água, inclinação de verdade) o
+        // destroço/peça não fica grudado no ponto do impacto — dispara os
+        // efeitos do impacto e desliza/rola morro abaixo até assentar.
+        const { gx, gz } = terrainGradient(groundHeight, w.pos.x, w.pos.z, 3);
+        if (w.age <= 180 && !isWater(w.pos.x, w.pos.z) && Math.hypot(gx, gz) > 0.12) {
+          this.impactEffects(w);
+          w.sliding = true;
+          w.slideT = 0;
+          w.vel.y = 0;
+          w.vel.x *= 0.35; w.vel.z *= 0.35; // impacto come a maior parte
+          w.pos.y = gy + Math.max(0.6, w.span * 0.07);
+          w.obj.position.copy(w.pos);
+        } else this.finishWreck(w, true);
+      }
+    }
   }
 
   update(dt: number) {
@@ -427,6 +829,9 @@ export class FX {
         this.rings.splice(i, 1);
       }
     }
+    for (const r of this.ribbons) r.update(dt);
+    for (const r of this.exhaustRibbons) r.update(dt);
+    this.updateWrecks(dt);
     this.fire.update(dt);
     this.smoke.update(dt);
   }

@@ -1,9 +1,15 @@
 import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
+import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 
 export type Quality = "low" | "medium" | "high";
 
-export interface FlatZone { cx: number; cz: number; ux: number; uz: number; halfLen: number; halfWid: number }
+export interface FlatZone {
+  cx: number; cz: number; ux: number; uz: number; halfLen: number; halfWid: number;
+  /** altura do platô em relação à elevação do aeroporto principal (m);
+   *  0/ausente = aeroporto principal, outro valor = aeroporto vizinho */
+  level?: number;
+}
 
 // ---- amostrador global (usado por física, armas, IA) ----
 let active: Terrain | null = null;
@@ -20,6 +26,17 @@ export function groundHeight(x: number, z: number): number {
   return active ? active.height(x, z) : 0;
 }
 export function isWater(x: number, z: number): boolean { return active ? active.isWater(x, z) : false; }
+
+/** Terra (fora do oceano) nunca fica abaixo disto (m MSL): praias e baixadas
+ *  ficam claramente acima do plano da água, sem afundar nem disputar o depth buffer. */
+export const LAND_MIN_M = 1.5;
+/** Rampa visual da plataforma continental: -SHELF_TOP na linha da costa até
+ *  -SHELF_DEPTH a SHELF_RUN metros mar adentro. */
+const SHELF_TOP = 6, SHELF_DEPTH = 40, SHELF_RUN = 400;
+/** Máscara de oceano: grade em torno do jogador. */
+const MASK_CELL = 200, MASK_HALF = 50000, MASK_N = (MASK_HALF * 2) / MASK_CELL;
+/** semente segura de oceano aberto (batimetria claramente negativa) */
+const OCEAN_SEED_M = -5;
 
 const smooth = (e0: number, e1: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
@@ -64,11 +81,19 @@ export class Terrain {
   private grid: Float32Array | null = null;
   private gridN = 0;
   private gridSize = 0;
+  // máscara de oceano (modo mapa): 1 = oceano conectado ao mar aberto
+  private mask: Uint8Array | null = null;
+  /** distância (m) até a terra mais próxima, só para células de oceano */
+  private shoreDist: Float32Array | null = null;
+  private maskCx = 0;
+  private maskCz = 0;
+  private maskVersion = -1;
+  private maskAt = 0;
 
   constructor(o: { frame: GeoFrame; elevM: number; zones: FlatZone[]; provider: MapProvider; quality: Quality; anisotropy: number }) {
     this.frame = o.frame;
     this.elevM = o.elevM;
-    this.zones = o.zones;
+    this.zones = [...o.zones, ...nearbyFlatZones(o.frame, o.elevM)];
     this.provider = o.provider;
     this.quality = o.quality;
     this.anisotropy = o.anisotropy;
@@ -83,6 +108,50 @@ export class Terrain {
   height(x: number, z: number): number {
     return this.rawHeight(x, z) + DECK_LEVEL * this.flatWeight(x, z);
   }
+
+  /**
+   * Altura exclusiva da malha visual dos tiles.
+   *
+   * Oceano = água conectada ao mar aberto (máscara por flood fill), não
+   * simplesmente "altitude <= 0,5 m". Assim:
+   *  - terra (praia, restinga, baixada, erro do DEM abaixo de 0) nunca fica
+   *    abaixo de LAND_MIN_M e não afunda;
+   *  - o fundo do mar desce em rampa a partir da costa (-6 m na linha d'água
+   *    até -40 m em ~400 m), dando separação geométrica real do plano do
+   *    oceano e eliminando o Z-fighting.
+   * Montanhas e relevo acima de LAND_MIN_M ficam intactos.
+   *
+   * Se a amostra ainda não existe, mantém-se a altura física temporária; os
+   * tiles pendentes são reconstruídos quando o cache de elevação é atualizado.
+   */
+  private visualHeight(x: number, z: number): number {
+    if (this.mode !== "map") return this.height(x, z);
+
+    const { w, level } = this.flatBlend(x, z);
+    // Aeroportos e demais platôs permanecem idênticos à superfície física.
+    if (w > 0.3) return this.height(x, z);
+
+    const [mx, my] = this.frame.toMerc(x, z);
+    const e = this.elev.sample(mx, my);
+    if (e === null) return this.height(x, z);
+
+    let visualElevation: number;
+    const ocean = this.oceanWeight(x, z, e);
+    if (ocean <= 0) {
+      visualElevation = Math.max(e, LAND_MIN_M);
+    } else {
+      // rampa da plataforma continental pela distância da costa; batimetria
+      // real mais funda que a rampa é preservada
+      const d = this.shoreDistance(x, z);
+      const ramp = -SHELF_TOP - (SHELF_DEPTH - SHELF_TOP) * smooth(0, SHELF_RUN, d);
+      const sea = Math.min(e, ramp);
+      // transição contínua na linha da costa (célula parcialmente oceano)
+      visualElevation = ocean >= 1 ? sea : LAND_MIN_M + (sea - LAND_MIN_M) * ocean;
+    }
+    const base = visualElevation - this.elevM;
+    return base * (1 - w) + level * w + DECK_LEVEL * w;
+  }
+
   /** superfície crua (sem plateau), usada pelo build da grade procedural */
   rawHeight(x: number, z: number): number {
     if (this.mode === "procedural" && this.grid) {
@@ -94,24 +163,140 @@ export class Terrain {
         return (g[iz * n + ix] * (1 - ax) + g[iz * n + ix + 1] * ax) * (1 - az) + (g[(iz + 1) * n + ix] * (1 - ax) + g[(iz + 1) * n + ix + 1] * ax) * az;
       }
     }
-    const w = this.flatWeight(x, z);
-    if (w >= 1) return 0;
+    const { w, level } = this.flatBlend(x, z);
+    if (w >= 1) return level;
     let h: number;
     if (this.mode === "map") {
       const [mx, my] = this.frame.toMerc(x, z);
       const e = this.elev.sample(mx, my);
-      h = e === null ? 0 : Math.max(e, 0) - this.elevM;
+      h = e === null ? 0 : (this.oceanWeight(x, z, e) >= 0.5 ? Math.max(e, 0) : Math.max(e, LAND_MIN_M)) - this.elevM;
     } else {
       h = this.procHeight(x, z);
     }
-    return h * (1 - w);
+    return h * (1 - w) + level * w;
+  }
+
+  // ------------------------------------------------------------ máscara de oceano
+  /** 0 = terra, 1 = oceano (bilinear entre células). Fora da grade, cai no
+   *  critério simples pela elevação. */
+  private oceanWeight(x: number, z: number, e: number): number {
+    const m = this.mask;
+    if (!m) return e <= 0 ? 1 : 0;
+    const fx = (x - this.maskCx + MASK_HALF) / MASK_CELL - 0.5;
+    const fz = (z - this.maskCz + MASK_HALF) / MASK_CELL - 0.5;
+    if (fx < 0 || fz < 0 || fx >= MASK_N - 1 || fz >= MASK_N - 1) return e <= 0 ? 1 : 0;
+    const ix = Math.floor(fx), iz = Math.floor(fz), ax = fx - ix, az = fz - iz, n = MASK_N;
+    const v = (m[iz * n + ix] * (1 - ax) + m[iz * n + ix + 1] * ax) * (1 - az) + (m[(iz + 1) * n + ix] * (1 - ax) + m[(iz + 1) * n + ix + 1] * ax) * az;
+    // borda nítida mas contínua: 0 abaixo de 0,25, 1 acima de 0,75. Além da
+    // máscara (200 m), a própria amostra precisa estar no nível do mar ou
+    // abaixo: praia estreita com elevação > 0 (Charitas, Jurujuba) nunca é
+    // puxada para o fundo do mar só por estar perto da água.
+    return smooth(0.25, 0.75, v) * (1 - smooth(-0.5, 0.5, e));
+  }
+
+  private shoreDistance(x: number, z: number): number {
+    const d = this.shoreDist;
+    if (!d) return SHELF_RUN;
+    const fx = (x - this.maskCx + MASK_HALF) / MASK_CELL - 0.5;
+    const fz = (z - this.maskCz + MASK_HALF) / MASK_CELL - 0.5;
+    if (fx < 0 || fz < 0 || fx >= MASK_N - 1 || fz >= MASK_N - 1) return SHELF_RUN;
+    const ix = Math.floor(fx), iz = Math.floor(fz), ax = fx - ix, az = fz - iz, n = MASK_N;
+    return (d[iz * n + ix] * (1 - ax) + d[iz * n + ix + 1] * ax) * (1 - az) + (d[(iz + 1) * n + ix] * (1 - ax) + d[(iz + 1) * n + ix + 1] * ax) * az;
+  }
+
+  /**
+   * Oceano = células com elevação <= 0 conectadas (flood fill) a sementes de
+   * mar aberto (batimetria <= OCEAN_SEED_M). Bolsões isolados abaixo de 0
+   * (erros do DEM em baixadas e praias) viram terra. Depois, distância até a
+   * terra mais próxima (chamfer 3-4) para a rampa da plataforma.
+   * Retorna true se a máscara mudou.
+   */
+  private buildOceanMask(cx: number, cz: number): boolean {
+    const n = MASK_N, N = n * n;
+    const elev = new Float32Array(N);
+    const known = new Uint8Array(N);
+    for (let j = 0; j < n; j++) {
+      const z = cz - MASK_HALF + (j + 0.5) * MASK_CELL;
+      for (let i = 0; i < n; i++) {
+        const x = cx - MASK_HALF + (i + 0.5) * MASK_CELL;
+        const [mx, my] = this.frame.toMerc(x, z);
+        const e = this.elev.sample(mx, my);
+        if (e !== null) { elev[j * n + i] = e; known[j * n + i] = 1; }
+      }
+    }
+    const mask = new Uint8Array(N);
+    const stack: number[] = [];
+    for (let k = 0; k < N; k++) if (known[k] && elev[k] <= OCEAN_SEED_M) { mask[k] = 1; stack.push(k); }
+    while (stack.length) {
+      const k = stack.pop()!;
+      const i = k % n, j = (k - i) / n;
+      const nb = [i > 0 ? k - 1 : -1, i < n - 1 ? k + 1 : -1, j > 0 ? k - n : -1, j < n - 1 ? k + n : -1];
+      for (const q of nb) {
+        if (q < 0 || mask[q] || !known[q] || elev[q] > 0) continue;
+        mask[q] = 1;
+        stack.push(q);
+      }
+    }
+    // distância até a terra (só importa dentro de SHELF_RUN)
+    const INF = 1e9;
+    const dist = new Float32Array(N);
+    for (let k = 0; k < N; k++) dist[k] = mask[k] ? INF : 0;
+    const a = MASK_CELL, b = MASK_CELL * Math.SQRT2;
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = j * n + i; let v = dist[k]; if (v === 0) continue;
+      if (i > 0) v = Math.min(v, dist[k - 1] + a);
+      if (j > 0) {
+        v = Math.min(v, dist[k - n] + a);
+        if (i > 0) v = Math.min(v, dist[k - n - 1] + b);
+        if (i < n - 1) v = Math.min(v, dist[k - n + 1] + b);
+      }
+      dist[k] = v;
+    }
+    for (let j = n - 1; j >= 0; j--) for (let i = n - 1; i >= 0; i--) {
+      const k = j * n + i; let v = dist[k]; if (v === 0) continue;
+      if (i < n - 1) v = Math.min(v, dist[k + 1] + a);
+      if (j < n - 1) {
+        v = Math.min(v, dist[k + n] + a);
+        if (i < n - 1) v = Math.min(v, dist[k + n + 1] + b);
+        if (i > 0) v = Math.min(v, dist[k + n - 1] + b);
+      }
+      dist[k] = v;
+    }
+    // célula de oceano vizinha da terra: a linha d'água fica no meio dela
+    for (let k = 0; k < N; k++) if (mask[k]) dist[k] = Math.min(SHELF_RUN * 2, Math.max(0, dist[k] - MASK_CELL / 2));
+
+    const prev = this.mask;
+    let changed = !prev || cx !== this.maskCx || cz !== this.maskCz;
+    if (!changed && prev) for (let k = 0; k < N; k++) if (prev[k] !== mask[k]) { changed = true; break; }
+    this.mask = mask;
+    this.shoreDist = dist;
+    this.maskCx = cx;
+    this.maskCz = cz;
+    return changed;
+  }
+
+  /** reconstrói a máscara quando o relevo carregado muda ou o jogador se afasta */
+  private refreshOceanMask(px: number, pz: number, now: number, force = false) {
+    if (this.mode !== "map") return;
+    const far = Math.hypot(px - this.maskCx, pz - this.maskCz) > MASK_HALF * 0.4;
+    const stale = this.elev.version !== this.maskVersion;
+    if (!force && !(far || (stale && now - this.maskAt > 4000))) return;
+    const snap = (v: number) => Math.round(v / MASK_CELL) * MASK_CELL;
+    const cx = far || !this.mask ? snap(px) : this.maskCx, cz = far || !this.mask ? snap(pz) : this.maskCz;
+    this.maskVersion = this.elev.version;
+    this.maskAt = now;
+    if (this.buildOceanMask(cx, cz)) {
+      // a costa mudou: refaz a malha dos tiles já construídos
+      for (const t of this.tiles.values()) t.pendingElev = true;
+      this.lastElevVersion = -1;
+    }
   }
 
   isWaterRaw(x: number, z: number): boolean {
     if (this.mode === "map") {
       const [mx, my] = this.frame.toMerc(x, z);
       const e = this.elev.sample(mx, my);
-      return e !== null && e <= 0.5;
+      return e !== null && this.oceanWeight(x, z, e) >= 0.5;
     }
     return this.lakes.some((l) => (x - l.x) ** 2 + (z - l.z) ** 2 < (l.r * 0.75) ** 2);
   }
@@ -122,17 +307,22 @@ export class Terrain {
   }
 
   flatWeight(x: number, z: number): number {
-    let w = 0;
+    return this.flatBlend(x, z).w;
+  }
+
+  /** peso do achatamento + nível do platô da zona dominante */
+  private flatBlend(x: number, z: number): { w: number; level: number } {
+    let w = 0, level = 0;
     for (const f of this.zones) {
       const dx = x - f.cx, dz = z - f.cz;
       const a = Math.abs(dx * f.ux + dz * f.uz) - f.halfLen;
       const c = Math.abs(-dx * f.uz + dz * f.ux) - f.halfWid;
       const d = Math.hypot(Math.max(a, 0), Math.max(c, 0));
       const ww = 1 - smooth(0, this.mode === "map" ? 1000 : 1600, d);
-      if (ww > w) w = ww;
+      if (ww > w) { w = ww; level = f.level ?? 0; }
       if (w >= 1) break;
     }
-    return w;
+    return { w, level };
   }
 
   procHeight(x: number, z: number): number {
@@ -170,6 +360,7 @@ export class Terrain {
       new Promise((r) => setTimeout(r, 12000)),
     ]);
     this.lastElevVersion = this.elev.version;
+    this.refreshOceanMask(0, 0, performance.now(), true);
     this.detectCoast();
     this.centerKey = "";
     this.sync(0, 0);
@@ -194,7 +385,7 @@ export class Terrain {
         const e = this.elev.sample(mx, my);
         if (e === null) continue;
         tot++;
-        if (e <= 0.5) sea++;
+        if (this.oceanWeight(i * 1800, j * 1800, e) >= 0.5) sea++;
       }
     this.coastal = tot > 0 && sea > 6;
   }
@@ -224,7 +415,8 @@ export class Terrain {
       const x = pos.getX(i), z = pos.getZ(i);
       // o grid armazena o valor CRU (o plateau é somado por height() na leitura,
       // exatamente como em rawHeight → height dos tiles: mesma superfície física)
-      const h = this.procHeight(x, z) * (1 - this.flatWeight(x, z));
+      const fb = this.flatBlend(x, z);
+      const h = this.procHeight(x, z) * (1 - fb.w) + fb.level * fb.w;
       pos.setY(i, h);
       grid[i] = h;
       const v = n2(x * 2.1 + 500, z * 2.1 - 300);
@@ -328,7 +520,9 @@ export class Terrain {
     const n = seg + 1, m = n + 2, step = size / seg;
     const cx = x0 + size / 2, cz = z0 + size / 2;
     const H = new Float32Array(m * m);
-    for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) H[j * m + i] = this.height(x0 + (i - 1) * step, z0 + (j - 1) * step);
+    // A malha renderizada usa o fundo visual submerso; consultas físicas
+    // continuam usando height()/rawHeight() e não recebem essa profundidade.
+    for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) H[j * m + i] = this.visualHeight(x0 + (i - 1) * step, z0 + (j - 1) * step);
     const vCount = n * n + 8 * n;
     const pos = new Float32Array(vCount * 3), nor = new Float32Array(vCount * 3), uv = new Float32Array(vCount * 2);
     for (let j = 0; j < n; j++)
@@ -472,6 +666,7 @@ export class Terrain {
     if (this.mode !== "map" || now - this.lastUpdate < 1000) return;
     this.lastUpdate = now;
     this.sync(px, pz);
+    this.refreshOceanMask(px, pz, now);
     if (this.elev.version !== this.lastElevVersion) {
       this.lastElevVersion = this.elev.version;
       let rebuilt = 0;
@@ -503,4 +698,34 @@ export class Terrain {
       if (m.isMesh) m.geometry.dispose();
     });
   }
+}
+
+/**
+ * Platôs achatados das pistas dos aeroportos vizinhos do catálogo (até
+ * NEARBY_AIRPORT_RADIUS_M do principal), no nível real de cada um em relação
+ * ao principal — assim dá para pousar neles, não só no escolhido no hangar.
+ * O principal é identificado pela origem do frame + elevação.
+ */
+function nearbyFlatZones(frame: GeoFrame, elevM: number): FlatZone[] {
+  const main = AIRPORTS.find(
+    (a) => Math.abs(a.lat - frame.lat0) < 0.01 && Math.abs(a.lon - frame.lon0) < 0.01 && Math.abs(a.elevM - elevM) < 2
+  );
+  if (!main) return [];
+  const zones: FlatZone[] = [];
+  for (const a of AIRPORTS) {
+    if (a.icao === main.icao) continue;
+    const c = frame.toWorld(a.lat, a.lon);
+    if (Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
+    const level = a.elevM - elevM;
+    for (const r of a.runways) {
+      const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
+      const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
+      const len = Math.max(lenC, r.lengthM);
+      zones.push({
+        cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC,
+        halfLen: len / 2 + 200, halfWid: r.widthM / 2 + 240, level,
+      });
+    }
+  }
+  return zones;
 }

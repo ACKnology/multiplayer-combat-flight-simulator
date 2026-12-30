@@ -43,6 +43,19 @@ export interface AircraftModel {
   wingtips: THREE.Vector3[];
   exhausts: THREE.Vector3[];
   landingLight: THREE.Mesh | null;
+  /** luzes do cockpit configuradas (Inspector) ou padrão: ponto+cor+intensidade */
+  cockpitLights?: { position: THREE.Vector3; color?: string; intensity: number }[];
+  /** lentes visíveis das luzes do cockpit (acendem com a tecla L) */
+  cockpitLens?: THREE.Object3D[];
+  /**
+   * Efeitos de luz configurados (posição/direção no referencial da aeronave):
+   * direcional = feixe (spot) na direção/foco configurados; omni com fonte
+   * invisível = iluminação (point) sem lente/halo. Pouso/táxi vêm primeiro.
+   */
+  landingAim?: {
+    position: THREE.Vector3; direction: THREE.Vector3; intensity?: number;
+    kind?: AircraftLightKind; mode?: "omni" | "directional"; coneAngle?: number; color?: string; taxi?: boolean;
+  }[];
 }
 
 // ---------------- materiais ----------------
@@ -233,18 +246,197 @@ function haloTexture(): THREE.CanvasTexture {
   return haloTex;
 }
 
-/** lente + halo aditivo — o halo é o que torna a luz visível a quilômetros */
-function lamp(x: number, y: number, z: number, c: [number, number, number], size: number, r = 0.1): THREE.Group {
-  const g = new THREE.Group();
-  g.add(light(0, 0, 0, glowMat(...c), r));
+// ---------------- luzes externas: fonte ÚNICA (procedural = GLB = TESTAR LUZES) ----------------
+// Causa do GLB "sem flash/glow": o procedural usa cor HDR (7–9, acima do limiar
+// 3,4 do bloom) + sprite de halo aditivo grande; o GLB era só uma esferinha com
+// cor CSS (≤1, abaixo do limiar) e nenhum halo — o piscar existia, invisível.
+export type AircraftLightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi" | "cockpit";
+
+/** pico HDR por tipo — os mesmos valores das luzes procedurais */
+export const LIGHT_HDR_PEAK: Record<AircraftLightKind, number> = { nav: 7, beacon: 8, strobe: 8, landing: 9, taxi: 8, cockpit: 2.2 };
+/** limiar do UnrealBloomPass do motor (engine.ts) — toda luz tem de passar dele */
+export const BLOOM_THRESHOLD = 3.4;
+
+/** cor CSS/hex → RGB HDR com o pico do tipo (matiz preservado, brilho igual ao procedural) */
+export function lightHdrColor(kind: AircraftLightKind, color?: string | number | [number, number, number]): [number, number, number] {
+  if (Array.isArray(color)) return color;
+  const fallback = kind === "beacon" ? "#ff3b1f" : kind === "landing" || kind === "taxi" ? "#fff4e0" : kind === "cockpit" ? "#ffd2a1" : "#ffffff";
+  const c = new THREE.Color(color ?? fallback);
+  const peak = Math.max(c.r, c.g, c.b);
+  if (!(peak > 1e-4)) return lightHdrColor(kind, fallback);
+  const k = LIGHT_HDR_PEAK[kind] / peak;
+  return [c.r * k, c.g * k, c.b * k];
+}
+
+/** cor da lente conforme a opção HDR da luz: ligada = pico HDR do tipo; desligada = cor normal (pico 1, sem flash/bloom) */
+export function lightLensColor(kind: AircraftLightKind, color?: string | number | [number, number, number], hdr = true): [number, number, number] {
+  const c = lightHdrColor(kind, color);
+  if (hdr) return c;
+  const peak = Math.max(c[0], c[1], c[2]);
+  return peak > 1e-4 ? [c[0] / peak, c[1] / peak, c[2] / peak] : c;
+}
+
+/** tamanho do halo por luz (Inspector): 0..3, ausente/inválido = 1 (100%); 0 = sem halo */
+export function clampLightHalo(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(3, Math.max(0, v as number)) : 1;
+}
+
+/** tamanho da lente por luz (Inspector): 0,1..4, ausente/inválido = 1 (100%) */
+export function clampLightLens(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(4, Math.max(0.1, v as number)) : 1;
+}
+
+/** diâmetro do halo (m) pela envergadura — mesma proporção do procedural (nav = meia-envergadura × 0,55) */
+export function lightHaloSize(kind: AircraftLightKind, span: number): number {
+  const s = Number.isFinite(span) && span > 0 ? span : 10;
+  const nav = Math.max(1.5, s * 0.275);
+  switch (kind) {
+    case "strobe": return nav * 1.4;
+    case "beacon": return Math.min(2.6, Math.max(1.6, s * 0.075));
+    case "landing": return Math.min(4.5, Math.max(2.6, s * 0.18));
+    case "taxi": return Math.min(3.6, Math.max(2.1, s * 0.145));
+    case "cockpit": return 0.55; // halo discreto dentro da cabine
+    default: return nav;
+  }
+}
+
+/** strobe: flash duplo forte a cada 1,5 s (70 ms + 70 ms) — ritmo do procedural */
+export function strobeOnAt(nowMs: number): boolean {
+  const p = ((nowMs % 1500) + 1500) % 1500;
+  return p < 70 || (p >= 150 && p < 220);
+}
+/** beacon: pulso de 140 ms a cada 1,1 s — ritmo do procedural */
+export function beaconOnAt(nowMs: number): boolean {
+  return ((nowMs % 1100) + 1100) % 1100 < 140;
+}
+
+/**
+ * Luz de pouso/táxi só acende com o trem baixado (gearPos > 0,5, mesmo
+ * critério de gearDown): recolheu o trem, apaga sozinha; baixou, volta —
+ * mas só se o interruptor do piloto estiver ligado (desligou, não religa).
+ * Trem fixo nunca recolhe, então nunca apaga por isso. Outros tipos
+ * (nav/beacon/strobe/cockpit) não são afetados pelo trem.
+ */
+export function gearGatedLightOn(kind: AircraftLightKind, switchOn: boolean, gearPos: number, fixedGear = false): boolean {
+  if (kind !== "landing" && kind !== "taxi") return switchOn;
+  return switchOn && (fixedGear || gearPos > 0.5);
+}
+
+/** brilho das luzes das aeronaves (Opções): 1 = forte atual do procedural */
+export const LIGHT_BRIGHTNESS = { min: 0.1, max: 2, default: 1 } as const;
+export function clampLightBrightness(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(LIGHT_BRIGHTNESS.max, Math.max(LIGHT_BRIGHTNESS.min, v as number)) : LIGHT_BRIGHTNESS.default;
+}
+let currentLightBrightness: number = LIGHT_BRIGHTNESS.default;
+export function getLightBrightness(): number { return currentLightBrightness; }
+/** define o brilho das luzes CRIADAS daqui em diante (procedural/GLB/NPC) */
+export function setLightBrightness(v: number): number { return (currentLightBrightness = clampLightBrightness(v)); }
+
+type LightMat = THREE.MeshBasicMaterial | THREE.SpriteMaterial;
+/** intensidade própria da luz (Inspector): 0..3, ausente/inválida = 1 (100%) */
+export function clampLightIntensity(v: number | undefined): number {
+  return Number.isFinite(v) ? Math.min(3, Math.max(0, v as number)) : 1;
+}
+function tagLightMaterial(mat: LightMat, base: [number, number, number], brightness: number, intensity = 1): void {
+  mat.userData.lightBase = base;
+  mat.userData.lightIntensity = intensity;
+  const k = brightness * intensity;
+  mat.color.setRGB(base[0] * k, base[1] * k, base[2] * k);
+}
+/** reaplica o brilho às luzes já existentes sob `root` (cena do voo: jogador/NPC/remotos) e às futuras */
+export function applyLightBrightness(root: THREE.Object3D, v: number): number {
+  const b = setLightBrightness(v);
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    const mats = m.isMesh || (o as THREE.Sprite).isSprite ? (Array.isArray(m.material) ? m.material : [m.material]) : [];
+    for (const mat of mats as LightMat[]) {
+      const base = mat?.userData?.lightBase as [number, number, number] | undefined;
+      if (base) {
+        // intensidade própria da luz multiplica o brilho global das Opções
+        const k = b * clampLightIntensity(mat.userData.lightIntensity as number | undefined);
+        mat.color.setRGB(base[0] * k, base[1] * k, base[2] * k);
+      }
+    }
+  });
+  return b;
+}
+
+function haloSprite(c: [number, number, number], size: number, depthTest = true, brightness = currentLightBrightness, intensity = 1): THREE.Sprite {
   const halo = new THREE.Sprite(
     new THREE.SpriteMaterial({
       map: haloTexture(), color: new THREE.Color(c[0], c[1], c[2]), transparent: true,
-      blending: THREE.AdditiveBlending, depthWrite: false, fog: false, opacity: 0.95,
+      blending: THREE.AdditiveBlending, depthWrite: false, depthTest, fog: false, opacity: 0.95,
     })
   );
+  tagLightMaterial(halo.material, c, brightness, intensity);
   halo.scale.setScalar(size);
-  g.add(halo);
+  halo.name = "__light_halo";
+  halo.raycast = () => undefined;
+  return halo;
+}
+
+export interface AircraftLightOptions {
+  kind: AircraftLightKind;
+  /** cor CSS/hex (normalizada p/ HDR) ou tupla já HDR (procedural) */
+  color?: string | number | [number, number, number];
+  /** envergadura (m) p/ escalar o halo; ignorada se haloSize vier */
+  span?: number;
+  haloSize?: number;
+  bulbRadius?: number;
+  /** false só no TESTAR LUZES do Inspector (ver através do modelo) */
+  depthTest?: boolean;
+  renderOrder?: number;
+  /** multiplicador de brilho; ausente = valor vigente das Opções */
+  brightness?: number;
+  /** intensidade própria desta luz (0..3, padrão 1) — multiplica o brilho global */
+  intensity?: number;
+  /** lente HDR (padrão true); false = cor normal, sem flash/bloom */
+  hdr?: boolean;
+  /** tamanho do halo (0..3, padrão 1); 0 = sem halo */
+  haloScale?: number;
+  /** tamanho da lente/bolinha (0,1..4, padrão 1); multiplica o raio padrão */
+  lensScale?: number;
+}
+
+/** lente HDR + halo aditivo — o halo é o que torna a luz visível a quilômetros */
+export function aircraftLightGroup(o: AircraftLightOptions): THREE.Group {
+  const c = lightLensColor(o.kind, o.color, o.hdr !== false);
+  const g = new THREE.Group();
+  const r = (o.bulbRadius ?? (o.kind === "beacon" ? 0.14 : o.kind === "strobe" || o.kind === "landing" || o.kind === "taxi" ? 0.12 : 0.1)) * clampLightLens(o.lensScale);
+  const brightness = o.brightness === undefined ? currentLightBrightness : clampLightBrightness(o.brightness);
+  const intensity = clampLightIntensity(o.intensity);
+  const lens = light(0, 0, 0, glowMat(...c), r);
+  tagLightMaterial(lens.material as THREE.MeshBasicMaterial, c, brightness, intensity);
+  if (o.depthTest === false) {
+    (lens.material as THREE.MeshBasicMaterial).depthTest = false;
+    (lens.material as THREE.MeshBasicMaterial).transparent = true;
+  }
+  const haloScale = clampLightHalo(o.haloScale);
+  g.add(lens);
+  if (haloScale > 0) {
+    const halo = haloSprite(c, (o.haloSize ?? lightHaloSize(o.kind, o.span ?? 10)) * haloScale, o.depthTest !== false, brightness, intensity);
+    if (o.renderOrder !== undefined) halo.renderOrder = o.renderOrder;
+    g.add(halo);
+  }
+  if (o.renderOrder !== undefined) lens.renderOrder = o.renderOrder;
+  return g;
+}
+
+/**
+ * Halo procedural num nó de luz do próprio GLB (Strobe_*, Beacon_*…): o nó é a
+ * lente; sem halo/HDR ele piscava invisível. Compensa a escala mundial do nó
+ * para o halo sair no tamanho (m) do procedural.
+ */
+export function attachLightHalo(obj: THREE.Object3D, kind: AircraftLightKind, color: string | number | undefined, span: number, brightness?: number): THREE.Sprite {
+  const ws = obj.getWorldScale(new THREE.Vector3());
+  const k = Math.max(1e-4, (Math.abs(ws.x) + Math.abs(ws.y)) / 2);
+  const halo = haloSprite(lightHdrColor(kind, color), lightHaloSize(kind, span) / k, true, brightness === undefined ? currentLightBrightness : clampLightBrightness(brightness));
+  obj.add(halo);
+  return halo;
+}
+
+function lamp(x: number, y: number, z: number, c: [number, number, number], size: number, r = 0.1): THREE.Group {
+  const g = aircraftLightGroup({ kind: "nav", color: c, haloSize: size, bulbRadius: r });
   g.position.set(x, y, z);
   return g;
 }
@@ -343,10 +535,12 @@ class Builder {
       }
     }
     const ll = light(legs[0][0], -h * 0.45, legs[0][1] - 0.15, glowMat(9, 9, 8), 0.1);
+    tagLightMaterial(ll.material as THREE.MeshBasicMaterial, [9, 9, 8], currentLightBrightness);
     this.gear.add(ll);
     this.m.landingLight = ll;
     // lente de pouso/táxi + halos dianteiros (visíveis também fora do trem)
     const beam = new THREE.Group();
+    beam.userData.lightKind = "landing";
     beam.add(lamp(legs[0][0], -h * 0.45, legs[0][1] - 0.2, [9, 9, 8], 3.2, 0.13));
     beam.add(lamp(0, 0.2, -this.span() * 0.32, [9, 9, 8], 2.6, 0.12));
     this.g.add(beam);
@@ -699,7 +893,25 @@ export function buildAircraft(spec: AircraftSpec, reg = ""): AircraftModel {
   }
 }
 
-/** rótulo com tamanho constante na tela (callsign) */
+/**
+ * Altura MUNDIAL do rótulo p/ ele ter `px` pixels de altura na tela:
+ * compensa distância e FOV (cockpit/chase/externa/torre enxergam igual).
+ * Clamp são: nunca some de longe nem vira outdoor de perto.
+ */
+export function labelWorldHeight(distM: number, fovDeg: number, viewportHPx: number, px = 36): number {
+  const h = 2 * Math.max(1, distM) * Math.tan((Math.max(5, fovDeg) * Math.PI) / 360) * (px / Math.max(100, viewportHPx));
+  return Math.max(0.9, Math.min(850, h));
+}
+/** Opacidade do rótulo: some colado (polui) e muito longe (ilegível). */
+export function labelOpacity(distM: number): number {
+  if (distM < 16) return 0;
+  if (distM < 40) return (distM - 16) / 24;
+  if (distM > 30000) return 0;
+  if (distM > 16000) return 1 - ((distM - 16000) / 14000) * 0.65;
+  return 1;
+}
+
+/** rótulo (callsign): escala compensada por distância/FOV no motor de voo */
 export function makeLabel(text: string, color = "#7dd3fc", sub = ""): THREE.Sprite {
   const { canvas: cv, ctx: ctx2 } = canvas2d();
   cv.width = 512;
@@ -727,9 +939,9 @@ export function makeLabel(text: string, color = "#7dd3fc", sub = ""): THREE.Spri
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, sizeAttenuation: false, toneMapped: false })
+    new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, sizeAttenuation: true, toneMapped: false })
   );
-  sprite.scale.set(0.15, 0.0375, 1);
+  sprite.scale.set(16, 4, 1); // inicial; o motor compensa p/ ~36 px constantes
   sprite.center.set(0.5, -0.9);
   sprite.renderOrder = 999;
   return sprite;

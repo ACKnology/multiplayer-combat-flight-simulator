@@ -3,6 +3,9 @@
  * A implementação Drizzle/PostgreSQL fica em drizzleRepository.ts (servidor).
  */
 import type { StatusChange, VersionStatus } from "./versioning";
+import type { CustomAircraftParams } from "@/sim/aircraft";
+
+export interface CustomSpecRow { id: string; name: string; params: CustomAircraftParams; updatedAt: Date }
 
 export interface AssetRow {
   id: number;
@@ -50,11 +53,19 @@ export interface CatalogRepository {
   updateVersion(id: number, patch: Partial<Pick<VersionRow, "status" | "validation" | "validatedAt" | "manifest">>): Promise<void>;
   /** aplica as mudanças de status e atualiza o ponteiro da versão ativa numa transação */
   applyActivation(assetId: number, changes: StatusChange[], active: VersionRow | null): Promise<void>;
+  /** exclui o registro do catálogo e todas as versões (arquivos são apagados pelo serviço) */
+  deleteAsset(aircraftId: string): Promise<void>;
+  /** exclui UMA versão (arquivos são apagados pelo serviço); se era a ativa, limpa o ponteiro */
+  deleteVersion(assetId: number, version: number): Promise<void>;
+  listCustomSpecs(): Promise<CustomSpecRow[]>;
+  upsertCustomSpec(id: string, params: CustomAircraftParams): Promise<void>;
+  deleteCustomSpec(id: string): Promise<void>;
 }
 
 export class MemoryCatalogRepository implements CatalogRepository {
   assets: AssetRow[] = [];
   versions: VersionRow[] = [];
+  customSpecs: CustomSpecRow[] = [];
   private seq = 0;
   async listAssets() {
     return this.assets.map((a) => ({ ...a }));
@@ -104,5 +115,29 @@ export class MemoryCatalogRepository implements CatalogRepository {
     a.thumbnailKey = active?.thumbnailKey ?? null;
     a.fileSize = active?.fileSize ?? 0;
     a.updatedAt = new Date();
+  }
+  async deleteVersion(assetId: number, version: number) {
+    this.versions = this.versions.filter((v) => !(v.assetId === assetId && v.version === version));
+    const a = this.assets.find((x) => x.id === assetId);
+    if (a && a.activeVersion === version) {
+      a.activeVersion = null; a.storageKey = null; a.manifestKey = null; a.thumbnailKey = null; a.fileSize = 0; a.updatedAt = new Date();
+    }
+  }
+  async deleteAsset(aircraftId: string) {
+    const a = this.assets.find((x) => x.aircraftId === aircraftId);
+    if (!a) return;
+    this.versions = this.versions.filter((v) => v.assetId !== a.id);
+    this.assets = this.assets.filter((x) => x.id !== a.id);
+  }
+  async listCustomSpecs() {
+    return this.customSpecs.map((c) => ({ ...c }));
+  }
+  async upsertCustomSpec(id: string, params: CustomAircraftParams) {
+    const cur = this.customSpecs.find((c) => c.id === id);
+    if (cur) { cur.name = params.name; cur.params = params; cur.updatedAt = new Date(); }
+    else this.customSpecs.push({ id, name: params.name, params, updatedAt: new Date() });
+  }
+  async deleteCustomSpec(id: string) {
+    this.customSpecs = this.customSpecs.filter((c) => c.id !== id);
   }
 }

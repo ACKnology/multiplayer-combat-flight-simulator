@@ -1,15 +1,18 @@
 import * as THREE from "three";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
-import type { Airport } from "./airports";
+import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M, type Airport } from "./airports";
 import type { GeoFrame } from "./geo";
 import { groundHeight, type FlatZone, type Terrain, type Quality } from "./terrain";
+import { NightLights } from "./nightLights";
 import type { DamageRegistry, Damageable, Team } from "./damage";
 import { type FX } from "./fx";
 import { CloudField } from "./clouds";
+import { aboveCloudK } from "./cloudModel";
 import { byId } from "./aircraft";
 import { buildAircraft } from "./models";
 import type { Scars } from "./scars";
 import { solarPosition, sunVec, type Weather } from "./weather";
+import { NightSky, SkyDome } from "./skyRender";
 
 export type TimeOfDay = "day" | "sunset" | "night";
 
@@ -230,10 +233,10 @@ export function buildWorld(c: {
   const sunDir = new THREE.Vector3(0, 1, 0), moonDir = new THREE.Vector3(0, 1, 0);
   const st = { elev: 30, dark: 0, daylight: 1, over: 0, baseFogDensity: 0.00003, baseFogColor: new THREE.Color(0xa9c1d9) };
 
-  // ---- céu físico + ambiente PMREM
-  const sky = new Sky();
-  sky.scale.setScalar(40000);
-  scene.add(sky);
+  // ---- domo de céu dinâmico (shader por direção/Sol/altitude, sem textura
+  // fixa) + céu físico só p/ reflexos PMREM (não aparece na tela)
+  const skyDome = new SkyDome();
+  scene.add(skyDome.mesh);
   const sky2 = new Sky();
   sky2.scale.setScalar(1000);
   const envScene = new THREE.Scene();
@@ -263,19 +266,10 @@ export function buildWorld(c: {
   overDome.renderOrder = -1;
   scene.add(overDome);
 
-  // estrelas e lua
+  // estrelas reais + planetas (céu da data/hora/local da simulação) e lua
   const nightGroup = new THREE.Group();
-  const starMat = new THREE.PointsMaterial({ color: new THREE.Color(2.2, 2.3, 2.6), size: 1.6, sizeAttenuation: false, fog: false, transparent: true, opacity: 0, depthWrite: false });
-  {
-    const pts: number[] = [];
-    for (let i = 0; i < 2200; i++) {
-      const v = new THREE.Vector3().randomDirection();
-      if (v.y > 0.02) pts.push(v.x * 30000, v.y * 30000, v.z * 30000);
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    nightGroup.add(new THREE.Points(g, starMat));
-  }
+  const nightSky = new NightSky(quality);
+  nightGroup.add(nightSky.points, nightSky.planetPoints);
   const moonMat = (() => {
     const cv = document.createElement("canvas");
     cv.width = cv.height = 128;
@@ -307,11 +301,10 @@ export function buildWorld(c: {
     const m = new THREE.MeshStandardMaterial({
       color: 0x1d4a63, roughness: 0.07, metalness: 0.1, normalMap: waterNormal,
       normalScale: new THREE.Vector2(0.35, 0.35), transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
-      // anti z-fighting com os tiles: o fundo do mar dos tiles fica exatamente
-      // em seaY e a câmera (near 0,8 / far 46000) não resolve ~1 m de separação
-      // a quilômetros de distância; o offset faz a água vencer o empate de
-      // profundidade de forma determinística (mesmo truque dos decks de pista)
-      polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+      // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
+      // mar em rampa a partir de -3 m e terra >= +1,5 m); o offset negativo
+      // fazia a água "invadir" praias. Continua disponível nas Opções.
+      polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
     });
     waterMats.push(m);
     return m;
@@ -319,10 +312,12 @@ export function buildWorld(c: {
   let ocean: THREE.Mesh | null = null;
   if (terrain.mode === "map" && terrain.coastal) {
     ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
-    ocean.position.y = terrain.seaY + 0.9;
+    ocean.position.y = terrain.seaY + 0.3;
     ocean.renderOrder = 1;
     scene.add(ocean);
   }
+  // luzes noturnas reais (Black Marble) + pontos procedurais nas cidades
+  const nightLights = terrain.mode === "map" ? new NightLights(scene, terrain, quality) : null;
   for (const lk of terrain.lakes) {
     const w = new THREE.Mesh(new THREE.CircleGeometry(lk.r * 1.02, 48).rotateX(-Math.PI / 2), waterMat(0.95, 120));
     w.position.set(lk.x, -3, lk.z);
@@ -332,16 +327,29 @@ export function buildWorld(c: {
 
   // ---------------------------------------------------------- pistas
   const procedural = terrain.mode === "procedural";
-  for (const r of L.runways) {
+  const drawRunway = (r: RunwayW, level: number) => {
     const m = new THREE.Mesh(
       new THREE.PlaneGeometry(r.len, r.wid).rotateX(-Math.PI / 2),
       new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 })
     );
-    m.position.set(r.cx, 0.132, r.cz);
+    m.position.set(r.cx, level + 0.132, r.cz);
     m.rotation.y = r.rotY;
     m.receiveShadow = true;
     m.renderOrder = 1;
     scene.add(m);
+  };
+  for (const r of L.runways) drawRunway(r, 0);
+  // pistas dos aeroportos vizinhos do catálogo (mesmo raio dos platôs do
+  // terreno): pavimento + luzes de borda/cabeceira, para pousar neles também
+  const nearby: { layout: Layout; level: number }[] = [];
+  for (const a of AIRPORTS) {
+    if (a.icao === ap.icao) continue;
+    const c = terrain.frame.toWorld(a.lat, a.lon);
+    if (Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
+    const layout = computeLayout(a, a.active, terrain.frame);
+    const level = a.elevM - ap.elevM;
+    nearby.push({ layout, level });
+    for (const r of layout.runways) drawRunway(r, level);
   }
   const rotY = Math.atan2(-L.dir.z, L.dir.x);
   const at = (a: number, o: number) => L.apron.clone().addScaledVector(L.dir, a).addScaledVector(L.out, o);
@@ -388,6 +396,24 @@ export function buildWorld(c: {
       for (let k = -r.wid / 2; k <= r.wid / 2; k += 3) {
         const a = (end * r.len) / 2;
         lights.push({ p: new THREE.Vector3(r.cx + r.ux * a - r.uz * k, 0.45, r.cz + r.uz * a + r.ux * k), c: isActive ? (isThr ? G : Rd) : G });
+      }
+    }
+  }
+  for (const nb of nearby) {
+    for (const r of nb.layout.runways) {
+      const n = Math.floor(r.len / 60);
+      for (let i = 0; i <= n; i++) {
+        const a = -r.len / 2 + (i * r.len) / n;
+        for (const sd of [-1, 1]) {
+          const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
+          lights.push({ p: new THREE.Vector3(x, nb.level + 0.45, z), c: W });
+        }
+      }
+      for (const end of [-1, 1]) {
+        for (let k = -r.wid / 2; k <= r.wid / 2; k += 3) {
+          const a = (end * r.len) / 2;
+          lights.push({ p: new THREE.Vector3(r.cx + r.ux * a - r.uz * k, nb.level + 0.45, r.cz + r.uz * a + r.ux * k), c: G });
+        }
       }
     }
   }
@@ -615,7 +641,7 @@ export function buildWorld(c: {
         model.group.visible = false;
         fx.explosion(center, spec.span * 0.6, { groundY: y0 });
         scars.scorch(new THREE.Vector3(center.x, y0, center.z), UPV, spec.span * 1.6);
-        fx.burn(center.clone().setY(y0 + 1), spec.span * 0.25, 60000);
+        fx.smokeColumn(center.clone().setY(y0 + 1), Math.max(10, spec.span * 0.7), 60000);
       },
       onRespawn: () => { model.group.visible = true; },
     });
@@ -746,7 +772,7 @@ export function buildWorld(c: {
 
   // ---------------------------------------------------------- ambiente dinâmico (hora + clima)
   let lastElev = 999, lastOver = -1, lastRegen = 0;
-  const skyUniforms = [sky.material.uniforms, sky2.material.uniforms];
+  const skyUniforms = [sky2.material.uniforms];
   const cloudTintC = new THREE.Color();
   /** regulagem do brilho do sol (glare) — 0.15 (suave) a 1.85 (forte) */
   let glare = 1.0;
@@ -756,6 +782,27 @@ export function buildWorld(c: {
 
   let lastDate = new Date();
   let lastWx: Weather = wx0;
+  // valores "embaixo das nuvens" e "céu aberto" p/ interpolar ao furar o
+  // teto das nuvens (acima dele o cinza da tempestade não pode seguir)
+  let baseOverOpacity = 0, baseSunI = 0, clearSunI = 0;
+  let baseExposure = 0.5, clearExposure = 0.5, baseMoonOpacity = 0, clearMoonOpacity = 0;
+  let baseSunGlow = 0, clearSunGlow = 0, lastAboveK = -1;
+  const clearFogColor = new THREE.Color(0xa9c1d9);
+  let lastCloudCover = 0; // cobertura efetiva p/ céu/estrelas (item 12)
+
+  // Aplica o fator "acima do teto" sobre os valores base/céu-aberto.
+  // setEnvironment roda a cada ~3 s e recalcula os valores base; sem
+  // reaplicar aqui, ele restaurava o domo cinza cheio (e sol/exposição/
+  // lua/glow de embaixo das nuvens) e o update não corrigia, porque acima
+  // do teto o aboveK fica constante em 1 e o teste de mudança não disparava
+  // — o céu azul abria ao furar as nuvens e o cinza voltava segundos depois.
+  function applyAboveCloud(aboveK: number) {
+    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity * (1 - aboveK);
+    sun.intensity = THREE.MathUtils.lerp(baseSunI, clearSunI, aboveK);
+    renderer.toneMappingExposure = THREE.MathUtils.lerp(baseExposure, clearExposure, aboveK);
+    moonMat.opacity = THREE.MathUtils.lerp(baseMoonOpacity, clearMoonOpacity, aboveK);
+    clouds.setSunGlow(THREE.MathUtils.lerp(baseSunGlow, clearSunGlow, aboveK));
+  }
 
   function setEnvironment(date: Date, wx: Weather) {
     lastDate = date;
@@ -769,7 +816,7 @@ export function buildWorld(c: {
     const daylight = smooth(-6, 6, elev);
     const dark = 1 - smooth(-9, 2, elev);
     const warm = (1 - smooth(2, 28, elev)) * smooth(-5, 3, elev);
-    const over = THREE.MathUtils.clamp(wx.cloud * 0.8 + Math.min(1, wx.precip / 3 + wx.snow) * 0.5, 0, 1);
+    const over = wx.cloud >= 0.97 ? 1 : THREE.MathUtils.clamp(wx.cloud * 0.8 + Math.min(1, wx.precip / 3 + wx.snow) * 0.5, 0, 1);
     st.elev = elev; st.dark = dark; st.daylight = daylight; st.over = over;
 
     for (const u of skyUniforms) {
@@ -779,19 +826,25 @@ export function buildWorld(c: {
       u.mieDirectionalG.value = 0.75;
       u.sunPosition.value.copy(sunDir);
     }
-    (overDome.material as THREE.MeshBasicMaterial).opacity = over * 0.9 * (0.25 + 0.75 * daylight);
-    (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x12161d, 0xa3abb3, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
+    // overcast fecha o céu por completo (opacidade 1); parcial só embacia
+    baseOverOpacity = wx.cloud >= 0.97 ? 1 : over * 0.55 * (0.25 + 0.75 * daylight);
+    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity;
+    (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x0d1119, 0xc3ccd4, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
 
     // luz direcional: Sol ou Lua
-    const sunI = 2.1 * smooth(-1, 14, elev) * (1 - 0.82 * over);
+    const sunClearI = 2.1 * smooth(-1, 14, elev);
+    const sunI = sunClearI * (1 - 0.82 * over);
     const moonI = 0.5 * dark * (1 - 0.5 * over);
+    clearSunI = Math.max(sunClearI, 0.5 * dark) * (0.55 + 0.45 * glare);
     if (sunI >= moonI) {
       sun.color.copy(mixC(0xfff3e4, 0xff9c55, warm));
       sun.intensity = sunI * (0.55 + 0.45 * glare);
+      baseSunI = sun.intensity;
       lightDir.copy(sunDir);
     } else {
       sun.color.set(0x9db4e0);
       sun.intensity = moonI;
+      baseSunI = moonI;
       lightDir.copy(moonDir);
     }
     hemi.color.copy(mixC(0x20304f, 0xa7c3e6, daylight));
@@ -802,7 +855,8 @@ export function buildWorld(c: {
     // névoa: cor do horizonte + visibilidade real
     const dayFog = mixC(0x9db6cc, 0xd1a283, warm);
     const fogC = mixC(0x070b18, 0x070b18, 0).lerp(dayFog, daylight);
-    fogC.lerp(mixC(0x05070c, 0x8d959c, daylight), over * 0.7);
+    clearFogColor.copy(fogC); // horizonte de céu aberto (sem o cinza do overcast)
+    fogC.lerp(mixC(0x05070c, 0xaebac4, daylight), over * 0.45);
     (scene.fog as THREE.FogExp2).color.copy(fogC);
     (scene.background as THREE.Color).copy(fogC);
     const vis = Math.max(500, Math.min(wx.visM, 45000));
@@ -810,23 +864,43 @@ export function buildWorld(c: {
     st.baseFogDensity = baseDens;
     st.baseFogColor.copy(fogC);
     (scene.fog as THREE.FogExp2).density = baseDens;
-    renderer.toneMappingExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (1 + 0.25 * over) * (0.78 + 0.22 * glare);
+    clearExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (0.78 + 0.22 * glare);
+    baseExposure = clearExposure * (1 + 0.25 * over);
+    renderer.toneMappingExposure = baseExposure;
 
-    // nuvens dinâmicas
-    cloudTintC.copy(mixC(0x28304a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.5);
-    cloudTintC.lerp(mixC(0x1a1d24, 0x7f868e, daylight), over * 0.6);
+    // nuvens dinâmicas: a cor é a LUZ que bate nelas (sol/hemisfério pela
+    // hora) — branco de dia, quente no crepúsculo, escura à noite (sem luz
+    // própria). Cobertura NÃO acinzenta: sombra só na base/autosombra e no
+    // CB (shade por puff em clouds.ts); raio acende por dentro à parte.
+    cloudTintC.copy(mixC(0x11182a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.55);
     clouds.setWeather(wx);
-    clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over));
+    baseSunGlow = daylight * (1 - over * 0.7);
+    clearSunGlow = daylight;
+    clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over), lightDir, baseSunGlow);
 
-    // noite: estrelas, lua, luzes
-    starMat.opacity = dark * (1 - over);
-    nightGroup.visible = dark > 0.03;
-    moonMat.opacity = dark * (1 - 0.75 * over);
+    // noite: estrelas/planetas reais (posição pela data/hora e lat/lon do
+    // aeroporto; cobertura de nuvens esconde proporcionalmente, overcast
+    // zera — integração item 12 via NightSky.setCloudCover), lua, luzes
+    lastCloudCover = Math.max(wx.cloud, over);
+    nightSky.setEnvironment(date, ap.lat, ap.lon, dark, lastCloudCover);
+    skyDome.setEnvironment(sunDir, dark, elev, lastCloudCover);
+    // sempre visível: em altitude alta as brilhantes aparecem mesmo de dia
+    // (o shader decide pela magnitude limite); a Lua segue só à noite
+    nightGroup.visible = true;
+    baseMoonOpacity = dark * (1 - 0.75 * over);
+    clearMoonOpacity = dark;
+    moonMat.opacity = baseMoonOpacity;
+    // reaplica o fator acima-do-teto vigente sobre os valores recém-
+    // calculados (senão o domo cinza volta a cada recálculo de ambiente)
+    // e invalida o cache p/ o próximo update conferir com a câmera atual
+    applyAboveCloud(lastAboveK < 0 ? 0 : lastAboveK);
+    lastAboveK = -1;
     moon.position.copy(moonDir).multiplyScalar(28000);
     lightMat.color.setScalar(THREE.MathUtils.lerp(2.2, 9, dark));
     winMat.emissiveIntensity = dark * 0.9;
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
+    nightLights?.setDark(dark * (1 - 0.35 * over));
     for (const m of waterMats) m.color.copy(mixC(0x08141f, 0x1d4a63, daylight));
     scars.setBrightness(0.3 + 0.7 * daylight);
 
@@ -880,10 +954,31 @@ export function buildWorld(c: {
       sun.updateMatrixWorld();
     },
     update(dt, t, camera, eye, wind, playerPos, inCloud = 0, isCB = false) {
-      sky.position.copy(camera.position);
+      skyDome.mesh.position.copy(camera.position);
       overDome.position.copy(camera.position);
       nightGroup.position.copy(camera.position);
-      clouds.update(dt, t / 1000, (playerPos ?? camera.position).x, (playerPos ?? camera.position).z, wind);
+      nightSky.update(t / 1000); // relógio da cintilação das estrelas
+      // altitude da câmera: degradê do céu + magnitude limite das estrelas;
+      // dentro de nuvem (inCloud) a cobertura efetiva fecha o céu
+      const altitudeM = ap.elevM + camera.position.y;
+      skyDome.setAltitude(altitudeM);
+      nightSky.setAtmosphere(sunDir, altitudeM);
+      // teto das nuvens: acima dele o cinza/névoa da tempestade acaba e o
+      // céu azul abre (nem o maior CB passa do teto — ver cloudCeilingM)
+      const aboveK = aboveCloudK(camera.position.y, clouds.ceilingM());
+      if (Math.abs(aboveK - lastAboveK) > 0.005) {
+        lastAboveK = aboveK;
+        applyAboveCloud(aboveK);
+      }
+      const effectiveCover = Math.max(lastCloudCover * (1 - aboveK), inCloud);
+      nightSky.setCloudCover(effectiveCover);
+      skyDome.setCloudCover(effectiveCover);
+      if (nightLights) {
+        const p = playerPos ?? eye;
+        const fov = (camera as THREE.PerspectiveCamera).fov ?? 60;
+        nightLights.update(p.x, p.z, performance.now(), renderer.domElement.height / (2 * Math.tan((fov * Math.PI) / 360)));
+      }
+      clouds.update(dt, t / 1000, (playerPos ?? camera.position).x, (playerPos ?? camera.position).z, wind, camera.position);
       // imersão dentro de nuvens densas / cumulonimbus: visibilidade cai abruptamente
       const fog = scene.fog as THREE.FogExp2;
       if (inCloud > 0.02) {
@@ -893,9 +988,12 @@ export function buildWorld(c: {
         fog.color.copy(cloudFogC);
         (scene.background as THREE.Color).copy(cloudFogC);
       } else {
-        fog.density = st.baseFogDensity;
-        fog.color.copy(st.baseFogColor);
-        (scene.background as THREE.Color).copy(st.baseFogColor);
+        // névoa/haze é da camada baixa: afina com a altitude e some acima
+        // do teto das nuvens; a cor volta ao horizonte azul de céu aberto
+        const thinK = Math.exp(-Math.max(0, camera.position.y) / 6500);
+        fog.density = st.baseFogDensity * thinK * (1 - aboveK * 0.92);
+        fog.color.copy(st.baseFogColor).lerp(clearFogColor, aboveK);
+        (scene.background as THREE.Color).copy(fog.color);
       }
       if (waterNormal) {
         waterNormal.offset.x += dt * 0.012;

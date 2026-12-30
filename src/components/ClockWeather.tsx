@@ -56,8 +56,8 @@ export default function ClockWeather({ snap, tz, onShift, onSync, onScale }: Pro
           <span className="flex items-center gap-1"><Thermometer size={11} className="text-orange-300" /> {wx.tempC.toFixed(0)}°C</span>
           <span className="flex items-center gap-1"><Wind size={11} className="text-emerald-300" /> {wx.wind}</span>
           <span className="flex items-center gap-1"><Eye size={11} className="text-slate-400" /> {wx.visKm >= 10 ? ">10" : wx.visKm.toFixed(1)} km</span>
-          <span className="flex items-center gap-1"><Gauge size={11} className="text-amber-300" /> QNH {wx.qnh}</span>
-          <span className="flex items-center gap-1"><Radio size={11} className={wx.live ? "text-emerald-400" : "text-slate-600"} /> {wx.live ? "ao vivo" : "padrão"}</span>
+          <span className="flex items-center gap-1"><Gauge size={11} className="text-amber-300" /> QNH {wx.qnh} · alt {snap.qnhSet}</span>
+          <span className="flex items-center gap-1"><Radio size={11} className={wx.live ? "text-emerald-400" : "text-slate-600"} /> {wx.live ? "ao vivo" : wx.simulated ? "simulado" : "padrão"}</span>
         </div>
       </div>
     </PanelShell>

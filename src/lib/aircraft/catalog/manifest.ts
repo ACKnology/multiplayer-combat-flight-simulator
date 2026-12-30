@@ -17,6 +17,8 @@
  *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
  */
 import type { ArticulationDef, LabChannel, LabConfig } from "../articulation";
+import type { CustomAircraftParams } from "@/sim/aircraft";
+export type { CustomAircraftParams };
 
 export const MANIFEST_SCHEMA = "sbvs.aircraft-manifest" as const;
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -27,15 +29,28 @@ export type CatalogAircraftId = (typeof CATALOG_AIRCRAFT_IDS)[number];
 export const isCatalogAircraftId = (s: unknown): s is CatalogAircraftId =>
   typeof s === "string" && (CATALOG_AIRCRAFT_IDS as readonly string[]).includes(s);
 
+/** Aeronave NOVA criada no Inspector, sem correspondente procedural: id `custom-<slug>`. */
+export const CUSTOM_ID_RE = /^custom-[a-z0-9][a-z0-9-]{1,40}$/;
+export const isCustomAircraftId = (s: unknown): s is string => typeof s === "string" && CUSTOM_ID_RE.test(s);
+/** Qualquer id aceito pelo catálogo persistente (existente ou nova). */
+export const isAircraftAssetId = (s: unknown): s is string => isCatalogAircraftId(s) || isCustomAircraftId(s);
+/** Gera o id de uma aeronave nova a partir do nome/modelo. */
+export function customIdFromName(name: string): string {
+  const slug = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "aeronave";
+  return `custom-${slug.length < 2 ? slug + "-1" : slug}`;
+}
+
 export type Vec3 = [number, number, number];
 
 export type HardpointKind = "missileIR" | "missileRAD" | "bomb" | "cannon" | "countermeasure";
 export type EmitterKind = "smoke" | "flame" | "afterburner" | "explosion" | "missileTrail";
-export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi";
+export type LightKind = "nav" | "beacon" | "strobe" | "landing" | "taxi" | "cockpit";
+/** OMNI = irradia para todos os lados (navegação/beacon/strobe); DIRECIONAL = feixe apontado (pouso/táxi). */
+export type LightMode = "omni" | "directional";
 
 export const HARDPOINT_KINDS: HardpointKind[] = ["missileIR", "missileRAD", "bomb", "cannon", "countermeasure"];
 export const EMITTER_KINDS: EmitterKind[] = ["smoke", "flame", "afterburner", "explosion", "missileTrail"];
-export const LIGHT_KINDS: LightKind[] = ["nav", "beacon", "strobe", "landing", "taxi"];
+export const LIGHT_KINDS: LightKind[] = ["nav", "beacon", "strobe", "landing", "taxi", "cockpit"];
 
 export interface ManifestHardpoint {
   id: string;
@@ -55,6 +70,15 @@ export interface ManifestEmitter {
   /** direção de emissão (referencial do GLB); padrão = para trás */
   direction?: Vec3;
   node?: string | null;
+  /**
+   * Deslocamento LOCAL em relação ao nó/pivô vinculado (`node`), nas
+   * coordenadas locais do nó: o ponto final é `node.localToWorld(nodeOffset)`,
+   * então acompanha translação E rotação do pivô (ex.: luz no trem que
+   * recolhe). Ausente = [0,0,0] (manifestos antigos: ponto na origem do nó).
+   * `position` continua sendo a posição no referencial do GLB (reserva se o
+   * nó sumir); ajustar X/Y/Z no Inspector atualiza os dois sem desvincular.
+   */
+  nodeOffset?: Vec3;
   /** escala relativa do efeito (1 = padrão do simulador) */
   scale?: number;
 }
@@ -63,6 +87,8 @@ export interface ManifestEngine {
   id: string;
   position: Vec3;
   node?: string | null;
+  /** deslocamento local em relação ao nó vinculado (ver ManifestEmitter.nodeOffset) */
+  nodeOffset?: Vec3;
   afterburner?: boolean;
   /** raio do bocal (m, referencial do GLB) — usado só para dimensionar a chama */
   radius?: number;
@@ -70,11 +96,162 @@ export interface ManifestEngine {
 
 export interface ManifestLight {
   id: string;
+  /** cockpit = luz interna da cabine (tecla L no voo; manifestos antigos
+      sem ela funcionam — o voo usa um ponto padrão discreto no cockpit) */
   kind: LightKind;
   position: Vec3;
   /** cor CSS hex (#rrggbb) */
   color?: string;
   node?: string | null;
+  /** deslocamento local em relação ao nó vinculado (ver ManifestEmitter.nodeOffset) */
+  nodeOffset?: Vec3;
+  /**
+   * Direção do feixe (pouso/táxi), graus no referencial da aeronave:
+   * yaw 0 = para a frente (−Z), positivo = para a direita;
+   * pitch 0 = horizontal, negativo = para baixo. Ausente = padrão
+   * (frente e levemente para baixo), como nos manifestos antigos.
+   */
+  direction?: { yaw: number; pitch: number };
+  /**
+   * Modo da luz: "omni" (todos os lados) ou "directional" (feixe com
+   * direção/foco). Ausente = padrão pelo tipo (pouso/táxi direcionais,
+   * demais omni) — manifestos antigos funcionam igual.
+   */
+  mode?: LightMode;
+  /** Foco do feixe direcional: semiângulo do cone em graus (3..75). Ausente = 18° (feixe atual de pouso/táxi). */
+  coneAngle?: number;
+  /**
+   * Fonte invisível: esconde lente/halo/marcador e deixa só o efeito
+   * (feixe direcional ou iluminação omni). Ausente/false = fonte visível.
+   */
+  hideSource?: boolean;
+  /**
+   * Intensidade própria desta luz (1 = 100%, padrão dos manifestos antigos).
+   * Furtiva pode usar ~0,1 (bem fraca); comercial, 2–3 (precisa aparecer).
+   * No voo multiplica o brilho global das Opções.
+   */
+  intensity?: number;
+  /**
+   * Lente HDR (pico 7–9, passa do bloom e dá flash/glow). Ausente/true =
+   * comportamento atual. false = lente com cor normal (pico 1, sem flash) —
+   * ex.: navegação discreta, enquanto o strobe mantém o HDR.
+   */
+  hdr?: boolean;
+  /**
+   * Tamanho do halo desta luz (1 = 100%, padrão dos manifestos antigos;
+   * 0 = sem halo). Multiplica o diâmetro padrão pelo tipo/envergadura.
+   */
+  halo?: number;
+  /**
+   * Tamanho da lente (a bolinha colorida) desta luz: 1 = 100%, padrão dos
+   * manifestos antigos; 0,1 = 10% (bem menor), 4 = 400% (bem maior).
+   * Multiplica o raio padrão pelo tipo; halo e brilho não mudam.
+   */
+  lensSize?: number;
+  /**
+   * Luz habilitada (ausente/true = ligada, manifestos antigos). false =
+   * desligada no TESTAR LUZES e no voo — testar/configurar uma de cada vez
+   * sem apagar o ponto.
+   */
+  enabled?: boolean;
+}
+
+/** Faixa da intensidade por luz: 0% (apagada) a 300%. */
+export const LIGHT_INTENSITY = { min: 0, max: 3, default: 1 } as const;
+export function clampLightIntensity(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_INTENSITY.max, Math.max(LIGHT_INTENSITY.min, v))
+    : LIGHT_INTENSITY.default;
+}
+
+/** Faixa do tamanho do halo por luz: 0% (sem halo) a 300%. */
+export const LIGHT_HALO = { min: 0, max: 3, default: 1 } as const;
+export function clampLightHalo(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_HALO.max, Math.max(LIGHT_HALO.min, v))
+    : LIGHT_HALO.default;
+}
+
+/** Faixa do tamanho da lente por luz: 10% (bem menor) a 400% (bem maior). */
+export const LIGHT_LENS = { min: 0.1, max: 4, default: 1 } as const;
+export function clampLightLens(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_LENS.max, Math.max(LIGHT_LENS.min, v))
+    : LIGHT_LENS.default;
+}
+
+/** Direção padrão do feixe de pouso/táxi: frente, ~7° para baixo. */
+export const DEFAULT_LIGHT_DIRECTION = { yaw: 0, pitch: -7 } as const;
+
+/** Vetor unitário do feixe no referencial da aeronave (nariz = −Z). */
+export function lightAimVector(dir?: { yaw: number; pitch: number } | null): Vec3 {
+  const yaw = ((dir?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw) * Math.PI) / 180;
+  const pitch = ((dir?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch) * Math.PI) / 180;
+  return [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+}
+
+/** Modo efetivo da luz: escolha salva, ou padrão pelo tipo (antigo = atual). */
+export function lightModeOf(l: { kind: LightKind; mode?: LightMode | null }): LightMode {
+  if (l.mode === "omni" || l.mode === "directional") return l.mode;
+  return l.kind === "landing" || l.kind === "taxi" ? "directional" : "omni";
+}
+
+/** Foco do feixe: semiângulo do cone em graus. 18° = feixe atual (0,32 rad). */
+export const LIGHT_CONE = { min: 3, max: 75, default: 18 } as const;
+export function clampLightCone(v: number | undefined | null): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(LIGHT_CONE.max, Math.max(LIGHT_CONE.min, v))
+    : LIGHT_CONE.default;
+}
+
+/** Campos modo/foco/fonte-invisível saneados (LER CONFIG): inválido = ausente (padrão pelo tipo). */
+export function sanitizeLightFields(raw: unknown): { mode?: LightMode; coneAngle?: number; hideSource?: boolean; lensSize?: number } {
+  const o = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  const out: { mode?: LightMode; coneAngle?: number; hideSource?: boolean; lensSize?: number } = {};
+  if (o.mode === "omni" || o.mode === "directional") out.mode = o.mode;
+  if (typeof o.coneAngle === "number" && Number.isFinite(o.coneAngle)) out.coneAngle = clampLightCone(o.coneAngle);
+  if (typeof o.hideSource === "boolean") out.hideSource = o.hideSource;
+  if (typeof o.lensSize === "number" && Number.isFinite(o.lensSize)) out.lensSize = clampLightLens(o.lensSize);
+  return out;
+}
+
+/** Limite são p/ olho da cabine e offset de nó (unidades do GLB; cm cabe folgado). */
+export const COCKPIT_EYE_LIMIT = 10000;
+export const NODE_OFFSET_LIMIT = 10000;
+
+/**
+ * Vetor tolerante: inválido → null; fora do limite → clamp por eixo.
+ * Nunca invalida a versão — quem chama registra o aviso em pt-BR.
+ */
+export function clampVec3Tolerant(raw: unknown, limit: number): { value: Vec3 | null; clamped: boolean } {
+  if (!Array.isArray(raw) || raw.length !== 3 || raw.some((x) => typeof x !== "number" || !Number.isFinite(x))) {
+    return { value: null, clamped: false };
+  }
+  const value = raw.map((x) => Math.max(-limit, Math.min(limit, x as number))) as Vec3;
+  return { value, clamped: value.some((x, i) => x !== raw[i]) };
+}
+
+/** Offset de nó saneado (config/manifesto): inválido/ausente = undefined (= zero, comportamento antigo). */
+export function sanitizeNodeOffset(raw: unknown): Vec3 | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  return clampVec3Tolerant(raw, NODE_OFFSET_LIMIT).value ?? undefined;
+}
+
+/**
+ * Cabine saneada de forma tolerante (LER CONFIG/manifesto): olho inválido =
+ * null (câmera padrão atual do simulador), olho absurdo = clamp, FOV fora de
+ * 20..120 = clamp, orientação clampada. Nunca lança nem invalida a aeronave.
+ */
+export function sanitizeCockpit(raw: unknown): ManifestCockpit {
+  const o = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  const ori = (o.orientation && typeof o.orientation === "object" ? o.orientation : {}) as Record<string, unknown>;
+  const deg = (v: unknown, lim: number) => (typeof v === "number" && Number.isFinite(v) ? Math.max(-lim, Math.min(lim, v)) : 0);
+  return {
+    eye: o.eye === undefined || o.eye === null ? null : clampVec3Tolerant(o.eye, COCKPIT_EYE_LIMIT).value,
+    orientation: { pitch: deg(ori.pitch, 90), yaw: deg(ori.yaw, 180), roll: deg(ori.roll, 180) },
+    fov: typeof o.fov === "number" && Number.isFinite(o.fov) ? Math.max(20, Math.min(120, o.fov)) : null,
+    nodes: Array.isArray(o.nodes) ? o.nodes.filter((n): n is string => typeof n === "string" && n.length > 0).slice(0, MANIFEST_LIMITS.maxNodesList) : [],
+  };
 }
 
 export interface ManifestLandingGear {
@@ -90,6 +267,11 @@ export interface ManifestMaterialRef {
   name: string;
   /** textura externa dentro de textures/ (opcional) */
   texture?: string | null;
+  /** ajustes PBR do Inspector (0..1); ausente = valor do GLB */
+  roughness?: number;
+  metalness?: number;
+  /** canal alpha/opacidade (0..1); < 1 liga transparência */
+  opacity?: number;
 }
 
 export interface ManifestLod {
@@ -127,8 +309,10 @@ export type ManifestLab = Pick<LabConfig, "preset" | "articulations" | "clip">;
 export interface AircraftAssetManifest {
   schema: typeof MANIFEST_SCHEMA;
   schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
-  /** id da aeronave física existente */
-  id: CatalogAircraftId;
+  /** id da aeronave física existente OU de aeronave nova (`custom-<slug>`) */
+  id: string;
+  /** parâmetros de voo da aeronave nova (obrigatório quando id é custom-*; ignorado nas existentes) */
+  customSpec?: CustomAircraftParams;
   name: string;
   model: "model.glb";
   format: "glb";
@@ -302,11 +486,28 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
   const enabled = v.bool(o.enabled, `${path}.enabled`) ?? false;
   if (enabled && !objectName) v.err(`${path}.objectName`, "articulação habilitada sem nome de nó (o uuid não é estável entre carregamentos)");
   const confidence = v.num(o.confidence, `${path}.confidence`, { min: 0, max: 1, optional: true }) ?? undefined;
+  // faixa de atuação no curso (keyframes): ausente = 0–100% (atual); fora da faixa ajusta com aviso
+  let rangeStart: number | undefined;
+  let rangeEnd: number | undefined;
+  if (o.rangeStart !== undefined && o.rangeStart !== null) {
+    if (typeof o.rangeStart === "number" && Number.isFinite(o.rangeStart)) {
+      rangeStart = Math.min(0.99, Math.max(0, o.rangeStart));
+      if (rangeStart !== o.rangeStart) v.warn(`${path}.rangeStart`, "início da faixa fora de 0..99% — ajustado ao limite");
+    } else v.warn(`${path}.rangeStart`, "início da faixa inválido — ignorado, vale 0%");
+  }
+  if (o.rangeEnd !== undefined && o.rangeEnd !== null) {
+    if (typeof o.rangeEnd === "number" && Number.isFinite(o.rangeEnd)) {
+      rangeEnd = Math.min(1, Math.max((rangeStart ?? 0) + 0.01, o.rangeEnd));
+      if (rangeEnd !== o.rangeEnd) v.warn(`${path}.rangeEnd`, "fim da faixa fora do curso — ajustado ao limite");
+    } else v.warn(`${path}.rangeEnd`, "fim da faixa inválido — ignorado, vale 100%");
+  }
   const source = o.source === undefined ? undefined : v.oneOf(o.source, `${path}.source`, ["alias", "manual", "preset"] as const);
   return {
     id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
     ...(translate ? { translate } : {}),
     pivot, autoPivot, enabled, manual: null,
+    ...(rangeStart !== undefined ? { rangeStart } : {}),
+    ...(rangeEnd !== undefined ? { rangeEnd } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
     ...(source ? { source } : {}),
   };
@@ -315,6 +516,75 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
 function optNode(v: V, raw: unknown, path: string): string | null {
   if (raw === undefined || raw === null || raw === "") return null;
   return (v.str(raw, path) as string | undefined) ?? null;
+}
+
+/** Offset local do vínculo com o nó: tolerante (clamp + aviso, nunca invalida). */
+function optNodeOffset(v: V, raw: unknown, path: string): Vec3 | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const { value, clamped } = clampVec3Tolerant(raw, NODE_OFFSET_LIMIT);
+  if (!value) {
+    v.warn(path, "offset do vínculo com o nó inválido — ignorado, vale zero (ponto na origem do nó)");
+    return undefined;
+  }
+  if (clamped) v.warn(path, `offset do vínculo com o nó fora de ±${NODE_OFFSET_LIMIT} — ajustado ao limite`);
+  return value;
+}
+
+/** Parâmetros de voo de aeronave nova: tudo opcional (padrões no runtime), faixas sãs. */
+function validateCustomSpec(v: V, raw: unknown, required: boolean): CustomAircraftParams | undefined {
+  if (raw === undefined || raw === null) {
+    if (required) v.err("customSpec", "aeronave nova exige os parâmetros (nome, modelo, tanque, armadura, manobrabilidade…)");
+    return undefined;
+  }
+  const o = v.obj(raw, "customSpec");
+  if (!o) return undefined;
+  const n = (k: string, min: number, max: number) => {
+    const x = v.num(o[k], `customSpec.${k}`, { min, max, optional: true });
+    return typeof x === "number" ? x : undefined;
+  };
+  const b = (k: string) => v.bool(o[k], `customSpec.${k}`, true);
+  const t = (k: string, max = 120) => {
+    const x = v.str(o[k], `customSpec.${k}`, { optional: true, max });
+    return typeof x === "string" && x ? x : undefined;
+  };
+  const name = t("name") ?? "";
+  const short = t("short", 40) ?? name;
+  if (required && !name) v.err("customSpec.name", "informe o nome da aeronave nova");
+  const panel = o.panel === undefined ? undefined : v.oneOf(o.panel, "customSpec.panel", ["mfd", "steam", "glass"] as const);
+  const cockpitRaw = Array.isArray(o.cockpit) && o.cockpit.length === 2 ? o.cockpit : undefined;
+  const loadRaw = o.loadout === undefined ? undefined : v.obj(o.loadout, "customSpec.loadout") ?? undefined;
+  const cmRaw = o.cm === undefined ? undefined : v.obj(o.cm, "customSpec.cm") ?? undefined;
+  const statsRaw = o.stats === undefined ? undefined : v.obj(o.stats, "customSpec.stats") ?? undefined;
+  const colorsRaw = o.colors === undefined ? undefined : v.obj(o.colors, "customSpec.colors") ?? undefined;
+  const li = (r: Record<string, unknown> | undefined, k: string, max: number) => {
+    if (!r) return 0;
+    const x = v.num(r[k], `customSpec.${k}`, { min: 0, max, int: true, optional: true });
+    return typeof x === "number" ? x : 0;
+  };
+  const out: CustomAircraftParams = {
+    name, short,
+    role: t("role", 60), nation: t("nation", 60), panel,
+    afterburner: b("afterburner"), fixedGear: b("fixedGear"),
+    length: n("length", 2, 120), span: n("span", 2, 120), gearHeight: n("gearHeight", 0.2, 10),
+    cockpit: cockpitRaw ? [Number(cockpitRaw[0]) || 0, Number(cockpitRaw[1]) || 0] : undefined,
+    hp: n("hp", 1, 5000), mass: n("mass", 100, 500000), dryMass: n("dryMass", 50, 500000),
+    fuelKg: n("fuelKg", 0, 200000), wingArea: n("wingArea", 2, 1000),
+    thrust: n("thrust", 0, 2000000), abThrust: n("abThrust", 0, 3000000),
+    maxSpeed: n("maxSpeed", 20, 1500), stallSpeed: n("stallSpeed", 5, 300),
+    pitchRate: n("pitchRate", 0.05, 5), rollRate: n("rollRate", 0.05, 10), yawRate: n("yawRate", 0.02, 3),
+    turnCoupling: n("turnCoupling", 0, 10), gLimit: n("gLimit", 1, 20),
+    loadout: loadRaw ? { cannon: li(loadRaw, "cannon", 10000), bomb: li(loadRaw, "bomb", 100), missileIR: li(loadRaw, "missileIR", 100), missileRAD: li(loadRaw, "missileRAD", 100) } : undefined,
+    gunsight: b("gunsight"), cd0: n("cd0", 0.001, 0.3), aStall: n("aStall", 0.05, 1.2),
+    stab: n("stab", 0, 5), rollStab: n("rollStab", -2, 2), tailStrike: n("tailStrike", 0.02, 1),
+    propeller: b("propeller"), supersonic: b("supersonic"),
+    cm: cmRaw ? { flare: li(cmRaw, "flare", 1000), chaff: li(cmRaw, "chaff", 1000) } : undefined,
+    topKmh: n("topKmh", 50, 5000), ceilingFt: n("ceilingFt", 1000, 100000),
+    stats: statsRaw ? { speed: li(statsRaw, "speed", 100), agility: li(statsRaw, "agility", 100), firepower: li(statsRaw, "firepower", 100), armor: li(statsRaw, "armor", 100) } : undefined,
+    colors: colorsRaw ? { body: li(colorsRaw, "body", 0xffffff), accent: li(colorsRaw, "accent", 0xffffff), canopy: li(colorsRaw, "canopy", 0xffffff) } : undefined,
+    desc: t("desc", 600),
+  };
+  for (const k of Object.keys(out) as (keyof CustomAircraftParams)[]) if (out[k] === undefined) delete out[k];
+  return out;
 }
 
 /**
@@ -339,7 +609,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
 
   if (o.schema !== MANIFEST_SCHEMA) v.err("schema", `deve ser "${MANIFEST_SCHEMA}"`);
   if (o.schemaVersion !== MANIFEST_SCHEMA_VERSION) v.err("schemaVersion", `versão de schema suportada: ${MANIFEST_SCHEMA_VERSION}`);
-  const id = isCatalogAircraftId(o.id) ? o.id : (v.err("id", `deve ser uma aeronave existente: ${CATALOG_AIRCRAFT_IDS.join(", ")}`), "f16" as CatalogAircraftId);
+  const id = isAircraftAssetId(o.id) ? o.id : (v.err("id", `deve ser uma aeronave existente (${CATALOG_AIRCRAFT_IDS.join(", ")}) ou nova (custom-<nome>)`), "f16");
+  const customSpec = validateCustomSpec(v, o.customSpec, isCustomAircraftId(id));
   const name = (v.str(o.name, "name") as string | undefined) ?? "";
   if (o.model !== "model.glb") v.err("model", 'deve ser "model.glb" (caminho lógico fixo; o cliente não escolhe caminhos)');
   if (o.format !== "glb") v.err("format", 'formato suportado: "glb"');
@@ -421,6 +692,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `emitters[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `emitters[${i}].node`),
     };
+    const emOff = optNodeOffset(v, r.nodeOffset, `emitters[${i}].nodeOffset`);
+    if (emOff) em.nodeOffset = emOff;
     if (r.direction !== undefined) em.direction = v.vec3(r.direction, `emitters[${i}].direction`) ?? undefined;
     const sc = v.num(r.scale, `emitters[${i}].scale`, { min: 0.01, max: 100, optional: true });
     if (typeof sc === "number") em.scale = sc;
@@ -433,6 +706,8 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `engines[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `engines[${i}].node`),
     };
+    const enOff = optNodeOffset(v, r.nodeOffset, `engines[${i}].nodeOffset`);
+    if (enOff) en.nodeOffset = enOff;
     const ab = v.bool(r.afterburner, `engines[${i}].afterburner`, true);
     if (ab !== undefined) en.afterburner = ab;
     const rad = v.num(r.radius, `engines[${i}].radius`, { min: 0, max: 100, optional: true });
@@ -447,7 +722,73 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
       position: v.vec3(r.position, `lights[${i}].position`) ?? [0, 0, 0],
       node: optNode(v, r.node, `lights[${i}].node`),
     };
+    const liOff = optNodeOffset(v, r.nodeOffset, `lights[${i}].nodeOffset`);
+    if (liOff) li.nodeOffset = liOff;
     if (r.color !== undefined) li.color = (v.str(r.color, `lights[${i}].color`, { re: COLOR_RE }) as string | undefined) ?? undefined;
+    if (r.direction !== undefined && r.direction !== null) {
+      const d = v.obj(r.direction, `lights[${i}].direction`);
+      const yaw = d?.yaw, pitch = d?.pitch;
+      if (typeof yaw === "number" && Number.isFinite(yaw) && typeof pitch === "number" && Number.isFinite(pitch)) {
+        const cy = Math.max(-180, Math.min(180, yaw));
+        const cp = Math.max(-90, Math.min(90, pitch));
+        if (cy !== yaw || cp !== pitch) v.warn(`lights[${i}].direction`, "direção fora da faixa (yaw ±180, pitch ±90) — ajustada ao limite");
+        li.direction = { yaw: cy, pitch: cp };
+      } else {
+        v.warn(`lights[${i}].direction`, "direção inválida — ignorada, vale o padrão (frente e levemente para baixo)");
+      }
+    }
+    if (r.intensity !== undefined && r.intensity !== null) {
+      if (typeof r.intensity === "number" && Number.isFinite(r.intensity)) {
+        const ci = clampLightIntensity(r.intensity);
+        if (ci !== r.intensity) v.warn(`lights[${i}].intensity`, "intensidade fora de 0..3 (0%..300%) — ajustada ao limite");
+        li.intensity = ci;
+      } else {
+        v.warn(`lights[${i}].intensity`, "intensidade inválida — ignorada, vale 100%");
+      }
+    }
+    if (r.hdr !== undefined && r.hdr !== null) {
+      if (typeof r.hdr === "boolean") li.hdr = r.hdr;
+      else v.warn(`lights[${i}].hdr`, "lente HDR inválida — ignorada, vale ligada");
+    }
+    if (r.halo !== undefined && r.halo !== null) {
+      if (typeof r.halo === "number" && Number.isFinite(r.halo)) {
+        const ch = clampLightHalo(r.halo);
+        if (ch !== r.halo) v.warn(`lights[${i}].halo`, "tamanho do halo fora de 0..3 (0%..300%) — ajustado ao limite");
+        li.halo = ch;
+      } else {
+        v.warn(`lights[${i}].halo`, "tamanho do halo inválido — ignorado, vale 100%");
+      }
+    }
+    if (r.enabled !== undefined && r.enabled !== null) {
+      if (typeof r.enabled === "boolean") li.enabled = r.enabled;
+      else v.warn(`lights[${i}].enabled`, "liga/desliga inválido — ignorado, vale ligada");
+    }
+    if (r.mode !== undefined && r.mode !== null) {
+      if (r.mode === "omni" || r.mode === "directional") li.mode = r.mode;
+      else v.warn(`lights[${i}].mode`, "modo inválido — ignorado, vale o padrão pelo tipo (pouso/táxi direcional, demais omni)");
+    }
+    if (r.coneAngle !== undefined && r.coneAngle !== null) {
+      if (typeof r.coneAngle === "number" && Number.isFinite(r.coneAngle)) {
+        const cc = clampLightCone(r.coneAngle);
+        if (cc !== r.coneAngle) v.warn(`lights[${i}].coneAngle`, "foco fora de 3..75 graus — ajustado ao limite");
+        li.coneAngle = cc;
+      } else {
+        v.warn(`lights[${i}].coneAngle`, "foco inválido — ignorado, vale 18 graus");
+      }
+    }
+    if (r.hideSource !== undefined && r.hideSource !== null) {
+      if (typeof r.hideSource === "boolean") li.hideSource = r.hideSource;
+      else v.warn(`lights[${i}].hideSource`, "fonte invisível inválida — ignorada, vale fonte visível");
+    }
+    if (r.lensSize !== undefined && r.lensSize !== null) {
+      if (typeof r.lensSize === "number" && Number.isFinite(r.lensSize)) {
+        const cl = clampLightLens(r.lensSize);
+        if (cl !== r.lensSize) v.warn(`lights[${i}].lensSize`, "tamanho da lente fora de 0,1..4 (10%..400%) — ajustado ao limite");
+        li.lensSize = cl;
+      } else {
+        v.warn(`lights[${i}].lensSize`, "tamanho da lente inválido — ignorado, vale 100%");
+      }
+    }
     return li;
   });
 
@@ -463,7 +804,17 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   const materials = v.arr(o.materials ?? [], "materials", MANIFEST_LIMITS.maxNodesList).map((m, i) => {
     const r = v.obj(m, `materials[${i}]`) ?? {};
     const t = r.texture === undefined || r.texture === null ? null : (v.str(r.texture, `materials[${i}].texture`, { re: TEXTURE_RE }) as string | undefined) ?? null;
-    return { name: (v.str(r.name, `materials[${i}].name`) as string | undefined) ?? "", texture: t };
+    const ref: ManifestMaterialRef = { name: (v.str(r.name, `materials[${i}].name`) as string | undefined) ?? "", texture: t };
+    for (const k of ["roughness", "metalness", "opacity"] as const) {
+      const val = r[k];
+      if (val === undefined || val === null) continue;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const c = Math.max(0, Math.min(1, val));
+        if (c !== val) v.warn(`materials[${i}].${k}`, "fora de 0..1 — ajustado ao limite");
+        ref[k] = c;
+      } else v.warn(`materials[${i}].${k}`, "inválido — ignorado, vale o valor do GLB");
+    }
+    return ref;
   });
   const lods = v.arr(o.lods ?? [], "lods", 8).map((l, i) => {
     const r = v.obj(l, `lods[${i}]`) ?? {};
@@ -475,8 +826,18 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   });
   const ckRaw = v.obj(o.cockpit ?? { eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] }, "cockpit") ?? {};
   const ckOri = v.obj(ckRaw.orientation ?? { pitch: 0, yaw: 0, roll: 0 }, "cockpit.orientation") ?? {};
+  // olho da cabine tolerante: inválido = null (câmera padrão atual), absurdo =
+  // clamp — aviso em pt-BR, nunca invalida a versão (manifesto antigo sem
+  // cockpit.eye continua exatamente como antes)
+  const eyeParsed = ckRaw.eye === undefined || ckRaw.eye === null
+    ? { value: null as Vec3 | null, clamped: false }
+    : clampVec3Tolerant(ckRaw.eye, COCKPIT_EYE_LIMIT);
+  if (ckRaw.eye !== undefined && ckRaw.eye !== null && !eyeParsed.value) {
+    v.warn("cockpit.eye", "posição da câmera do cockpit inválida — ignorada, vale a posição padrão atual do simulador");
+  }
+  if (eyeParsed.clamped) v.warn("cockpit.eye", `posição da câmera do cockpit fora de ±${COCKPIT_EYE_LIMIT} — ajustada ao limite`);
   const cockpit: ManifestCockpit = {
-    eye: ckRaw.eye === undefined ? null : v.vec3(ckRaw.eye, "cockpit.eye", true) ?? null,
+    eye: eyeParsed.value,
     orientation: {
       pitch: (v.num(ckOri.pitch, "cockpit.orientation.pitch", { min: -90, max: 90 }) as number | undefined) ?? 0,
       yaw: (v.num(ckOri.yaw, "cockpit.orientation.yaw", { min: -180, max: 180 }) as number | undefined) ?? 0,
@@ -496,12 +857,31 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   if (opts.nodeNames) {
     const has = (n: string) => opts.nodeNames!.has(n);
     arts.forEach((a, i) => {
-      if (a.enabled && a.objectName && !has(a.objectName)) v.err(`lab.articulations[${i}].objectName`, `nó "${a.objectName}" não existe no GLB`);
+      if (!a.enabled || !a.objectName || has(a.objectName)) return;
+      if (a.objectName.startsWith("__")) {
+        // nó sintético do visual (ex.: "__afterburner", criado ao abrir o GLB
+        // do banco): não existe no arquivo e não é articulação de verdade.
+        // Desabilita na normalização em vez de invalidar a versão inteira —
+        // assim re-salvar/revalidar corrige configurações já gravadas assim.
+        a.enabled = false;
+        v.warn(`lab.articulations[${i}].objectName`, `"${a.objectName}" é um objeto interno do simulador, não um nó do GLB — articulação "${a.label}" desabilitada automaticamente; a aeronave continua válida`);
+      } else {
+        v.err(`lab.articulations[${i}].objectName`, `a articulação "${a.label}" aponta para o nó "${a.objectName}", que não existe neste GLB — no Inspector (aba LABORATÓRIO), selecione um nó existente para ela ou desabilite a articulação e salve de novo`);
+      }
     });
-    for (const [k, n] of Object.entries(components)) if (!has(n)) v.warn(`components.${k}`, `nó "${n}" não existe no GLB`);
-    const pts: [string, { node?: string | null }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
+    for (const [k, n] of Object.entries(components)) if (!has(n)) {
+      v.warn(`components.${k}`, `nó "${n}" não existe no GLB — referência removida`);
+      delete components[k];
+    }
+    // pontos livres (exaustão/heat haze, luz, motor, hardpoint): a posição no
+    // referencial do modelo basta; nó ausente NÃO invalida — vira ponto livre
+    const pts: [string, { node?: string | null; nodeOffset?: Vec3 }[]][] = [["hardpoints", hardpoints], ["emitters", emitters], ["engines", engines], ["lights", lights]];
     for (const [p, list] of pts) list.forEach((x, i) => {
-      if (x.node && !has(x.node)) v.warn(`${p}[${i}].node`, `nó "${x.node}" não existe no GLB — será usada a posição`);
+      if (x.node && !has(x.node)) {
+        v.warn(`${p}[${i}].node`, `ponto livre: o nó "${x.node}" não existe no GLB, então vale a posição configurada — isso não invalida a aeronave`);
+        x.node = null;
+        delete x.nodeOffset; // sem nó, o offset não tem referência
+      }
     });
     lods.forEach((l, i) => {
       if (!has(l.node)) v.err(`lods[${i}].node`, `nó "${l.node}" não existe no GLB`);
@@ -518,6 +898,7 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     version, scale, orientation, alignment, offset, dimensions, units: { length: "meters", angles: "degrees" },
     components, lab: { preset, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
     landingGear, materials, lods, cockpit, textures, thumbnail, createdAt,
+    ...(customSpec ? { customSpec } : {}),
     ...(notes ? { notes } : {}),
   };
   return { ok: v.errors.length === 0, errors: v.errors, warnings: v.warnings, manifest: v.errors.length === 0 ? manifest : null };
@@ -540,7 +921,7 @@ const COMPONENT_KEY: Record<string, string> = {
 export function componentsFromArticulations(defs: ArticulationDef[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const d of defs) {
-    if (!d.enabled || !d.objectName) continue;
+    if (!d.enabled || !d.objectName || d.objectName.startsWith("__")) continue;
     let key = COMPONENT_KEY[d.label] ?? d.channel;
     let n = 2;
     while (out[key] && out[key] !== d.objectName) key = `${COMPONENT_KEY[d.label] ?? d.channel}${n++}`;
@@ -563,7 +944,8 @@ export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
 }
 
 export interface ManifestDraftInput {
-  aircraftId: CatalogAircraftId;
+  aircraftId: string;
+  customSpec?: CustomAircraftParams;
   name: string;
   lab: LabConfig;
   scale: number;
@@ -606,5 +988,6 @@ export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifes
     textures: p.textures ?? [],
     thumbnail: input.thumbnail ?? null,
     createdAt: new Date().toISOString(),
+    ...(input.customSpec ? { customSpec: input.customSpec } : {}),
   };
 }

@@ -5,9 +5,9 @@ import Link from "next/link";
 import {
   Plane, Radio, Crosshair, Users, Sun, Sunset, Moon, Gamepad2, Gauge, Shield, Zap, Flame, Rocket, Bomb, LogOut,
   Keyboard, X, TowerControl, Map as MapIcon, Search, PanelBottomClose, PanelBottomOpen, Radar, Tag, Cpu, MapPin, Mountain, Pause, Play, Volume2, VolumeX, Eraser, Eye, EyeOff, RotateCcw, Maximize, Minimize,
-  Clock, Wind, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings,
+  Clock, Wind, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2,
 } from "lucide-react";
-import { AIRCRAFT, byId } from "@/sim/aircraft";
+import { AIRCRAFT, byId, registerCustomSpecs, type AircraftSpec } from "@/sim/aircraft";
 import { AIRPORTS, airportByIcao, runwayEnds, runwayOf, windFor, tzOf, type Airport } from "@/sim/airports";
 import { MAP_PROVIDERS, tileOf, type MapProvider } from "@/sim/geo";
 import type { Snapshot, FlightEngine, RemoteState } from "@/sim/engine";
@@ -15,9 +15,15 @@ import {
   bestRunway, fetchWeather, fmtLocal, phaseOfDay, solarPosition, startEpoch, windComponents, windKt, windText, type Weather,
 } from "@/sim/weather";
 import ClockWeather from "@/components/ClockWeather";
+import FilterableSelect from "@/components/FilterableSelect";
+import {
+  SIM_PRESETS, applySimPreset, editSimWeather, normalizeSimWeather,
+  type SimCloudKind, type SimWeatherSettings,
+} from "@/sim/climate";
 import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
+import { BUILD_INFO } from "@/lib/buildInfo";
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
 import type { Quality } from "@/sim/terrain";
@@ -33,10 +39,13 @@ import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
 import { RadioCommunicationManager } from "@/lib/radio/RadioCommunicationManager";
 import { cleanForTts } from "@/lib/radio/text";
 import { icaoSpeech } from "@/lib/atc/phonetic";
-import { loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
+import { deleteAircraftRemote, loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import { profileForMessage } from "@/lib/radio/profiles";
 import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
+import { AdsbTowerDirector } from "@/lib/atc/adsbTower";
+import { RadioQueue, RADIO_RATE, pilotVoiceProfile } from "@/lib/atc/radioQueue";
+import { playFluentRadioVoice, stopPilotAudio } from "@/lib/atc/pilotAudio";
 
 const HangarPreview = dynamic(() => import("@/components/HangarPreview"), { ssr: false });
 
@@ -46,6 +55,7 @@ interface FlightConfig {
   timeMode: "real" | "custom";
   startHour: number;
   liveWeather: boolean;
+  simWeather?: SimWeatherSettings | null;
   glare: number;
   rudderCoupled: boolean;
   /** local de nascimento: pátio (padrão) ou pista */
@@ -97,7 +107,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [callsign, setCallsign] = useState("");
   const [timeMode, setTimeMode] = useState<"real" | "custom">("real");
   const [startHour, setStartHour] = useState(8);
-  const [liveWx, setLiveWx] = useState(true);
+  const [liveWx, setLiveWx] = useState(true); // padrão: clima REAL
+  const [simWx, setSimWx] = useState<SimWeatherSettings>(() => applySimPreset("limpo"));
   const [hwx, setHwx] = useState<Weather | null>(null);
   const [tick, setTick] = useState(0);
   const [mounted, setMounted] = useState(false);
@@ -121,18 +132,57 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [catalog, setCatalog] = useState<CatalogDto | null>(null);
   const [visualPick, setVisualPick] = useState<Record<string, VisualSource>>({});
   const [visualDiag, setVisualDiag] = useState<{ d: VisualDiagnostics | null; loading: boolean }>({ d: null, loading: false });
-  useEffect(() => {
-    let alive = true;
-    void loadCatalog().then((c) => {
-      if (alive) setCatalog(c);
-    });
-    return () => {
-      alive = false;
-    };
+  const [customSpecs, setCustomSpecs] = useState<AircraftSpec[]>([]);
+  const [deleteMsg, setDeleteMsg] = useState<string | null>(null);
+  const reloadCatalog = useCallback(async (force = true) => {
+    const c = await loadCatalog(force);
+    // Aeronaves novas (custom-*) entram na lista do hangar mesmo se o campo
+    // customSpec vier ausente: cai p/ o customSpec do manifesto ativo ou,
+    // em último caso, monta spec mínima com o nome da entrada do catálogo.
+    const customs = c.aircraft
+      .filter((a) => a.aircraftId.startsWith("custom-"))
+      .map((a) => ({
+        id: a.aircraftId,
+        params: a.customSpec ?? a.active?.manifest?.customSpec ?? { name: a.name || a.aircraftId, short: a.name || a.aircraftId },
+      }));
+    setCustomSpecs(registerCustomSpecs(customs));
+    setCatalog(c);
+    return c;
   }, []);
+  useEffect(() => {
+    // relê o catálogo ao abrir o hangar e ao voltar p/ a aba/janela (ex.:
+    // depois de criar uma aeronave nova no Inspector) — sem cache velho
+    void Promise.resolve().then(() => reloadCatalog(true));
+    const onFocus = () => void reloadCatalog(true);
+    const onVis = () => { if (document.visibilityState === "visible") void reloadCatalog(true); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [reloadCatalog]);
+  const hangarAircraft = [...AIRCRAFT, ...customSpecs];
+  const deleteFromCatalog = async (a: AircraftSpec) => {
+    const isCustom = a.id.startsWith("custom-");
+    const ok = window.confirm(
+      isCustom
+        ? `Excluir a aeronave nova "${a.name}" do catálogo/banco? O GLB e os parâmetros serão apagados e ela sai do hangar.`
+        : `Excluir o modelo GLB de "${a.name}" do catálogo/banco? A aeronave procedural continua no simulador.`
+    );
+    if (!ok) return;
+    try {
+      await deleteAircraftRemote(a.id);
+      if (sel === a.id && isCustom) setSel("f16");
+      await reloadCatalog(true);
+      setDeleteMsg(`"${a.name}" excluída do catálogo.`);
+    } catch (e) {
+      setDeleteMsg(`Não foi possível excluir: ${e instanceof Error ? e.message : String(e)} (o token de admin fica na aba CATÁLOGO do Inspector)`);
+    }
+  };
   const importedRef = refFromEntry(catalog?.aircraft.find((a) => a.aircraftId === sel));
   const visualSrc: VisualSource = visualPick[sel] ?? (mounted ? visualSourceFor(sel, Boolean(importedRef)) : "procedural");
-  const useImported = Boolean(importedRef) && visualSrc === "imported";
+  const useImported = Boolean(importedRef) && (visualSrc === "imported" || sel.startsWith("custom-"));
   const pickVisual = (src: VisualSource) => {
     setVisualSource(sel, src);
     setVisualPick((p) => ({ ...p, [sel]: src }));
@@ -166,6 +216,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
         if (p.timeMode) setTimeMode(p.timeMode);
         if (typeof p.startHour === "number") setStartHour(p.startHour);
         if (typeof p.liveWx === "boolean") setLiveWx(p.liveWx);
+        if (p.simWx) setSimWx(normalizeSimWeather(p.simWx));
         if (typeof p.glare === "number") setGlare(Math.min(1, Math.max(0, p.glare)));
         if (p.spawnLocation === "runway" || p.spawnLocation === "apron") setSpawnLocation(p.spawnLocation);
         if (typeof p.startFullscreen === "boolean") setStartFullscreen(p.startFullscreen);
@@ -210,8 +261,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
       }
     }
     const mp = provider === "google" && !google ? "esri" : provider;
-    localStorage.setItem("sbvs-prefs", JSON.stringify({ sel, icao, runway, provider: mp, quality, timeMode, startHour, liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade }));
-    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality, importedVisual: useImported ? importedRef : null });
+    localStorage.setItem("sbvs-prefs", JSON.stringify({ sel, icao, runway, provider: mp, quality, timeMode, startHour, liveWx, simWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade }));
+    onStart({ aircraftId: sel, callsign: cs, timeMode, startHour, liveWeather: liveWx, simWeather: liveWx ? null : simWx, glare, rudderCoupled, spawnLocation, startFullscreen, arcade, playerId: crypto.randomUUID(), icao, runway: runwayEnds(ap).includes(runway) ? runway : ap.active, mapProvider: mp, quality, importedVisual: useImported ? importedRef : null });
   };
 
   const filtered = AIRPORTS.filter((a) => norm(`${a.icao} ${a.iata} ${a.name} ${a.city} ${a.country}`).includes(norm(query)));
@@ -315,7 +366,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
             <TowerControl size={18} className="text-amber-300" />
           </div>
           <div>
-            <div className="font-display text-lg font-bold leading-5 tracking-[0.2em] text-slate-100">SBVS <span className="text-amber-300">FLIGHT</span> OPS</div>
+            <div className="font-display text-lg font-bold leading-5 tracking-[0.2em] text-slate-100">SBVS <span className="text-amber-300">FLIGHT</span> OPS <span title={BUILD_INFO.title} className="align-middle font-mono text-[11px] font-normal tracking-normal text-slate-400">{BUILD_INFO.label}</span></div>
             <div className="text-[10px] tracking-[0.3em] text-slate-500">SIMULADOR TÁTICO · AEROPORTOS REAIS · MULTIPLAYER</div>
           </div>
         </div>
@@ -351,12 +402,14 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
       <main className="relative z-10 mx-auto grid max-w-[1400px] gap-4 px-4 py-5 lg:grid-cols-[270px_1fr_330px]">
         {/* aeronaves */}
         <section>
-          <h2 className="mb-2 flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400"><Plane size={14} className="text-amber-300" /> HANGAR — {AIRCRAFT.length} AERONAVES</h2>
+          <h2 className="mb-2 flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400"><Plane size={14} className="text-amber-300" /> HANGAR — {hangarAircraft.length} AERONAVES</h2>
           <div className="space-y-2">
-            {AIRCRAFT.map((a) => {
+            {hangarAircraft.map((a) => {
               const imp = refFromEntry(catalog?.aircraft.find((x) => x.aircraftId === a.id));
+              const inCatalog = Boolean(catalog?.aircraft.find((x) => x.aircraftId === a.id && (x.versions.length || x.customSpec)));
               return (
-              <button key={a.id} data-aircraft={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
+              <div key={a.id} className="relative">
+              <button data-aircraft={a.id} onClick={() => setSel(a.id)} className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-all duration-200 ${sel === a.id ? "border-amber-400/70 bg-amber-400/10 shadow-[0_0_24px_rgba(251,191,36,0.12)]" : "border-slate-800 bg-slate-900/50 hover:border-slate-600 hover:bg-slate-900"}`}>
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex min-w-0 items-center gap-2">
                     {imp?.thumbnailUrl && (
@@ -374,8 +427,19 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                   <span>{a.length.toFixed(1)} m · {a.topKmh.toLocaleString("pt-BR")} km/h</span>
                 </div>
               </button>
+              {inCatalog && (
+                <button
+                  onClick={() => void deleteFromCatalog(a)}
+                  title={a.id.startsWith("custom-") ? "Excluir aeronave nova do catálogo" : "Excluir GLB do catálogo"}
+                  className="absolute right-1.5 top-1.5 rounded p-1 text-slate-600 transition hover:bg-red-950/70 hover:text-red-300"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
+              </div>
               );
             })}
+            {deleteMsg && <div className="rounded border border-slate-700 bg-slate-900/70 px-2 py-1.5 text-[10px] leading-4 text-slate-300">{deleteMsg}</div>}
           </div>
           {online.length > 0 && (
             <div className="mt-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
@@ -554,10 +618,11 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
 
             <label className="mt-3 flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-500"><CloudSun size={11} /> CLIMA</label>
             <div className="mt-1 grid grid-cols-2 gap-1.5">
-              {([[true, "Ao vivo (real)"], [false, "Céu limpo"]] as const).map(([v, l]) => (
+              {([[true, "Real (ao vivo)"], [false, "Simulado"]] as const).map(([v, l]) => (
                 <button key={l} onClick={() => setLiveWx(v)} className={`rounded border py-1.5 text-[10px] font-bold tracking-wide transition ${liveWx === v ? "border-sky-400/70 bg-sky-400/10 text-sky-300" : "border-slate-700 bg-slate-900 text-slate-500 hover:text-slate-300"}`}>{l}</button>
               ))}
             </div>
+            {liveWx ? (
             <div className="mt-1.5 rounded border border-slate-800 bg-slate-900/70 px-2.5 py-2 text-[10px] text-slate-300">
               {!hwx ? <span className="text-slate-500">Consultando meteorologia de {ap.icao}…</span> : (
                 <>
@@ -582,6 +647,69 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                 </>
               )}
             </div>
+            ) : (
+            <div className="mt-1.5 rounded border border-sky-900/70 bg-slate-900/70 px-2.5 py-2 text-[10px] text-slate-300">
+              <div className="flex items-center justify-between">
+                <b className="text-sky-300">{simWx.preset === "custom" ? "Personalizado" : SIM_PRESETS.find((p) => p.id === simWx.preset)?.label}</b>
+                <span className="rounded bg-sky-500/20 px-1.5 text-[8px] font-bold text-sky-300">SIMULADO</span>
+              </div>
+              <div className="mt-1.5 grid grid-cols-4 gap-1">
+                {SIM_PRESETS.map((p) => (
+                  <button key={p.id} onClick={() => setSimWx(applySimPreset(p.id))}
+                    className={`rounded border px-1 py-1 text-[8px] font-bold leading-tight transition ${simWx.preset === p.id ? "border-sky-400/70 bg-sky-400/10 text-sky-300" : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"}`}>
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-[8px] leading-3 text-slate-500">Preset pronto ou ajuste manual abaixo — mexer em qualquer parâmetro vira “Personalizado”. Tudo reflete no voo: visual, vento/turbulência na física e som de chuva/vento/trovão.</p>
+              {(() => {
+                const edit = (patch: Partial<SimWeatherSettings>) => setSimWx((cur) => editSimWeather(cur, patch));
+                const slider = (label: string, value: number, min: number, max: number, step: number, fmt: string, on: (v: number) => void) => (
+                  <label key={label} className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                    <span className="w-24 shrink-0 font-bold tracking-wide">{label}</span>
+                    <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => on(Number(e.target.value))} className="min-w-0 flex-1 accent-sky-400" aria-label={label} />
+                    <span className="w-14 shrink-0 text-right text-sky-200">{fmt}</span>
+                  </label>
+                );
+                return (
+                  <div className="mt-1.5 space-y-1">
+                    {slider("VENTO", simWx.windKt, 0, 90, 1, `${simWx.windKt} kt`, (v) => edit({ windKt: v }))}
+                    {slider("DIREÇÃO VENTO", simWx.windDir, 0, 359, 5, `${String(simWx.windDir).padStart(3, "0")}°`, (v) => edit({ windDir: v }))}
+                    {slider("RAJADA", simWx.gustKt, 0, 120, 1, `${simWx.gustKt} kt`, (v) => edit({ gustKt: v }))}
+                    {slider("TURBULÊNCIA", Math.round(simWx.turbulence * 100), 0, 100, 5, `${Math.round(simWx.turbulence * 100)}%`, (v) => edit({ turbulence: v / 100 }))}
+                    <label className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="w-24 shrink-0 font-bold tracking-wide">TIPO DE NUVEM</span>
+                      <FilterableSelect value={simWx.cloudKind} onChange={(v) => edit({ cloudKind: v as SimCloudKind })}
+                        className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo de nuvem"
+                        options={[
+                          { value: "none", label: "nenhuma" },
+                          { value: "cumulus", label: "cumulus" },
+                          { value: "stratus", label: "stratus (camada)" },
+                          { value: "cirrus", label: "cirrus (alta)" },
+                          { value: "cb", label: "cumulonimbus (CB)" },
+                          { value: "mixed", label: "misturada (auto)" },
+                        ]} />
+                    </label>
+                    {slider("COBERTURA", Math.round(simWx.cloudCover * 100), 0, 100, 1, `${Math.round(simWx.cloudCover * 100)}%`, (v) => edit({ cloudCover: v / 100 }))}
+                    {slider("BASE NUVEM", simWx.cloudBaseM, 60, 4500, 20, `${simWx.cloudBaseM} m`, (v) => edit({ cloudBaseM: v }))}
+                    {slider("TOPO NUVEM", simWx.cloudTopM, 200, 12000, 100, `${simWx.cloudTopM} m`, (v) => edit({ cloudTopM: v }))}
+                    {slider("CHUVA", simWx.rainMmH, 0, 60, 0.5, `${simWx.rainMmH} mm/h`, (v) => edit({ rainMmH: v }))}
+                    {slider("GRANIZO", Math.round(simWx.hail * 100), 0, 100, 5, `${Math.round(simWx.hail * 100)}%`, (v) => edit({ hail: v / 100 }))}
+                    {slider("NEVE", simWx.snowCmH, 0, 8, 0.25, `${simWx.snowCmH} cm/h`, (v) => edit({ snowCmH: v }))}
+                    <label className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="w-24 shrink-0 font-bold tracking-wide">RAIOS</span>
+                      <input type="checkbox" checked={simWx.lightning} onChange={(e) => edit({ lightning: e.target.checked, lightningPerMin: e.target.checked ? Math.max(1, simWx.lightningPerMin) : simWx.lightningPerMin })} className="accent-amber-400" aria-label="Raios ligados" />
+                      <span>{simWx.lightning ? "ligados" : "desligados"}</span>
+                    </label>
+                    {slider("RAIOS/MIN", simWx.lightningPerMin, 0, 20, 0.5, `${simWx.lightningPerMin}/min`, (v) => edit({ lightningPerMin: v, lightning: v > 0 ? true : simWx.lightning }))}
+                    {slider("VISIBILIDADE", simWx.visKm, 0.2, 50, 0.1, `${simWx.visKm.toFixed(1)} km`, (v) => edit({ visKm: v }))}
+                    {slider("TEMPERATURA", simWx.tempC, -25, 42, 1, `${simWx.tempC}°C`, (v) => edit({ tempC: v }))}
+                    {slider("QNH", simWx.qnh, 940, 1050, 1, `${simWx.qnh} hPa`, (v) => edit({ qnh: v }))}
+                  </div>
+                );
+              })()}
+            </div>
+            )}
 
             <label className="mt-3 block text-[10px] font-bold tracking-widest text-slate-500">QUALIDADE GRÁFICA</label>
             {seg(quality, setQuality, [["low", "Baixa", <Cpu key="l" size={14} />], ["medium", "Média", <Cpu key="m" size={14} />], ["high", "Alta + Bloom", <Cpu key="h" size={14} />]])}
@@ -663,14 +791,14 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                 <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${arcade ? "left-[18px]" : "left-0.5"}`} />
               </span>
             </button>
-            <p className="mt-1.5 text-[10px] leading-4 text-slate-500">{arcade ? "Física assistida, pousos tolerantes e auto-nivelamento." : "Física realista: estol, fator G, peso de combustível/armas, amortecedores e torre cobrando autorizações."}</p>
+            <p className="mt-1.5 text-[10px] leading-4 text-slate-500">{arcade ? "Física assistida, pousos tolerantes, auto-nivelamento e consumo de combustível rápido (gameplay)." : "Física realista: estol, fator G, peso de combustível/armas, amortecedores, torre cobrando autorizações e consumo de combustível realista (autonomia de horas em cruzeiro)."}</p>
 
             <button onClick={start} className="mt-4 w-full rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 py-3.5 font-display text-base font-black tracking-[0.25em] text-slate-950 shadow-[0_8px_30px_rgba(245,158,11,0.35)] transition hover:brightness-110 active:scale-[0.98]">
               ▶ DECOLAR DE {ap.icao}
             </button>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-[10px] leading-4 text-slate-500">
-            🎙 Rádio por <b className="text-slate-300">voz em pt-BR</b> (segure <kbd className="rounded bg-slate-800 px-1">V</kbd>) com resposta falada da torre — velocidade da voz ajustável — ou chat (<kbd className="rounded bg-slate-800 px-1">T</kbd>). Jogadores no mesmo aeroporto se veem, conversam e combatem em tempo real.
+            🎙 Rádio por <b className="text-slate-300">voz em pt-BR</b> (segure <kbd className="rounded bg-slate-800 px-1">V</kbd>) com resposta falada da torre — velocidade da voz ajustável — ou chat (<kbd className="rounded bg-slate-800 px-1">Enter</kbd>). Jogadores no mesmo aeroporto se veem, conversam e combatem em tempo real.
           </div>
           <Link
             href="/aircraft"
@@ -734,9 +862,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [ready, setReady] = useState(false);
   const [msgs, setMsgs] = useState<RadioMsg[]>([]);
   const [online, setOnline] = useState<{ id: string; callsign: string; aircraft: string }[]>([]);
-  const [ttsOn, setTtsOn] = useState(true);
+  const [ttsOn, setTtsOnState] = useState(false); // padrão: sintetização ligada, TTS desligado
   const [voice, setVoiceState] = useState<VoiceSettings>(DEFAULT_VOICE);
-  const [panelHidden, setPanelHidden] = useState(false);
+  const [panelHidden, setPanelHidden] = useState(true); // painel começa oculto (desktop e mobile); P/botão PAINEL mostra
   const [radioOpen, setRadioOpen] = useState(true);
   const [radarOpen, setRadarOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
@@ -745,6 +873,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
   const [routeInfo, setRouteInfo] = useState<FlightRouteInfo | null>(null);
   const mixerRef = useRef<AtcAudioMixer | null>(null);
+  // fila única de rádio: jogador > torre do jogador > ADS-B, sem sobrepor
+  const radioQueueRef = useRef(new RadioQueue<RadioMsg>());
+  const speakingRef = useRef(false);
+  const pttOpenRef = useRef(false);
+  const adsbDirectorRef = useRef(new AdsbTowerDirector());
   const getMixer = () => (mixerRef.current ??= new AtcAudioMixer());
   const selectedHexRef = useRef<string | null>(null);
   const dismissedAtcRef = useRef(new Set<string>());
@@ -752,8 +885,16 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   // ---------------- opções de interface (persistidas) ----------------
   const setOptions = useCallback((o: SimOptions) => {
     setOptionsState(o);
+    if (!o.liveAtc) {
+      // ATC ao vivo desligado: fecha a janela e para qualquer áudio do serviço
+      setAtcOpen(false);
+      mixerRef.current?.stop();
+    }
     engineRef.current?.setOceanOffset(o.oceanOffset);
     engineRef.current?.setDepthOptions(o);
+    engineRef.current?.setLightBrightness(o.lightBrightness ?? 1);
+    engineRef.current?.setFlybySeconds(o.flybySeconds ?? 3);
+    engineRef.current?.setShapePhysics(o.shapePhysics ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -773,13 +914,24 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   useEffect(() => {
     try {
-      const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "null") as Partial<SimOptions> | null;
+      const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "null") as (Partial<SimOptions> & { coastV?: number }) | null;
+      // costa v2 (máscara de oceano + rampa): nível da água e offset antigos
+      // salvos deixam de valer; volta uma vez para os novos padrões
+      if (o && o.coastV !== 2) {
+        o.oceanOffset = DEFAULT_OPTIONS.oceanOffset;
+        o.waterPolygonOffset = DEFAULT_OPTIONS.waterPolygonOffset;
+        o.coastV = 2;
+        localStorage.setItem("sbvs-options", JSON.stringify(o));
+      }
       let next: SimOptions = { ...DEFAULT_OPTIONS, ...(o ?? {}) };
       // em telas de toque, os manches já vêm habilitados
       if (!o) next = { ...next, showVirtualControls: window.matchMedia("(pointer: coarse)").matches };
       setOptionsState(next);
       engineRef.current?.setOceanOffset(next.oceanOffset);
       engineRef.current?.setDepthOptions(next);
+      engineRef.current?.setLightBrightness(next.lightBrightness ?? 1);
+      engineRef.current?.setFlybySeconds(next.flybySeconds ?? 3);
+      engineRef.current?.setShapePhysics(next.shapePhysics ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -804,7 +956,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [glare, setGlareState] = useState(config.glare ?? 0.5);
   /** barra superior: hover/toque no topo revela quando o auto-recolher está ativo */
   const [toolbarHover, setToolbarHover] = useState(false);
-  /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla *) */
+  /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla \\) */
   const [windowsVisible, setWindowsVisible] = useState(true);
   const [toolbarVisible, setToolbarVisible] = useState(true);
   /** incrementado pelo RESET para remontar as janelas nas posições de fábrica */
@@ -864,10 +1016,18 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   useEffect(() => {
     try {
       const v = JSON.parse(localStorage.getItem("sbvs-voice") ?? "null");
-      if (v) setVoiceState({ ...DEFAULT_VOICE, ...v, radioFx: normalizeRadioFx(v?.radioFx) });
+      if (v) {
+        const fx = normalizeRadioFx(v?.radioFx);
+        // exclusividade: preferência antiga com os dois ligados normaliza para
+        // sintetização ligada + TTS desligado; escolha já exclusiva é preservada
+        const savedTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : true;
+        setVoiceState({ ...DEFAULT_VOICE, ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: savedTts });
+        setTtsOnState(savedTts);
+        voiceRef.current = { ...DEFAULT_VOICE, ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: savedTts };
+      }
       const ui = JSON.parse(localStorage.getItem("sbvs-ui") ?? "null");
       if (ui) {
-        setPanelHidden(Boolean(ui.panelHidden));
+        // painel sempre começa oculto, mesmo com preferência antiga salva
         setRadarOpen(Boolean(ui.radarOpen));
         setMapOpen(Boolean(ui.mapOpen));
       }
@@ -876,16 +1036,32 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     }
   }, []);
   useEffect(() => {
-    localStorage.setItem("sbvs-ui", JSON.stringify({ panelHidden, radarOpen, mapOpen }));
-  }, [panelHidden, radarOpen, mapOpen]);
+    localStorage.setItem("sbvs-ui", JSON.stringify({ radarOpen, mapOpen }));
+  }, [radarOpen, mapOpen]);
   const setVoice = (v: VoiceSettings) => {
-    const normalized: VoiceSettings = { ...v, radioFx: normalizeRadioFx(v.radioFx) };
+    const fx = normalizeRadioFx(v.radioFx);
+    // mutuamente exclusivas: sintetização ligada => TTS desligado
+    const nextTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : ttsRef.current;
+    if (fx.enabled) window.speechSynthesis?.cancel();
+    const normalized: VoiceSettings = { ...v, rate: Math.max(RADIO_RATE, v.rate ?? RADIO_RATE), radioFx: fx, ttsOn: nextTts };
+    setTtsOnState(nextTts);
     setVoiceState(normalized);
     localStorage.setItem("sbvs-voice", JSON.stringify(normalized));
     voiceRef.current = normalized;
     // efeito imediato: ligar/desligar processamento e/ou trocar perfil
     radioMgrRef.current?.configure(normalized.radioFx);
     if (!normalized.radioFx.enabled) setRadioStatus("disabled");
+  };
+  /** Ligar o TTS desliga a sintetização (e para qualquer fala em andamento). */
+  const setTtsOn = (on: boolean) => {
+    window.speechSynthesis?.cancel();
+    radioProcRef.current?.stopAll();
+    const cur = voiceRef.current;
+    if (on) {
+      setVoice({ ...cur, ttsOn: true, radioFx: { ...(cur.radioFx ?? DEFAULT_RADIO_FX), enabled: false } });
+    } else {
+      setVoice({ ...cur, ttsOn: false });
+    }
   };
   const setLabels3d = useCallback((v: boolean) => {
     setLabels3dState(v);
@@ -909,6 +1085,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     mixerRef.current?.setMuted(next);
     radioProcRef.current?.setMuted(next);
     if (next) {
+      radioQueueRef.current.clear({ priority: "adsb" });
+      stopPilotAudio();
       try {
         window.speechSynthesis?.cancel();
       } catch {
@@ -929,7 +1107,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     if (!next) mixerRef.current?.stop();
   }, []);
 
-  /** Comuta a barra superior de botões (tecla *). */
+  /** Comuta a barra superior de botões (tecla \\). */
   const toggleToolbar = useCallback(() => {
     const next = !toolbarVisibleRef.current;
     toolbarVisibleRef.current = next;
@@ -957,7 +1135,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAtcOpen(false);
     setAdsbPanelOpen(true);
     setShowHelp(false);
-    setPanelHidden(false);
+    setPanelHidden(true); // padrão de fábrica: painel oculto
     windowsVisibleRef.current = true;
     setWindowsVisible(true);
     setWindowGen((g) => g + 1); // remonta todas as janelas com as posições padrão
@@ -970,69 +1148,132 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   /**
-   * Caminho ORIGINAL do TTS — inalterado quando os efeitos de rádio estão desligados.
-   * É também o fallback único quando o processamento falha (nunca duplica a fala).
+   * TTS nativo do navegador, sempre em rate >= 2.0 (Chris: velocidade máxima
+   * consistente na torre e nos pilotos). Resolve quando a fala termina —
+   * é isso que permite à fila nunca sobrepor duas vozes.
    */
-  const speakNative = useCallback((text: string, isAtc: boolean) => {
-    if (typeof window === "undefined" || !window.speechSynthesis) return;
-    const v = voiceRef.current;
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "pt-BR";
-    u.rate = v.rate;
-    // canal "simAtcGain": volume do TTS controlado pelo mixer do Live ATC (ducking incluso)
-    const muteK = mutedRef.current ? 0 : 1;
-    u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
-    u.pitch = isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
-    const voices = window.speechSynthesis.getVoices();
-    const pts = voices.filter((x) => x.lang.toLowerCase().startsWith("pt"));
-    const chosen = voices.find((x) => x.voiceURI === v.voiceURI) ?? pts[0] ?? null;
-    u.voice = isAtc ? chosen : pts.find((x) => x !== chosen) ?? chosen;
-    if (v.squelch) {
-      u.onstart = () => engineRef.current?.squelch();
-      u.onend = () => engineRef.current?.squelch();
-    }
-    window.speechSynthesis.speak(u);
+  const speakNative = useCallback((text: string, isAtc: boolean, pilot?: { voiceURI: string | null; pitch: number }) => {
+    return new Promise<void>((resolve) => {
+      if (typeof window === "undefined" || !window.speechSynthesis) { resolve(); return; }
+      const v = voiceRef.current;
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "pt-BR";
+      u.rate = Math.max(RADIO_RATE, v.rate ?? RADIO_RATE);
+      const muteK = mutedRef.current ? 0 : 1;
+      u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
+      u.pitch = pilot ? pilot.pitch : isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
+      const voices = window.speechSynthesis.getVoices();
+      const pts = voices.filter((x) => x.lang.toLowerCase().startsWith("pt"));
+      const chosen = voices.find((x) => x.voiceURI === v.voiceURI) ?? pts[0] ?? null;
+      u.voice = pilot?.voiceURI
+        ? voices.find((x) => x.voiceURI === pilot.voiceURI) ?? chosen
+        : isAtc ? chosen : pts.find((x) => x !== chosen) ?? chosen;
+      let done = false;
+      const finish = () => { if (!done) { done = true; if (v.squelch) engineRef.current?.squelch(); resolve(); } };
+      u.onstart = () => { if (v.squelch) engineRef.current?.squelch(); };
+      u.onend = finish;
+      u.onerror = finish;
+      // teto de segurança: utterance perdida não trava a fila
+      window.setTimeout(finish, Math.max(4000, text.length * 90));
+      window.speechSynthesis.speak(u);
+    });
   }, []);
 
-  const speak = useCallback((m: RadioMsg) => {
-    if (!ttsRef.current || typeof window === "undefined") return;
+  /** Fala UMA mensagem (a fila garante exclusividade). */
+  const speakOne = useCallback(async (m: RadioMsg) => {
+    if (typeof window === "undefined" || mutedRef.current) return;
     const v = voiceRef.current;
+    const fx = v.radioFx ?? DEFAULT_RADIO_FX;
+    if (!fx.enabled && !ttsRef.current) return;
     const isAtc = m.kind === "atc";
     if (!isAtc && !(v.pilots && m.kind === "pilot" && m.playerId !== config.playerId)) return;
     const clean = cleanForTts(m.text);
-    // dialeto aeronáutico ICAO: indicativo e números falados por extenso
     const spoken = icaoSpeech(clean);
-    const text = isAtc ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
+    const text = isAtc || m.adsbHex ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
+    const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
 
-    // Radio Communication Effects: OFF (padrão) → exatamente o comportamento anterior
-    const fx = v.radioFx ?? DEFAULT_RADIO_FX;
+    // Piloto ADS-B: voz masculina natural do navegador variando por aeronave
+    // (rate 2.0, pitch estável por indicativo); sem voz natural, a voz fluida
+    // já existente (/api/tts) em rate 2.0 com rádio leve — nunca robótica.
+    if (m.adsbHex && m.kind === "pilot") {
+      const voices = window.speechSynthesis?.getVoices() ?? [];
+      const profile = pilotVoiceProfile(m.callsign, voices);
+      if (profile.voiceURI) { await speakNative(text, false, profile); return; }
+      if (await playFluentRadioVoice(text, gain, { hp: 450, lp: 2600 })) return;
+      await speakNative(text, false, profile);
+      return;
+    }
+    // Torre falando com ADS-B: voz fluida existente em rate 2.0 garantido
+    // (o processador de rádio acelera p/ cadência estimada, sem garantir 2.0).
+    if (m.adsbHex && isAtc && fx.enabled) {
+      if (await playFluentRadioVoice(text, gain, { hp: 300, lp: 3400 })) return;
+      await speakNative(text, true);
+      return;
+    }
     if (fx.enabled) {
       const mgr = getRadioManager();
       mgr.configure(fx);
-      const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
-      void mgr
-        .transmit({
-          text,
-          profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
-          gain,
-          staticIntensity: fx.staticIntensity,
-          interference: fx.interference,
-          pttSound: fx.pttSound,
-          endSound: fx.endSound,
-          label: m.callsign,
-        })
-        .then((res) => {
-          if (!res.ok && res.reason !== "disabled" && res.reason !== "aborted") {
-            // fallback único para o TTS nativo (não duplica: o processado não tocou)
-            radioProcRef.current?.stopAll();
-            speakNative(text, isAtc);
-          }
-        })
-        .catch(() => speakNative(text, isAtc));
+      const res = await mgr.transmit({
+        text,
+        profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
+        gain,
+        staticIntensity: fx.staticIntensity,
+        interference: fx.interference,
+        pttSound: fx.pttSound,
+        endSound: fx.endSound,
+        label: m.callsign,
+      }).catch(() => ({ ok: false as const }));
+      if (!res.ok) radioProcRef.current?.stopAll();
       return;
     }
-    speakNative(text, isAtc);
+    await speakNative(text, isAtc);
   }, [config.playerId, speakNative]);
+
+  /** Drena a fila: um por vez, prioridade jogador > torre > ADS-B, pausa no PTT. */
+  const drainRadio = useCallback(() => {
+    if (speakingRef.current || pttOpenRef.current) return;
+    const item = radioQueueRef.current.next(Date.now(), { pttOpen: pttOpenRef.current });
+    if (!item) return;
+    speakingRef.current = true;
+    void speakOne(item.payload).finally(() => {
+      speakingRef.current = false;
+      window.setTimeout(drainRadio, 350); // respiro entre transmissões
+    });
+  }, [speakOne]);
+
+  const speak = useCallback((m: RadioMsg) => {
+    if (typeof window === "undefined") return;
+    const priority = m.prio ?? (m.kind === "atc" ? "tower" : "tower");
+    radioQueueRef.current.enqueue({
+      id: `msg-${m.id}-${m.callsign}`,
+      priority,
+      payload: m,
+      expiresAt: Date.now() + (priority === "adsb" ? 45000 : 120000),
+      tag: m.adsbHex ? "adsb" : ap.icao,
+    });
+    drainRadio();
+  }, [ap.icao, drainRadio]);
+
+  // PTT do jogador segura a fila (tecla V, botão mobile e painel)
+  useEffect(() => {
+    const open = () => { pttOpenRef.current = true; };
+    const close = () => { pttOpenRef.current = false; drainRadio(); };
+    const down = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (e.code === "KeyV" && !e.repeat && tag !== "INPUT" && tag !== "TEXTAREA") open();
+    };
+    const up = (e: KeyboardEvent) => { if (e.code === "KeyV") close(); };
+    window.addEventListener("sbvs-ptt-start", open);
+    window.addEventListener("sbvs-ptt-end", close);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("sbvs-ptt-start", open);
+      window.removeEventListener("sbvs-ptt-end", close);
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, [drainRadio]);
 
   const addMsgs = useCallback((incoming: RadioMsg[], silent = false) => {
     setMsgs((prev) => {
@@ -1043,7 +1284,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         if (!silent) speak(m);
         const eng = engineRef.current;
         const t = norm(m.text);
-        if (eng && m.kind === "atc" && t.includes(norm(config.callsign))) {
+        if (eng && m.kind === "atc" && !m.adsbHex && t.includes(norm(config.callsign))) {
           if (t.includes("AUTORIZADO DECOLAR")) eng.setClearance({ takeoff: true, airspace: true });
           if (t.includes("AUTORIZADO TAXI")) eng.setClearance({ taxi: true });
           if (t.includes("AUTORIZADO POUSO") || t.includes("TOQUE E ARREMETIDA")) eng.setClearance({ landing: true, airspace: true });
@@ -1059,6 +1300,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, [addMsgs]);
 
   const sendChat = useCallback(async (channel: string, text: string, kind: "pilot" | "system" = "pilot") => {
+    radioQueueRef.current.clear({ priority: "adsb" });
     try {
       const r = await fetch("/api/chat", {
         method: "POST",
@@ -1076,6 +1318,53 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     }
   }, [config.playerId, config.callsign, config.runway, ap.icao, addMsgs, addLocal]);
 
+  // Torre do simulador controlando o tráfego ADS-B em aproximação (item 16).
+  // Módulo distinto do ATC ao vivo: desligar o ATC ao vivo não desliga isto;
+  // respeita mute, pausa, PTT, volume e o liga/desliga de voz/pilotos.
+  useEffect(() => {
+    if (!ready) return;
+    const director = adsbDirectorRef.current;
+    director.reset();
+    const timer = window.setInterval(() => {
+      const eng = engineRef.current;
+      const v = voiceRef.current;
+      if (!eng?.ready || mutedRef.current || pausedRef.current || pttOpenRef.current) return;
+      if (document.hidden) return;
+      if (!v.pilots || (!(v.radioFx ?? DEFAULT_RADIO_FX).enabled && !ttsRef.current)) return;
+      const data = eng.adsbTowerData();
+      if (!data.contacts.length) return;
+      const [ex] = director.tick(data.contacts, {
+        towerName: ap.atcName,
+        runway: config.runway,
+        wind: snapRef.current?.wx.wind ?? windFor(config.runway),
+        appName: ap.appName,
+        appFreq: ap.freqs.app,
+        groundFreq: ap.freqs.gnd,
+        elevFt: ap.elevFt,
+        playerOnRunway: data.playerOnRunway,
+        playerCallsign: config.callsign,
+      }, Date.now());
+      if (!ex) return;
+      const towerMsg: RadioMsg = {
+        id: localId.current--, callsign: `TORRE ${ap.atcName.toUpperCase()}`,
+        channel: "tower", text: ex.towerText, kind: "atc", prio: "adsb", adsbHex: ex.hex,
+      };
+      const pilotMsg = (text: string): RadioMsg => ({
+        id: localId.current--, callsign: ex.callsign,
+        channel: "tower", text, kind: "pilot", prio: "adsb", adsbHex: ex.hex,
+      });
+      addMsgs(ex.first === "pilot"
+        ? [pilotMsg(ex.pilotText), towerMsg]
+        : [towerMsg, ...(ex.readbackText ? [pilotMsg(ex.readbackText)] : [])]);
+    }, 2500);
+    return () => {
+      window.clearInterval(timer);
+      director.reset();
+      radioQueueRef.current.clear({ tag: "adsb" });
+      stopPilotAudio();
+    };
+  }, [ready, ap, config.runway, config.callsign, addMsgs]);
+
   // motor 3D
   useEffect(() => {
     let engine: FlightEngine | null = null;
@@ -1086,7 +1375,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engine = new FlightEngine(containerRef.current, {
         aircraftId: config.aircraftId, callsign: config.callsign, airport: ap, runway: config.runway,
         mapProvider: config.mapProvider, quality: config.quality, timeMode: config.timeMode, startHour: config.startHour,
-        liveWeather: config.liveWeather, glare: config.glare, rudderCoupled: config.rudderCoupled, spawnLocation: config.spawnLocation, arcade: config.arcade,
+        liveWeather: config.liveWeather, simWeather: config.simWeather ?? null, glare: config.glare, rudderCoupled: config.rudderCoupled, spawnLocation: config.spawnLocation, arcade: config.arcade,
         importedVisual: config.importedVisual ?? null,
         onSnapshot: (s) => {
           snapRef.current = s;
@@ -1099,6 +1388,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLabels(labelsRef.current.labels3d);
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
           engineRef.current?.setDepthOptions(optionsRef.current);
+          engineRef.current?.setLightBrightness(optionsRef.current.lightBrightness ?? 1);
+          engineRef.current?.setFlybySeconds(optionsRef.current.flybySeconds ?? 3);
+          engineRef.current?.setShapePhysics(optionsRef.current.shapePhysics ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {
@@ -1179,7 +1471,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, [atcTarget]);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !options.liveAtc) return; // ATC desligado: sem polling/chamadas ao serviço
     let cancel = false;
     const detect = async () => {
       const eng = engineRef.current;
@@ -1206,7 +1498,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     void detect();
     const t = setInterval(detect, 5000);
     return () => { cancel = true; clearInterval(t); };
-  }, [ready, config.callsign]);
+  }, [ready, config.callsign, options.liveAtc]);
 
   const fetchRouteFor = useCallback(async (hex: string, callsign: string) => {
     try {
@@ -1220,6 +1512,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   const onListenAtc = useCallback(async (hex: string) => {
+    if (!optionsRef.current.liveAtc) return;
     const eng = engineRef.current;
     if (!eng) return;
     const f = eng.live.getFlight(hex);
@@ -1313,7 +1606,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     };
   }, [options.autoHideToolbar]);
 
-  // atalhos de interface: R = Janela do Radar · M = Nova Janela de Mapa · L = Rótulos · J = Rádio · Y = Live ATC
+  // atalhos de interface: R Radar · M Mapa · T Tags/rótulos · L luz do cockpit (motor) · J Rádio · Y Live ATC · Enter chat
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -1323,8 +1616,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "KeyR") setRadarOpen((v) => !v);
       if (e.code === "KeyM") setMapOpen((v) => !v);
       if (e.code === "KeyJ") setRadioOpen((v) => !v);
-      if (e.code === "KeyY") setAtcOpen((v) => !v);
-      if (e.code === "KeyL") {
+      if (e.code === "KeyY" && optionsRef.current.liveAtc) setAtcOpen((v) => !v);
+      if (e.code === "KeyT") {
         const on = !(labelsRef.current.labels3d || labelsRef.current.labelsRadar || labelsRef.current.labelsMap);
         setLabels3d(on);
         setLabelsRadar(on);
@@ -1333,7 +1626,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "Pause" || e.code === "ScrollLock") { e.preventDefault(); togglePause(); }
       if (e.code === "Backquote") { e.preventDefault(); toggleMute(); }
       if (e.code === "Delete") { e.preventDefault(); toggleViews(); }
-      if (e.code === "NumpadMultiply" || e.key === "*" || e.code === "Multiply") { e.preventDefault(); toggleToolbar(); }
+      if (e.key === "\\" || e.key === "|" || e.code === "Backslash" || e.code === "IntlBackslash") { e.preventDefault(); toggleToolbar(); }
       if (e.code === "End") { e.preventDefault(); resetWindows(); }
     };
     window.addEventListener("keydown", h);
@@ -1379,8 +1672,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           snap={snap}
           spec={spec}
           panelHidden={panelHidden}
+          onToggleLight={(key) => engineRef.current?.toggleLight(key)}
           onToggleSpoiler={() => engineRef.current?.toggleSpoiler()}
           onToggleRudder={() => engineRef.current?.toggleRudderCoupled()}
+          onToggleWar={() => engineRef.current?.toggleWar()}
           onRespawn={() => engineRef.current?.respawn()}
         />
       )}
@@ -1393,15 +1688,18 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
-      {windowsVisible && radioOpen && (
+      {windowsVisible && (
+      <div className={radioOpen ? "" : "hidden"}>
       <RadioPanel
         key={`radio-${windowGen}`}
         messages={msgs} onSend={(c, t) => void sendChat(c, t)} ttsOn={ttsOn} setTtsOn={setTtsOn}
         voice={voice} setVoice={setVoice} onTestVoice={testVoice} online={online} myId={config.playerId} freqs={ap.freqs}
         open={radioOpen} setOpen={setRadioOpen}
         radioStatus={radioStatus}
-        onPtt={(o) => engineRef.current?.pttClick(o)}
+        onPtt={(o) => { pttOpenRef.current = o; engineRef.current?.pttClick(o); if (!o) drainRadio(); }}
+        crashed={snap?.crashed ?? false}
       />
+      </div>
       )}
 
       {windowsVisible && snap && ready && snap.adsb.on && adsbPanelOpen && (
@@ -1409,7 +1707,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           key={`adsb-${windowGen}`}
           adsb={snap.adsb}
           onSelect={onSelectFlight}
-          onListenAtc={(h) => void onListenAtc(h)}
+          onListenAtc={options.liveAtc ? (h) => void onListenAtc(h) : undefined}
           onFollow3d={onFollow3d}
           selectedHex={selectedHex}
           followHex={snap.followHex}
@@ -1417,7 +1715,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
-      {windowsVisible && ready && atcOpen && atcTarget && (
+      {windowsVisible && ready && options.liveAtc && atcOpen && atcTarget && (
         <LiveAtcPanel key={`atc-${windowGen}`} target={atcTarget} mixer={getMixer()} onClose={closeAtc} onDeselect={selectedHex ? deselectFlight : undefined} />
       )}
 
@@ -1485,11 +1783,13 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         >
           <SatelliteDish size={12} /> ADS-B (U){snap?.adsb?.on && snap.adsb.status === "live" ? ` · ${snap.adsb.count}` : ""}
         </button>
-        <button onClick={() => setAtcOpen((v) => !v)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
-          <Headphones size={12} /> LIVE ATC (Y)
-        </button>
+        {options.liveAtc && (
+          <button onClick={() => setAtcOpen((v) => !v)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
+            <Headphones size={12} /> LIVE ATC (Y)
+          </button>
+        )}
         <button onClick={() => setRadioOpen((v) => !v)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
-        <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Indicativos na tela (L alterna tela + radar)"><Tag size={12} /> RÓTULOS (L)</button>
+        <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Tags/indicativos na tela, radar e mapa (T alterna)"><Tag size={12} /> TAGS (T)</button>
         <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
         </button>
@@ -1498,7 +1798,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       ) : (
         <button
           onClick={toggleToolbar}
-          title="Mostrar barra de botões (tecla *)"
+          title="Mostrar barra de botões (tecla \\)"
           aria-label="Mostrar barra de botões"
           className="absolute left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded border border-slate-700 bg-slate-950/85 px-3 py-1.5 text-[10px] font-bold tracking-widest text-slate-400 backdrop-blur transition hover:border-emerald-500 hover:text-emerald-300"
         >
@@ -1524,25 +1824,27 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-slate-300">
             {([
-              ["W·↑ / S·↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["A / D · ← / →", "Rolar esquerda / direita"],
-              ["Q / E · < / >", "Leme independente (guinada)"], ["TAB", "Leme + ailerons: acoplados vs. separados"],
-              ["SHIFT / CTRL", "Potência + / −"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
-              ["C", "Câmera: perseguição · cabine · torre · órbita · passagem"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
-              ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO / X", "Disparar arma selecionada"],
-              ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9", "SPOILER — freio aerodinâmico"],
+              ["↑ / ↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["← / →", "Rolar esquerda / direita"],
+              ["Q / E · < / >", "Leme independente (guinada)"], ["* (asterisco)", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
+              ["TAB", "Leme + ailerons: acoplados vs. separados"],
+              ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],
+              ["C", "Câmera: perseguição · cabine · torre · órbita · passagem (flyby: tempo nas Opções, vê vir e espera ir igual)"], ["Mouse + Roda (ext.)", "Arrastar gira câmera 360° · roda = zoom · 2× clique centraliza"],
+              ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO", "Disparar arma selecionada"],
+              ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9 · N", "SPOILER (mata sustentação) · FREIO AERODINÂMICO (arrasto forte)"],
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
-              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["L", "Indicativos na tela, no radar e no mapa"],
-              ["[ / ]", "Alcance do radar"], ["V (segurar) / T", "Falar no rádio (voz pt-BR) / Chat"],
-              ["J / Y / U", "Janela do rádio / Live ATC / Tráfego ADS-B"], ["O / I", "Controle aviônico por mouse / Inverter profundor"],
-              ["Z / N (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["Backspace · CTRL parado", "Freios das rodas (pouso)"],
+              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["T", "Tags/indicativos na tela, no radar e no mapa (tamanho constante)"],
+              ["L", "Luz do cockpit (interna)"], ["F3 / F4", "QNH do altímetro −/+ 1 hPa (Shift = ±10)"],
+              ["[ / ]", "Alcance do radar"], ["V (segurar) / Enter", "Falar no rádio (voz pt-BR) / Chat (Enter envia e fecha; vazio fecha)"],
+              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
+              ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],
-              ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC"],
+              ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
               ["Alt+Enter", "Alternar TELA CHEIA (F11 do navegador também funciona)"],
               ["Delete", "VIEWS — comuta a visibilidade das janelas"],
-              ["* (asterisco)", "Comuta a barra de botões superior"],
+              ["\\ / | (contrabarra)", "Comuta a barra de botões superior"],
               ["End", "RESET — restaura posições e estado original das janelas"],
             ] as const).map(([k, d]) => (
               <div key={k} className="flex items-center justify-between gap-2 border-b border-slate-800/60 pb-1">
@@ -1552,7 +1854,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
             ))}
           </div>
           <p className="mt-3 text-[10px] leading-4 text-slate-500">
-            ✈ <b className="text-slate-300">Decolagem:</b> chame o Solo (táxi) e a Torre (decolagem), solte o freio (B), flaps 15° (F), potência máxima (SHIFT) e cabre (S) a ~{Math.round(spec.stallSpeed * 1.94 * 1.25)} kt.
+            ✈ <b className="text-slate-300">Decolagem:</b> chame o Solo (táxi) e a Torre (decolagem), solte o freio (B), flaps 15° (F), potência máxima (SHIFT) e cabre (↓) a ~{Math.round(spec.stallSpeed * 1.94 * 1.25)} kt.
             🎯 <b className="text-slate-300">Alvos hostis</b> a ~7 km à direita do eixo da pista. Tudo é destrutível — prédios, tanques, aeronaves e a própria torre (fogo amigo tira pontos!).
             🔧 Pare no pátio com freio aplicado para reabastecer, rearmar e reparar.
           </p>

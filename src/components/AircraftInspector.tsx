@@ -23,18 +23,73 @@ import {
 } from "@/lib/aircraft/glbImport";
 import {
   X, Play, Square, RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Crosshair, Boxes, Wrench,
-  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen,
+  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen, RotateCw, GripVertical,
 } from "lucide-react";
 import {
   ArticulationEngine, suggestArticulations, loadLabSession, saveLabSession, toArticulationState,
   type ArticulationDef, type LabConfig,
 } from "@/lib/aircraft/articulation";
 import AnimationLab from "./AnimationLab";
-import CatalogPanel from "./CatalogPanel";
+import FilterableSelect from "./FilterableSelect";
+import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
+import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
+import { createAircraftVisual } from "@/lib/aircraft/factory";
+import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
+import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, lightModeOf, clampLightCone, sanitizeLightFields, clampLightIntensity, clampLightHalo, clampLightLens, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type LightMode, type Vec3 } from "@/lib/aircraft/catalog/manifest";
+import { adjustBoundPointAxis, bindPoint, boundWorldPosition, glbPositionOfBound, nodeLocalQuaternion, nodeLocalDeltaQuaternion, unbindPoint } from "@/lib/aircraft/nodeBinding";
+import { registerCustomSpecs, type CustomAircraftParams } from "@/sim/aircraft";
+import { groundOffsetY, scaleFactorForMeasure, MEASURE_AXIS_INDEX, type MeasureAxis } from "@/lib/aircraft/grounding";
+import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION, PANEL_DEFAULT_W, PANEL_WIDTH_KEY, type Orientation } from "@/lib/aircraft/inspectorUi";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
+import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
+
+/**
+ * Pose de REPOUSO do nó no referencial do modelo (referência do delta que
+ * gira feixe/chama presos ao nó). Nunca a pose do instante: remontar a
+ * prévia com o trem recolhido e depois baixar girava a direção configurada
+ * junto (luz de pouso apontando para baixo — relato do Chris).
+ */
+function restLocalQuatOf(model: THREE.Object3D, art: ArticulationEngine | null, node: THREE.Object3D): THREE.Quaternion {
+  if (!art) return nodeLocalQuaternion(node, model);
+  model.updateWorldMatrix(true, false);
+  const modelQ = model.getWorldQuaternion(new THREE.Quaternion());
+  return modelQ.invert().multiply(art.restWorldQuaternion(node));
+}
+
+/** marcador discreto de edição p/ fonte invisível (não perder a luz de vista) */
+function discreetMarker(color: number): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.SphereGeometry(0.07, 10, 8),
+    new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.4, wireframe: true })
+  );
+  m.renderOrder = 999;
+  m.name = "__light_source_marker";
+  return m;
+}
+
+/** Etiqueta de clique-para-selecionar num marcador do display (luz/exaustão/olho). */
+function tagPick(obj: THREE.Object3D, tag: PickTag): void {
+  obj.traverse((o) => { o.userData.inspectorPick = tag; });
+}
+
+/** Anel âmbar em volta do objeto selecionado pelo clique no cenário. */
+function pickRing(radius = 0.34): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.SphereGeometry(radius, 18, 12),
+    new THREE.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false, transparent: true, opacity: 0.9, wireframe: true })
+  );
+  m.renderOrder = 1002;
+  m.name = "__pick_ring";
+  return m;
+}
 
 interface Props {
   entry?: RegistryEntry | null;
+  /** id inicial no catálogo (ex.: custom-* sem entrada no Registry, vindo de /aircraft) */
+  initialAircraftId?: string;
+  /** fonte inicial no display (item Procedural abre procedural mesmo com GLB ativo) */
+  initialSource?: "procedural" | "imported";
   /** abre direto no importador local (botão "Importar aeronave") */
   startLocal?: boolean;
   onClose: () => void;
@@ -99,12 +154,91 @@ function Thumb({ tex }: { tex: THREE.Texture }) {
   return <canvas ref={ref} className={`h-16 w-16 rounded border border-slate-700 bg-slate-900 ${has ? "" : "opacity-30"}`} />;
 }
 
-export default function AircraftInspector({ entry, startLocal, onClose }: Props) {
+/**
+ * ROTAÇÃO (guinada Y): slider 0–360 + caixa de valor exato, junto da escala.
+ * Gira o display em tempo real e é o mesmo orientation.y dos presets do
+ * CATÁLOGO, do manifesto salvo e do voo. Arfagem/rolagem ficam nos presets.
+ */
+function RotationControl({ orientation, onChange }: {
+  orientation: Orientation;
+  onChange: (o: Orientation, source: "manual" | "catalog-load") => void;
+}) {
+  const [text, setText] = useState(String(orientation.y));
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setText(String(orientation.y));
+  }, [orientation.y]);
+  const setYaw = (y: number) => onChange({ ...orientation, y }, "manual");
+  return (
+    <div
+      className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950/85 px-2 py-1 text-slate-300 backdrop-blur"
+      title="Rotação do modelo (guinada Y, graus): gira o display e grava no catálogo/configuração. 180° = nariz para −Z (padrão glTF)"
+      data-testid="rotation-control"
+    >
+      <RotateCw size={9} />
+      <span className="font-bold">ROTAÇÃO</span>
+      <input
+        type="range" min={0} max={360} step={0.5} value={yawSliderValue(orientation.y)}
+        onChange={(e) => setYaw(Number(e.target.value))}
+        className="w-24 accent-amber-400"
+        aria-label="Rotação (guinada) em graus"
+        data-testid="rotation-slider"
+      />
+      <input
+        type="number" min={-360} max={360} step={0.1} value={text}
+        onFocus={() => { focusedRef.current = true; }}
+        onBlur={() => { focusedRef.current = false; setText(String(orientation.y)); }}
+        onChange={(e) => {
+          setText(e.target.value);
+          const v = Number(e.target.value.replace(",", "."));
+          if (e.target.value.trim() && Number.isFinite(v)) setYaw(Math.max(-360, Math.min(360, v)));
+        }}
+        className="w-14 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 font-mono text-[9px] text-amber-200 outline-none focus:border-amber-400"
+        aria-label="Rotação exata em graus"
+        data-testid="rotation-value"
+      />
+      <span className="font-mono text-[8px] text-slate-500">°</span>
+    </div>
+  );
+}
+
+/** Campo X/Y/Z da câmera do cockpit: texto local enquanto digita (aceita "-"), valor ao vivo na prévia. */
+function EyeAxisInput({ axis, value, onChange }: { axis: string; value: number | null; onChange: (v: number) => void }) {
+  const [text, setText] = useState(value === null ? "" : String(value));
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setText(value === null ? "" : String(value));
+  }, [value]);
+  return (
+    <label className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
+      {axis}
+      <input
+        type="number" step={0.05} value={text} placeholder="padrão"
+        onFocus={() => { focusedRef.current = true; }}
+        onBlur={() => { focusedRef.current = false; setText(value === null ? "" : String(value)); }}
+        onChange={(e) => {
+          setText(e.target.value);
+          const v = Number(e.target.value.replace(",", "."));
+          if (e.target.value.trim() && Number.isFinite(v)) onChange(v);
+        }}
+        className="w-full rounded border border-cyan-900 bg-slate-950 px-1 py-0.5 text-[9px] text-cyan-100"
+        aria-label={`Câmera do cockpit ${axis}`}
+        data-testid={`cockpit-eye-${axis}`}
+      />
+    </label>
+  );
+}
+
+export default function AircraftInspector({ entry, initialAircraftId, initialSource, startLocal, onClose }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const hdrInputRef = useRef<HTMLInputElement | null>(null);
+  // barrinha de ações: arrastar com o botão esquerdo desliza (drag-to-scroll);
+  // arrasto além do limiar suprime o clique do botão ao soltar
+  const actionBarRef = useRef<HTMLDivElement | null>(null);
+  const actionDragRef = useRef<{ startX: number; startScroll: number; moved: boolean } | null>(null);
 
   type Engine = {
     renderer: THREE.WebGLRenderer;
@@ -145,13 +279,15 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     testChannel: ControlChannel | null;
     testT: number;
     state: { rollIn: number; pitchIn: number; yawIn: number; flaps: number; spoilerPos: number; gearDown: boolean; propAngle: number };
+    /** vista COCKPIT ativa: câmera travada no olho do piloto (sem orbitar) */
+    cockpitCam: { pos: THREE.Vector3; quat: THREE.Quaternion; fov: number } | null;
   };
   const engineRef = useRef<Engine | null>(null);
   /** arquivos originais da última importação local (PRD 03: SALVAR NO CATÁLOGO) */
   const sourceFilesRef = useRef<File[] | null>(null);
 
   const [catalog] = useState<RegistryEntry[]>(() => safeListAircraft());
-  const [selectedId, setSelectedId] = useState<string>(entry?.id ?? catalog[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState<string>(entry?.id ?? initialAircraftId ?? catalog[0]?.id ?? "");
   const selected = useMemo(() => catalog.find((c) => c.id === selectedId) ?? null, [catalog, selectedId]);
   const [mode, setMode] = useState<"registry" | "local">(startLocal && (entry === null || entry === undefined) ? "local" : "registry");
   useEffect(() => {
@@ -174,8 +310,41 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selNode, setSelNode] = useState<{ uuid: string; name: string; kind: string } | null>(null);
+  /** objeto selecionado clicando no cenário 3D (abre o quadrinho dele no painel) */
+  const [picked, setPicked] = useState<InspectorPick | null>(null);
+  /** articulação a expandir/rolar no AnimationLab (nonce p/ repetir o clique) */
+  const [focusArt, setFocusArt] = useState<{ id: string; nonce: number } | null>(null);
+  /** handler de clique no canvas (atualizado a cada render; o engine monta 1×) */
+  const pickAtRef = useRef<((clientX: number, clientY: number) => void) | null>(null);
+  const [testLights, setTestLights] = useState(false);
+  const [testExhaust, setTestExhaust] = useState(false);
+  /** potência do teste de exaustão: 0,15 marcha lenta · 1 máxima · >1 pós-combustão */
+  const [exhaustPower, setExhaustPower] = useState(1);
   const [stats, setStats] = useState<ModelStats | null>(null);
   const [calib, setCalib] = useState(1);
+  /** escala já embutida no visual carregado (manifesto do GLB do banco); a escala salva = baseScale × calib */
+  const [baseScale, setBaseScale] = useState(1);
+  const [measureOpen, setMeasureOpen] = useState(false);
+  const [measure, setMeasure] = useState<Record<MeasureAxis, string>>({ height: "", length: "", span: "" });
+  const [groundTick, setGroundTick] = useState(0);
+  // orientação do GLB (graus; y=guinada do slider): estado único p/ display,
+  // presets do CATÁLOGO, SALVAR CONFIG/GLB+CONFIG e manifesto/voo
+  const [orientation, setOrientation] = useState<Orientation>(DEFAULT_ORIENTATION);
+  const orientationRef = useRef(orientation);
+  orientationRef.current = orientation;
+  /** usuário mexeu no slider/preset: carregamento do catálogo não sobrescreve */
+  const orientationDirtyRef = useRef(false);
+  /** o que está no display: só GLB local/importado gira; procedural já é orientado */
+  const modelKindRef = useRef<"local" | "imported" | "procedural">("procedural");
+  // largura do painel lateral (divisória arrastável, persistida)
+  const [panelW, setPanelW] = useState(PANEL_DEFAULT_W);
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY));
+      if (saved > 0) setPanelW(clampPanelWidth(saved, window.innerWidth));
+    } catch { /* sem localStorage: fica o padrão */ }
+  }, []);
+  const pendingFrameRef = useRef(false);
   const [unitNote, setUnitNote] = useState("");
 
   const [display, setDisplay] = useState<DisplayMode>("original");
@@ -192,6 +361,41 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const [localName, setLocalName] = useState<string | null>(null);
 
   const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat">("hier");
+  // catálogo persistente (GLB do banco + aeronaves novas) e fonte do display
+  const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
+  const [dbSource, setDbSource] = useState<"procedural" | "imported">(initialSource ?? "imported");
+  const [lights, setLights] = useState<ManifestLight[]>([]);
+  /** ajustes de material por nome (roughness/metalness/alpha) */
+  const [matOverrides, setMatOverrides] = useState<Record<string, { roughness?: number; metalness?: number; opacity?: number }>>({});
+  const matOriginalsRef = useRef(new Map<string, { roughness?: number; metalness?: number; opacity: number; transparent: boolean; depthWrite: boolean }>());
+  const [exhausts, setExhausts] = useState<ManifestEmitter[]>([]);
+  // câmera do cockpit por aeronave (olho do piloto X/Y/Z no referencial do
+  // GLB; eye null = posição padrão atual do simulador, manifestos antigos)
+  const [cockpit, setCockpit] = useState<ManifestCockpit>({ eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] });
+  /** vista COCKPIT: display mostra exatamente o que a câmera do cockpit vê */
+  const [cockpitView, setCockpitView] = useState(false);
+  /** olho estimado p/ prévia quando eye é null (não grava até o usuário mexer) */
+  const [eyeEstimate, setEyeEstimate] = useState<Vec3 | null>(null);
+  const [importedConfig, setImportedConfig] = useState<ImportedConfig | null>(null);
+  const [configMsg, setConfigMsg] = useState<string | null>(null);
+  const configInputRef = useRef<HTMLInputElement | null>(null);
+  const loadTokenRef = useRef(0);
+  const refreshDbCatalog = useCallback(async () => {
+    const c = await loadCatalog(true);
+    // custom-* mesmo sem customSpec (fallback igual ao do hangar): sem isto a
+    // spec não registra e o factory cai no procedural errado
+    registerCustomSpecs(
+      c.aircraft
+        .filter((a) => a.aircraftId.startsWith("custom-"))
+        .map((a) => ({ id: a.aircraftId, params: a.customSpec ?? a.active?.manifest?.customSpec ?? { name: a.name || a.aircraftId, short: a.name || a.aircraftId } }))
+    );
+    setDbCatalog(c.aircraft);
+    return c.aircraft;
+  }, []);
+  useEffect(() => { void refreshDbCatalog(); }, [refreshDbCatalog]);
+  const dbEntry = dbCatalog.find((a) => a.aircraftId === selectedId) ?? null;
+  const dbRef = refFromEntry(dbEntry);
+  const customEntries = dbCatalog.filter((a) => a.aircraftId.startsWith("custom-"));
 
   // ---------------- laboratório de animações / articulações (PRD 02) ----------------
   const [lab, setLab] = useState<ArticulationDef[]>([]);
@@ -237,6 +441,32 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     const grid = new THREE.GridHelper(60, 60, 0x334155, 0x1e293b);
     scene.add(grid);
     const axes = new THREE.AxesHelper(3);
+    // rótulos X/Y/Z nas pontas do eixozinho, cada letra na cor do seu eixo
+    // (cores padrão do AxesHelper), legíveis de qualquer ângulo (sprite)
+    for (const [letter, color, pos] of [
+      ["X", "#ff4444", new THREE.Vector3(3.45, 0, 0)],
+      ["Y", "#44dd44", new THREE.Vector3(0, 3.45, 0)],
+      ["Z", "#4488ff", new THREE.Vector3(0, 0, 3.45)],
+    ] as const) {
+      const cv = document.createElement("canvas");
+      cv.width = cv.height = 128;
+      const cx = cv.getContext("2d")!;
+      cx.font = "bold 96px system-ui, sans-serif";
+      cx.textAlign = "center";
+      cx.textBaseline = "middle";
+      cx.lineWidth = 10;
+      cx.strokeStyle = "rgba(2,6,16,0.9)";
+      cx.strokeText(letter, 64, 68);
+      cx.fillStyle = color;
+      cx.fillText(letter, 64, 68);
+      const tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, opacity: 0.75 }));
+      sprite.position.copy(pos);
+      sprite.scale.setScalar(0.38); // bem discreto, só para identificar o eixo
+      sprite.renderOrder = 999;
+      axes.add(sprite); // acompanha a visibilidade do eixozinho (cockpit/miniatura escondem)
+    }
     scene.add(axes);
     const shadowPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(120, 120).rotateX(-Math.PI / 2),
@@ -264,7 +494,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         basic: new Map(),
       },
       pmrem: null, envRT: null, raf: 0, testIv: 0, testChannel: null, testT: 0, hostW: () => 1, hostH: () => 1, clips: [],
-      art: null, clipSpeed: 1, clipPaused: false, clipLoop: true,
+      art: null, clipSpeed: 1, clipPaused: false, clipLoop: true, cockpitCam: null,
       state: { rollIn: 0, pitchIn: 0, yawIn: 0, flaps: 0, spoilerPos: 0, gearDown: true, propAngle: 0 },
     };
     engineRef.current = e;
@@ -282,14 +512,42 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       ortho.updateProjectionMatrix();
     };
     resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(hostEl);
     e.hostW = () => hostEl.clientWidth || 1;
     e.hostH = () => hostEl.clientHeight || 1;
     window.addEventListener("resize", resize);
 
+    // clique-para-selecionar: apertou e soltou quase sem andar = clique no
+    // objeto; arrastou = orbit (OrbitControls continua dono do arrasto)
+    let downAt: { x: number; y: number; t: number; button: number } | null = null;
+    const onPointerDown = (ev: PointerEvent) => { downAt = { x: ev.clientX, y: ev.clientY, t: performance.now(), button: ev.button }; };
+    const onPointerUp = (ev: PointerEvent) => {
+      const d = downAt;
+      downAt = null;
+      if (!d || d.button !== 0 || ev.button !== 0) return;
+      if (isClickGesture(d.x, d.y, d.t, ev.clientX, ev.clientY, performance.now())) {
+        pickAtRef.current?.(ev.clientX, ev.clientY);
+      }
+    };
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointerup", onPointerUp);
+
     const loop = () => {
       e.raf = requestAnimationFrame(loop);
       const dt = Math.min(0.05, e.clock.getDelta());
-      e.controls.update();
+      if (e.cockpitCam) {
+        // vista COCKPIT: posição/orientação/FOV exatos do olho configurado,
+        // atualizados em tempo real ao mexer X/Y/Z (sem OrbitControls)
+        e.persp.position.copy(e.cockpitCam.pos);
+        e.persp.quaternion.copy(e.cockpitCam.quat);
+        if (e.persp.fov !== e.cockpitCam.fov) {
+          e.persp.fov = e.cockpitCam.fov;
+          e.persp.updateProjectionMatrix();
+        }
+      } else {
+        e.controls.update();
+      }
       if (e.mixer && e.action && !e.clipPaused) e.mixer.update(dt * e.clipSpeed);
       if (e.art) {
         const st = e.state;
@@ -317,7 +575,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     loop();
 
     return () => {
+      ro.disconnect();
       window.removeEventListener("resize", resize);
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointerup", onPointerUp);
       cancelAnimationFrame(e.raf);
       if (e.testIv) window.clearInterval(e.testIv);
       e.controls.dispose();
@@ -330,6 +591,11 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       shadowPlane.geometry.dispose();
       (shadowPlane.material as THREE.Material).dispose();
       grid.dispose();
+      axes.traverse((o) => {
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) { sp.material.map?.dispose(); sp.material.dispose(); }
+      });
+      axes.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       hostEl.remove();
@@ -342,6 +608,14 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   const frame = useCallback((preset: ViewPreset = "persp") => {
     const e = engineRef.current;
     if (!e || !e.box) return;
+    // qualquer vista orbital sai da vista COCKPIT (câmera destrava)
+    if (e.cockpitCam) {
+      e.cockpitCam = null;
+      e.controls.enabled = true;
+      e.persp.fov = 45;
+      e.persp.updateProjectionMatrix();
+      setCockpitView(false);
+    }
     const c = e.box.getCenter(new THREE.Vector3());
     const r = Math.max(0.6, e.box.getBoundingSphere(new THREE.Sphere()).radius);
     const d = r * 2.7;
@@ -365,6 +639,182 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     e.persp.updateProjectionMatrix();
     e.controls.update();
   }, []);
+
+  /** Raiz no referencial do arquivo GLB (luzes/articulações são relativas a ela, não ao plano). */
+  const glbRootOf = useCallback((model: THREE.Object3D): THREE.Object3D => {
+    const orient = model.getObjectByName("__orient");
+    return orient?.children[0] ?? model;
+  }, []);
+
+  /**
+   * Olho estimado (referencial do GLB) p/ prévia quando `cockpit.eye` é null
+   * (manifesto antigo/padrão): detecção por nome de nó (canopy/eye) ou, sem
+   * ela, caixa do modelo — centro, 72% da altura, 28% do comprimento rumo ao
+   * nariz. Só prévia: grava quando o usuário mexer em X/Y/Z.
+   */
+  const estimateEye = useCallback((): Vec3 | null => {
+    const e = engineRef.current;
+    if (!e?.model) return null;
+    const root = glbRootOf(e.model);
+    const det = detectManifestPoints(root, []).cockpit.eye;
+    if (det) return det;
+    e.model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(e.model);
+    if (box.isEmpty()) return null;
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const nose = new THREE.Vector3(0, 0, -1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion()));
+    const world = new THREE.Vector3(center.x, box.min.y + size.y * 0.72, center.z)
+      .addScaledVector(nose, Math.max(size.x, size.z) * 0.28);
+    const local = root.worldToLocal(world);
+    return [+local.x.toFixed(4), +local.y.toFixed(4), +local.z.toFixed(4)];
+  }, [glbRootOf]);
+
+  /** Olho efetivo da prévia: configurado ou estimado (padrão). */
+  const previewEye: Vec3 | null = cockpit.eye ?? eyeEstimate;
+  /** Calcula a estimativa do padrão sob demanda (clique/edição, sem efeito). */
+  const ensureEyeEstimate = useCallback(() => {
+    if (!cockpit.eye && !eyeEstimate) setEyeEstimate(estimateEye());
+  }, [cockpit.eye, eyeEstimate, estimateEye]);
+
+  // Vista COCKPIT: trava a câmera do display no olho do piloto (posição,
+  // orientação e FOV iguais aos do voo), em tempo real ao mexer X/Y/Z.
+  // Sair (botão de novo ou qualquer vista orbital) restaura a câmera.
+  const cockpitCamSavedRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3; fov: number } | null>(null);
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e) return;
+    if (!cockpitView) {
+      if (e.cockpitCam) {
+        e.cockpitCam = null;
+        e.controls.enabled = true;
+        const saved = cockpitCamSavedRef.current;
+        if (saved) {
+          e.persp.position.copy(saved.pos);
+          e.controls.target.copy(saved.target);
+          e.persp.fov = saved.fov;
+        } else {
+          e.persp.fov = 45;
+        }
+        e.persp.updateProjectionMatrix();
+        e.controls.update();
+        cockpitCamSavedRef.current = null;
+      }
+      e.grid.visible = bg === "grid" || bg === "dark";
+      e.axes.visible = true;
+      if (e.highlight) e.highlight.visible = true;
+      return;
+    }
+    if (!e.model) return;
+    if (!cockpit.eye && !eyeEstimate) return; // estimativa vem do clique no botão
+    const eye = cockpit.eye ?? eyeEstimate;
+    if (!eye) return;
+    if (!e.cockpitCam) {
+      cockpitCamSavedRef.current = { pos: e.persp.position.clone(), target: e.controls.target.clone(), fov: e.persp.fov };
+    }
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const pos = root.localToWorld(new THREE.Vector3(eye[0], eye[1], eye[2]));
+    // orientação igual à do voo: atitude da aeronave (nariz −Z) + orientação
+    // inicial da cabine do manifesto (pitch/yaw/roll, YXZ)
+    const DEG = Math.PI / 180;
+    const quat = e.model.getWorldQuaternion(new THREE.Quaternion())
+      .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        cockpit.orientation.pitch * DEG, cockpit.orientation.yaw * DEG, cockpit.orientation.roll * DEG, "YXZ"
+      )));
+    e.cockpitCam = { pos, quat, fov: cockpit.fov ?? 74 };
+    e.active = "persp";
+    e.controls.enabled = false;
+    e.grid.visible = false;
+    e.axes.visible = false;
+    if (e.highlight) e.highlight.visible = false;
+  }, [cockpitView, cockpit, eyeEstimate, estimateEye, glbRootOf, bg, calib, groundTick, orientation, localName, selectedId, dbSource]);
+
+  /**
+   * Pousa a aeronave sobre o plano da grid (y=0): a roda do trem (quando
+   * identificável) ou o ponto mais baixo encosta no plano, e recentra X/Z
+   * na origem (girar/escalar não faz o modelo orbitar nem sair da grid).
+   * Só desloca a exibição — coordenadas de configuração continuam
+   * relativas ao modelo.
+   */
+  const groundModel = useCallback((): boolean => {
+    const e = engineRef.current;
+    if (!e?.model) return false;
+    e.model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(e.model);
+    if (box.isEmpty()) return false;
+    const size = box.getSize(new THREE.Vector3());
+    // trem identificável por nome (rodas/pernas), visível, sem portas
+    const gearBox = new THREE.Box3();
+    let gearFound = false;
+    e.model.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh || !o.name || o.name.startsWith("__")) return;
+      if (!/(wheel|tyre|tire|roda|pneu|gear|trem)/i.test(o.name)) return;
+      if (/(door|porta)/i.test(o.name)) return;
+      let vis = true;
+      for (let n: THREE.Object3D | null = o; n && n !== e.model; n = n.parent) if (!n.visible) { vis = false; break; }
+      if (!vis) return;
+      gearBox.expandByObject(o);
+      gearFound = true;
+    });
+    e.model.position.y += groundOffsetY(box.min.y, size.y, gearFound && !gearBox.isEmpty() ? gearBox.min.y : null);
+    const bc = box.getCenter(new THREE.Vector3());
+    e.model.position.x -= bc.x;
+    e.model.position.z -= bc.z;
+    e.model.updateMatrixWorld(true);
+    const grounded = new THREE.Box3().setFromObject(e.model);
+    e.box = grounded;
+    e.shadowPlane.position.y = 0;
+    const c = grounded.getCenter(new THREE.Vector3());
+    setStats((st) => (st ? { ...st, center: [c.x / Math.max(1e-6, calib), c.y / Math.max(1e-6, calib), c.z / Math.max(1e-6, calib)] } : st));
+    setGroundTick((t) => t + 1);
+    return true;
+  }, [calib]);
+
+  /** Aplica a medida real informada (m) escalando o modelo proporcionalmente. */
+  const applyMeasure = useCallback((axis: MeasureAxis) => {
+    const target = Number(measure[axis].replace(",", "."));
+    if (!stats) return;
+    const current = stats.size[MEASURE_AXIS_INDEX[axis]] * calib;
+    const f = scaleFactorForMeasure(current, target);
+    if (!f) {
+      setConfigMsg("Informe uma medida real válida em metros (ex.: 6 para 6 m de altura).");
+      return;
+    }
+    setCalib((c) => c * f);
+    setMeasure((m) => ({ ...m, [axis]: "" }));
+    setConfigMsg(`Escala ajustada pela medida real: ${axis === "height" ? "altura" : axis === "length" ? "comprimento" : "envergadura"} = ${fmt(target, 2)} m (×${fmt(f, 3)}). Salve no catálogo ou em SALVAR CONFIG para guardar.`);
+  }, [measure, stats, calib]);
+
+  /**
+   * Gira o modelo no display conforme a orientação persistida (YXZ, igual ao
+   * voo em importedVisual): GLB do banco gira no nó __orient (absoluto, sem
+   * duplicar a rotação do manifesto); GLB local gira na raiz importada —
+   * mesmo referencial que detectManifestPoints/luzes usam (coordenadas
+   * relativas ao GLB não mudam). Recentra X/Z e repousa no plano, p/ o
+   * modelo não orbitar nem afundar ao girar. Procedural não gira.
+   */
+  const applyOrientationToModel = useCallback((o: Orientation) => {
+    const e = engineRef.current;
+    if (!e?.model || modelKindRef.current === "procedural") return;
+    const DEG = Math.PI / 180;
+    const orientNode = modelKindRef.current === "imported" ? e.model.getObjectByName("__orient") : null;
+    (orientNode ?? e.model).rotation.set(o.x * DEG, o.y * DEG, o.z * DEG, "YXZ");
+    groundModel(); // recentra X/Z e repousa no plano
+  }, [groundModel]);
+
+  /** Slider/presets (manual) e valor salvo carregado (catalog-load). */
+  const onOrientationChange = useCallback((o: Orientation, source: "manual" | "catalog-load") => {
+    if (source === "catalog-load" && orientationDirtyRef.current) return;
+    if (source === "manual") orientationDirtyRef.current = true;
+    setOrientation(clampOrientation(o));
+  }, []);
+  const applyOrientationRef = useRef(applyOrientationToModel);
+  applyOrientationRef.current = applyOrientationToModel;
+  useEffect(() => {
+    applyOrientationRef.current(orientation);
+  }, [orientation]);
 
   // ---------------- display modes ----------------
   const applyDisplay = useCallback((m: DisplayMode) => {
@@ -402,7 +852,8 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   // ---------------- carregar modelo do Registry ----------------
   const loadRegistry = useCallback(async () => {
     const e = engineRef.current;
-    if (!e || !selected) return;
+    if (!e || (!selected && !dbEntry)) return;
+    const token = ++loadTokenRef.current;
     setLoading(true);
     setError(null);
     setWarnings([]);
@@ -411,28 +862,60 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     setSelectedChannel(null);
     setLocalName(null);
     setClipIdx(-1);
-    setAssetAvailable(selected.origin === "procedural" ? true : null);
+    setAssetAvailable(selected?.origin === "procedural" ? true : null);
     try {
-      const available = await checkAvailability(selected);
-      setAssetAvailable(available);
       let visual: AircraftVisualInstance;
-      if (selected.origin === "glb" && selected.config && available) visual = await buildGlbVisual(selected.config, { modelLengthMeters: 14 });
-      else if (selected.origin === "glb") visual = buildProceduralVisual(selected.config?.manifest?.aircraftId === "c172" ? "c172" : "b737");
-      else visual = buildProceduralVisual(selected.specId ?? selected.id);
-      const prev = e.disposeModel;
+      const ref = refFromEntry(dbEntry);
+      if (ref && dbSource === "imported") {
+        // GLB salvo no banco (catálogo persistente) — mesma rota do hangar
+        visual = await createAircraftVisual({ specId: selectedId, imported: ref });
+        setAssetAvailable(true);
+        setLights(ref.manifest.lights ?? []);
+        setCockpit(sanitizeCockpit(ref.manifest.cockpit));
+        setEyeEstimate(null);
+        setMatOverrides(Object.fromEntries((ref.manifest.materials ?? []).filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
+        setExhausts((ref.manifest.emitters ?? []).filter((e) => e.kind === "afterburner"));
+      } else if (selected) {
+        const available = await checkAvailability(selected);
+        setAssetAvailable(available);
+        if (selected.origin === "glb" && selected.config && available) visual = await buildGlbVisual(selected.config, { modelLengthMeters: 14 });
+        else if (selected.origin === "glb") visual = buildProceduralVisual(selected.config?.manifest?.aircraftId === "c172" ? "c172" : "b737");
+        else visual = buildProceduralVisual(selected.specId ?? selected.id);
+        setLights([]);
+        setExhausts([]);
+        setCockpit({ eye: null, orientation: { pitch: 0, yaw: 0, roll: 0 }, fov: null, nodes: [] });
+        setEyeEstimate(null);
+        setMatOverrides({});
+      } else {
+        throw new Error("Aeronave nova sem GLB ativo no banco — importe o GLB e salve/ative na aba CATÁLOGO.");
+      }
+      if (token !== loadTokenRef.current) { try { visual.dispose(); } catch { /* noop */ } return; }
+      // troca de aeronave: remove e descarta o modelo anterior ANTES de adicionar
+      // o novo (bug: modelos acumulavam um em cima do outro no display)
+      e.disposeModel?.();
+      e.highlight?.removeFromParent();
+      e.highlight = null;
+      e.selUuid = null;
+      setSelNode(null);
       e.model = visual.group;
       e.visual = visual;
       e.disposeModel = () => {
-        prev?.();
         try { visual.dispose(); } catch { /* noop */ }
         e.scene.remove(visual.group);
       };
       e.scene.add(visual.group);
-      const box = new THREE.Box3().setFromObject(visual.group);
-      e.box = box;
-      e.shadowPlane.position.y = box.min.y - 0.02;
+      modelKindRef.current = ref && dbSource === "imported" ? "imported" : "procedural";
+      if (modelKindRef.current === "imported" && ref) {
+        // display nasce com a orientação salva (slider/presets sincronizados)
+        orientationDirtyRef.current = false;
+        setOrientation(clampOrientation(ref.manifest.orientation));
+        applyOrientationToModel(clampOrientation(ref.manifest.orientation));
+      }
+      setBaseScale(ref && dbSource === "imported" ? ref.manifest.scale || 1 : 1);
+      pendingFrameRef.current = true;
+      groundModel(); // abre POUSADA sobre a grid, não no meio dela
       frame("persp");
-      const res = inspectionOf(visual.group, [], selected.id);
+      const res = inspectionOf(visual.group, [], selectedId);
       setReport(res);
       setChannels(res.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
       setTree(buildTree(visual.group));
@@ -441,8 +924,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       const au = autoUnitFactor(st);
       setCalib(1);
       setUnitNote(au.guessed);
+      groundModel();
+      frame("persp");
       setMatInfo(collectMats(visual.group));
-      setupLab(e, selected.id, visual.group);
+      setupLab(e, selectedId, visual.group);
       setClips([]);
       e.clips = [];
       e.mixer = null;
@@ -452,16 +937,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (token === loadTokenRef.current) setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, frame, applyDisplay, display]);
+  }, [selected, selectedId, dbEntry, dbSource, frame, applyDisplay, display]);
 
   // ---------------- importar arquivo local ----------------
   const importLocal = useCallback(
     async (files: File[]) => {
       const e = engineRef.current;
       if (!e || !files.length) return;
+      const token = ++loadTokenRef.current;
       setLoading(true);
       setError(null);
       setWarnings([]);
@@ -472,20 +958,26 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           setLoadPct(Math.round(p));
           setLoadStage(stage);
         });
+        if (token !== loadTokenRef.current) { disposeImported(res.root); return; }
         setWarnings(res.warnings);
-        // descarta anterior
-        const prev = e.disposeModel;
-        prev?.();
+        // descarta anterior (sem acumular modelos no display)
+        e.disposeModel?.();
+        e.highlight?.removeFromParent();
+        e.highlight = null;
+        e.selUuid = null;
+        setSelNode(null);
         e.visual = null;
         e.model = res.root;
+        modelKindRef.current = "local";
         e.scene.add(res.root);
+        applyOrientationToModel(orientationRef.current);
         e.disposeModel = () => {
           disposeImported(res.root);
           res.urls.length = 0;
         };
-        const box = new THREE.Box3().setFromObject(res.root);
-        e.box = box;
-        e.shadowPlane.position.y = box.min.y - 0.02;
+        setBaseScale(1);
+        pendingFrameRef.current = true;
+        groundModel(); // GLB importado também pousa no plano da grid
         frame("persp");
         setLocalName(res.name);
         sourceFilesRef.current = files;
@@ -495,6 +987,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         const au = autoUnitFactor(st);
         setCalib(au.factor);
         setUnitNote(au.guessed);
+        groundModel();
         setMatInfo(collectMats(res.root));
         setClips(res.clips.map((c) => ({ name: c.name || "(sem nome)", duration: c.duration })));
         e.clips = res.clips;
@@ -505,6 +998,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setReport(rep);
         setChannels(rep.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
         setupLab(e, `imported:${res.name}`, res.root);
+        { const det = detectManifestPoints(res.root, []); setLights(det.lights);
+          setCockpit(det.cockpit);
+          setEyeEstimate(null);
+          setExhausts(det.engines.map((e, i) => ({ id: `exaustao${i}`, kind: "afterburner" as const, position: e.position, node: e.node ?? null }))); }
         reindex(e);
         applyDisplay(display);
       } catch (err) {
@@ -514,7 +1011,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         setLoadStage("");
       }
     },
-    [frame, applyDisplay, display]
+    [frame, applyDisplay, display, applyOrientationToModel]
   );
 
   // reindexa materiais originais após troca de modelo
@@ -532,9 +1029,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     e.art?.dispose();
     const art = new ArticulationEngine(root);
     const saved = loadLabSession(id);
-    const defs = saved?.articulations.length
-      ? saved.articulations
-      : suggestArticulations(root);
+    // sessão antiga pode ter articulação presa a nó sintético do visual
+    // (__afterburner etc.), que não existe no GLB e invalidava o salvamento
+    const savedDefs = (saved?.articulations ?? []).filter((d) => !d.objectName?.startsWith("__"));
+    const defs = savedDefs.length ? savedDefs : suggestArticulations(root);
     art.setDefs(defs);
     e.art = art;
     setLab(defs);
@@ -595,7 +1093,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   useEffect(() => {
     if (mode === "registry") void loadRegistry();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, selectedId]);
+  }, [mode, selectedId, dbSource, dbEntry?.activeVersion]);
 
   // seleção de câmera / controles reagem a toggles
   useEffect(() => {
@@ -750,10 +1248,13 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
   useEffect(() => {
     const e = engineRef.current;
     if (!e || !e.model) return;
-    e.model.scale.setScalar(Math.max(0.05, calib));
-    const box = new THREE.Box3().setFromObject(e.model);
-    e.box = box;
-    e.shadowPlane.position.y = box.min.y - 0.02;
+    e.model.scale.setScalar(Math.max(0.0001, calib));
+    groundModel(); // escalar mantém a aeronave pousada no plano
+    if (pendingFrameRef.current) {
+      pendingFrameRef.current = false;
+      frame("persp");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [calib]);
 
   // ---------------- clip player ----------------
@@ -887,6 +1388,558 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     return out;
   }, [tree]);
 
+  /** Posição (referencial do GLB) de um nó pelo uuid, para prender o ponto nele. */
+  const posOfNode = useCallback((uuid: string): [number, number, number] | null => {
+    const e = engineRef.current;
+    const obj = e?.scene.getObjectByProperty("uuid", uuid);
+    if (!e?.model || !obj) return null;
+    e.model.updateMatrixWorld(true);
+    const wp = glbRootOf(e.model).worldToLocal(obj.getWorldPosition(new THREE.Vector3()));
+    return [+wp.x.toFixed(4), +wp.y.toFixed(4), +wp.z.toFixed(4)];
+  }, [glbRootOf]);
+
+  /** Caixa de seleção de nó do GLB (combo com filtro ao digitar) para prender luz/exaustão. */
+  const nodePicker = (current: string | null | undefined, onPick: (name: string | null, pos: [number, number, number] | null, uuid: string | null) => void) => {
+    const opts = flatNodes.filter((n) => n.name);
+    const currentUuid = current ? opts.find((n) => n.name === current)?.uuid ?? "" : "";
+    return (
+      <div className="mt-1 flex items-center gap-1">
+        <FilterableSelect
+          value={currentUuid}
+          placeholder={current ? `preso ao nó: ${current}` : "— prender a um nó do GLB —"}
+          searchPlaceholder="digite parte do nome do nó… (ex.: gear)"
+          ariaLabel="Prender a um nó do GLB"
+          onChange={(uuid) => {
+            if (!uuid) { onPick(null, null, null); return; }
+            const n = flatNodes.find((x) => x.uuid === uuid);
+            if (n) onPick(n.name, posOfNode(uuid), uuid);
+          }}
+          className="min-w-0 flex-1 rounded border border-sky-800 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
+          title="Escolha um nó do GLB para prender este ponto nele (digite para filtrar): a posição atual é mantida (offset guardado) e ajustar X/Y/Z NÃO desvincula — acompanha o movimento e a rotação do nó"
+          options={[
+            { value: "", label: current ? `preso ao nó: ${current} — soltar (posição livre)` : "— prender a um nó do GLB —" },
+            ...opts.map((n) => ({ value: n.uuid, label: `${n.name}${n.parent && n.parent !== "scene" ? `  (${n.parent})` : ""}` })),
+          ]}
+        />
+        {opts.length === 0 && <span className="text-[8px] text-amber-300">nenhum nó no modelo</span>}
+      </div>
+    );
+  };
+
+  // ---------- vínculo luz/exaustão ↔ nó com offset local ----------
+  type BoundUiPoint = { position: Vec3; node?: string | null; nodeOffset?: Vec3 };
+  const nodeObjOf = (point: BoundUiPoint, uuid?: string | null): THREE.Object3D | null => {
+    const e = engineRef.current;
+    if (!e?.model) return null;
+    if (uuid) return e.scene.getObjectByProperty("uuid", uuid) ?? null;
+    return point.node ? e.model.getObjectByName(point.node) ?? null : null;
+  };
+  const glbRootNow = (): THREE.Object3D | null => {
+    const e = engineRef.current;
+    return e?.model ? glbRootOf(e.model) : null;
+  };
+  /** Posição exibida nos campos X/Y/Z: viva (nó+offset) quando vinculado. */
+  const displayPos = (point: BoundUiPoint): Vec3 => {
+    const node = nodeObjOf(point);
+    const root = glbRootNow();
+    return point.node && node && root ? glbPositionOfBound(node, root, point.nodeOffset) : point.position;
+  };
+  /** Ajustar X/Y/Z atualiza o offset MANTENDO o vínculo (nunca desvincula). */
+  const adjustPoint = <T extends BoundUiPoint,>(point: T, axis: number, value: number): T =>
+    adjustBoundPointAxis(point, axis, value, nodeObjOf(point), glbRootNow());
+  /** Prender/soltar pelo seletor de nó (soltar = opção explícita ou botão). */
+  const pickNode = <T extends BoundUiPoint,>(point: T, name: string | null, pos: Vec3 | null, uuid: string | null): T => {
+    if (!name) return unbindPoint(point, nodeObjOf(point), glbRootNow());
+    return bindPoint(point, name, nodeObjOf(point, uuid), glbRootNow(), pos);
+  };
+  const offsetLabel = (point: BoundUiPoint): string => {
+    const o = point.nodeOffset;
+    if (!point.node) return "posição livre";
+    if (!o || o.every((v) => Math.abs(v) < 0.0005)) return `✓ preso ao nó: ${point.node}`;
+    return `✓ preso ao nó: ${point.node} (offset ${o.map((v) => v.toFixed(2)).join(", ")})`;
+  };
+
+  // ---------- configuração em arquivo (salvar / ler do disco) ----------
+  const downloadBlob = (blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+  /** Configuração completa atual (articulações, luzes, escala, orientação, parâmetros). */
+  const currentConfig = useCallback((): ImportedConfig & { schema: string } => {
+    const e = engineRef.current;
+    const labCfg = e?.art
+      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
+      : null;
+    return {
+      schema: "sbvs.aircraft-config",
+      aircraftId: mode === "local" ? importedConfig?.aircraftId ?? selectedId : selectedId,
+      name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
+      lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
+      lights,
+      exhausts,
+      cockpit,
+      materials: Object.entries(matOverrides).map(([name, v]) => ({ name, texture: null, ...v })),
+      scale: baseScale * calib,
+      orientation,
+      customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
+    };
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, cockpit, matOverrides, calib, baseScale, importedConfig, orientation]);
+
+  const exportConfig = useCallback(() => {
+    const cfg = currentConfig();
+    downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
+    setConfigMsg("Configuração exportada (articulações, luzes, exaustão, câmera do cockpit, escala, orientação e parâmetros).");
+  }, [currentConfig]);
+
+  /** GLB + configuração juntos: baixa o modelo e o arquivo de configuração. */
+  const exportGlbWithConfig = useCallback(async () => {
+    const cfg = currentConfig();
+    try {
+      const src = sourceFilesRef.current?.find((f) => /\.glb$/i.test(f.name));
+      if (src) downloadBlob(src, src.name);
+      else if (sourceFilesRef.current?.length) downloadBlob(await packGltf(sourceFilesRef.current), `${(localName ?? "modelo").replace(/\.[^.]+$/, "")}.glb`);
+      else if (dbRef) {
+        const r = await fetch(dbRef.modelUrl);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        downloadBlob(await r.blob(), `${cfg.aircraftId}-v${dbRef.version}.glb`);
+      } else throw new Error("nenhum GLB carregado (importe um arquivo ou carregue o GLB do banco)");
+      downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
+      setConfigMsg("GLB e configuração exportados (dois arquivos).");
+    } catch (err) {
+      setConfigMsg(`Falha ao exportar GLB: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [currentConfig, packGltf, localName, dbRef]);
+
+  /** Lê uma configuração do disco e aplica no modelo atual (sem reconfigurar). */
+  const importConfigFile = useCallback(async (f: File) => {
+    try {
+      const raw = JSON.parse(await f.text()) as Record<string, unknown>;
+      // aceita: arquivo de configuração do Inspector, manifesto do catálogo ou LabConfig
+      let cfg: ImportedConfig;
+      if (raw.schema === "sbvs.aircraft-manifest") {
+        const v = validateManifest(raw);
+        if (!v.ok || !v.manifest) throw new Error(v.errors.slice(0, 3).map((x) => `${x.path}: ${x.message}`).join(" · "));
+        const m = v.manifest;
+        cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), cockpit: m.cockpit, materials: m.materials, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
+      } else if (Array.isArray(raw.articulations)) {
+        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
+      } else {
+        cfg = raw as ImportedConfig;
+      }
+      if (cfg.lab?.articulations) {
+        setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
+        if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
+      }
+      // offset/cabine de arquivo antigo ou editado à mão: saneados de forma
+      // tolerante (clamp, inválido = padrão) — nunca quebram a leitura
+      if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })));
+      if (cfg.exhausts) setExhausts(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })));
+      if (cfg.cockpit) { setCockpit(sanitizeCockpit(cfg.cockpit)); setEyeEstimate(null); }
+      if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
+      if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
+      if (cfg.orientation) {
+        orientationDirtyRef.current = false;
+        setOrientation(clampOrientation(cfg.orientation));
+        applyOrientationToModel(clampOrientation(cfg.orientation));
+      }
+      setImportedConfig(cfg);
+      setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes, ${cfg.exhausts?.length ?? 0} exaustões${cfg.cockpit?.eye ? ", câmera do cockpit" : ""}${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
+      setTab("lab");
+    } catch (err) {
+      setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [baseScale, applyOrientationToModel]);
+
+  // prévia imediata dos ajustes de material no display 3D
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e?.model) return;
+    e.model.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+        if (!mat || mat.name.startsWith("__")) continue;
+        const std = mat as THREE.MeshStandardMaterial;
+        if (!matOriginalsRef.current.has(mat.uuid)) {
+          matOriginalsRef.current.set(mat.uuid, { roughness: std.roughness, metalness: std.metalness, opacity: mat.opacity, transparent: mat.transparent, depthWrite: mat.depthWrite });
+        }
+        const orig = matOriginalsRef.current.get(mat.uuid)!;
+        const ov = matOverrides[mat.name];
+        if (typeof std.roughness === "number") std.roughness = ov?.roughness ?? orig.roughness ?? std.roughness;
+        if (typeof std.metalness === "number") std.metalness = ov?.metalness ?? orig.metalness ?? std.metalness;
+        const op = ov?.opacity ?? orig.opacity;
+        mat.opacity = op;
+        mat.transparent = op < 1 || orig.transparent;
+        mat.depthWrite = op < 1 ? false : orig.depthWrite;
+        mat.needsUpdate = true;
+      }
+    });
+  }, [matOverrides, matInfo]);
+
+  // TESTAR LUZES: acende no display como no voo (nav fixa, beacon/strobe
+  // piscando no ritmo, pouso/táxi com feixe na direção configurada),
+  // escurecendo o ambiente para enxergar posição/cor/direção.
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!testLights || !e?.model) return;
+    const prev = { amb: e.amb.intensity, hemi: e.hemi.intensity, key: e.key.intensity, rim: e.rim.intensity };
+    e.amb.intensity *= 0.18; e.hemi.intensity *= 0.18; e.key.intensity *= 0.22; e.rim.intensity *= 0.3;
+    const group = new THREE.Group();
+    group.name = "__light_test";
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const blinkers: { obj: THREE.Object3D; kind: string }[] = [];
+    // luz presa a nó acompanha o nó em tempo real (trem abrindo/fechando etc.)
+    const followers: (() => void)[] = [];
+    // mesmo brilho das Opções do voo (sbvs-options.lightBrightness, padrão 100%)
+    const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
+    const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
+    for (const [li, l] of lights.entries()) {
+      if (l.enabled === false) continue; // desligada: testar uma de cada vez
+      const node = l.node ? e.model.getObjectByName(l.node) : null;
+      // vinculado: origem do nó + offset local (posição exata ajustada)
+      const pos = node ? boundWorldPosition(node, l.nodeOffset) : root.localToWorld(new THREE.Vector3(l.position[0], l.position[1], l.position[2]));
+      // referência = pose de REPOUSO do nó (não a pose de agora)
+      const refLocalQuat = node ? restLocalQuatOf(e.model, e.art, node) : null;
+      const lightMode = lightModeOf(l);
+      const hideSource = l.hideSource === true;
+      const color = new THREE.Color(l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"));
+      if (hideSource) {
+        // fonte invisível: só marcador discreto de edição + efeito
+        const marker = discreetMarker(color.getHex());
+        marker.position.copy(pos);
+        tagPick(marker, { kind: "light", index: li });
+        group.add(marker);
+        if (node) followers.push(() => marker.position.copy(boundWorldPosition(node, l.nodeOffset)));
+      } else {
+        // lente HDR + halo iguais ao voo/procedural (antes: esferinha cor <=1
+        // sem halo, abaixo do bloom — TESTAR LUZES parecia fraco)
+        const bulb = aircraftLightGroup({
+          kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+          span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+          depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
+        });
+        bulb.position.copy(pos);
+        tagPick(bulb, { kind: "light", index: li });
+        group.add(bulb);
+        if (node) followers.push(() => bulb.position.copy(boundWorldPosition(node, l.nodeOffset)));
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: bulb, kind: l.kind });
+      }
+      if (lightMode === "directional") {
+        const d = lightAimVector(l.direction);
+        const baseDir = new THREE.Vector3(d[0], d[1], d[2]);
+        const dirOf = () => {
+          const local = node && refLocalQuat
+            ? baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(node, e.model!, refLocalQuat))
+            : baseDir.clone();
+          return local.applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        };
+        const dir = dirOf();
+        const coneRad = clampLightCone(l.coneAngle) * Math.PI / 180;
+        const spot = new THREE.SpotLight(color, 900 * brightness * clampLightIntensity(l.intensity), 220, coneRad, 0.55, 1.4);
+        spot.position.copy(pos);
+        spot.target.position.copy(pos).addScaledVector(dir, 60);
+        group.add(spot, spot.target);
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: spot, kind: l.kind });
+        // cone translúcido do feixe (raio pelo foco configurado)
+        const coneLen = 14;
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry(coneLen * Math.tan(Math.min(coneRad, 1.15)), coneLen, 20, 1, true),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: Math.min(0.35, 0.10 * clampLightIntensity(l.intensity)), depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
+        );
+        cone.position.copy(pos).addScaledVector(dir, coneLen / 2);
+        cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+        cone.renderOrder = 999;
+        tagPick(cone, { kind: "light", index: li });
+        group.add(cone);
+        if (node) followers.push(() => {
+          const pp = boundWorldPosition(node, l.nodeOffset);
+          // feixe gira junto com o pivô do nó, desde a pose de repouso:
+          // nó de volta ao repouso = direção exatamente a configurada
+          const dd = dirOf();
+          spot.position.copy(pp);
+          spot.target.position.copy(pp).addScaledVector(dd, 60);
+          cone.position.copy(pp).addScaledVector(dd, coneLen / 2);
+          cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dd);
+        });
+      } else if (hideSource) {
+        // omni de fonte invisível: iluminação sem lente/halo
+        const pt = new THREE.PointLight(color, 140 * brightness * clampLightIntensity(l.intensity), 60, 1.6);
+        pt.position.copy(pos);
+        group.add(pt);
+        if (l.kind === "beacon" || l.kind === "strobe") blinkers.push({ obj: pt, kind: l.kind });
+        if (node) followers.push(() => pt.position.copy(boundWorldPosition(node, l.nodeOffset)));
+      }
+    }
+    e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
+    const iv = window.setInterval(() => {
+      const now = performance.now();
+      for (const b of blinkers) {
+        b.obj.visible = b.kind === "beacon" ? beaconOnAt(now) : strobeOnAt(now);
+      }
+    }, 40);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearInterval(iv);
+      e.amb.intensity = prev.amb; e.hemi.intensity = prev.hemi; e.key.intensity = prev.key; e.rim.intensity = prev.rim;
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) (sp.material as THREE.Material).dispose();
+      });
+    };
+  }, [testLights, lights, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
+
+  // TESTAR EXAUSTÃO: chama/heat haze/rastro a partir dos pontos configurados,
+  // com potência ajustável (marcha lenta → máxima → pós-combustão).
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!testExhaust || !e?.model) return;
+    const group = new THREE.Group();
+    group.name = "__exhaust_test";
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const back = new THREE.Vector3(0, 0, 1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion())).normalize();
+    const flames: THREE.Mesh[] = [];
+    const followers: (() => void)[] = []; // exaustão presa a nó segue o nó
+    const pw = exhaustPower;
+    const ab = pw > 1.02;
+    for (const [xi, x] of exhausts.entries()) {
+      const node = x.node ? e.model.getObjectByName(x.node) : null;
+      const pos = node ? boundWorldPosition(node, x.nodeOffset) : root.localToWorld(new THREE.Vector3(x.position[0], x.position[1], x.position[2]));
+      const refLocalQuat = node ? restLocalQuatOf(e.model, e.art, node) : null;
+      const r = 0.32 * (x.scale ?? 1);
+      const mkCone = (radius: number, len: number, color: number, opacity: number, additive = true) => {
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry(radius, len, 18, 1, true),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending })
+        );
+        cone.position.copy(pos).addScaledVector(back, len / 2);
+        cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), back);
+        cone.renderOrder = 998;
+        tagPick(cone, { kind: "exhaust", index: xi });
+        group.add(cone);
+        return cone;
+      };
+      // chama: curta/translúcida em marcha lenta, longa e azulada na pós-combustão
+      const flameLen = (ab ? 7.5 : 1.2 + pw * 3.2) * (x.scale ?? 1);
+      flames.push(mkCone(r * (ab ? 1 : 0.8), flameLen, ab ? 0xff7a2a : 0xff9a40, ab ? 0.55 : 0.16 + pw * 0.22));
+      flames.push(mkCone(r * 0.55, flameLen * 0.6, ab ? 0x9ad0ff : 0xffd9a0, ab ? 0.8 : 0.25 + pw * 0.3));
+      // heat haze: cone de ar quente atrás da chama (aproximação visual do tremular)
+      mkCone(r * 1.5, 3 + pw * 6, 0xcfe8ff, 0.05 + pw * 0.05);
+      // rastro leve de queima
+      mkCone(r * 0.9, 6 + pw * 16, 0x8a6a4a, 0.05 + pw * 0.07, false);
+      const glow = new THREE.PointLight(0xff9a40, ab ? 260 : 20 + pw * 90, 26, 1.8);
+      glow.position.copy(pos).addScaledVector(back, 0.6);
+      group.add(glow);
+      if (node) {
+        const cones = group.children.filter((c) => c !== glow).slice(-4) as THREE.Mesh[];
+        const lens = [flameLen, flameLen * 0.6, 3 + pw * 6, 6 + pw * 16];
+        followers.push(() => {
+          const pp = boundWorldPosition(node, x.nodeOffset);
+          // chama gira junto com o pivô do nó vinculado, desde a pose de repouso
+          const bb = new THREE.Vector3(0, 0, 1)
+            .applyQuaternion(refLocalQuat ? nodeLocalDeltaQuaternion(node, e.model!, refLocalQuat) : new THREE.Quaternion())
+            .applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          cones.forEach((cone, ci) => {
+            cone.position.copy(pp).addScaledVector(bb, lens[ci] / 2);
+            cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), bb);
+          });
+          glow.position.copy(pp).addScaledVector(bb, 0.6);
+        });
+      }
+    }
+    e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
+    const iv = window.setInterval(() => {
+      const f = 0.92 + Math.random() * 0.16;
+      for (const fl of flames) fl.scale.set(1, f, 1);
+    }, 50);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearInterval(iv);
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+      });
+    };
+  }, [testExhaust, exhaustPower, exhausts, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
+
+  // Prévia das luzes no display 3D, SEMPRE em tempo real (sem precisar do
+  // TESTAR LUZES): cada ponto é desenhado como a luz de verdade (lente+halo),
+  // então LIGADA, LENTE HDR, HALO e INTENSIDADE mudam na hora ao ajustar.
+  // Antes era só uma esferinha fixa de marcador — mexer nos controles não
+  // mudava nada na vista normal. Desligada vira marcador cinza apagado (o
+  // ponto não some). Com TESTAR LUZES ligado, quem desenha é o teste
+  // (ambiente escuro, piscando, feixe) e esta prévia sai para não duplicar.
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e?.model) return;
+    const group = new THREE.Group();
+    group.name = "__light_markers";
+    // As luzes PRÓPRIAS do modelo carregado (manifesto/procedural/nós do GLB)
+    // nascem acesas e ficavam por cima da prévia: desligar/intensidade não
+    // mudava nada, nem no TESTAR LUZES. Com pontos configurados, quem manda
+    // no display é a prévia/teste — esconde as do modelo e restaura ao sair.
+    const hiddenOwn: { obj: THREE.Object3D; vis: boolean }[] = [];
+    if (lights.length || exhausts.length) {
+      const hide = (obj: THREE.Object3D | null | undefined) => {
+        if (obj && obj.visible) { hiddenOwn.push({ obj, vis: obj.visible }); obj.visible = false; }
+      };
+      e.model.traverse((o) => {
+        if (lights.length && (o.name.startsWith("__light_") || o.name === "__light_halo")) hide(o);
+        if (exhausts.length && (o.name === "__afterburner" || o.name === "__nozzle_glow")) hide(o);
+      });
+      const proc = e.visual?.procedural ?? (e.visual as unknown as { engineModel?: { nav: THREE.Object3D[]; beacons: THREE.Object3D[]; strobes: THREE.Object3D[]; landing: THREE.Object3D[] } } | null)?.engineModel;
+      if (lights.length && proc) for (const arr of [proc.nav, proc.beacons, proc.strobes, proc.landing]) for (const o of arr) hide(o);
+    }
+    e.model.updateMatrixWorld(true);
+    const root = glbRootOf(e.model);
+    const span = new THREE.Box3().setFromObject(e.model).getSize(new THREE.Vector3()).x || 10;
+    const brightness = (() => { try { const v = JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.lightBrightness; return typeof v === "number" && v > 0 ? v : 1; } catch { return 1; } })();
+    const followers: (() => void)[] = []; // luz/exaustão presa a nó segue o nó
+    const nodeObj = (name: string | null | undefined) => (name ? e.model!.getObjectByName(name) : null);
+    const posOf = (point: { node?: string | null; position: [number, number, number]; nodeOffset?: Vec3 }) => {
+      const n = point.node ? e.model!.getObjectByName(point.node) : null;
+      return n ? boundWorldPosition(n, point.nodeOffset) : root.localToWorld(new THREE.Vector3(point.position[0], point.position[1], point.position[2]));
+    };
+    if (!testLights) {
+      for (const [li, l] of lights.entries()) {
+        const pos = posOf(l);
+        if (l.enabled === false) {
+          const off = new THREE.Mesh(
+            new THREE.SphereGeometry(0.09, 10, 8),
+            new THREE.MeshBasicMaterial({ color: 0x64748b, depthTest: false, transparent: true, opacity: 0.35, wireframe: true })
+          );
+          off.renderOrder = 999;
+          off.position.copy(pos);
+          tagPick(off, { kind: "light", index: li });
+          group.add(off);
+          const offNode = nodeObj(l.node);
+          if (offNode) followers.push(() => off.position.copy(boundWorldPosition(offNode, l.nodeOffset)));
+          continue;
+        }
+        if (l.hideSource === true) {
+          // fonte invisível: marcador discreto de edição (não perder de vista)
+          const marker = discreetMarker(new THREE.Color(l.color ?? "#ffffff").getHex());
+          marker.position.copy(pos);
+          tagPick(marker, { kind: "light", index: li });
+          group.add(marker);
+          const markerNode = nodeObj(l.node);
+          if (markerNode) followers.push(() => marker.position.copy(boundWorldPosition(markerNode, l.nodeOffset)));
+        } else {
+          const bulb = aircraftLightGroup({
+            kind: l.kind, color: l.color ?? (l.kind === "beacon" ? "#ff3b1f" : l.kind === "landing" || l.kind === "taxi" ? "#fff4e0" : "#ffffff"),
+            span, bulbRadius: l.kind === "landing" || l.kind === "taxi" ? 0.16 : 0.11,
+            depthTest: false, renderOrder: 1000, brightness, intensity: clampLightIntensity(l.intensity), hdr: l.hdr, haloScale: clampLightHalo(l.halo), lensScale: clampLightLens(l.lensSize),
+          });
+          bulb.position.copy(pos);
+          tagPick(bulb, { kind: "light", index: li });
+          group.add(bulb);
+          const bulbNode = nodeObj(l.node);
+          if (bulbNode) followers.push(() => bulb.position.copy(boundWorldPosition(bulbNode, l.nodeOffset)));
+        }
+        if (lightModeOf(l) === "directional") {
+          const d = lightAimVector(l.direction);
+          const baseDir = new THREE.Vector3(d[0], d[1], d[2]);
+          const arrowNode = nodeObj(l.node);
+          const refLocalQuat = arrowNode ? restLocalQuatOf(e.model, e.art, arrowNode) : null;
+          const dirOf = () => {
+            const local = arrowNode && refLocalQuat
+              ? baseDir.clone().applyQuaternion(nodeLocalDeltaQuaternion(arrowNode, e.model!, refLocalQuat))
+              : baseDir.clone();
+            return local.applyQuaternion(e.model!.getWorldQuaternion(new THREE.Quaternion())).normalize();
+          };
+          const arrow = new THREE.ArrowHelper(dirOf(), pos.clone(), 2.2, 0xffe9a8, 0.55, 0.3);
+          arrow.traverse((o) => { o.renderOrder = 999; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+          tagPick(arrow, { kind: "light", index: li });
+          group.add(arrow);
+          if (arrowNode) {
+            followers.push(() => {
+              arrow.position.copy(boundWorldPosition(arrowNode, l.nodeOffset));
+              arrow.setDirection(dirOf());
+            });
+          }
+        }
+      }
+    }
+    for (const [xi, x] of exhausts.entries()) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xff7a2a, depthTest: false, transparent: true, opacity: 0.95 })
+      );
+      mesh.renderOrder = 999;
+      mesh.position.copy(posOf(x));
+      tagPick(mesh, { kind: "exhaust", index: xi });
+      group.add(mesh);
+      const exNode = nodeObj(x.node);
+      if (exNode) followers.push(() => mesh.position.copy(boundWorldPosition(exNode, x.nodeOffset)));
+    }
+    // marcador do olho do piloto (ciano) + seta do olhar, fora da vista
+    // COCKPIT — para posicionar vendo onde a cabeça fica no modelo
+    const eye = cockpit.eye ?? eyeEstimate;
+    if (eye && !cockpitView) {
+      const eyePos = root.localToWorld(new THREE.Vector3(eye[0], eye[1], eye[2]));
+      const eyeMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.13, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false, transparent: true, opacity: cockpit.eye ? 0.95 : 0.45, wireframe: !cockpit.eye })
+      );
+      eyeMesh.renderOrder = 1001;
+      eyeMesh.position.copy(eyePos);
+      tagPick(eyeMesh, { kind: "cockpit" });
+      group.add(eyeMesh);
+      const look = new THREE.Vector3(0, 0, -1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion()));
+      const eyeArrow = new THREE.ArrowHelper(look, eyePos.clone(), 1.6, 0x22d3ee, 0.4, 0.22);
+      eyeArrow.traverse((o) => { o.renderOrder = 1001; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
+      tagPick(eyeArrow, { kind: "cockpit" });
+      group.add(eyeArrow);
+    }
+    // anel âmbar no objeto selecionado pelo clique (destaque visual)
+    if (picked && (picked.kind === "light" || picked.kind === "exhaust" || picked.kind === "cockpit")) {
+      const ring = pickRing(picked.kind === "cockpit" ? 0.3 : 0.36);
+      const place = () => {
+        if (picked.kind === "light" && lights[picked.index ?? -1]) ring.position.copy(posOf(lights[picked.index ?? 0]));
+        else if (picked.kind === "exhaust" && exhausts[picked.index ?? -1]) ring.position.copy(posOf(exhausts[picked.index ?? 0]));
+        else if (picked.kind === "cockpit" && (cockpit.eye ?? eyeEstimate)) {
+          const ep = (cockpit.eye ?? eyeEstimate)!;
+          ring.position.copy(root.localToWorld(new THREE.Vector3(ep[0], ep[1], ep[2])));
+        }
+        const pulse = 1 + Math.sin(performance.now() / 220) * 0.12;
+        ring.scale.setScalar(pulse);
+      };
+      place();
+      group.add(ring);
+      followers.push(place);
+    }
+    e.scene.add(group);
+    let raf = 0;
+    const followLoop = () => { raf = requestAnimationFrame(followLoop); for (const f of followers) f(); };
+    if (followers.length) followLoop();
+    return () => {
+      cancelAnimationFrame(raf);
+      for (const h of hiddenOwn) h.obj.visible = h.vis;
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh) { m.geometry.dispose(); (m.material as THREE.Material).dispose(); }
+        const sp = o as THREE.Sprite;
+        if (sp.isSprite) (sp.material as THREE.Material).dispose();
+      });
+    };
+  }, [lights, exhausts, testLights, cockpit, eyeEstimate, cockpitView, picked, localName, selectedId, dbSource, calib, groundTick, glbRootOf, orientation]);
+
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
       ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
@@ -937,6 +1990,105 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     }
     setSelNode({ uuid: id, name, kind });
   };
+  /** Seleciona o nó sem alternar (clique no cenário sempre seleciona). */
+  const selectNodeForce = (obj: THREE.Object3D) => {
+    const e = engineRef.current;
+    if (!e) return;
+    e.selUuid = obj.uuid;
+    if (!e.highlight) {
+      e.highlight = new THREE.BoxHelper(obj, 0xf59e0b);
+      e.scene.add(e.highlight);
+    } else {
+      e.highlight.setFromObject(obj);
+    }
+    e.highlight.visible = !e.cockpitCam;
+    setSelNode({ uuid: obj.uuid, name: obj.name || `(${obj.type})`, kind: kindOf(obj) });
+  };
+
+  /** Rola o painel até o quadrinho do objeto clicado (após trocar de aba). */
+  const scrollPanelTo = (pick: InspectorPick) => {
+    const id = pickAnchorId(pick);
+    window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 90);
+  };
+
+  /**
+   * Clique no cenário 3D: abre direto as opções do objeto clicado.
+   * Marcadores (luz/exaustão/olho) têm prioridade — são desenhados por cima
+   * (depthTest desligado), então clicar neles vale mesmo atrás da fuselagem.
+   * Peça da aeronave: articulação correspondente (subindo pelos ancestrais)
+   * ou, sem articulação, o nó selecionado na hierarquia.
+   */
+  const pickAt = (clientX: number, clientY: number) => {
+    const e = engineRef.current;
+    if (!e?.model || e.cockpitCam) return;
+    const rect = e.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const ray = new THREE.Raycaster();
+    ray.params.Line.threshold = 0.02;
+    ray.params.Points.threshold = 0.02;
+    ray.setFromCamera(ndc, e.active === "persp" ? e.persp : e.ortho);
+    const skip = new Set<THREE.Object3D>([e.grid, e.axes, e.shadowPlane, ...(e.highlight ? [e.highlight] : [])]);
+    const hits = ray.intersectObjects(e.scene.children, true).filter((h) => {
+      // só malhas visíveis: sprite de halo/rótulo e linha não roubam o clique
+      if (!(h.object as THREE.Mesh).isMesh) return false;
+      for (let o: THREE.Object3D | null = h.object; o; o = o.parent) {
+        if (skip.has(o) || !o.visible) return false;
+      }
+      return true;
+    });
+    if (!hits.length) return;
+    const chainOf = (obj: THREE.Object3D) => {
+      const chain: THREE.Object3D[] = [];
+      for (let o: THREE.Object3D | null = obj; o && o !== e.scene; o = o.parent) chain.push(o);
+      return chain;
+    };
+    // 1) marcador etiquetado (luz/exaustão/olho) em qualquer hit
+    for (const h of hits) {
+      const tag = resolvePickTag(chainOf(h.object).map((o) => o.userData.inspectorPick));
+      if (!tag) continue;
+      const pick: InspectorPick = tag.kind === "cockpit" ? { kind: "cockpit" } : { kind: tag.kind, index: tag.index };
+      setPicked(pick);
+      setTab("lab");
+      if (pick.kind === "cockpit") ensureEyeEstimate();
+      scrollPanelTo(pick);
+      return;
+    }
+    // 2) peça da aeronave: articulação mais próxima subindo os ancestrais
+    const modelHit = hits.find((h) => chainOf(h.object).includes(e.model!));
+    if (!modelHit) return;
+    const chain = chainOf(modelHit.object);
+    const art = findArticulationForChain(lab, chain.map((o) => ({ uuid: o.uuid, name: o.name })));
+    if (art) {
+      const nodeObj = chain.find((o) => o.uuid === art.object || (art.objectName && o.name === art.objectName)) ?? modelHit.object;
+      selectNodeForce(nodeObj);
+      const pick: InspectorPick = { kind: "articulation", id: art.id, nodeUuid: nodeObj.uuid, nodeName: nodeObj.name };
+      setPicked(pick);
+      setTab("lab");
+      setFocusArt({ id: art.id, nonce: Date.now() });
+      scrollPanelTo(pick);
+      return;
+    }
+    // 3) sem articulação: seleciona o nó clicado na hierarquia (expandindo os pais)
+    const obj = modelHit.object;
+    selectNodeForce(obj);
+    const pick: InspectorPick = { kind: "node", nodeUuid: obj.uuid, nodeName: obj.name };
+    setPicked(pick);
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (const o of chain) next.add(o.uuid);
+      return next;
+    });
+    setTab("hier");
+    scrollPanelTo(pick);
+  };
+  pickAtRef.current = pickAt;
+
   const toggleVisible = (id: string) => {
     const e = engineRef.current;
     const obj = e?.scene.getObjectByProperty("uuid", id);
@@ -976,7 +2128,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
     const isSel = selNode?.uuid === n.id;
     return (
       <div key={n.id} style={{ paddingLeft: depth * 10 }}>
-        <div className={`flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-mono transition ${isSel ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`}>
+        <div id={`insp-node-${n.id}`} className={`flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-mono transition ${isSel ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`}>
           <button className="flex min-w-0 flex-1 items-center gap-1 text-left" onClick={() => (hasKids ? toggleNode(n.id) : undefined)}>
             {hasKids ? (open ? <ChevronDown size={10} /> : <ChevronRight size={10} />) : <span className="w-2.5" />}
           </button>
@@ -1002,7 +2154,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           <Wrench size={15} className="shrink-0 text-amber-300" />
           <span className="font-display text-sm font-bold tracking-[0.2em] text-amber-300">INSPECTOR</span>
           <span className="truncate font-display text-sm font-bold text-slate-100">
-            — {mode === "local" ? localName ?? "Importação local" : selected?.name}
+            — {mode === "local" ? localName ?? "Importação local" : selected?.name ?? dbEntry?.name ?? selectedId}
           </span>
           <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${mode === "local" ? "bg-fuchsia-500/20 text-fuchsia-300" : "bg-emerald-500/10 text-emerald-300"}`}>
             {mode === "local" ? "ARQUIVO LOCAL" : "REGISTRY"}
@@ -1065,6 +2217,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
       {mode === "registry" && (
         <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-slate-800 bg-slate-950/80 px-4 py-2">
           <Boxes size={13} className="shrink-0 text-slate-500" />
+          {customEntries.map((a) => (
+            <button
+              key={a.aircraftId}
+              onClick={() => setSelectedId(a.aircraftId)}
+              className={`shrink-0 rounded border px-2 py-1 text-[10px] font-bold transition ${
+                selectedId === a.aircraftId ? "border-amber-400/70 bg-amber-400/10 text-amber-300" : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+              }`}
+            >
+              {a.customSpec?.short ?? a.active?.manifest?.customSpec?.short ?? a.name}
+              <span className="ml-1.5 rounded bg-fuchsia-900/60 px-1 text-[8px] text-fuchsia-300">NOVA</span>
+            </button>
+          ))}
           {catalog.map((c) => (
             <button
               key={c.id}
@@ -1080,6 +2244,18 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
         </div>
       )}
 
+      {mode === "registry" && dbRef && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-950/80 px-4 py-1.5 text-[9px] font-bold tracking-widest">
+          <span className="text-slate-500">MODELO NO DISPLAY:</span>
+          {(["imported", "procedural"] as const).map((k) => (
+            <button key={k} onClick={() => setDbSource(k)} className={`rounded border px-2 py-1 transition ${dbSource === k ? "border-amber-400/70 bg-amber-400/10 text-amber-300" : "border-slate-700 text-slate-400 hover:text-slate-200"}`}>
+              {k === "imported" ? `GLB DO BANCO v${dbRef.version}` : "PROCEDURAL"}
+            </button>
+          ))}
+          <span className="font-mono text-[8px] normal-case tracking-normal text-slate-500">{dbRef.manifest.name}</span>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
         {/* ------- viewport ------- */}
         <div
@@ -1089,6 +2265,9 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOn(false); }}
           onDrop={(e) => void onDrop(e)}
         >
+          <div className="pointer-events-none absolute bottom-2 left-2 z-10 rounded border border-slate-800 bg-slate-950/80 px-2 py-1 font-mono text-[8px] text-slate-400 backdrop-blur">
+            clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
+          </div>
           {/* toolbar de visualização (topo do viewport) */}
           <div className="absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px]">
             {(
@@ -1101,7 +2280,16 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 {l}
               </button>
             ))}
-            <button onClick={() => setOrtho((v) => !v)} className={`rounded border px-2 py-1 font-bold backdrop-blur ${ortho ? "border-sky-400 bg-sky-500/20 text-sky-200" : "border-slate-700 bg-slate-950/85 text-slate-300"}`} title="Alternar perspectiva ⇄ ortográfica">
+            <button
+              onClick={() => { setOrtho(false); ensureEyeEstimate(); setCockpitView((v) => !v); }}
+              className={`rounded border px-2 py-1 font-bold backdrop-blur ${cockpitView ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-cyan-800 bg-slate-950/85 text-cyan-300 hover:border-cyan-400"}`}
+              title="Vista da câmera do cockpit: exatamente o que o piloto vê (posição X/Y/Z ajustável no LABORATÓRIO, com prévia em tempo real vendo os painéis). Clique de novo ou numa vista orbital para sair."
+              data-testid="cockpit-view-btn"
+            >
+              <Eye size={9} className="mr-1 inline" />
+              COCKPIT
+            </button>
+            <button onClick={() => { setCockpitView(false); setOrtho((v) => !v); }} className={`rounded border px-2 py-1 font-bold backdrop-blur ${ortho ? "border-sky-400 bg-sky-500/20 text-sky-200" : "border-slate-700 bg-slate-950/85 text-slate-300"}`} title="Alternar perspectiva ⇄ ortográfica">
               ORTO
             </button>
             <div className="mx-1 h-4 w-px bg-slate-700" />
@@ -1134,9 +2322,10 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             </button>
             <div className="flex items-center gap-1 rounded border border-slate-700 bg-slate-950/85 px-2 py-1 text-slate-300 backdrop-blur" title="Calibração da escala de visualização (não altera o arquivo)">
               <Gauge size={9} />
-              <input type="range" min={0.1} max={5} step={0.05} value={calib} onChange={(e) => setCalib(Number(e.target.value))} className="w-16 accent-amber-400" />
+              <input type="range" min={0.01} max={10} step={0.01} value={Math.min(10, Math.max(0.01, calib))} onChange={(e) => setCalib(Number(e.target.value))} className="w-16 accent-amber-400" />
               <span className="font-mono text-[8px] text-amber-300">×{fmt(calib, 2)}</span>
             </div>
+            <RotationControl orientation={orientation} onChange={onOrientationChange} />
           </div>
 
           {/* dimensões */}
@@ -1204,12 +2393,121 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
           )}
         </div>
 
+        {/* divisória display/painel: arrastar (mouse/toque), setas do teclado, duplo clique restaura */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Largura do painel lateral"
+          aria-valuenow={panelW}
+          tabIndex={0}
+          data-testid="inspector-divider"
+          title="Arraste para ajustar a largura do painel (duplo clique restaura)"
+          className="group z-20 flex w-[7px] shrink-0 cursor-col-resize touch-none items-center justify-center bg-slate-900 outline-none hover:bg-amber-500/30 focus:bg-amber-500/30"
+          onDoubleClick={() => {
+            setPanelW(PANEL_DEFAULT_W);
+            try { localStorage.setItem(PANEL_WIDTH_KEY, String(PANEL_DEFAULT_W)); } catch { /* noop */ }
+          }}
+          onKeyDown={(ev) => {
+            if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+            ev.preventDefault();
+            const next = clampPanelWidth(panelW + (ev.key === "ArrowLeft" ? 16 : -16), window.innerWidth);
+            setPanelW(next);
+            try { localStorage.setItem(PANEL_WIDTH_KEY, String(next)); } catch { /* noop */ }
+          }}
+          onPointerDown={(ev) => {
+            ev.preventDefault();
+            const startX = ev.clientX;
+            const startW = panelW;
+            const move = (mv: PointerEvent) => setPanelW(clampPanelWidth(startW - (mv.clientX - startX), window.innerWidth));
+            const up = (uv: PointerEvent) => {
+              window.removeEventListener("pointermove", move);
+              window.removeEventListener("pointerup", up);
+              const next = clampPanelWidth(startW - (uv.clientX - startX), window.innerWidth);
+              setPanelW(next);
+              try { localStorage.setItem(PANEL_WIDTH_KEY, String(next)); } catch { /* noop */ }
+            };
+            window.addEventListener("pointermove", move);
+            window.addEventListener("pointerup", up);
+          }}
+        >
+          <GripVertical size={12} className="text-slate-600 group-hover:text-amber-300" />
+        </div>
+
         {/* ------- painel lateral ------- */}
-        <div className="flex w-[390px] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-slate-800 px-3 py-2">
-            <button onClick={rerunDiscovery} className="flex h-7 items-center gap-1.5 rounded bg-emerald-700 px-2 text-[10px] font-bold text-white hover:bg-emerald-600"><RefreshCw size={11} /> RE-ANALISAR</button>
-            <button onClick={exportJson} className="flex h-7 items-center gap-1.5 rounded bg-sky-700 px-2 text-[10px] font-bold text-white hover:bg-sky-600"><Download size={11} /> EXPORTAR</button>
+        <div
+          className="flex max-w-[55vw] shrink-0 flex-col border-l border-slate-800 bg-slate-950/95 md:max-w-[72vw]"
+          style={{ width: panelW }}
+        >
+          {/* barrinha fina de ações globais: uma linha só, botões pequenininhos,
+              para a área de edição/rolagem ficar com todo o espaço abaixo */}
+          <div
+            ref={actionBarRef}
+            title="Arraste para o lado para ver todos os botões"
+            className="flex shrink-0 cursor-grab items-center gap-1 overflow-x-auto border-b border-slate-800 px-2 py-1 [scrollbar-width:none] active:cursor-grabbing [&::-webkit-scrollbar]:hidden"
+            onPointerDown={(e) => {
+              if (e.pointerType !== "mouse" || e.button !== 0) return; // toque/rodinha: rolagem nativa
+              actionDragRef.current = { startX: e.clientX, startScroll: actionBarRef.current?.scrollLeft ?? 0, moved: false };
+            }}
+            onPointerMove={(e) => {
+              const d = actionDragRef.current;
+              if (!d || !actionBarRef.current) return;
+              const dx = e.clientX - d.startX;
+              if (Math.abs(dx) > 4) d.moved = true;
+              if (d.moved) actionBarRef.current.scrollLeft = d.startScroll - dx;
+            }}
+            onPointerUp={() => { /* mantém moved p/ suprimir o clique; se soltou fora, limpa logo depois */ window.setTimeout(() => { actionDragRef.current = null; }, 80); }}
+            onPointerLeave={() => { if (actionDragRef.current && !actionDragRef.current.moved) actionDragRef.current = null; }}
+            onClickCapture={(e) => {
+              if (actionDragRef.current?.moved) { e.preventDefault(); e.stopPropagation(); }
+              actionDragRef.current = null;
+            }}
+          >
+            <button onClick={rerunDiscovery} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-emerald-700 text-white hover:bg-emerald-600" title="Re-analisar o modelo"><RefreshCw size={9} /> RE-ANALISAR</button>
+            <button onClick={exportJson} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-sky-700 text-white hover:bg-sky-600" title="Exportar análise em JSON"><Download size={9} /> EXPORTAR</button>
+            <button onClick={exportConfig} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-violet-700 text-white hover:bg-violet-600" title="Salvar a configuração (articulações, luzes, parâmetros) em arquivo">SALVAR CONFIG</button>
+            <button onClick={() => configInputRef.current?.click()} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-violet-900 text-violet-200 hover:bg-violet-800" title="Ler uma configuração do disco e aplicar no GLB atual">LER CONFIG</button>
+            <button onClick={() => void exportGlbWithConfig()} className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-fuchsia-800 text-fuchsia-100 hover:bg-fuchsia-700" title="Exportar o GLB junto com a configuração">GLB+CONFIG</button>
+            <button
+              onClick={() => { if (groundModel()) setConfigMsg("Aeronave pousada no plano da grid (roda/ponto mais baixo encostado no plano)."); }}
+              className="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold bg-emerald-800 font-black tracking-wide text-emerald-100 hover:bg-emerald-700"
+              title="Encosta a aeronave no plano da grid: a roda do trem de pouso fica certinha sobre o plano"
+            >
+              POUSAR NO PLANO
+            </button>
+            <button onClick={() => setMeasureOpen((v) => !v)} className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[8px] font-bold border ${measureOpen ? "border-amber-400 bg-amber-500/15 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`} title="Escalar o modelo por uma medida real (altura, comprimento ou envergadura)">
+              MEDIDA REAL {measureOpen ? "▾" : "▸"}
+            </button>
           </div>
+
+          {/* medida real: expansível, fechado por padrão — não rouba altura da edição */}
+          {measureOpen && (
+            <div className="shrink-0 border-b border-slate-800 bg-slate-900/40 px-3 py-2">
+              <div className="flex items-center gap-2">
+              {stats && (
+                <span className="font-mono text-[9px] leading-3 text-slate-400">
+                  altura {fmt(stats.size[1] * calib, 2)} m · comprimento {fmt(stats.size[2] * calib, 2)} m · envergadura {fmt(stats.size[0] * calib, 2)} m
+                </span>
+              )}
+              </div>
+            <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+              {([["height", "ALTURA real (m)"], ["length", "COMPRIM. real (m)"], ["span", "ENVERG. real (m)"]] as [MeasureAxis, string][]).map(([axis, label]) => (
+                <label key={axis} className="block">
+                  <span className="mb-0.5 block text-[8px] font-bold tracking-wider text-slate-500">{label}</span>
+                  <span className="flex gap-1">
+                    <input
+                      type="number" min={0} step={0.1} value={measure[axis]} placeholder={stats ? fmt(stats.size[MEASURE_AXIS_INDEX[axis]] * calib, 2) : ""}
+                      onChange={(e) => setMeasure((m) => ({ ...m, [axis]: e.target.value }))}
+                      onKeyDown={(e) => { if (e.key === "Enter") applyMeasure(axis); }}
+                      className="w-full min-w-0 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200 outline-none focus:border-amber-400"
+                    />
+                    <button onClick={() => applyMeasure(axis)} className="shrink-0 rounded border border-amber-700 bg-amber-950/50 px-1.5 text-[9px] font-bold text-amber-300 hover:border-amber-400" title="Escalar o modelo proporcionalmente para esta medida real">OK</button>
+                  </span>
+                </label>
+              ))}
+            </div>
+              <p className="mt-1 text-[8px] leading-3 text-slate-500">Informe UMA medida real (ex.: altura do chão ao topo do leme) e o modelo escala proporcional ao mundo, já pousado no plano. A escala entra na configuração salva (catálogo e SALVAR CONFIG); luzes e articulações acompanham, pois são relativas ao modelo.</p>
+            </div>
+          )}
 
           {/* abas */}
           <div className="flex shrink-0 border-b border-slate-800 text-[9px] font-bold tracking-widest">
@@ -1219,11 +2517,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`], ["cat", "CATÁLOGO"],
               ] as ["hier" | "mats" | "anims" | "lab" | "cat", string][]
             ).map(([k, l]) => (
-              <button key={k} onClick={() => setTab(k)} className={`flex-1 py-2 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
+              <button key={k} onClick={() => { setTab(k); if (k === "lab") ensureEyeEstimate(); }} className={`flex-1 py-1.5 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
             ))}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-3 [scrollbar-gutter:stable]">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5 [scrollbar-gutter:stable]">
+            {configMsg && (
+              <div className="mb-2 rounded border border-violet-800/60 bg-violet-950/50 px-2.5 py-1.5 text-[9px] leading-4 text-violet-200">
+                {configMsg}
+                <button className="ml-2 font-bold text-violet-400" onClick={() => setConfigMsg(null)}>×</button>
+              </div>
+            )}
             {tab === "hier" && (
               <>
                 {selNode && tf && (
@@ -1290,6 +2594,30 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                       </div>
                     )}
                     {m.slots.length === 0 && <div className="mt-0.5 text-[8px] text-slate-600">sem texturas (fatores PBR puros)</div>}
+                    <div className="mt-1.5 space-y-1 border-t border-slate-800 pt-1.5">
+                      {([["roughness", "rugosidade (roughness)", m.rough], ["metalness", "metalness", m.metal], ["opacity", "alpha (opacidade)", m.opacity]] as const).map(([key, label, base]) => base === null ? null : (
+                        <label key={key} className="flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                          <span className="w-28 shrink-0">{label}</span>
+                          <input
+                            type="range" min={0} max={1} step={0.01}
+                            value={matOverrides[m.name]?.[key] ?? base}
+                            onChange={(e) => setMatOverrides((o) => ({ ...o, [m.name]: { ...o[m.name], [key]: Number(e.target.value) } }))}
+                            className="min-w-0 flex-1 accent-sky-500"
+                          />
+                          <input
+                            type="number" min={0} max={1} step={0.01}
+                            value={+(matOverrides[m.name]?.[key] ?? base).toFixed(2)}
+                            onChange={(e) => setMatOverrides((o) => ({ ...o, [m.name]: { ...o[m.name], [key]: Math.max(0, Math.min(1, Number(e.target.value) || 0)) } }))}
+                            className="w-14 shrink-0 rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                          />
+                        </label>
+                      ))}
+                      {matOverrides[m.name] && (
+                        <button onClick={() => setMatOverrides((o) => { const n = { ...o }; delete n[m.name]; return n; })} className="text-[8px] font-bold text-amber-300">
+                          ↩ voltar aos valores do GLB
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
                 <button onClick={() => setDisplay(display === "texture" ? "original" : "texture")} className={`flex w-full items-center justify-center gap-1.5 rounded border px-2 py-1.5 text-[10px] font-bold ${display === "texture" ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 text-slate-400"}`}>
@@ -1329,6 +2657,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
 
             {tab === "cat" && (
               <CatalogPanel
+                initialAircraftId={selectedId}
                 getRoot={() => (mode === "local" ? engineRef.current?.model ?? null : null)}
                 getLab={() => {
                   const e = engineRef.current;
@@ -1339,10 +2668,21 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                 packGltf={packGltf}
                 captureThumbnail={captureThumbnail}
                 modelName={mode === "local" ? localName : null}
-                scale={calib}
+                scale={baseScale * calib}
+                calibFactor={calib}
                 stats={stats}
                 clips={clips.map((c) => c.name)}
                 materials={matInfo.map((m) => m.name)}
+                lights={lights}
+                exhausts={exhausts}
+                cockpit={mode === "local" || dbSource === "imported" ? cockpit : undefined}
+                materialOverrides={Object.entries(matOverrides).map(([name, v]) => ({ name, texture: null, ...v }))}
+                labDefs={lab}
+                labPreset={labPreset}
+                importedConfig={importedConfig}
+                orientation={orientation}
+                onOrientationChange={onOrientationChange}
+                onCatalogChanged={() => void refreshDbCatalog()}
               />
             )}
 
@@ -1353,6 +2693,285 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                     <button className="ml-2 font-bold text-emerald-400" onClick={() => setLabMsg(null)}>×</button>
                   </div>
                 )}
+                <section id="insp-cockpit-camera" className={`mb-2 rounded-lg border bg-slate-900/40 p-2.5 transition ${picked?.kind === "cockpit" ? "border-cyan-300 ring-2 ring-cyan-400/60" : "border-cyan-900/60"}`} data-testid="cockpit-camera-section">
+                  <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-cyan-300">
+                    <span>CÂMERA DO COCKPIT (olho do piloto)</span>
+                    <button
+                      onClick={() => { setOrtho(false); ensureEyeEstimate(); setCockpitView((v) => !v); }}
+                      className={`rounded border px-1.5 py-0.5 text-[8px] font-bold ${cockpitView ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-cyan-800 text-cyan-300 hover:border-cyan-400"}`}
+                      title="Mostrar no display exatamente o que a câmera do cockpit vê, para ajustar X/Y/Z vendo os painéis"
+                    >{cockpitView ? "■ SAIR DA VISTA COCKPIT" : "👁 VISTA COCKPIT"}</button>
+                  </div>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">
+                    Posição da cabeça do piloto nesta aeronave (X lateral · <b>Y altura</b> · Z frente/trás, no referencial do arquivo GLB — marcador ciano no display).
+                    {cockpit.eye
+                      ? " Posição própria gravada na configuração/catálogo e aplicada no voo (cabeça WASD e variações existentes continuam por cima dela)."
+                      : " Sem posição própria: vale a padrão atual do simulador; os valores abaixo são a estimativa inicial — mexer em X/Y/Z grava a posição desta aeronave."}
+                    {" "}Use a VISTA COCKPIT e ajuste vendo os painéis, com prévia em tempo real.
+                  </p>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(["X", "Y (altura)", "Z"] as const).map((axis, ai) => (
+                      <EyeAxisInput
+                        key={axis}
+                        axis={axis}
+                        value={previewEye ? previewEye[ai] : null}
+                        onChange={(v) => {
+                          const base: Vec3 = [...(previewEye ?? estimateEye() ?? [0, 0, 0])] as Vec3;
+                          base[ai] = Math.max(-COCKPIT_EYE_LIMIT, Math.min(COCKPIT_EYE_LIMIT, v));
+                          setCockpit((c) => ({ ...c, eye: base }));
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <label className="flex items-center gap-1 font-mono text-[8px] text-slate-500" title="Campo de visão da câmera do cockpit no voo e na prévia (vazio = padrão 74°)">
+                      FOV °
+                      <input
+                        type="number" step={1} min={20} max={120}
+                        value={cockpit.fov ?? ""}
+                        placeholder="74"
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setCockpit((c) => ({ ...c, fov: e.target.value.trim() && Number.isFinite(v) ? Math.max(20, Math.min(120, v)) : null }));
+                        }}
+                        className="w-14 rounded border border-cyan-900 bg-slate-950 px-1 py-0.5 text-[9px] text-cyan-100"
+                        aria-label="FOV da câmera do cockpit"
+                      />
+                    </label>
+                    {cockpit.eye && (
+                      <button
+                        onClick={() => { setCockpit((c) => ({ ...c, eye: null })); setEyeEstimate(null); }}
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-cyan-400"
+                        title="Apagar a posição própria e voltar à posição padrão atual do simulador"
+                      >↩ VOLTAR AO PADRÃO</button>
+                    )}
+                    <span className="font-mono text-[8px] text-slate-500">{cockpit.eye ? "posição própria ✓" : "padrão do simulador"}</span>
+                  </div>
+                </section>
+                <section className="mb-2 rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-amber-300">
+                    <span>PONTOS DE LUZ ({lights.length})</span>
+                    <button
+                      onClick={() => setLights((ls) => [...ls, { id: `luz${ls.length}`, kind: "nav" as LightKind, position: [0, 0, 0], color: "#ffffff", node: null }])}
+                      className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
+                    >+ LUZ</button>
+                  </div>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Onde as luzes procedurais (navegação, beacon, strobe, pouso e luz do cockpit — interna, tecla L no voo, ilumina painel/interior do ponto configurado) se encaixam no GLB. Cada luz tem intensidade própria (0–300%), lente HDR liga/desliga, tamanho do halo (0% = sem halo), tamanho da lente/bolinha (10–400%) e liga/desliga individual — ex.: navegação sem HDR/halo, strobe com tudo; desligue as outras para testar uma de cada vez. A prévia no display 3D é em tempo real: ligar/desligar, HDR, halo e intensidade mudam na hora, sem precisar do TESTAR LUZES (ele escurece o ambiente, pisca beacon/strobe e mostra o feixe). Posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada luz para escolher o nó (tem busca): presa ao nó, a luz acompanha o movimento e a rotação dele (ex.: trem recolhendo) na posição exata ajustada — ajustar X/Y/Z atualiza o offset e NÃO desvincula; só o botão SOLTAR DO NÓ desfaz o vínculo.</p>
+                  <button
+                    onClick={() => setTestLights((v) => !v)}
+                    className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
+                  >{testLights ? "■ DESLIGAR TESTE DE LUZES" : "💡 TESTAR LUZES (como no voo)"}</button>
+                  <div className="space-y-1.5">
+                    {lights.map((l, i) => (
+                      <div key={l.id + i} id={`insp-light-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "light" && picked.index === i ? "border-amber-300 ring-2 ring-amber-400/60" : "border-slate-800"}`}>
+                        <div className="flex items-center gap-1">
+                          <input type="color" value={l.color ?? "#ffffff"} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="h-5 w-6 shrink-0 cursor-pointer rounded bg-transparent" />
+                          <FilterableSelect value={l.kind} onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: v as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo da luz"
+                            options={[
+                              { value: "nav", label: "navegação" },
+                              { value: "beacon", label: "beacon" },
+                              { value: "strobe", label: "strobe" },
+                              { value: "landing", label: "pouso" },
+                              { value: "taxi", label: "táxi" },
+                              { value: "cockpit", label: "luz do cockpit (L)" },
+                            ]} />
+                          <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${l.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{offsetLabel(l)}</span>
+                          {l.node && (
+                            <button
+                              onClick={() => { setLights((ls) => ls.map((x, j) => (j === i ? unbindPoint(x, nodeObjOf(x), glbRootNow()) : x))); setLabMsg("Luz solta do nó (posição livre, exatamente onde estava)."); }}
+                              className="shrink-0 rounded border border-sky-800 px-1 py-0.5 text-[8px] font-bold text-sky-300 hover:border-sky-400"
+                              title="Desfazer o vínculo com o nó (única forma de desvincular; ajustar X/Y/Z mantém o vínculo)"
+                            >SOLTAR DO NÓ</button>
+                          )}
+                          <button onClick={() => setLights((ls) => ls.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                        </div>
+                        {nodePicker(l.node, (name, pos, uuid) => { setLights((ls) => ls.map((x, j) => (j === i ? pickNode(x, name, pos, uuid) : x))); setLabMsg(name ? `Luz presa ao nó “${name}” mantendo a posição atual (offset guardado) — ajuste X/Y/Z à vontade: continua presa e acompanha o nó.` : "Luz solta do nó (posição livre, exatamente onde estava)."); })}
+                        <div className="mt-1 grid grid-cols-3 gap-1">
+                          {(["X", "Y", "Z"] as const).map((axis, ai) => (
+                            <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
+                              {axis}
+                              <input
+                                type="number" step={0.1} value={displayPos(l)[ai]}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? adjustPoint(x, ai, Number(e.target.value) || 0) : x)))}
+                                className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                                title={l.node ? "Ajustar mantém o vínculo com o nó (atualiza o offset)" : undefined}
+                              />
+                            </label>
+                          ))}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Intensidade só desta luz: furtiva bem fraca, comercial bem forte. Multiplica o brilho global das Opções; muda na hora na prévia do display 3D.">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">INTENSIDADE</span>
+                          <input
+                            type="range" min={0} max={300} step={5}
+                            value={Math.round(clampLightIntensity(l.intensity) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, intensity: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-amber-400"
+                            aria-label={`Intensidade da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={0} max={300} step={5}
+                              value={Math.round(clampLightIntensity(l.intensity) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, intensity: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
+                              className="w-12 rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                              aria-label={`Intensidade da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center gap-2">
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Liga/desliga só esta luz (TESTAR LUZES e voo) — testar uma de cada vez sem apagar o ponto">
+                            <input type="checkbox" checked={l.enabled !== false} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, enabled: e.target.checked } : x)))} className="accent-emerald-400" aria-label={`Luz ${i + 1} ligada`} />
+                            LIGADA
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Lente HDR: brilho acima do normal, passa do bloom e dá flash/glow (strobe). Desligada = cor normal, sem flash (navegação discreta)">
+                            <input type="checkbox" checked={l.hdr !== false} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, hdr: e.target.checked } : x)))} className="accent-amber-400" aria-label={`Lente HDR da luz ${i + 1}`} />
+                            LENTE HDR
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-1 font-mono text-[8px] text-slate-400" title="Fonte invisível: esconde lente/halo e deixa só o efeito (feixe ou iluminação). No Inspector fica um marcador discreto de edição para não perder a luz de vista">
+                            <input type="checkbox" checked={l.hideSource === true} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, hideSource: e.target.checked } : x)))} className="accent-sky-400" aria-label={`Fonte invisível da luz ${i + 1}`} />
+                            FONTE INVISÍVEL
+                          </label>
+                          <label className="flex items-center gap-1 font-mono text-[8px] text-slate-400" title="OMNI irradia para todos os lados (navegação, beacon, strobe); DIRECIONAL é feixe apontado com direção e foco (pouso, táxi). Padrão pelo tipo">
+                            MODO
+                            <FilterableSelect
+                              value={lightModeOf(l)}
+                              onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, mode: v as LightMode } : x)))}
+                              className="rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                              ariaLabel={`Modo da luz ${i + 1}: omni ou direcional`}
+                              options={[{ value: "omni", label: "OMNI" }, { value: "directional", label: "DIRECIONAL" }]}
+                            />
+                          </label>
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho do halo (glow) só desta luz: 0% = sem halo, 100% = padrão, até 300%. Muda na hora na prévia do display 3D">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">HALO</span>
+                          <input
+                            type="range" min={0} max={300} step={5}
+                            value={Math.round(clampLightHalo(l.halo) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, halo: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-sky-400"
+                            aria-label={`Tamanho do halo da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={0} max={300} step={5}
+                              value={Math.round(clampLightHalo(l.halo) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, halo: Math.max(0, Math.min(300, Number(e.target.value) || 0)) / 100 } : x)))}
+                              className="w-12 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100"
+                              aria-label={`Tamanho do halo da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5" title="Tamanho da lente (a bolinha colorida) só desta luz: 100% = padrão, 10% bem menor, até 400% bem maior. Muda na hora na prévia do display 3D; halo e brilho não mudam">
+                          <span className="shrink-0 font-mono text-[8px] text-slate-500">TAMANHO DA LENTE</span>
+                          <input
+                            type="range" min={10} max={400} step={5}
+                            value={Math.round(clampLightLens(l.lensSize) * 100)}
+                            onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, lensSize: Number(e.target.value) / 100 } : x)))}
+                            className="min-w-0 flex-1 accent-rose-400"
+                            aria-label={`Tamanho da lente da luz ${i + 1}`}
+                          />
+                          <span className="flex shrink-0 items-center gap-0.5 font-mono text-[8px] text-slate-500">
+                            <input
+                              type="number" min={10} max={400} step={5}
+                              value={Math.round(clampLightLens(l.lensSize) * 100)}
+                              onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, lensSize: Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100 } : x)))}
+                              className="w-12 rounded border border-rose-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-rose-100"
+                              aria-label={`Tamanho da lente da luz ${i + 1} em porcentagem`}
+                            />%
+                          </span>
+                        </div>
+                        {lightModeOf(l) === "directional" && (
+                          <div className="mt-1 grid grid-cols-2 gap-1">
+                            {([["GUINADA °", "yaw", -180, 180], ["INCLINAÇÃO °", "pitch", -90, 90]] as const).map(([label, key, mn, mx]) => (
+                              <label key={key} className="flex items-center gap-1 font-mono text-[8px] text-slate-500" title={key === "yaw" ? "0 = frente; positivo = direita; negativo = esquerda" : "0 = horizontal; negativo = para baixo; positivo = para cima"}>
+                                {label}
+                                <input
+                                  type="number" step={1} min={mn} max={mx}
+                                  value={l.direction?.[key] ?? DEFAULT_LIGHT_DIRECTION[key]}
+                                  onChange={(e) => setLights((ls) => ls.map((x, j) => j === i ? { ...x, direction: { yaw: x.direction?.yaw ?? DEFAULT_LIGHT_DIRECTION.yaw, pitch: x.direction?.pitch ?? DEFAULT_LIGHT_DIRECTION.pitch, [key]: Math.max(mn, Math.min(mx, Number(e.target.value) || 0)) } } : x))}
+                                  className="w-full rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                                />
+                              </label>
+                            ))}
+                            <div className="col-span-2 flex items-center gap-1.5" title="Foco do feixe: semiângulo do cone em graus — menor = feixe mais fechado/concentrado, maior = mais aberto. Padrão 18°">
+                              <span className="shrink-0 font-mono text-[8px] text-slate-500">FOCO °</span>
+                              <input
+                                type="range" min={3} max={75} step={1}
+                                value={clampLightCone(l.coneAngle)}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, coneAngle: Number(e.target.value) } : x)))}
+                                className="min-w-0 flex-1 accent-amber-400"
+                                aria-label={`Foco do feixe da luz ${i + 1} em graus`}
+                              />
+                              <input
+                                type="number" min={3} max={75} step={1}
+                                value={clampLightCone(l.coneAngle)}
+                                onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, coneAngle: Math.max(3, Math.min(75, Number(e.target.value) || 18)) } : x)))}
+                                className="w-12 shrink-0 rounded border border-amber-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-amber-100"
+                                aria-label={`Foco do feixe da luz ${i + 1} em graus (número)`}
+                              />
+                            </div>
+                            <p className="col-span-2 text-[8px] leading-3 text-slate-500">Direção do feixe: guinada 0 = frente (+ direita), inclinação negativa = para baixo. Foco menor = cone mais fechado. A setinha no display mostra para onde aponta.</p>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    {lights.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, luzes padrão são geradas pela caixa do modelo. Adicione pontos para posicionar com precisão.</p>}
+                  </div>
+                </section>
+                <section className="mb-2 rounded-lg border border-slate-800 bg-slate-900/40 p-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-orange-300">
+                    <span>PONTOS DE EXAUSTÃO / HEAT HAZE ({exhausts.length})</span>
+                    <button
+                      onClick={() => setExhausts((xs) => [...xs, { id: `exaustao${xs.length}`, kind: "afterburner" as const, position: [0, 0, 0], node: null }])}
+                      className="rounded border border-orange-700 bg-orange-950/40 px-1.5 py-0.5 text-[8px] text-orange-300 hover:border-orange-400"
+                    >+ EXAUSTÃO</button>
+                  </div>
+                  <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Saída de cada turbina: o tremular do ar quente, a chama da pós-combustão e o rastro começam atrás deste ponto. Marcador laranja no display; posição no referencial do arquivo. Use a caixa “prender a um nó do GLB” de cada ponto para escolher o nó (tem busca): preso ao nó, o ponto acompanha o movimento e a rotação dele na posição exata ajustada — ajustar X/Y/Z atualiza o offset e NÃO desvincula; só o botão SOLTAR DO NÓ desfaz o vínculo. Sem pontos, usa a estimativa automática.</p>
+                  <button
+                    onClick={() => setTestExhaust((v) => !v)}
+                    className={`mb-1 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testExhaust ? "border-orange-400 bg-orange-500/20 text-orange-200" : "border-slate-700 text-slate-300 hover:border-orange-400"}`}
+                  >{testExhaust ? "■ DESLIGAR TESTE DE EXAUSTÃO" : "🔥 TESTAR EXAUSTÃO (chama/heat haze/rastro)"}</button>
+                  {testExhaust && (
+                    <label className="mb-1.5 flex items-center gap-1.5 font-mono text-[8px] text-slate-400">
+                      <span className="shrink-0">potência</span>
+                      <input type="range" min={0.15} max={1.3} step={0.01} value={exhaustPower} onChange={(e) => setExhaustPower(Number(e.target.value))} className="min-w-0 flex-1 accent-orange-500" />
+                      <span className="shrink-0 font-bold text-orange-200">{exhaustPower > 1.02 ? "PÓS-COMBUSTÃO" : exhaustPower < 0.35 ? "marcha lenta" : `${Math.round(exhaustPower * 100)}%`}</span>
+                    </label>
+                  )}
+                  <div className="space-y-1.5">
+                    {exhausts.map((x, i) => (
+                      <div key={x.id + i} id={`insp-exhaust-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "exhaust" && picked.index === i ? "border-orange-300 ring-2 ring-orange-400/60" : "border-slate-800"}`}>
+                        <div className="flex items-center gap-1">
+                          <span className="h-3 w-3 shrink-0 rounded-full bg-orange-500" />
+                          <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${x.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{offsetLabel(x)}</span>
+                          {x.node && (
+                            <button
+                              onClick={() => { setExhausts((xs) => xs.map((y, j) => (j === i ? unbindPoint(y, nodeObjOf(y), glbRootNow()) : y))); setLabMsg("Exaustão solta do nó (posição livre, exatamente onde estava)."); }}
+                              className="shrink-0 rounded border border-sky-800 px-1 py-0.5 text-[8px] font-bold text-sky-300 hover:border-sky-400"
+                              title="Desfazer o vínculo com o nó (única forma de desvincular; ajustar X/Y/Z mantém o vínculo)"
+                            >SOLTAR DO NÓ</button>
+                          )}
+                          <button onClick={() => setExhausts((xs) => xs.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                        </div>
+                        {nodePicker(x.node, (name, pos, uuid) => { setExhausts((xs) => xs.map((y, j) => (j === i ? pickNode(y, name, pos, uuid) : y))); setLabMsg(name ? `Exaustão presa ao nó “${name}” mantendo a posição atual (offset guardado) — ajuste X/Y/Z à vontade: continua presa e acompanha o nó.` : "Exaustão solta do nó (posição livre, exatamente onde estava)."); })}
+                        <div className="mt-1 grid grid-cols-3 gap-1">
+                          {(["X", "Y", "Z"] as const).map((axis, ai) => (
+                            <label key={axis} className="flex items-center gap-1 font-mono text-[8px] text-slate-500">
+                              {axis}
+                              <input
+                                type="number" step={0.1} value={displayPos(x)[ai]}
+                                onChange={(e) => setExhausts((xs) => xs.map((y, j) => (j === i ? adjustPoint(y, ai, Number(e.target.value) || 0) : y)))}
+                                className="w-full rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200"
+                                title={x.node ? "Ajustar mantém o vínculo com o nó (atualiza o offset)" : undefined}
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {exhausts.length === 0 && <p className="text-[9px] text-slate-500">Nenhum ponto definido — no voo, a exaustão é estimada pela caixa do modelo. Adicione um ponto por turbina para posicionar com precisão.</p>}
+                  </div>
+                </section>
                 <AnimationLab
                   lab={lab}
                   onChange={(defs) => { setLab(defs); setManualT((x) => x + 1); }}
@@ -1375,6 +2994,7 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
                   setPreset={setLabPreset}
                   onSave={saveLab}
                   onMessage={setLabMsg}
+                  focusArt={focusArt}
                 />
               </>
             )}
@@ -1432,6 +3052,17 @@ export default function AircraftInspector({ entry, startLocal, onClose }: Props)
             setMode("local");
             void importLocal(fs);
           } else setError("A pasta não contém arquivos de modelo (.glb/.gltf).");
+        }}
+      />
+      <input
+        ref={configInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const f = (e.target.files ?? [])[0];
+          e.currentTarget.value = "";
+          if (f) void importConfigFile(f);
         }}
       />
       <input

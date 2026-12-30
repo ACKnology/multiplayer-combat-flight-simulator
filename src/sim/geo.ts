@@ -65,6 +65,11 @@ export class GeoFrame {
   }
 }
 
+/** NASA Black Marble (VIIRS, 2016) via GIBS — luzes noturnas, até o nível 8 */
+export function blackMarbleUrl(z: number, x: number, y: number) {
+  return `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/${z}/${y}/${x}.png`;
+}
+
 export function tileUrls(provider: string, z: number, x: number, y: number): string[] {
   const proxy = `/api/tiles/${provider}/${z}/${x}/${y}`;
   switch (provider) {
@@ -74,6 +79,8 @@ export function tileUrls(provider: string, z: number, x: number, y: number): str
       return [`https://tile.openstreetmap.org/${z}/${x}/${y}.png`, proxy];
     case "terrarium":
       return [`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`, proxy];
+    case "blackmarble":
+      return [blackMarbleUrl(z, x, y), proxy];
     default:
       return [proxy];
   }
