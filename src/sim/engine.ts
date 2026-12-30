@@ -42,6 +42,8 @@ import {
   type SimWeatherSettings,
 } from "./climate";
 import { aboveCloudK } from "./cloudModel";
+import { ambientAtAltitude, condensationStrengths } from "./condensation";
+import { exhaustPlume } from "./exhaust";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -83,6 +85,8 @@ export interface Snapshot {
   warDeclared: boolean;
   /** física pelo formato da malha (branch fisica-formato) + valores derivados */
   shapePhysics: boolean;
+  /** efeitos calculados (exaustão dinâmica + condensação pelo orvalho) ligados */
+  calculatedEffects: boolean;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -295,7 +299,11 @@ export class FlightEngine {
   /** cabeça do piloto no cockpit (W cima · S lean p/ frente · A/D lados) */
   private head: HeadLookState = { yaw: 0, pitch: 0, lean: 0 };
   /** estado do heat haze das exaustões p/ o passe de pós-processamento */
-  private heat = { strength: 0, length: 8, radius: 0.5 };
+  private heat = { strength: 0, length: 8, radius: 0.5, radiusEnd: 1.1, peakFrac: -1, decay: 1.6, speedScale: 1 };
+  /** efeitos calculados (Frente 3, itens 1–2 — etapa 3): exaustão dinâmica
+   *  + condensação pelo ponto de orvalho. Nasce LIGADO nesta branch de
+   *  teste; desligar nas Opções volta às constantes clássicas (A/B de FPS). */
+  calculatedEffectsOn = true;
   private heatPass: ShaderPass | null = null;
   private dustAcc = 0;
   private camOrbit = { yaw: 0, pitch: 0.2, distMul: 1, dragging: false, lx: 0, ly: 0 };
@@ -697,12 +705,14 @@ export class FlightEngine {
           uCount: { value: 0 },
           uCones: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
           uParams: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+          uPlume: { value: [new THREE.Vector4(-1, 1.6, 1, 0), new THREE.Vector4(-1, 1.6, 1, 0), new THREE.Vector4(-1, 1.6, 1, 0), new THREE.Vector4(-1, 1.6, 1, 0)] },
         },
         vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
         fragmentShader: /* glsl */ `
           uniform sampler2D tDiffuse; uniform float uTime; uniform float uAspect; uniform int uCount;
           uniform vec4 uCones[4];   // xy = início (uv), zw = fim (uv)
           uniform vec4 uParams[4];  // raio inicial, raio final (uv vertical), força, semente
+          uniform vec4 uPlume[4];   // pico (fração do comprimento; <0 = perfil clássico), decaimento, velocidade da tremulação, —
           varying vec2 vUv;
           float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
           float noise(vec2 p){
@@ -722,13 +732,17 @@ export class FlightEngine {
               float t = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
               float d = length(p - (a + ab * t));
               float radius = mix(uParams[i].x, uParams[i].y, t);
-              float along = smoothstep(0.0, 0.38, t) * pow(1.0 - t, 1.6) * 1.9; // zero colado na saída, pico discreto alguns metros atrás, some no fim
+              float peak = uPlume[i].x;
+              float along = peak < 0.0
+                ? smoothstep(0.0, 0.38, t) * pow(1.0 - t, 1.6) * 1.9 // perfil clássico: zero colado na saída, pico discreto alguns metros atrás, some no fim
+                : smoothstep(0.0, peak, t) * pow(1.0 - t, uPlume[i].y) / pow(1.0 - peak, uPlume[i].y) * 0.95; // calculado: pico perto do bocal, decaimento da mistura da pluma
+              float spd = peak < 0.0 ? 1.0 : uPlume[i].z; // tremulação mais rápida no regime forte/pós-combustão
               float fall = smoothstep(radius, radius * 0.2, d) * along;
               if (fall <= 0.001) continue;
               float seed = uParams[i].w;
               vec2 np = p * ${HEAT_HAZE.noiseScale.toFixed(1)} + seed * 17.0;
-              float n1 = noise(np + vec2(0.0, -uTime * ${HEAT_HAZE.speedA.toFixed(1)})) - 0.5;
-              float n2 = noise(np * 1.7 + vec2(uTime * ${HEAT_HAZE.speedB.toFixed(1)}, -uTime * ${HEAT_HAZE.speedC.toFixed(1)})) - 0.5;
+              float n1 = noise(np + vec2(0.0, -uTime * spd * ${HEAT_HAZE.speedA.toFixed(1)})) - 0.5;
+              float n2 = noise(np * 1.7 + vec2(uTime * spd * ${HEAT_HAZE.speedB.toFixed(1)}, -uTime * spd * ${HEAT_HAZE.speedC.toFixed(1)})) - 0.5;
               off += vec2(n1, n2) * fall * uParams[i].z * ${HEAT_HAZE.amp}; // tremulação rápida e pequena de calor
             }
             gl_FragColor = texture2D(tDiffuse, clamp(uv + off, 0.001, 0.999));
@@ -1267,6 +1281,11 @@ export class FlightEngine {
       this.gearPos = this.spec.fixedGear ? 1 : gearPosAverage(this.gearLegs);
     }
     this.gearWarned.clear();
+  }
+
+  /** Liga/desliga os efeitos calculados no mesmo voo (comparação A/B). */
+  setCalculatedEffects(on: boolean) {
+    this.calculatedEffectsOn = on;
   }
 
   /** Dano a uma perna do trem (combate/pouso duro/lateral/cratera):
@@ -2749,16 +2768,34 @@ export class FlightEngine {
       pl.intensity = this.lights.cockpit ? 14 * this.lightBrightness * ((pl.userData.cockpitIntensity as number | undefined) ?? 1) : 0;
     }
     if (mdl.cockpitLens) for (const lens of mdl.cockpitLens) lens.visible = this.lights.cockpit;
-    // cone de vapor de compressão perto de Mach 1 (umidade manda na força)
+    // ---- efeitos calculados (etapa 3): ambiente real no nível do voo —
+    // temperatura/umidade/pressão da meteorologia transportadas p/ a
+    // altitude — alimenta a condensação pelo ponto de orvalho (abaixo) e
+    // a exaustão dinâmica (mais abaixo). Conta barata, poucos parâmetros
+    // por quadro; toggle desligado = constantes clássicas nos dois.
+    const condAmbient = ambientAtAltitude({
+      surfaceTempC: this.wx.tempC, surfaceRh01: this.wx.humidity / 100,
+      heightAboveSurfaceM: Math.max(0, agl), ambientTempC: atm.tK - 273.15,
+      ambientPressureHpa: (rho * 287.05 * atm.tK) / 100,
+    });
+    const condFx = this.calculatedEffectsOn
+      ? condensationStrengths({ gForce: this.gForce, alphaRad: alpha, mach, speedMs: V, ambient: condAmbient })
+      : null;
+    // cone de vapor de compressão perto de Mach 1 + névoa sobre a asa/
+    // fuselagem em curva forte (novo): os dois pelo ponto de orvalho —
+    // dia seco não aparece nenhum; desligado, volta ao vaporConeStrength
+    // clássico (umidade manda na força) e sem névoa.
     {
-      const vk = vaporConeStrength(mach, this.wx.humidity / 100) * (contactNow ? 0 : 1);
+      const vk = (condFx ? condFx.vaporCone : vaporConeStrength(mach, this.wx.humidity / 100)) * (contactNow ? 0 : 1);
+      const mist = condFx && !contactNow ? condFx.wingMist : 0;
       for (let i = 0; i < this.vaporCones.length; i++) {
         const vc = this.vaporCones[i];
-        vc.visible = vk > 0.03;
+        const veil = i === 0 ? Math.max(vk, mist * 0.8) : vk; // névoa só no véu principal (asa/fuselagem)
+        vc.visible = veil > 0.03;
         if (vc.visible) {
-          (vc.material as THREE.MeshBasicMaterial).opacity = vk * (i === 0 ? 0.5 : 0.62);
-          const sc = 0.75 + vk * 0.55;
-          vc.scale.set(sc, sc, 0.8 + vk * 0.7);
+          (vc.material as THREE.MeshBasicMaterial).opacity = i === 0 ? Math.max(vk * 0.5, mist * 0.34) : vk * 0.62;
+          const sc = 0.75 + veil * 0.55;
+          vc.scale.set(sc, sc, 0.8 + veil * 0.7);
         }
       }
     }
@@ -2774,11 +2811,13 @@ export class FlightEngine {
         : undefined,
     });
 
-    // condensação nas pontas das asas: linha branca contínua (sem bolotinhas)
+    // condensação nas pontas das asas: linha branca contínua (sem bolotinhas).
+    // Calculada: sucção por G/alfa/Mach esfria o ar; cruzou o orvalho,
+    // condensa (dia seco = nada, nem a 7G). Desligado: clássico G>3,2/alfa.
     {
       const gStr = THREE.MathUtils.clamp((this.gForce - 3.2) / 4.5, 0, 1);
       const aStr = Math.abs(alpha) > 0.2 && V > 90 ? 0.7 : 0;
-      const str = contactNow ? 0 : Math.max(gStr, aStr);
+      const str = contactNow ? 0 : condFx ? condFx.wingtip : Math.max(gStr, aStr);
       const up = new THREE.Vector3(0, 1, 0).applyQuaternion(mdl.group.quaternion);
       mdl.wingtips.forEach((wt, i) => {
         this.fx.condensation(i, str > 0 ? mdl.group.localToWorld(wt.clone()) : null, up, str);
@@ -2799,9 +2838,33 @@ export class FlightEngine {
         this.fx.exhaustTrail(i * 2, head, upV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
         this.fx.exhaustTrail(i * 2 + 1, head, rightV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
       });
-      this.heat.strength = this.engineOn && this.rpm > 0.05 ? clamp(0.22 + power * 0.75, 0, 1.05) : 0;
-      this.heat.length = (3.2 + 3.4 * clamp(power, 0, 1) + (ab ? 2.4 : 0)) * (0.85 + thrustF * 0.2);
-      this.heat.radius = 0.22 + s.span * 0.011 + thrustF * 0.07;
+      if (this.calculatedEffectsOn) {
+        // exaustão dinâmica: temperatura por classe/regime, pluma misturando
+        // com o ar ambiente real, refração pelo contraste de densidade —
+        // poucos parâmetros por quadro p/ o mesmo passe de heat haze.
+        const plume = exhaustPlume({
+          engineOn: this.engineOn, rpm: this.rpm, eng: this.eng, afterburnerActive: ab,
+          propeller: s.propeller, afterburner: s.afterburner, spanM: s.span,
+          thrustN: s.thrust, exhaustCount: exList.length,
+          ambient: condAmbient, rhoKgM3: rho,
+        });
+        this.heat.strength = plume.strength;
+        this.heat.length = plume.lengthM;
+        this.heat.radius = plume.radiusM;
+        this.heat.radiusEnd = plume.radiusEndM;
+        this.heat.peakFrac = plume.peakFrac;
+        this.heat.decay = plume.decay;
+        this.heat.speedScale = plume.speedScale;
+      } else {
+        // constantes clássicas (A/B): força/comprimento/raio só pela potência
+        this.heat.strength = this.engineOn && this.rpm > 0.05 ? clamp(0.22 + power * 0.75, 0, 1.05) : 0;
+        this.heat.length = (3.2 + 3.4 * clamp(power, 0, 1) + (ab ? 2.4 : 0)) * (0.85 + thrustF * 0.2);
+        this.heat.radius = 0.22 + s.span * 0.011 + thrustF * 0.07;
+        this.heat.radiusEnd = this.heat.radius * 2.2;
+        this.heat.peakFrac = -1; // perfil clássico no shader
+        this.heat.decay = 1.6;
+        this.heat.speedScale = 1;
+      }
 
       // ---- poeira do solo: o JATO da exaustão batendo no chão (direção do
       // empuxo x altura — nariz p/ cima/guinando perto do solo aponta o jato
@@ -3424,8 +3487,10 @@ export class FlightEngine {
         const b = end.clone().project(this.camera);
         if (a.z > 1 || a.z < -1 || b.z > 1) continue; // atrás da câmera (ex.: cockpit olhando p/ frente)
         const r0 = this.heat.radius / Math.max(1, 2 * dist * tanHalf);
+        const r1 = this.heat.radiusEnd / Math.max(1, 2 * dist * tanHalf);
         (u.uCones.value as THREE.Vector4[])[count].set(a.x * 0.5 + 0.5, a.y * 0.5 + 0.5, b.x * 0.5 + 0.5, b.y * 0.5 + 0.5);
-        (u.uParams.value as THREE.Vector4[])[count].set(r0, r0 * 2.2, this.heat.strength, count * 1.37 + 0.5);
+        (u.uParams.value as THREE.Vector4[])[count].set(r0, r1, this.heat.strength, count * 1.37 + 0.5);
+        (u.uPlume.value as THREE.Vector4[])[count].set(this.heat.peakFrac, this.heat.decay, this.heat.speedScale, 0);
         count++;
       }
     }
@@ -3538,6 +3603,7 @@ export class FlightEngine {
       lights: { ...this.lights },
       warDeclared: this.warDeclared,
       shapePhysics: this.shapePhysics,
+      calculatedEffects: this.calculatedEffectsOn,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),

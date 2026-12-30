@@ -29,6 +29,12 @@ export interface SimOptions {
       dorso/canopy/deriva apoiam com resistência própria. Nasce LIGADO
       nesta branch de teste; desligado = trem clássico (gearPos único). */
   gearLegsPhysics: boolean;
+  /** efeitos calculados (Frente 3, itens 1–2): exaustão dinâmica pela
+      temperatura da turbina/regime misturando com o ar ambiente real +
+      condensação unificada pelo ponto de orvalho (cone Mach 1, pontas de
+      asa e névoa sobre a asa; dia seco = nada aparece). Nasce LIGADO
+      nesta branch de teste; desligado volta às constantes atuais. */
+  calculatedEffects: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -45,6 +51,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   flybySeconds: 3,
   shapePhysics: true,
   gearLegsPhysics: true,
+  calculatedEffects: true,
 };
 
 interface Props {
@@ -178,6 +185,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             : "Mede CG, asa, empenagem e linha de empuxo na malha 3D (GLB/procedural). Desligado = física só pela ficha"} />
         <Toggle on={options.gearLegsPhysics ?? true} onClick={() => set({ gearLegsPhysics: !(options.gearLegsPhysics ?? true) })}
           label="Trem por perna + apoio em qualquer atitude" hint="Bequilha e principais com posição/trava/saúde próprios (três verdes no painel): perna danificada pode não travar ou colapsar sob o peso, e só perna travada apoia no solo — sem bequilha embica, sem um principal tomba p/ a ponta da asa. Dorso, canopy e deriva também apoiam, cada peça com sua resistência. Desligado = trem clássico de posição única" />
+        <Toggle on={options.calculatedEffects ?? true} onClick={() => set({ calculatedEffects: !(options.calculatedEffects ?? true) })}
+          label="Efeitos calculados (exaustão + condensação)" hint="Heat haze pela temperatura da turbina no regime (marcha lenta/militar/pós-combustão) misturando com o ar ambiente real: dia frio contrasta mais, altitude enfraquece, motor desligado some. Condensação pelo ponto de orvalho: cone de Mach 1, fitas de ponta de asa e névoa sobre a asa em curva forte — dia seco não aparece nada, nem a 7G. Desligado = constantes atuais, p/ comparar FPS no mesmo cenário" />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
