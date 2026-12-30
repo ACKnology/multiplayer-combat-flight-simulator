@@ -370,7 +370,8 @@ export const MANIFEST_LIMITS = {
 } as const;
 
 const LAB_CHANNELS: LabChannel[] = [
-  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "throttle", "afterburner",
+  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft", "gearRight",
+  "throttle", "afterburner",
   "propeller", "reverser", "canopy", "doors", "brake", "custom",
 ];
 

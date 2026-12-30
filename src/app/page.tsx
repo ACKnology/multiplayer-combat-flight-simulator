@@ -895,6 +895,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setLightBrightness(o.lightBrightness ?? 1);
     engineRef.current?.setFlybySeconds(o.flybySeconds ?? 3);
     engineRef.current?.setShapePhysics(o.shapePhysics ?? true);
+    engineRef.current?.setGearLegsOn(o.gearLegsPhysics ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -932,6 +933,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setLightBrightness(next.lightBrightness ?? 1);
       engineRef.current?.setFlybySeconds(next.flybySeconds ?? 3);
       engineRef.current?.setShapePhysics(next.shapePhysics ?? true);
+      engineRef.current?.setGearLegsOn(next.gearLegsPhysics ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1391,6 +1393,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLightBrightness(optionsRef.current.lightBrightness ?? 1);
           engineRef.current?.setFlybySeconds(optionsRef.current.flybySeconds ?? 3);
           engineRef.current?.setShapePhysics(optionsRef.current.shapePhysics ?? true);
+          engineRef.current?.setGearLegsOn(optionsRef.current.gearLegsPhysics ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

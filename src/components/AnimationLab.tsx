@@ -58,7 +58,7 @@ interface Props {
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d });
 const CH_LABEL: Record<LabChannel, string> = {
   aileron: "Aileron", elevator: "Profundor", rudder: "Leme", flaps: "Flaps", spoiler: "Spoiler",
-  gear: "Trem", throttle: "Potência", afterburner: "Pós-combustão", propeller: "Motor/Hélice",
+  gear: "Trem (geral/portas)", gearNose: "Trem bequilha", gearLeft: "Trem principal esq.", gearRight: "Trem principal dir.", throttle: "Potência", afterburner: "Pós-combustão", propeller: "Motor/Hélice",
   reverser: "Reverso", canopy: "Canopy", doors: "Portas", brake: "Freio", custom: "Independente",
 };
 

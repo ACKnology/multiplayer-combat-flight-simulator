@@ -181,7 +181,15 @@ export interface FlightInput {
   flaps: number; // 0..1
   spoiler: number;
   speedBrake?: number; // freio aerodinâmico 0..1 (tecla N): arrasto forte, sem matar sustentação // 0..1
-  gearPos: number; // 0 recolhido .. 1 baixado
+  gearPos: number; // 0 recolhido .. 1 baixado (média das pernas no modo por perna)
+  /** trem POR PERNA (gearLegs.ts): presente = ponto de contato de cada
+   *  perna só existe se ela baixou E travou (fim da roda invisível);
+   *  ausente/null = comportamento clássico (gearPos único > 0,7). */
+  gearLegs?: Record<"nose" | "left" | "right", { pos: number; locked: boolean; collapsed?: boolean }> | null;
+  /** apoio em QUALQUER atitude: pontos ao redor de toda a geometria
+   *  (dorso, canopy, deriva, laterais), cada peça com resistência própria.
+   *  Ausente/false = só os pontos clássicos de barriga/asa/cauda/nariz. */
+  allAttitudeContact?: boolean;
   brake: boolean; // estacionamento (liga/desliga)
   brakeForce?: number; // freio progressivo 0..1 (tecla ; segurada)
   /** compensador de arfagem do piloto −1..1 (+ = nariz p/ cima): mãos fora,
@@ -221,8 +229,8 @@ export interface FlightEvents {
    *  inteira no solo). `kind` = primeiro ponto que tocou; `side` = lado
    *  da ponta de asa (-1 esq, +1 dir, 0 outro); `speed` = módulo total. */
   touchdown: {
-    vy: number; lat: number; gs: number; speed: number;
-    kind: "gear" | "belly" | "wingtip" | "tail" | "nose";
+    vy: number; lat: number; latSigned: number; gs: number; speed: number;
+    kind: "gear" | "belly" | "wingtip" | "tail" | "nose" | "top";
     side: -1 | 0 | 1;
   } | null;
   normalFrac: number; // fração do peso sobre as rodas (0 voando, 1 parado)
@@ -230,6 +238,13 @@ export interface FlightEvents {
   liftN: number; alpha: number; beta: number; airspeed: number;
   stalled: boolean; gForce: number;
   scrapeSpeed: number; // velocidade arrastando barriga/asa/cauda (dano)
+  /** carga normal sobre cada perna como fração do peso (último subpasso);
+   *  o engine filtra e compara à capacidade p/ colapso sob peso */
+  legLoads: { nose: number; left: number; right: number };
+  /** quais pernas estão de fato apoiadas no solo neste passo */
+  legContact: { nose: boolean; left: boolean; right: boolean };
+  /** dorso/canopy/deriva tocando o solo (pouso de dorso, capotagem) */
+  topContact: boolean;
 }
 
 // ---------------------------------------------------------- álgebra mínima
@@ -292,6 +307,110 @@ export function slopeSlideAccel(
   };
 }
 
+
+/** Tipos de ponto de contato com o solo. */
+export type ContactKindFM =
+  | "nose" | "mainL" | "mainR" | "belly" | "wingtip" | "tail" | "noseTip"
+  | "canopy" | "dorsal" | "fin" | "side" | "stabTip";
+
+export interface ContactPoint {
+  r: Vec3;
+  kind: ContactKindFM;
+  /** fração do peso p/ dimensionar a mola (compressão estática) */
+  share: number;
+  /** curso de esmagamento da peça (m): trem macio, estrutura dura,
+   *  canopy/deriva cedem com curso longo e força limitada */
+  crushM: number;
+  /** força normal máxima como fração do peso (resistência da peça);
+   *  acima disso a peça cede/esmaga em vez de empurrar mais.
+   *  Infinity = sem limite (pontos clássicos e trem travado). */
+  strengthFrac: number;
+}
+
+/**
+ * Pontos de contato a partir da POSE REAL:
+ * - modo por perna (inp.gearLegs): cada perna só entra se baixou E travou
+ *   (e não colapsou) — perna recolhida, em trânsito, sem trava ou dobrada
+ *   não apoia nada (fim da roda invisível);
+ * - modo clássico: os três pontos juntos com gearPos > 0,7 (como antes);
+ * - allAttitudeContact: pontos ao redor de TODA a geometria (barriga,
+ *   laterais, dorso, canopy, deriva/leme, pontas de asa e de estabilizador),
+ *   cada um com resistência própria — deriva e canopy cedem sob o peso,
+ *   fuselagem e asa aguentam mais. Pousar de dorso apoia em
+ *   nariz/canopy + deriva/dorso; embicar sem bequilha e tombar sem um
+ *   principal emergem dos torques, sem nenhum caso roteirizado.
+ */
+export function buildContactPoints(
+  s: FlightSpec, p: FlightParams,
+  inp: Pick<FlightInput, "gearPos" | "gearLegs" | "allAttitudeContact">,
+): ContactPoint[] {
+  const gh = s.gearHeight * (0.42 + 0.58 * inp.gearPos);
+  const contacts: ContactPoint[] = [];
+  const gearPt = (r: Vec3, kind: ContactKindFM, share: number): ContactPoint =>
+    ({ r, kind, share, crushM: 0.15, strengthFrac: Infinity });
+  if (inp.gearLegs) {
+    const legs = inp.gearLegs;
+    const supports = (l: { pos: number; locked: boolean; collapsed?: boolean }) =>
+      l.locked && !l.collapsed && l.pos > 0.98;
+    if (supports(legs.nose)) contacts.push(gearPt(v3(0, -s.gearHeight, p.noseGearZ), "nose", 0.16));
+    if (supports(legs.left)) contacts.push(gearPt(v3(-p.gearTrack / 2, -s.gearHeight, p.mainGearZ), "mainL", 0.42));
+    if (supports(legs.right)) contacts.push(gearPt(v3(p.gearTrack / 2, -s.gearHeight, p.mainGearZ), "mainR", 0.42));
+  } else if (inp.gearPos > 0.7) {
+    contacts.push(gearPt(v3(0, -gh, p.noseGearZ), "nose", 0.16));
+    contacts.push(gearPt(v3(-p.gearTrack / 2, -gh, p.mainGearZ), "mainL", 0.42));
+    contacts.push(gearPt(v3(p.gearTrack / 2, -gh, p.mainGearZ), "mainR", 0.42));
+  }
+  if (!inp.allAttitudeContact) {
+    // pontos clássicos, idênticos ao comportamento anterior
+    const hard = (r: Vec3, kind: ContactKindFM, share: number): ContactPoint =>
+      ({ r, kind, share, crushM: 0.04, strengthFrac: Infinity });
+    contacts.push(hard(v3(0, -gh * 0.55, -0.34 * s.length), "belly", 0.3));
+    contacts.push(hard(v3(0, -gh * 0.4, 0.3 * s.length), "belly", 0.3));
+    contacts.push(hard(v3(-s.span / 2, -gh * 0.3, 0.02 * s.length), "wingtip", 0.18));
+    contacts.push(hard(v3(s.span / 2, -gh * 0.3, 0.02 * s.length), "wingtip", 0.18));
+    contacts.push(hard(v3(0, -gh * 0.28, 0.42 * s.length), "tail", 0.2));
+    contacts.push(hard(v3(0, -gh * 0.42, -0.48 * s.length), "noseTip", 0.2));
+    return contacts;
+  }
+  // ---- geometria ao redor de todo o corpo (raio da fuselagem derivado
+  // da altura do trem: origem do modelo fica ~1 raio acima da barriga)
+  const fusR = clamp(s.gearHeight * 0.52, 0.45, 1.7);
+  const finH = fusR + clamp(0.085 * s.length, 0.7, 2.4); // topo da deriva
+  const pt = (r: Vec3, kind: ContactKindFM, share: number, crushM: number, strengthFrac: number): ContactPoint =>
+    ({ r, kind, share, crushM, strengthFrac });
+  // barriga (frente/trás): estrutura forte
+  contacts.push(pt(v3(0, -fusR * 1.02, -0.34 * s.length), "belly", 0.3, 0.05, 0.95));
+  contacts.push(pt(v3(0, -fusR * 0.85, 0.3 * s.length), "belly", 0.3, 0.05, 0.95));
+  // ponta do nariz: amassa, mas segura a embicada sem bequilha
+  contacts.push(pt(v3(0, -fusR * 0.35, -0.48 * s.length), "noseTip", 0.2, 0.1, 0.55));
+  // cauda inferior (tail strike)
+  contacts.push(pt(v3(0, -fusR * 0.55, 0.44 * s.length), "tail", 0.2, 0.07, 0.5));
+  // pontas de asa: apoiam a tombada sem um principal; arrasto de atrito
+  // guina a aeronave p/ o lado que arrasta (emerge do atrito no ponto)
+  contacts.push(pt(v3(-s.span / 2, -fusR * 0.4, 0.02 * s.length), "wingtip", 0.18, 0.06, 0.4));
+  contacts.push(pt(v3(s.span / 2, -fusR * 0.4, 0.02 * s.length), "wingtip", 0.18, 0.06, 0.4));
+  // laterais da fuselagem (rolado de lado / capotagem parcial)
+  contacts.push(pt(v3(-fusR * 0.92, 0, -0.22 * s.length), "side", 0.25, 0.06, 0.75));
+  contacts.push(pt(v3(fusR * 0.92, 0, -0.22 * s.length), "side", 0.25, 0.06, 0.75));
+  contacts.push(pt(v3(-fusR * 0.85, 0, 0.26 * s.length), "side", 0.25, 0.06, 0.75));
+  contacts.push(pt(v3(fusR * 0.85, 0, 0.26 * s.length), "side", 0.25, 0.06, 0.75));
+  // dorso da fuselagem (frente/trás): aguenta o peso de dorso
+  contacts.push(pt(v3(0, fusR * 0.95, -0.12 * s.length), "dorsal", 0.3, 0.07, 0.85));
+  contacts.push(pt(v3(0, fusR * 0.9, 0.28 * s.length), "dorsal", 0.3, 0.07, 0.85));
+  // canopy: cede sob o peso (curso longo, força baixa) — de dorso, quem
+  // segura é o dorso/nariz, não a bolha
+  contacts.push(pt(v3(0, fusR + clamp(0.02 * s.length, 0.18, 0.5), -0.3 * s.length), "canopy", 0.16, 0.28, 0.16));
+  // topo da deriva/leme: cede e dobra; apoia a cauda de dorso sem segurar tudo
+  contacts.push(pt(v3(0, finH, 0.42 * s.length), "fin", 0.16, 0.3, 0.2));
+  // pontas do estabilizador horizontal
+  contacts.push(pt(v3(-s.span * 0.19, fusR * 0.25, 0.44 * s.length), "stabTip", 0.14, 0.07, 0.3));
+  contacts.push(pt(v3(s.span * 0.19, fusR * 0.25, 0.44 * s.length), "stabTip", 0.14, 0.07, 0.3));
+  return contacts;
+}
+
+const isGearKind = (k: ContactKindFM) => k === "nose" || k === "mainL" || k === "mainR";
+const isTopKind = (k: ContactKindFM) => k === "canopy" || k === "dorsal" || k === "fin";
+
 /**
  * Avança o estado por dt (com subpassos de até 1/240 s para o contato
  * mola-amortecedor ficar estável). Muta `st` e devolve os eventos do passo.
@@ -305,6 +424,9 @@ export function stepFlight(
     tailContact: false, noseContact: false, touchdown: null, normalFrac: 0,
     compression: 0, liftN: 0, alpha: 0, beta: 0, airspeed: 0, stalled: false,
     gForce: 1, scrapeSpeed: 0,
+    legLoads: { nose: 0, left: 0, right: 0 },
+    legContact: { nose: false, left: false, right: false },
+    topContact: false,
   };
   const n = Math.max(1, Math.ceil(dt / (1 / 240)));
   const h = dt / n;
@@ -313,7 +435,7 @@ export function stepFlight(
   // velocidade no início do subpasso em que o primeiro contato acontece
   // (antes da mola/amortecedor do contato comer a velocidade de queda)
   let impactVel: Vec3 | null = null;
-  let impactKind: "gear" | "belly" | "wingtip" | "tail" | "nose" = "gear";
+  let impactKind: "gear" | "belly" | "wingtip" | "tail" | "nose" | "top" = "gear";
   let impactSide: -1 | 0 | 1 = 0;
 
   // temporários reutilizados
@@ -586,22 +708,9 @@ export function stepFlight(
       else servo("y", yawDes, 3, 1.2, rudEff * rudEff);
     }
 
-    // ---- contato com o solo por pontos
-    const gh = s.gearHeight * (0.42 + 0.58 * inp.gearPos);
-    const gearDown = inp.gearPos > 0.7;
-    interface Contact { r: Vec3; kind: "nose" | "main" | "belly" | "wingtip" | "tail" | "noseTip"; share: number }
-    const contacts: Contact[] = [];
-    if (gearDown) {
-      contacts.push({ r: v3(0, -gh, p.noseGearZ), kind: "nose", share: 0.16 });
-      contacts.push({ r: v3(-p.gearTrack / 2, -gh, p.mainGearZ), kind: "main", share: 0.42 });
-      contacts.push({ r: v3(p.gearTrack / 2, -gh, p.mainGearZ), kind: "main", share: 0.42 });
-    }
-    contacts.push({ r: v3(0, -gh * 0.55, -0.34 * s.length), kind: "belly", share: 0.3 });
-    contacts.push({ r: v3(0, -gh * 0.4, 0.3 * s.length), kind: "belly", share: 0.3 });
-    contacts.push({ r: v3(-s.span / 2, -gh * 0.3, 0.02 * s.length), kind: "wingtip", share: 0.18 });
-    contacts.push({ r: v3(s.span / 2, -gh * 0.3, 0.02 * s.length), kind: "wingtip", share: 0.18 });
-    contacts.push({ r: v3(0, -gh * 0.28, 0.42 * s.length), kind: "tail", share: 0.2 });
-    contacts.push({ r: v3(0, -gh * 0.42, -0.48 * s.length), kind: "noseTip", share: 0.2 });
+    // ---- contato com o solo por pontos (pose real: buildContactPoints)
+    const contacts = buildContactPoints(s, p, inp);
+    const legLoadNow = { nose: 0, left: 0, right: 0 };
 
     // direções planas do corpo (p/ atrito longitudinal/lateral)
     rotQ(st.quat, v3(0, 0, -1), tmp3);
@@ -618,15 +727,22 @@ export function stepFlight(
       const pen = gy - py;
       if (pen <= 0) continue;
       ev.contact = true;
-      if (c.kind === "nose" || c.kind === "main") { ev.gearContact = true; maxPen = Math.max(maxPen, pen); }
-      if (c.kind === "belly") ev.bellyContact = true;
-      if (c.kind === "wingtip") ev.wingtipContact = true;
+      if (isGearKind(c.kind)) { ev.gearContact = true; maxPen = Math.max(maxPen, pen); }
+      if (c.kind === "nose") ev.legContact.nose = true;
+      if (c.kind === "mainL") ev.legContact.left = true;
+      if (c.kind === "mainR") ev.legContact.right = true;
+      if (c.kind === "belly" || c.kind === "side") ev.bellyContact = true;
+      if (c.kind === "wingtip" || c.kind === "stabTip") ev.wingtipContact = true;
       if (c.kind === "tail") ev.tailContact = true;
       if (c.kind === "noseTip") ev.noseContact = true;
+      if (isTopKind(c.kind)) ev.topContact = true;
       if (!wasContact && !impactVel) {
         impactVel = subVel;
-        impactKind = c.kind === "nose" || c.kind === "main" ? "gear"
-          : c.kind === "noseTip" ? "nose" : c.kind;
+        impactKind = isGearKind(c.kind) ? "gear"
+          : c.kind === "noseTip" ? "nose"
+          : isTopKind(c.kind) ? "top"
+          : c.kind === "side" ? "belly"
+          : c.kind === "stabTip" ? "tail" : c.kind;
         impactSide = c.kind === "wingtip" ? (c.r.x < 0 ? -1 : 1) : 0;
       }
 
@@ -635,14 +751,21 @@ export function stepFlight(
       rotQ(st.quat, tmp, tmp2);
       const pvx = st.vel.x + tmp2.x, pvy = st.vel.y + tmp2.y, pvz = st.vel.z + tmp2.z;
 
-      const isGear = c.kind === "nose" || c.kind === "main";
-      // mola: compressão estática ~0,15 m no trem; estrutura bem mais dura
-      const kSpring = (massKg * G * c.share) / (isGear ? 0.15 : 0.04);
+      const isGear = isGearKind(c.kind);
+      // mola: curso de esmagamento da peça (trem 0,15 m; estrutura dura;
+      // canopy/deriva curso longo). Amortecedor nos dois sentidos: sem
+      // ricochete elástico no toque duro.
+      const kSpring = (massKg * G * c.share) / c.crushM;
       const cDamp = 2 * 1.05 * Math.sqrt(kSpring * massKg * c.share);
-      // amortecedor nos dois sentidos: sem ricochete elástico no toque duro
       let nForce = kSpring * pen - cDamp * pvy;
-      nForce = Math.max(0, nForce);
+      // resistência da peça: acima do limite ela CEDE (esmaga/dobra) em
+      // vez de empurrar mais — canopy/deriva não seguram o peso de dorso,
+      // quem segura é o dorso da fuselagem e o nariz.
+      nForce = Math.max(0, Math.min(nForce, c.strengthFrac * massKg * G));
       normalNow += nForce;
+      if (c.kind === "nose") legLoadNow.nose = nForce / (massKg * G);
+      if (c.kind === "mainL") legLoadNow.left = nForce / (massKg * G);
+      if (c.kind === "mainR") legLoadNow.right = nForce / (massKg * G);
 
       // PLANO INCLINADO: a normal segue o gradiente do terreno e o atrito
       // vive no plano tangente — a gravidade ganha a resultante g·sinθ
@@ -702,6 +825,7 @@ export function stepFlight(
       if (!isGear) ev.scrapeSpeed = Math.max(ev.scrapeSpeed, Math.hypot(pvx, pvz));
     }
     normalSum = normalNow;
+    ev.legLoads = legLoadNow;
 
     // ---- integração de corpo rígido
     if (env.extraAccel) {
@@ -759,9 +883,10 @@ export function stepFlight(
     const iv = impactVel ?? st.vel;
     const fwd = rotQ(st.quat, v3(0, 0, -1), v3());
     const fl = Math.hypot(fwd.x, fwd.z) || 1;
-    const lat = Math.abs(iv.x * (-fwd.z / fl) + iv.z * (fwd.x / fl));
+    const latSigned = iv.x * (-fwd.z / fl) + iv.z * (fwd.x / fl);
+    const lat = Math.abs(latSigned);
     ev.touchdown = {
-      vy: Math.min(0, iv.y), lat, gs: Math.hypot(iv.x, iv.z),
+      vy: Math.min(0, iv.y), lat, latSigned, gs: Math.hypot(iv.x, iv.z),
       speed: Math.hypot(iv.x, iv.y, iv.z), kind: impactKind, side: impactSide,
     };
   }
@@ -770,20 +895,11 @@ export function stepFlight(
 
 /** Algum ponto de contato já está no solo? (p/ detectar o toque) */
 function contactProbe(st: FlightState, s: FlightSpec, p: FlightParams, inp: FlightInput, env: FlightEnv): boolean {
-  const gh = s.gearHeight * (0.42 + 0.58 * inp.gearPos);
-  // mesmos pontos do contato (inclui ponta do nariz e cauda: sem eles,
-  // queda de nariz/cauda não era detectada como toque)
-  const pts: Vec3[] = [
-    ...(inp.gearPos > 0.7
-      ? [v3(0, -gh, p.noseGearZ), v3(-p.gearTrack / 2, -gh, p.mainGearZ), v3(p.gearTrack / 2, -gh, p.mainGearZ)]
-      : []),
-    v3(0, -gh * 0.55, -0.34 * s.length), v3(0, -gh * 0.4, 0.3 * s.length),
-    v3(-s.span / 2, -gh * 0.3, 0.02 * s.length), v3(s.span / 2, -gh * 0.3, 0.02 * s.length),
-    v3(0, -gh * 0.28, 0.42 * s.length), v3(0, -gh * 0.42, -0.48 * s.length),
-  ];
+  // mesmos pontos do contato (pose real: perna sem trava não conta;
+  // dorso/canopy/deriva contam no modo qualquer-atitude)
   const tmp = v3();
-  for (const r of pts) {
-    rotQ(st.quat, r, tmp);
+  for (const c of buildContactPoints(s, p, inp)) {
+    rotQ(st.quat, c.r, tmp);
     if (st.pos.y + tmp.y <= env.groundHeight(st.pos.x + tmp.x, st.pos.z + tmp.z) + 0.01) return true;
   }
   return false;

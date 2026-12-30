@@ -279,6 +279,30 @@ export function GunsightHUD({ snap, spec }: { snap: Snapshot; spec: AircraftSpec
   );
 }
 
+// ---------- três verdes (trem por perna) ----------
+function GearLights({ snap }: { snap: Snapshot }) {
+  if (!snap.gearLegsOn) return <Lamp on={snap.gear} label="TREM" />;
+  const dot = (ind: string, label: string, title: string) => {
+    const color = ind === "green" ? "#3dff6e" : ind === "red" ? "#ff3a2a" : ind === "transit" ? "#ffb02a" : "#2a343c";
+    return (
+      <span key={label} title={title} className="flex flex-col items-center gap-0.5">
+        <span className={`block h-2.5 w-2.5 rounded-full ${ind === "red" ? "animate-pulse" : ""}`}
+          style={{ background: color, boxShadow: ind === "off" ? "none" : `0 0 6px ${color}` }} />
+        <span className="font-mono text-[7px] font-bold text-slate-400">{label}</span>
+      </span>
+    );
+  };
+  const title = (name: string, l: Snapshot["gearLegs"]["nose"]) =>
+    `${name}: ${l.collapsed ? "COLAPSADO" : l.locked ? "baixado e travado" : `posição ${Math.round(l.pos * 100)}% sem trava`} · saúde ${Math.round(l.health * 100)}%`;
+  return (
+    <span className="flex items-start gap-1.5 rounded border border-slate-700/70 bg-black/40 px-1.5 py-1" title="Trem de pouso: esquerdo · bequilha · direito (verde = baixado e travado)">
+      {dot(snap.gearLegs.left.ind, "ESQ", title("Principal esquerdo", snap.gearLegs.left))}
+      {dot(snap.gearLegs.nose.ind, "BEQ", title("Bequilha", snap.gearLegs.nose))}
+      {dot(snap.gearLegs.right.ind, "DIR", title("Principal direito", snap.gearLegs.right))}
+    </span>
+  );
+}
+
 // ---------- avisos ----------
 function Warnings({ snap }: { snap: Snapshot }) {
   const w: { txt: string; color: string }[] = [];
@@ -293,6 +317,13 @@ function Warnings({ snap }: { snap: Snapshot }) {
   if (snap.inCloud > 0.25 && snap.inCB) w.push({ txt: "CUMULONIMBUS — TURBULÊNCIA SEVERA", color: "#fb7185" });
   else if (snap.inCloud > 0.45) w.push({ txt: "VOO POR INSTRUMENTOS (IMC — EM NUVEM)", color: "#7dd3fc" });
   if (snap.brake && snap.onGround) w.push({ txt: "FREIO ESTACIONÁRIO", color: "#ffd23c" });
+  if (snap.gearLegsOn && !snap.onGround) {
+    const bad = (["left", "nose", "right"] as const).filter((id) => snap.gearLegs[id].ind === "red");
+    if (bad.length > 0 && snap.gearPos > 0.5) {
+      const names = { left: "PRINCIPAL ESQ.", nose: "BEQUILHA", right: "PRINCIPAL DIR." } as const;
+      w.push({ txt: `TREM NÃO TRAVADO — ${bad.map((id) => names[id]).join(" + ")}`, color: "#ff4a3a" });
+    }
+  }
   if (snap.engineFire) w.push({ txt: "FOGO NO MOTOR", color: "#ff4a3a" });
   else if (snap.hp < snap.hpMax * 0.55 && !snap.crashed) w.push({ txt: "DANO ESTRUTURAL", color: "#ff9a3c" });
   if (snap.repair > 0.02) w.push({ txt: `EQUIPE DE SOLO ${Math.round(snap.repair * 100)}%`, color: "#5aff8a" });
@@ -330,7 +361,10 @@ function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
       {item("MOTOR", snap.engineOn ? `${Math.round(snap.rpm * 100)}%` : "DESLIG", !snap.engineOn)}
       {item("POT", `${Math.round(snap.throttle * 100)}%${snap.afterburner ? " PC" : ""}`)}
       {item("G", snap.gForce.toFixed(1), snap.gForce > spec.gLimit)}
-      {item("TREM", snap.gear ? "▼ BAIXO" : "▲ CIMA")}
+      {item("TREM", snap.gearLegsOn
+        ? (["left", "nose", "right"] as const).map((id) => snap.gearLegs[id].ind === "green" ? "●" : snap.gearLegs[id].ind === "off" ? "○" : "◐").join("")
+        : snap.gear ? "▼ BAIXO" : "▲ CIMA",
+        snap.gearLegsOn && (["left", "nose", "right"] as const).some((id) => snap.gearLegs[id].ind === "red"))}
       {item("FLAP", `${snap.flaps * 30}°`)}
       {item("SPOIL", `${Math.round(snap.spoiler * 100)}%`, snap.spoiler > 0.05)}
       {item("F.AERO", `${Math.round(snap.speedBrake * 100)}%`, snap.speedBrake > 0.05)}
@@ -573,7 +607,7 @@ export default function Cockpit({
                 <Bar label="RPM" value={snap.rpm} color={snap.engineOn ? "#e8eef2" : "#ff5a4a"} />
                 <Bar label="COMB" value={snap.fuelPct / 100} color={snap.fuelPct < 20 ? "#ff5a4a" : "#e0b23c"} warn={snap.fuelPct < 15} />
                 <div className="flex gap-1.5 pt-1">
-                  <Lamp on={snap.gear} label="TREM" />
+                  <GearLights snap={snap} />
                   <Lamp on={snap.flaps > 0} label={`FLAP ${snap.flaps * 30}°`} color="#ffd23c" />
                   <Lamp on={snap.brake} label="FREIO" color="#ff5a4a" />
                 </div>
@@ -600,7 +634,7 @@ export default function Cockpit({
               <div className="flex flex-col items-center gap-1">
                 <RadarScope snap={snap} />
                 <div className="flex gap-1.5">
-                  <Lamp on={snap.gear} label="TREM" />
+                  <GearLights snap={snap} />
                   <Lamp on={snap.flaps > 0} label="FLAP" color="#ffd23c" />
                   <Lamp on={snap.afterburner} label="PÓS-Comb" color="#ff8a3c" icon={<Flame size={11} />} />
                   <Lamp on={snap.brake} label="FREIO" color="#ff5a4a" />
@@ -631,7 +665,7 @@ export default function Cockpit({
               <div className="flex flex-col items-center justify-between">
                 <Compass heading={snap.headingDeg} size={120} />
                 <div className="flex gap-1.5 pb-1">
-                  <Lamp on={snap.gear} label="TREM" />
+                  <GearLights snap={snap} />
                   <Lamp on={snap.flaps > 0} label={`FLAP ${snap.flaps * 30}`} color="#ffd23c" />
                   <Lamp on={snap.brake} label="PARK BRK" color="#ff5a4a" />
                 </div>

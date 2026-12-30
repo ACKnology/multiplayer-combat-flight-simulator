@@ -18,6 +18,11 @@ import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic"
 import { Precip } from "./precip";
 import { FlightAudio, type RollSurface } from "./sound";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
+import {
+  createGearLegs, resetGearLegs, stepGearLegs, damageGearLeg, applyLegLoad,
+  gearPosAverage, gearIndicators, GEAR_LEG_IDS, GEAR_LEG_LABEL,
+  type GearLegs, type GearLegId, type GearIndicator,
+} from "./gearLegs";
 import { geometryFromTriangles, type AircraftGeometry } from "./aircraftGeometry";
 import {
   classifyImpact, aeroDamage, stepOverspeed, PART_LABEL, BREAKUP_PARTS,
@@ -50,6 +55,9 @@ export interface Snapshot {
   throttle: number; afterburner: boolean; gForce: number;
   engineOn: boolean; rpm: number;
   fuelPct: number; gear: boolean; gearPos: number; flaps: number; brake: boolean; brakeProg: number;
+  /** trem por perna (etapa 2): três verdes — indicação, posição, trava e saúde de cada perna */
+  gearLegsOn: boolean;
+  gearLegs: Record<GearLegId, { pos: number; locked: boolean; health: number; collapsed: boolean; ind: GearIndicator }>;
   stall: boolean; overspeed: boolean; onGround: boolean; crashed: boolean;
   /** compensador de arfagem do piloto −100..100 (+ = nariz p/ cima) */
   trimPct: number;
@@ -294,6 +302,15 @@ export class FlightEngine {
   private gearCompression = 0;
   private gearCompVel = 0;
   private gearPrevMoving = false;
+  /** trem POR PERNA + apoio em qualquer atitude (Frente 1 itens 1–3).
+   *  Nasce LIGADO nesta branch de teste (é o comportamento novo a validar);
+   *  desligar nas Opções volta ao clássico exato (gearPos único). */
+  gearLegsOn = true;
+  private gearLegs: GearLegs = createGearLegs(true);
+  /** carga filtrada por perna (fração do peso) p/ colapso sob peso */
+  private legLoadFilt = { nose: 0, left: 0, right: 0 };
+  private gearWarned = new Set<GearLegId>();
+  private scrapeSparkT = 0;
   private inCloud = 0;
   private inCB = false;
   private cloudThunderT = 0;
@@ -818,6 +835,7 @@ export class FlightEngine {
         else {
           this.gear = !this.gear;
           this.gearPrevMoving = true;
+          this.gearWarned.clear();
           this.audio?.playGearMove(this.gear);
           say(this.gear ? "Baixando trem de pouso…" : "Recolhendo trem de pouso…");
         }
@@ -1090,6 +1108,7 @@ export class FlightEngine {
     if (this.onGroundNow && this.gear) return;
     this.gear = !this.gear;
     this.gearPrevMoving = true;
+    this.gearWarned.clear();
     this.audio?.playGearMove(this.gear);
   }
   cycleFlapsVirtual() {
@@ -1228,6 +1247,41 @@ export class FlightEngine {
   setShapePhysics(on: boolean) {
     this.shapePhysics = on;
     this.flightParams = on && this.shapeParams ? this.shapeParams : (this.baseParams ?? deriveParams(this.spec));
+  }
+
+  /** Liga/desliga trem por perna + apoio em qualquer atitude (Opções).
+   *  Ao ligar, sincroniza as pernas com a posição clássica atual; ao
+   *  desligar, gearPos vira a média das pernas. Saúde/colapso preservados. */
+  setGearLegsOn(on: boolean) {
+    if (on === this.gearLegsOn) return;
+    this.gearLegsOn = on;
+    if (on) {
+      for (const id of GEAR_LEG_IDS) {
+        const l = this.gearLegs[id];
+        if (!l.collapsed) {
+          l.pos = this.spec.fixedGear ? 1 : this.gearPos;
+          l.locked = l.pos > 0.98 && this.gear;
+        }
+      }
+    } else {
+      this.gearPos = this.spec.fixedGear ? 1 : gearPosAverage(this.gearLegs);
+    }
+    this.gearWarned.clear();
+  }
+
+  /** Dano a uma perna do trem (combate/pouso duro/lateral/cratera):
+   *  avisa quando a saúde cruza o limiar da trava e quando colapsa. */
+  private hurtGearLeg(id: GearLegId, amount: number, cause: string) {
+    if (!this.gearLegsOn || amount <= 0) return;
+    const before = this.gearLegs[id].health;
+    const collapsedNow = damageGearLeg(this.gearLegs, id, amount);
+    const after = this.gearLegs[id].health;
+    if (collapsedNow) {
+      this.audio?.playBreak();
+      this.opts.onRadio("SISTEMA", `⚠ ${GEAR_LEG_LABEL[id].toUpperCase()} COLAPSOU — ${cause}!`, "system");
+    } else if (before >= 0.35 && after < 0.35) {
+      this.opts.onRadio("SISTEMA", `⚠ ${GEAR_LEG_LABEL[id]} danificado (${cause}) — pode não travar ao baixar. Confira os três verdes.`, "system");
+    }
   }
 
   /**
@@ -1407,6 +1461,14 @@ export class FlightEngine {
   applyDamage(dmg: number, by: string | null, cause: string) {
     if (this.crashed || !this.ready || dmg <= 0) return;
     this.hp -= dmg;
+    // combate com o trem fora do compartimento pode acertar uma perna:
+    // sem localização do tiro ainda (Frente 7), a perna atingida é sorteada
+    // com peso p/ os principais; a saúde dela decide trava/colapso depois.
+    if (this.gearLegsOn && (by !== null || cause.includes("estilhaços")) && this.gearPos > 0.05) {
+      const r = Math.random();
+      const id: GearLegId = r < 0.25 ? "nose" : r < 0.625 ? "left" : "right";
+      this.hurtGearLeg(id, clamp((dmg / this.hpMax) * 1.5, 0.04, 0.55), "dano de combate");
+    }
     this.lastHit = performance.now();
     this.noiseBurst(0.12, 0.25, 1200, "bandpass");
     // acerto de arma/míssil pode arrancar peça em vez de só tirar hp:
@@ -1572,7 +1634,12 @@ export class FlightEngine {
       this.opts.onRadio("SISTEMA", `⚠ ${PART_LABEL[part].toUpperCase()} SE DESPRENDEU — ${cause}!`, "system");
     }
     // trem arrancado some do modelo (fragmentos voam p/ os lados abaixo)
-    if (part === "gearL" || part === "gearR" || part === "gearNose") this.model.gear.visible = false;
+    // e a perna correspondente perde o apoio na física (sem roda invisível)
+    if (part === "gearL" || part === "gearR" || part === "gearNose") {
+      this.model.gear.visible = false;
+      const id: GearLegId = part === "gearL" ? "left" : part === "gearR" ? "right" : "nose";
+      damageGearLeg(this.gearLegs, id, 1);
+    }
     const node = this.findPartNode(part);
     const sepLocal =
       part === "gearL" ? new THREE.Vector3(-9, 3.5, 1)
@@ -1616,6 +1683,9 @@ export class FlightEngine {
     }
     this.detachedNodes = [];
     this.lostParts.clear();
+    resetGearLegs(this.gearLegs, true);
+    this.legLoadFilt = { nose: 0, left: 0, right: 0 };
+    this.gearWarned.clear();
     this.model.gear.visible = true;
     this.overspeedSt = { stress: 0, warning: 0 };
     this.weaponShedStage = 0;
@@ -1896,6 +1966,7 @@ export class FlightEngine {
     this.registry.recovery.setWar(false, performance.now()); // recuperação retoma
     this.gear = true;
     this.gearPos = 1;
+    resetGearLegs(this.gearLegs, true);
     this.brake = true;
     this.flaps = 0; // sempre inicia sem flap: o jogador escolhe
     this.fuel = 1;
@@ -2157,7 +2228,22 @@ export class FlightEngine {
       : Math.max(0, this.brakeProg - dt / 1.2);
 
     // ---- trem de pouso (animação + som de trava mecânica)
-    if (!s.fixedGear) {
+    if (this.gearLegsOn) {
+      // por perna: comando move as três; saúde decide ritmo/trava/emperro
+      const gev = stepGearLegs(this.gearLegs, this.gear, dt, !!s.fixedGear);
+      this.gearPos = s.fixedGear ? 1 : gearPosAverage(this.gearLegs);
+      if (gev.justLocked.length > 0) this.audio?.playGearLock();
+      for (const id of gev.justFailedToLock) {
+        if (!this.gearWarned.has(id)) {
+          this.gearWarned.add(id);
+          this.opts.onRadio("SISTEMA", `⚠ ${GEAR_LEG_LABEL[id].toUpperCase()} NÃO TRAVOU — sem três verdes! Pouso assim embica/tomba p/ esse lado.`, "system");
+        }
+      }
+      if (this.gear && GEAR_LEG_IDS.every((id) => this.gearLegs[id].locked) && this.gearPrevMoving) {
+        this.gearPrevMoving = false;
+        this.opts.onRadio("SISTEMA", "Trem baixado e travado — três verdes.", "system");
+      }
+    } else if (!s.fixedGear) {
       const tgt = this.gear ? 1 : 0;
       const prevGP = this.gearPos;
       this.gearPos += Math.sign(tgt - this.gearPos) * Math.min(Math.abs(tgt - this.gearPos), dt / 3.2);
@@ -2288,6 +2374,8 @@ export class FlightEngine {
     const ev = stepFlight(flight, s, this.flightParams, m, {
       pitch: this.ctl.pitch, roll: this.ctl.roll, yaw: this.ctl.yaw,
       thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
+      gearLegs: this.gearLegsOn ? this.gearLegs : null,
+      allAttitudeContact: this.gearLegsOn,
       brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, trimPilot: this.trimPilot, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
       controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
@@ -2313,8 +2401,22 @@ export class FlightEngine {
     // ---- overspeed: esforço estrutural acumula, trepida/avisa e arranca peça
     const touching = ev.contact;
     const Ln = ev.liftN;
-    this.onGroundNow = ev.gearContact || ev.bellyContact;
+    this.onGroundNow = ev.gearContact || ev.bellyContact || ev.topContact;
     this.gearCompression += (ev.compression - this.gearCompression) * Math.min(1, 14 * dt);
+    // colapso sob peso: carga filtrada (o pico do toque não derruba;
+    // carga sustentada acima da capacidade da perna danificada, sim)
+    if (this.gearLegsOn && !this.crashed) {
+      for (const id of GEAR_LEG_IDS) {
+        this.legLoadFilt[id] += (ev.legLoads[id] - this.legLoadFilt[id]) * Math.min(1, dt / 0.12);
+        if (applyLegLoad(this.gearLegs, id, this.legLoadFilt[id], dt)) {
+          this.audio?.playBreak();
+          this.hp -= this.hpMax * 0.04;
+          this.fx.dust(this.pos.clone().setY(groundHeight(this.pos.x, this.pos.z) + 0.4), false);
+          this.opts.onRadio("SISTEMA", `⚠ ${GEAR_LEG_LABEL[id].toUpperCase()} COLAPSOU SOB O PESO!`, "system");
+          if (this.hp <= 0) { this.crashWreck(`${GEAR_LEG_LABEL[id]} colapsou`, null, false, 0.5); return; }
+        }
+      }
+    }
     this.gForce = ev.gForce;
     this.stallFlag = !touching && (ev.stalled || (alpha > s.aStall * 0.92 && V > Math.max(8, s.stallSpeed * 0.35) && V < s.stallSpeed * Math.sqrt(m / s.mass) * 1.4)); // sem estol parado no solo/táxi lento
     if (!arcade && !touching && this.gForce > s.gLimit * 1.2) {
@@ -2341,8 +2443,24 @@ export class FlightEngine {
         this.applyImpact(r, r.cls === "leve" || r.cls === "moderado" ? "amerissagem forçada" : "queda na água");
         return;
       }
-      const bellyLanding = !s.fixedGear && this.gearPos < 0.7;
-      if (td.kind === "nose" || td.kind === "tail") {
+      const bellyLanding = this.gearLegsOn
+        ? !GEAR_LEG_IDS.some((id) => this.gearLegs[id].locked && !this.gearLegs[id].collapsed)
+        : !s.fixedGear && this.gearPos < 0.7;
+      if (td.kind === "top") {
+        // pouso de dorso: canopy/deriva cedem (flightModel), a classificação
+        // decide o estrago — suave amassa e apoia de dorso, forte despedaça;
+        // explosão continua só no catastrófico velocidade × combustível.
+        const r = classifyImpact({
+          normalSpeed: Math.max(-vyImpact, td.speed * 0.35) * soften, tangentialSpeed: tdGs,
+          surface: surf, contact: "top", fuelKg, span: s.span,
+        });
+        if (r.cls !== "leve" && this.applyImpact(r, "pouso de dorso")) return;
+        if (r.cls === "leve") {
+          this.applyDamage(6 + td.speed * 1.1, null, "pouso de dorso");
+          this.opts.onRadio("SISTEMA", "⚠ Pouso de dorso! Canopy/deriva amassados.", "system");
+        }
+        if (this.crashed) return;
+      } else if (td.kind === "nose" || td.kind === "tail") {
         // queda de nariz/cauda (inclusive vertical, gs~0): a velocidade
         // total é o impacto frontal — despedaça/explode conforme energia
         const contact: ContactKind = td.kind;
@@ -2370,7 +2488,14 @@ export class FlightEngine {
         if (r.cls !== "leve" && this.applyImpact(r, "asa tocou o solo")) return;
         if (this.crashed) return;
       } else if (vyImpact < -(arcade ? 12 : 8.5) || lat > (arcade ? 18 : 13)) {
-        const contact: ContactKind = lat > 13 ? (Math.random() < 0.5 ? "sideL" : "sideR") : "gear";
+        // carga lateral extrema arranca o principal do lado da derrapagem
+        const contact: ContactKind = lat > 13 ? (td.latSigned >= 0 ? "sideR" : "sideL") : "gear";
+        if (this.gearLegsOn) {
+          const hard = Math.max(0, -vyImpact - 4.2) * 0.09;
+          this.hurtGearLeg("left", hard + (td.latSigned < 0 ? lat * 0.03 : 0), "pouso duro");
+          this.hurtGearLeg("right", hard + (td.latSigned >= 0 ? lat * 0.03 : 0), "pouso duro");
+          this.hurtGearLeg("nose", hard * 0.6, "pouso duro");
+        }
         const r = classifyImpact({
           normalSpeed: Math.max(-vyImpact, lat * 0.7) * soften, tangentialSpeed: tdGs * 0.4,
           surface: surf, contact, fuelKg, span: s.span,
@@ -2382,9 +2507,19 @@ export class FlightEngine {
         if (vyImpact < -4.2) {
           this.applyDamage((-vyImpact - 4.2) * 9, null, "trem de pouso colapsou no toque");
           if (this.crashed) return;
+          // saúde das pernas cai com o toque: pode colapsar sob o peso na
+          // corrida/frenagem mesmo tendo travado (capacidade reduzida)
+          const hard = (-vyImpact - 4.2) * 0.09;
+          this.hurtGearLeg("left", hard, "pouso duro");
+          this.hurtGearLeg("right", hard, "pouso duro");
+          this.hurtGearLeg("nose", hard * 0.6, "pouso duro");
           this.opts.onRadio("SISTEMA", `Toque forte: ${Math.round(-vyImpact * 196.85)} fpm — trem danificado.`, "system");
         }
-        if (lat > 7) this.applyDamage((lat - 7) * 4, null, "carga lateral no trem");
+        if (lat > 7) {
+          this.applyDamage((lat - 7) * 4, null, "carga lateral no trem");
+          // o principal do lado da derrapagem leva a carga lateral
+          this.hurtGearLeg(td.latSigned >= 0 ? "right" : "left", (lat - 7) * 0.05, "carga lateral no toque");
+        }
         if (this.crashed) return;
       }
       // vapor e som SÓ no toque de um pouso de verdade (armado em voo)
@@ -2403,7 +2538,7 @@ export class FlightEngine {
       }
     }
     if (touching) {
-      if (!s.fixedGear && this.gearPos < 0.7 && gs > 12 && Math.abs(this.vel.y) > 1.5) {
+      if ((!s.fixedGear && this.gearPos < 0.7 && !this.gearLegsOn) && gs > 12 && Math.abs(this.vel.y) > 1.5) {
         const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y), tangentialSpeed: gs, surface: onRunwayNow || onFieldNow ? "paved" : "dirt", contact: "belly", belly: true, fuelKg: this.fuelKgNow(), span: s.span });
         if (this.applyImpact(r, "pouso de barriga — trem recolhido")) return;
       }
@@ -2413,10 +2548,24 @@ export class FlightEngine {
         const r = classifyImpact({ normalSpeed: Math.abs(this.vel.y) + gs * 0.12 + Math.max(0, gs - 90) * 0.5, tangentialSpeed: gs, surface: "dirt", contact: "belly", belly: true, fuelKg: this.fuelKgNow(), span: s.span });
         if (this.applyImpact(r, "colisão com o terreno")) return;
       }
-      // arrastar barriga/ponta de asa/cauda no solo machuca (e faísca na prática)
-      if (ev.scrapeSpeed > 6) {
-        this.applyDamage((ev.scrapeSpeed - 6) * 1.1 * dt, null,
-          ev.wingtipContact ? "ponta de asa arrastando no solo" : ev.tailContact ? "cauda arrastando no solo (tail strike)" : "fuselagem arrastando no solo");
+      // arrastar barriga/ponta de asa/cauda/nariz/dorso no solo: faísca +
+      // dano progressivo (embicada sem bequilha e tombada sem principal
+      // arrastam assim até parar — sem explodir por isso)
+      if (ev.scrapeSpeed > 3) {
+        this.scrapeSparkT -= dt;
+        if (this.scrapeSparkT <= 0) {
+          this.scrapeSparkT = 0.06;
+          const at = this.pos.clone();
+          at.y = gNow + 0.25;
+          if (ev.noseContact) at.addScaledVector(fwd, s.length * 0.38);
+          else if (ev.wingtipContact) at.addScaledVector(right, (this.omega.z >= 0 ? -1 : 1) * s.span * 0.42);
+          this.fx.spark(at);
+        }
+      }
+      if (ev.scrapeSpeed > 5) {
+        this.applyDamage((ev.scrapeSpeed - 5) * 1.0 * dt, null,
+          ev.topContact ? "dorso/canopy arrastando no solo"
+          : ev.wingtipContact ? "ponta de asa arrastando no solo" : ev.tailContact ? "cauda arrastando no solo (tail strike)" : "fuselagem arrastando no solo");
         if (this.crashed) return;
       }
       if (ev.wingtipContact && gs > 26) {
@@ -2432,12 +2581,19 @@ export class FlightEngine {
         // nariz/barriga e, em velocidade muito alta, amassa até inutilizar.
         // (Antes: gs>75 classificava catastrófico e virava bola de fogo —
         // inclusive renascendo sobre cratera antiga e tentando decolar.)
+        // a perna mais perto da cratera (no referencial do corpo) leva o golpe
+        const craterLocal = new THREE.Vector3(cr.x - this.pos.x, 0, cr.z - this.pos.z)
+          .applyQuaternion(this.quat.clone().invert());
+        const craterLeg: GearLegId = craterLocal.z < -s.length * 0.12 ? "nose"
+          : craterLocal.x < 0 ? "left" : "right";
         if (gs > 55) {
           const r = classifyImpact({ normalSpeed: Math.min(gs * 0.16, 16), tangentialSpeed: gs, surface: "paved", contact: "gear", fuelKg: this.fuelKgNow(), span: s.span });
           if (this.applyImpact(r, "trem destruído em cratera na pista")) return;
-          this.gearPos = Math.min(this.gearPos, 0.35); // trem colapsado: arrasta
+          if (this.gearLegsOn) this.hurtGearLeg(craterLeg, 1, "cratera na pista");
+          else this.gearPos = Math.min(this.gearPos, 0.35); // trem colapsado: arrasta
         } else {
           this.applyDamage(6 + gs * 0.22, null, "rodas destruídas em cratera na pista");
+          this.hurtGearLeg(craterLeg, 0.3 + gs * 0.008, "cratera na pista");
         }
         this.vel.y = Math.min(1.6, gs * 0.02);
         this.opts.onRadio("SISTEMA", "💥 Cratera na pista! Trem de pouso danificado.", "system");
@@ -2532,9 +2688,23 @@ export class FlightEngine {
     const mdl = this.model;
     mdl.group.position.copy(this.pos); // compressão já está na física (CG afunda)
     mdl.group.quaternion.copy(this.quat);
-    mdl.gear.visible = this.gearPos > 0.03
-      && !this.lostParts.has("gearL") && !this.lostParts.has("gearR") && !this.lostParts.has("gearNose");
-    mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
+    if (this.gearLegsOn && mdl.gearLegs) {
+      // visual por perna: cada uma na sua posição (colapsada dobra/some,
+      // sem trava fica quase embaixo, emperrada fica onde parou)
+      mdl.gear.visible = true;
+      mdl.gear.scale.y = 1;
+      const lostByLeg: Record<GearLegId, PartId> = { nose: "gearNose", left: "gearL", right: "gearR" };
+      for (const id of GEAR_LEG_IDS) {
+        const g = mdl.gearLegs[id];
+        const l = this.gearLegs[id];
+        g.visible = l.pos > 0.03 && !this.lostParts.has(lostByLeg[id]);
+        g.scale.y = Math.max(0.01, l.pos * (1 - this.gearCompression * 0.35));
+      }
+    } else {
+      mdl.gear.visible = this.gearPos > 0.03
+        && !this.lostParts.has("gearL") && !this.lostParts.has("gearR") && !this.lostParts.has("gearNose");
+      mdl.gear.scale.y = Math.max(0.01, this.gearPos * (1 - this.gearCompression * 0.35));
+    }
     for (const spPanel of mdl.spoilers) spPanel.rotation.x = this.spoilerPos * 1.02;
     for (const sp of this.landLights) {
       const aim = sp.userData.aim as { position: THREE.Vector3; direction: THREE.Vector3; kind?: string; mode?: string } | undefined;
@@ -2599,6 +2769,9 @@ export class FlightEngine {
     this.imported?.update(dt, {
       rollIn: this.ctl.roll, pitchIn: this.ctl.pitch, yawIn: this.ctl.yaw, flaps: this.flaps,
       spoilerPos: this.spoilerPos, gearPos: this.gearPos, gearDown: this.gearDown(), eng: ab ? 1 : Math.min(this.eng, 0.89),
+      gearLegPos: this.gearLegsOn
+        ? { nose: this.gearLegs.nose.pos, left: this.gearLegs.left.pos, right: this.gearLegs.right.pos }
+        : undefined,
     });
 
     // condensação nas pontas das asas: linha branca contínua (sem bolotinhas)
@@ -3309,6 +3482,16 @@ export class FlightEngine {
       fuelPct: this.fuel * 100,
       gear: this.gearDown(),
       gearPos: this.gearPos,
+      gearLegsOn: this.gearLegsOn,
+      gearLegs: (() => {
+        const ind = gearIndicators(this.gearLegs, this.gear);
+        const one = (id: GearLegId) => ({
+          pos: this.gearLegs[id].pos, locked: this.gearLegs[id].locked,
+          health: this.gearLegs[id].health, collapsed: this.gearLegs[id].collapsed,
+          ind: ind[id],
+        });
+        return { nose: one("nose"), left: one("left"), right: one("right") };
+      })(),
       flaps: this.flaps,
       brake: this.brake,
       brakeProg: Math.max(this.brakeProg, this.brake ? 1 : 0),

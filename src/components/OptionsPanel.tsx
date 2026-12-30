@@ -24,6 +24,11 @@ export interface SimOptions {
   /** física pelo formato da malha 3D (CG/sustentação/empenagem medidos);
       nesta branch de experimento nasce LIGADA, desligar compara com a ficha */
   shapePhysics: boolean;
+  /** trem por perna + apoio em qualquer atitude (Frente 1 itens 1–3):
+      cada perna com posição/trava/saúde, contato só da perna travada,
+      dorso/canopy/deriva apoiam com resistência própria. Nasce LIGADO
+      nesta branch de teste; desligado = trem clássico (gearPos único). */
+  gearLegsPhysics: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -39,6 +44,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   lightBrightness: 1,
   flybySeconds: 3,
   shapePhysics: true,
+  gearLegsPhysics: true,
 };
 
 interface Props {
@@ -170,6 +176,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Física pelo formato da aeronave" hint={snap?.shapeGeo
             ? `CG a ${snap.shapeGeo.cgStationPct}% do comprimento · asa ${snap.shapeGeo.wingArea} m² · empenagem ${snap.shapeGeo.tailArea} m² a ${snap.shapeGeo.tailArmM} m do CG · sustentação ${snap.shapeGeo.wingArmM} m atrás do CG (${snap.shapeGeo.source}). Desligado = física só pela ficha, p/ comparar no mesmo voo`
             : "Mede CG, asa, empenagem e linha de empuxo na malha 3D (GLB/procedural). Desligado = física só pela ficha"} />
+        <Toggle on={options.gearLegsPhysics ?? true} onClick={() => set({ gearLegsPhysics: !(options.gearLegsPhysics ?? true) })}
+          label="Trem por perna + apoio em qualquer atitude" hint="Bequilha e principais com posição/trava/saúde próprios (três verdes no painel): perna danificada pode não travar ou colapsar sob o peso, e só perna travada apoia no solo — sem bequilha embica, sem um principal tomba p/ a ponta da asa. Dorso, canopy e deriva também apoiam, cada peça com sua resistência. Desligado = trem clássico de posição única" />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

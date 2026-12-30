@@ -27,6 +27,9 @@ const canvas2d = (): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D 
 export interface AircraftModel {
   group: THREE.Group;
   gear: THREE.Group;
+  /** subgrupos do trem procedural por perna (bequilha/principais), p/ o
+   *  visual acompanhar posição/colapso de cada perna (gearLegs.ts) */
+  gearLegs?: { nose: THREE.Group; left: THREE.Group; right: THREE.Group };
   ab: THREE.Group[];
   nozzleGlow: THREE.Mesh[];
   prop: THREE.Object3D | null;
@@ -522,21 +525,30 @@ class Builder {
   }
   gearSet(h: number, wheelR: number, legs: [number, number][], twin = false) {
     const strutM = matte(0xb8bec6, 0.35, 0.85), tireM = matte(0x16181c, 0.92, 0.05), hubM = matte(0x9aa1a8, 0.4, 0.8);
-    for (const [x, z] of legs) {
+    // cada perna num subgrupo próprio (ordem das chamadas: bequilha,
+    // principal esquerdo, principal direito) p/ animar/colapsar por perna
+    const legIds = ["nose", "left", "right"] as const;
+    const legGroups = {} as { nose: THREE.Group; left: THREE.Group; right: THREE.Group };
+    legs.forEach(([x, z], i) => {
+      const legGroup = new THREE.Group();
+      legGroup.name = `gearLeg_${legIds[i] ?? i}`;
+      this.gear.add(legGroup);
+      if (legIds[i]) legGroups[legIds[i]] = legGroup;
       const top = -h * 0.3;
       const wy = -h + wheelR;
-      this.gear.add(rod(new THREE.Vector3(x, top, z), new THREE.Vector3(x, wy, z), 0.06 + wheelR * 0.12, strutM));
+      legGroup.add(rod(new THREE.Vector3(x, top, z), new THREE.Vector3(x, wy, z), 0.06 + wheelR * 0.12, strutM));
       for (const off of twin ? [-wheelR * 0.42, wheelR * 0.42] : [0]) {
         const w = new THREE.Mesh(new THREE.CylinderGeometry(wheelR, wheelR, wheelR * 0.62, 18).rotateZ(Math.PI / 2), tireM);
         w.position.set(x + off, wy, z);
         const hub = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.45, wheelR * 0.45, wheelR * 0.66, 12).rotateZ(Math.PI / 2), hubM);
         hub.position.copy(w.position);
-        this.gear.add(w, hub);
+        legGroup.add(w, hub);
       }
-    }
+    });
+    if (legGroups.nose && legGroups.left && legGroups.right) this.m.gearLegs = legGroups;
     const ll = light(legs[0][0], -h * 0.45, legs[0][1] - 0.15, glowMat(9, 9, 8), 0.1);
     tagLightMaterial(ll.material as THREE.MeshBasicMaterial, [9, 9, 8], currentLightBrightness);
-    this.gear.add(ll);
+    (legGroups.nose ?? this.gear).add(ll); // lente acompanha a bequilha
     this.m.landingLight = ll;
     // lente de pouso/táxi + halos dianteiros (visíveis também fora do trem)
     const beam = new THREE.Group();
@@ -828,12 +840,13 @@ function buildC172(s: AircraftSpec) {
   b.add(disc, 0, 0, -3.95);
   b.m.propDisc = disc;
   b.gearSet(s.gearHeight, 0.24, [[0, -3.0], [-1.18, 0.4], [1.18, 0.4]]);
-  for (const [x, z] of [[0, -3.0], [-1.18, 0.4], [1.18, 0.4]]) {
+  ([[0, -3.0], [-1.18, 0.4], [1.18, 0.4]] as [number, number][]).forEach(([x, z], i) => {
     const pant = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), accent);
     pant.scale.set(0.17, 0.2, 0.42);
     pant.position.set(x, -s.gearHeight + 0.3, z);
-    b.gear.add(pant);
-  }
+    const legGroup = b.m.gearLegs?.[(["nose", "left", "right"] as const)[i]];
+    (legGroup ?? b.gear).add(pant);
+  });
   b.navLights(5.5, 0.98, -0.5, [0, 1.75, 4.2]);
   b.beacon(0, 1.78, 3.9);
   return b.finish();

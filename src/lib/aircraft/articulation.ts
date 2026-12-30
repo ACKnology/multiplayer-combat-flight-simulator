@@ -18,6 +18,7 @@ import * as THREE from "three";
 
 export type LabChannel =
   | "aileron" | "elevator" | "rudder" | "flaps" | "spoiler" | "gear"
+  | "gearNose" | "gearLeft" | "gearRight"
   | "throttle" | "afterburner" | "propeller" | "reverser"
   | "canopy" | "doors" | "brake" | "custom";
 
@@ -28,7 +29,11 @@ export interface ArticulationState {
   rudder?: number;
   flaps?: number;
   spoiler?: number;
-  gear?: number; // 1 = baixado
+  gear?: number; // 1 = baixado (comando geral / portas)
+  /** posição por perna (trem por perna, gearLegs.ts); ausente = usa `gear` */
+  gearNose?: number;
+  gearLeft?: number;
+  gearRight?: number;
   throttle?: number;
   afterburner?: number;
   propeller?: number; // rotação acumulada em radianos
@@ -77,6 +82,8 @@ export interface ArticulationDef {
 export interface FlightVisualState {
   rollIn: number; pitchIn: number; yawIn: number;
   flaps: number; spoilerPos: number; gearPos: number; gearDown: boolean;
+  /** posição de cada perna do trem; ausente = todas seguem gearPos */
+  gearLegPos?: { nose: number; left: number; right: number };
   eng: number; propAngle?: number; mainRotorAngle?: number; tailRotorAngle?: number;
   reverser?: number; door?: number;
 }
@@ -91,6 +98,9 @@ export function toArticulationState(s: FlightVisualState, dt = 0): ArticulationS
     flaps: s.flaps,
     spoiler: s.spoilerPos,
     gear: s.gearPos,
+    gearNose: s.gearLegPos?.nose ?? s.gearPos,
+    gearLeft: s.gearLegPos?.left ?? s.gearPos,
+    gearRight: s.gearLegPos?.right ?? s.gearPos,
     throttle: s.eng,
     afterburner: s.eng > 0.9 ? 1 : 0,
     propeller: s.propAngle ?? s.mainRotorAngle ?? s.eng * Math.max(dt, 0) * 20,
@@ -128,9 +138,9 @@ export const LAB_GROUPS: {
   { key: "spoilerLeft", label: "Spoiler esquerdo", channel: "spoiler", aliases: /^(spoiler[_\-.]?l(eft)?|speed[_\-.]?brake[_\-.]?l|airbrake[_\-.]?l|l(eft)[_\-.]?spoiler)$/i, axis: [1, 0, 0], min: 0, max: 55, gain: 55, group: "Superfícies / freios" },
   { key: "spoilerRight", label: "Spoiler direito", channel: "spoiler", aliases: /^(spoiler[_\-.]?r(ight)?|speed[_\-.]?brake[_\-.]?r|airbrake[_\-.]?r|r(ight)[_\-.]?spoiler)$/i, axis: [1, 0, 0], min: 0, max: 55, gain: 55, group: "Superfícies / freios" },
   { key: "spoiler", label: "Spoilers / freio aerodinâmico", channel: "spoiler", aliases: /^(spoilers?|speed[_\-.]?brakes?|airbrakes?)$/i, axis: [1, 0, 0], min: 0, max: 55, gain: 55, group: "Superfícies / freios" },
-  { key: "gearNose", label: "Trem dianteiro", channel: "gear", aliases: /^(nose[_\-.]?gear|gear[_\-.]?nose|front[_\-.]?gear|bequilha)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
-  { key: "gearLeft", label: "Trem principal esquerdo", channel: "gear", aliases: /^(main[_\-.]?gear[_\-.]?l(eft)?|gear[_\-.]?l|l(eft)[_\-.]?gear)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
-  { key: "gearRight", label: "Trem principal direito", channel: "gear", aliases: /^(main[_\-.]?gear[_\-.]?r(ight)?|gear[_\-.]?r|r(ight)[_\-.]?gear)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
+  { key: "gearNose", label: "Trem dianteiro", channel: "gearNose", aliases: /^(nose[_\-.]?gear|gear[_\-.]?nose|front[_\-.]?gear|bequilha)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
+  { key: "gearLeft", label: "Trem principal esquerdo", channel: "gearLeft", aliases: /^(main[_\-.]?gear[_\-.]?l(eft)?|gear[_\-.]?l|l(eft)[_\-.]?gear)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
+  { key: "gearRight", label: "Trem principal direito", channel: "gearRight", aliases: /^(main[_\-.]?gear[_\-.]?r(ight)?|gear[_\-.]?r|r(ight)[_\-.]?gear)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
   { key: "gear", label: "Trem de pouso", channel: "gear", aliases: /^(gear|landing[_\-.]?gear|trem)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
   { key: "gearDoor", label: "Portas do trem", channel: "gear", aliases: /^(gear[_\-.]?doors?|doors?[_\-.]?gear|gear[_\-.]?bay)$/i, axis: [1, 0, 0], min: 0, max: 75, gain: 75, group: "Trem de pouso" },
   { key: "wheel", label: "Rodas", channel: "custom", aliases: /^(wheels?|rodas?|tire|tyre)$/i, axis: [0, 0, 1], min: 0, max: 360, gain: 360, group: "Trem de pouso" },
@@ -147,7 +157,7 @@ export const LAB_GROUPS: {
 ];
 
 export const STATE_CHANNELS: LabChannel[] = [
-  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "throttle", "afterburner", "propeller", "reverser", "canopy", "doors", "brake", "custom",
+  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft", "gearRight", "throttle", "afterburner", "propeller", "reverser", "canopy", "doors", "brake", "custom",
 ];
 
 const clamp = THREE.MathUtils.clamp;
@@ -261,8 +271,12 @@ export function travelToCmd(channel: LabChannel, t: number): number {
 }
 
 function stateValue(ch: LabChannel, s: ArticulationState): number {
-  const v = (s as Record<string, number | undefined>)[ch] ?? 0;
-  return v;
+  const rec = s as Record<string, number | undefined>;
+  // canal por perna sem valor próprio (laboratório/Inspector) segue o geral
+  if ((ch === "gearNose" || ch === "gearLeft" || ch === "gearRight") && rec[ch] === undefined) {
+    return rec.gear ?? 0;
+  }
+  return rec[ch] ?? 0;
 }
 
 interface Bound {
@@ -537,7 +551,7 @@ export class ArticulationEngine {
       for (const ch of this.seq.channels) {
         if (ch === "aileron" || ch === "elevator" || ch === "rudder") (s as Record<string, number>)[ch] = v;
         else if (ch === "propeller") (s as Record<string, number>).propeller = (state.propeller ?? 0) + dt * 8;
-        else if (ch === "gear") (s as Record<string, number>).gear = (v + 1) / 2;
+        else if (ch === "gear" || ch === "gearNose" || ch === "gearLeft" || ch === "gearRight") (s as Record<string, number>)[ch] = (v + 1) / 2;
         else (s as Record<string, number>)[ch] = (v + 1) / 2;
       }
       testState = s;
