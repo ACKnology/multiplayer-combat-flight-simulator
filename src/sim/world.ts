@@ -13,6 +13,11 @@ import { buildAircraft } from "./models";
 import type { Scars } from "./scars";
 import { solarPosition, sunVec, type Weather } from "./weather";
 import { NightSky, SkyDome } from "./skyRender";
+import {
+  atmosphereParamsFromWeather, celestialTransmittance, fogExp2Density,
+  linkeTurbidity, mieBetaSurface, relativeDensity, skyRadiance, sunColorLut,
+  type AtmosphereParams, type Rgb,
+} from "./atmosphere";
 
 export type TimeOfDay = "day" | "sunset" | "night";
 
@@ -114,6 +119,11 @@ export interface World {
   towerAlive: () => boolean;
   setEnvironment(date: Date, wx: Weather): void;
   setGlare(k: number): void;
+  /** Atmosfera física (etapa 4): Sol/céu/airlight/extinção calculados;
+   *  desligado volta exatamente ao céu/fog clássicos (A/B de FPS). */
+  setPhysicalAtmosphere(on: boolean): void;
+  /** Estado p/ extinção de aeronaves/luzes no motor (params + altitude do observador). */
+  atmosphereState(): { on: boolean; params: AtmosphereParams; observerAltMslM: number };
   /** Ajusta a altura do plano do oceano acima de seaY (metros). */
   setOceanOffset(m: number): void;
   setWaterPolygonOffset(on: boolean): void;
@@ -789,6 +799,37 @@ export function buildWorld(c: {
   let baseSunGlow = 0, clearSunGlow = 0, lastAboveK = -1;
   const clearFogColor = new THREE.Color(0xa9c1d9);
   let lastCloudCover = 0; // cobertura efetiva p/ céu/estrelas (item 12)
+  // ---- atmosfera física (etapa 4): nasce LIGADA nesta branch de teste
+  let physicalOn = true;
+  let lastAltitudeMslM = ap.elevM;
+  let lastParams: AtmosphereParams = atmosphereParamsFromWeather(wx0);
+  let classicBaseSunI = 0, classicClearSunI = 0, sunIsMoon = false;
+  let physRefreshT = 0, physRefreshAlt = -1e9;
+  const _sunNorm = new THREE.Color();
+  /** Recalcula céu/Sol/airlight do modelo na altitude atual do observador
+   *  (LUT + analítico: custo desprezível; chamado no setEnvironment e,
+   *  com throttle, quando a altitude muda — subir escurece o zênite). */
+  function refreshPhysical() {
+    if (!physicalOn) return;
+    const alt = lastAltitudeMslM;
+    const sun = sunColorLut(st.elev, alt, lastParams);
+    const sky = skyRadiance(0.02, 0, st.elev, alt, lastParams);
+    const skyClear = skyRadiance(0.02, 0, st.elev, alt, { ...lastParams, cloud01: 0 });
+    const mx = Math.max(0.02, sun.rgb[0], sun.rgb[1], sun.rgb[2]);
+    const discGain = 2.6 * Math.pow(Math.max(0.004, sun.intensity), 0.32);
+    const disc: Rgb = [sun.rgb[0] / mx * discGain, sun.rgb[1] / mx * discGain, sun.rgb[2] / mx * discGain];
+    skyDome.setPhysicalAtmosphere({ zenith: sky.zenith, horizon: sky.horizon, sunDisc: disc });
+    const cel = celestialTransmittance(1, alt, lastParams);
+    nightSky.setPhysicalAtmosphere([-Math.log(Math.max(1e-4, cel[0])), -Math.log(Math.max(1e-4, cel[1])), -Math.log(Math.max(1e-4, cel[2]))]);
+    clearFogColor.setRGB(skyClear.horizon[0], skyClear.horizon[1], skyClear.horizon[2]);
+    if (!sunIsMoon && st.elev > -2) {
+      _sunNorm.setRGB(sun.rgb[0] / mx, sun.rgb[1] / mx, sun.rgb[2] / mx);
+      sun.color.copy(_sunNorm);
+      const k = THREE.MathUtils.clamp(Math.pow(Math.max(0.004, sun.intensity), 0.4) / 0.86, 0.15, 1.15);
+      sun.intensity = THREE.MathUtils.lerp(classicBaseSunI, classicClearSunI, Math.max(0, lastAboveK)) * k;
+    }
+    physRefreshAlt = alt;
+  }
 
   // Aplica o fator "acima do teto" sobre os valores base/céu-aberto.
   // setEnvironment roda a cada ~3 s e recalcula os valores base; sem
@@ -818,11 +859,17 @@ export function buildWorld(c: {
     const warm = (1 - smooth(2, 28, elev)) * smooth(-5, 3, elev);
     const over = wx.cloud >= 0.97 ? 1 : THREE.MathUtils.clamp(wx.cloud * 0.8 + Math.min(1, wx.precip / 3 + wx.snow) * 0.5, 0, 1);
     st.elev = elev; st.dark = dark; st.daylight = daylight; st.over = over;
+    // atmosfera física: parâmetros da meteorologia do OBSERVADOR (wx já
+    // vem ancorado nele pelo motor); cobertura efetiva inclui precipitação
+    lastParams = { ...atmosphereParamsFromWeather(wx), cloud01: Math.max(wx.cloud, over * 0.85) };
+    const physSun = physicalOn ? sunColorLut(elev, lastAltitudeMslM, lastParams) : null;
+    const physSky = physicalOn ? skyRadiance(0.02, 0, elev, lastAltitudeMslM, lastParams) : null;
 
     for (const u of skyUniforms) {
-      u.turbidity.value = 2 + warm * 4 + over * 6;
-      u.rayleigh.value = Math.max(0.35, 0.9 + warm * 1.3 - over * 0.5);
-      u.mieCoefficient.value = 0.003 + over * 0.008;
+      // reflexos PMREM coerentes: turbidez/Mie reais quando físico
+      u.turbidity.value = physicalOn ? THREE.MathUtils.clamp(linkeTurbidity(lastParams), 1.5, 30) : 2 + warm * 4 + over * 6;
+      u.rayleigh.value = physicalOn ? 1.0 : Math.max(0.35, 0.9 + warm * 1.3 - over * 0.5);
+      u.mieCoefficient.value = physicalOn ? THREE.MathUtils.clamp(mieBetaSurface(lastParams) * 60, 0.001, 0.03) : 0.003 + over * 0.008;
       u.mieDirectionalG.value = 0.75;
       u.sunPosition.value.copy(sunDir);
     }
@@ -836,19 +883,34 @@ export function buildWorld(c: {
     const sunI = sunClearI * (1 - 0.82 * over);
     const moonI = 0.5 * dark * (1 - 0.5 * over);
     clearSunI = Math.max(sunClearI, 0.5 * dark) * (0.55 + 0.45 * glare);
+    sunIsMoon = sunI < moonI;
+    classicClearSunI = clearSunI;
     if (sunI >= moonI) {
       sun.color.copy(mixC(0xfff3e4, 0xff9c55, warm));
       sun.intensity = sunI * (0.55 + 0.45 * glare);
       baseSunI = sun.intensity;
+      classicBaseSunI = baseSunI;
       lightDir.copy(sunDir);
     } else {
       sun.color.set(0x9db4e0);
       sun.intensity = moonI;
       baseSunI = moonI;
+      classicBaseSunI = moonI;
       lightDir.copy(moonDir);
     }
     hemi.color.copy(mixC(0x20304f, 0xa7c3e6, daylight));
     hemi.groundColor.copy(mixC(0x0b0b0e, 0x4a4a3a, daylight));
+    if (physSky) {
+      // luz ambiente coerente com o céu calculado (zênite+horizonte / solo)
+      hemi.color.setRGB(
+        Math.min(1.15, physSky.ambientSky[0] * 1.7),
+        Math.min(1.15, physSky.ambientSky[1] * 1.7),
+        Math.min(1.15, physSky.ambientSky[2] * 1.7));
+      hemi.groundColor.setRGB(
+        Math.min(0.8, physSky.ambientGround[0] * 1.6 + 0.03),
+        Math.min(0.8, physSky.ambientGround[1] * 1.6 + 0.03),
+        Math.min(0.8, physSky.ambientGround[2] * 1.6 + 0.02));
+    }
     hemi.intensity = (0.2 + 0.18 * daylight) * (1 + 0.35 * over);
     scene.environmentIntensity = (0.1 + 0.2 * daylight) * (1 - 0.25 * over);
 
@@ -860,9 +922,17 @@ export function buildWorld(c: {
     (scene.fog as THREE.FogExp2).color.copy(fogC);
     (scene.background as THREE.Color).copy(fogC);
     const vis = Math.max(500, Math.min(wx.visM, 45000));
-    const baseDens = THREE.MathUtils.clamp(1.2 / vis, 2.6e-5, 2.4e-3);
+    // físico: fog vira AIRLIGHT — cor do ar no horizonte + densidade da
+    // extinção real (β de Rayleigh/Mie na superfície); o update afina
+    // com a densidade na altitude do observador
+    if (physSky) fogC.setRGB(physSky.horizon[0], physSky.horizon[1], physSky.horizon[2]);
+    const baseDens = physicalOn
+      ? fogExp2Density(lastParams, 0)
+      : THREE.MathUtils.clamp(1.2 / vis, 2.6e-5, 2.4e-3);
     st.baseFogDensity = baseDens;
     st.baseFogColor.copy(fogC);
+    (scene.fog as THREE.FogExp2).color.copy(fogC);
+    (scene.background as THREE.Color).copy(fogC);
     (scene.fog as THREE.FogExp2).density = baseDens;
     clearExposure = THREE.MathUtils.lerp(0.72, 0.4, daylight) * (0.78 + 0.22 * glare);
     baseExposure = clearExposure * (1 + 0.25 * over);
@@ -873,6 +943,11 @@ export function buildWorld(c: {
     // própria). Cobertura NÃO acinzenta: sombra só na base/autosombra e no
     // CB (shade por puff em clouds.ts); raio acende por dentro à parte.
     cloudTintC.copy(mixC(0x11182a, 0xffffff, daylight)).lerp(new THREE.Color(0xffb892), warm * 0.55);
+    if (physSun && !sunIsMoon) {
+      // nuvem iluminada pela cor calculada do Sol (crepúsculo avermelha)
+      const mx = Math.max(0.02, physSun.rgb[0], physSun.rgb[1], physSun.rgb[2]);
+      cloudTintC.lerp(_sunNorm.setRGB(physSun.rgb[0] / mx, physSun.rgb[1] / mx, physSun.rgb[2] / mx), 0.5);
+    }
     clouds.setWeather(wx);
     baseSunGlow = daylight * (1 - over * 0.7);
     clearSunGlow = daylight;
@@ -889,12 +964,20 @@ export function buildWorld(c: {
     nightGroup.visible = true;
     baseMoonOpacity = dark * (1 - 0.75 * over);
     clearMoonOpacity = dark;
+    if (physicalOn) {
+      // Lua esmaece pela transmitância da coluna na direção dela
+      const mt = celestialTransmittance(moonDir.y, lastAltitudeMslM, lastParams)[1];
+      baseMoonOpacity *= mt;
+      clearMoonOpacity *= mt;
+    }
     moonMat.opacity = baseMoonOpacity;
     // reaplica o fator acima-do-teto vigente sobre os valores recém-
     // calculados (senão o domo cinza volta a cada recálculo de ambiente)
     // e invalida o cache p/ o próximo update conferir com a câmera atual
     applyAboveCloud(lastAboveK < 0 ? 0 : lastAboveK);
     lastAboveK = -1;
+    if (physicalOn) refreshPhysical();
+    else { skyDome.setPhysicalAtmosphere(null); nightSky.setPhysicalAtmosphere(null); }
     moon.position.copy(moonDir).multiplyScalar(28000);
     lightMat.color.setScalar(THREE.MathUtils.lerp(2.2, 9, dark));
     winMat.emissiveIntensity = dark * 0.9;
@@ -936,6 +1019,16 @@ export function buildWorld(c: {
       lastOver = -1;
       setEnvironment(lastDate, lastWx);
     },
+    setPhysicalAtmosphere(on: boolean) {
+      if (on === physicalOn) { if (on) refreshPhysical(); return; }
+      physicalOn = on;
+      lastElev = 999; // PMREM também volta ao clássico/físico
+      lastOver = -1;
+      setEnvironment(lastDate, lastWx); // recalcula tudo: desligado = clássico exato
+    },
+    atmosphereState() {
+      return { on: physicalOn, params: lastParams, observerAltMslM: lastAltitudeMslM };
+    },
     updateShadow(anchor: THREE.Vector3) {
       const texel = (sc.right - sc.left) / sun.shadow.mapSize.x;
       const d = lightDir;
@@ -961,8 +1054,16 @@ export function buildWorld(c: {
       // altitude da câmera: degradê do céu + magnitude limite das estrelas;
       // dentro de nuvem (inCloud) a cobertura efetiva fecha o céu
       const altitudeM = ap.elevM + camera.position.y;
+      lastAltitudeMslM = altitudeM;
       skyDome.setAltitude(altitudeM);
       nightSky.setAtmosphere(sunDir, altitudeM);
+      // atmosfera física acompanha a altitude do observador (throttle:
+      // ~2 Hz ou 150 m de mudança — LUT/analítico, custo desprezível)
+      physRefreshT -= dt;
+      if (physicalOn && (physRefreshT <= 0 || Math.abs(altitudeM - physRefreshAlt) > 150)) {
+        physRefreshT = 0.5;
+        refreshPhysical();
+      }
       // teto das nuvens: acima dele o cinza/névoa da tempestade acaba e o
       // céu azul abre (nem o maior CB passa do teto — ver cloudCeilingM)
       const aboveK = aboveCloudK(camera.position.y, clouds.ceilingM());
@@ -990,7 +1091,11 @@ export function buildWorld(c: {
       } else {
         // névoa/haze é da camada baixa: afina com a altitude e some acima
         // do teto das nuvens; a cor volta ao horizonte azul de céu aberto
-        const thinK = Math.exp(-Math.max(0, camera.position.y) / 6500);
+        // físico: airlight afina com a densidade REAL na altitude do
+        // observador (aerossóis somem rápido, moléculas devagar)
+        const thinK = physicalOn
+          ? Math.pow(relativeDensity(altitudeM, lastParams), 0.85)
+          : Math.exp(-Math.max(0, camera.position.y) / 6500);
         fog.density = st.baseFogDensity * thinK * (1 - aboveK * 0.92);
         fog.color.copy(st.baseFogColor).lerp(clearFogColor, aboveK);
         (scene.background as THREE.Color).copy(fog.color);

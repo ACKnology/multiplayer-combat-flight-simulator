@@ -906,6 +906,12 @@ export class LiveTraffic {
 
   /** contatos para o radar ATC e mapa real */
   /** Rótulos p/ escala de tela constante no motor de voo. */
+  /** grupos visíveis p/ extinção atmosférica no motor (etapa 4) */
+  aircraftGroups(): { group: THREE.Group; pos: THREE.Vector3; label: THREE.Sprite }[] {
+    return [...this.entries.values()].filter((e) => e.model.group.visible)
+      .map((e) => ({ group: e.model.group, pos: e.pos, label: e.label }));
+  }
+
   labelSprites(): { label: THREE.Sprite; pos: THREE.Vector3 }[] {
     return [...this.entries.values()].filter((e) => e.model.group.visible).map((e) => ({ label: e.label, pos: e.pos }));
   }

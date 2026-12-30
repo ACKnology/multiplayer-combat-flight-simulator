@@ -17,6 +17,7 @@ import {
   magnitudeToIntensity, magnitudeToSizePx, planetStates,
 } from "./sky";
 import type { Quality } from "./terrain";
+import type { Rgb } from "./atmosphere";
 
 const RADIUS = 30000;
 const BACKGROUND_COUNT: Record<Quality, number> = { low: 1400, medium: 3000, high: 5200 };
@@ -47,6 +48,8 @@ uniform float uVisibility;
 uniform float uScale;
 uniform vec3 uSunDir;
 uniform float uAltitudeM;
+uniform float uPhysical;
+uniform vec3 uCelTau; // profundidade óptica vertical acima do observador (RGB)
 varying vec3 vColor;
 varying float vAlpha;
 void main() {
@@ -62,6 +65,14 @@ void main() {
   // extinção atmosférica + avermelhamento sutil perto do horizonte
   float ext = mix(0.16, 1.0, smoothstep(0.0, 0.30, sinAlt));
   vec3 col = mix(aColor, vec3(1.0, 0.76, 0.56), (1.0 - smoothstep(0.0, 0.25, sinAlt)) * 0.32);
+  if (uPhysical > 0.5) {
+    // atmosfera física (etapa 4): transmitância da coluna inclinada por
+    // canal — perto do horizonte o astro some e avermelha pela mesma
+    // conta do Sol (Rayleigh/Mie/ozônio integrados em atmosphere.ts)
+    float m = clamp(1.04 / (max(sinAlt, 0.008) + 0.04), 1.0, 30.0);
+    col = aColor * exp(-uCelTau * m);
+    ext = 1.0;
+  }
   // cintilação cromática mínima (só perceptível no horizonte)
   col *= vec3(
     1.0 + amp * 0.30 * sin(uTime * f1 + aSeed * 17.0),
@@ -159,6 +170,8 @@ export class NightSky {
         uVisibility: { value: 1 },
         uSunDir: { value: new THREE.Vector3(0, 1, 0) },
         uAltitudeM: { value: 0 },
+        uPhysical: { value: 0 },
+        uCelTau: { value: new THREE.Vector3(0.05, 0.1, 0.2) },
         uScale: { value: Math.min(2, window.devicePixelRatio || 1) },
       },
       transparent: true,
@@ -244,6 +257,13 @@ export class NightSky {
     (this.material.uniforms.uSunDir.value as THREE.Vector3).copy(sunDir);
     this.material.uniforms.uAltitudeM.value = altitudeM;
   }
+
+  /** Atmosfera física (etapa 4): τ vertical RGB acima do observador, ou
+   *  null = extinção clássica do shader. */
+  setPhysicalAtmosphere(celTau: Rgb | null) {
+    this.material.uniforms.uPhysical.value = celTau ? 1 : 0;
+    if (celTau) (this.material.uniforms.uCelTau.value as THREE.Vector3).set(celTau[0], celTau[1], celTau[2]);
+  }
 }
 
 // ---------------------------------------------------------- domo de céu dinâmico
@@ -265,6 +285,10 @@ uniform float uSunElevDeg;
 uniform float uDark;
 uniform float uAltitudeM;
 uniform float uCloudCover;
+uniform float uPhysical;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
+uniform vec3 uSunDisc; // cor do disco solar calculada (RGB, já com ganho)
 varying vec3 vDir;
 void main() {
   vec3 dir = normalize(vDir);
@@ -300,6 +324,25 @@ void main() {
   // disco e brilho próximo do Sol (some sob nuvem fechada e à noite)
   float sunVis = daylight * (1.0 - cover * 0.92);
   col += sunVis * (pow(sunCosP, 350.0) * 2.2 + smoothstep(0.99925, 0.99965, sunCos) * 14.0);
+  if (uPhysical > 0.5) {
+    // atmosfera física (etapa 4): gradiente e disco saem do modelo
+    // (atmosphere.ts) — zênite/horizonte por espalhamento Rayleigh/Mie
+    // na altitude do observador, disco com a cor extinta calculada.
+    vec3 pcol = mix(uZenith, uHorizon, pow(1.0 - up, 1.55));
+    pcol += uSunDisc * (pow(sunCosP, 9.0) * 0.16 + pow(sunCosP, 90.0) * 0.45) * (1.0 - cover * 0.85);
+    pcol += nightGlow * vec3(0.55, 0.75, 1.15);
+    if (sinAlt < 0.0) {
+      float f2 = min(1.0, -sinAlt * 3.0);
+      pcol = mix(pcol, uHorizon * 0.82, f2);
+    }
+    if (cover > 0.0) {
+      float gray2 = (0.045 + 0.52 * daylight * (0.45 + 0.55 * scatter)) * (0.75 + 0.25 * horizonBand);
+      pcol = mix(pcol, gray2 * vec3(0.96, 1.0, 1.02), cover >= 0.97 ? 1.0 : cover * 0.93);
+    }
+    pcol += (1.0 - cover * 0.92) * uSunDisc *
+      (pow(sunCosP, 350.0) * 0.55 + smoothstep(0.99925, 0.99965, sunCos) * 3.2);
+    col = pcol;
+  }
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -324,6 +367,10 @@ export class SkyDome {
         uDark: { value: 0 },
         uAltitudeM: { value: 0 },
         uCloudCover: { value: 0 },
+        uPhysical: { value: 0 },
+        uZenith: { value: new THREE.Vector3(0.02, 0.15, 0.6) },
+        uHorizon: { value: new THREE.Vector3(0.5, 0.65, 0.85) },
+        uSunDisc: { value: new THREE.Vector3(1, 0.95, 0.85) },
       },
       side: THREE.BackSide,
       depthWrite: false,
@@ -350,5 +397,14 @@ export class SkyDome {
   /** Por quadro: altitude da câmera (m MSL aprox.) p/ o degradê. */
   setAltitude(altitudeM: number) {
     this.material.uniforms.uAltitudeM.value = altitudeM;
+  }
+
+  /** Atmosfera física (etapa 4): cores do modelo, ou null = degradê clássico. */
+  setPhysicalAtmosphere(v: { zenith: Rgb; horizon: Rgb; sunDisc: Rgb } | null) {
+    this.material.uniforms.uPhysical.value = v ? 1 : 0;
+    if (!v) return;
+    (this.material.uniforms.uZenith.value as THREE.Vector3).set(v.zenith[0], v.zenith[1], v.zenith[2]);
+    (this.material.uniforms.uHorizon.value as THREE.Vector3).set(v.horizon[0], v.horizon[1], v.horizon[2]);
+    (this.material.uniforms.uSunDisc.value as THREE.Vector3).set(v.sunDisc[0], v.sunDisc[1], v.sunDisc[2]);
   }
 }

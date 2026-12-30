@@ -44,6 +44,10 @@ import {
 import { aboveCloudK } from "./cloudModel";
 import { ambientAtAltitude, condensationStrengths } from "./condensation";
 import { exhaustPlume } from "./exhaust";
+import {
+  blendWeather, segmentExtinction, shouldRefetchObserverWeather, weatherCellKey,
+  OBSERVER_WX_CHECK_MS, type ObserverFix,
+} from "./atmosphere";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -87,6 +91,8 @@ export interface Snapshot {
   shapePhysics: boolean;
   /** efeitos calculados (exaustão dinâmica + condensação pelo orvalho) ligados */
   calculatedEffects: boolean;
+  /** atmosfera física (Sol/céu/airlight/extinção calculados) ligada */
+  physicalAtmosphere: boolean;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -304,6 +310,21 @@ export class FlightEngine {
    *  + condensação pelo ponto de orvalho. Nasce LIGADO nesta branch de
    *  teste; desligar nas Opções volta às constantes clássicas (A/B de FPS). */
   calculatedEffectsOn = true;
+  /** atmosfera física (Frente 2, fase 1 — etapa 4): Sol/céu/airlight/
+   *  extinção calculados + meteorologia seguindo o observador. Nasce
+   *  LIGADA nesta branch de teste; desligar volta ao céu/fog clássicos. */
+  physicalAtmosphereOn = true;
+  /** meteorologia do aeroporto de partida (QNH/pista/decolagem) — a do
+   *  observador (this.wx) segue a aeronave/câmera/ADS-B acompanhada */
+  private wxAirport: Weather = { ...DEFAULT_WX };
+  private wxObserverFix: ObserverFix | null = null;
+  private wxCellCache = new Map<string, { t: number; wx: Weather }>();
+  private wxTarget: Weather | null = null;
+  private wxBlendApplyT = 0;
+  private wxAirportFetchT = 0;
+  private extinctionT = 0;
+  private lightMatsCache = new WeakMap<THREE.Object3D, { mats: THREE.Material[]; children: number }>();
+  private labelExtinction = new WeakMap<THREE.Sprite, number>();
   private heatPass: ShaderPass | null = null;
   private dustAcc = 0;
   private camOrbit = { yaw: 0, pitch: 0.2, distMul: 1, dragging: false, lx: 0, ly: 0 };
@@ -656,6 +677,9 @@ export class FlightEngine {
       this.opts.onLoading("Relevo indisponível — usando terreno plano", 0.9);
     }
     this.wx = await wxP;
+    this.wxAirport = this.wx;
+    this.wxObserverFix = { lat: ap.lat, lon: ap.lon, atMs: Date.now() };
+    this.wxCellCache.set(weatherCellKey(ap.lat, ap.lon), { t: Date.now(), wx: this.wx });
     this.altimeterQnh = clampQnhSet(this.wx.pressureHpa);
     if (this.disposed) return;
     this.opts.onLoading("Montando aeroporto, tráfego e alvos…", 0.95);
@@ -755,6 +779,7 @@ export class FlightEngine {
     this.onResize();
     this.glare = this.opts.glare ?? 0.5;
     this.world.setGlare(0.15 + 1.7 * this.glare);
+    this.world.setPhysicalAtmosphere(this.physicalAtmosphereOn);
     this.world.setOceanOffset(this.oceanOffset);
     this.world.setWaterPolygonOffset(this.waterPolygonOffset);
     this.applyWeather();
@@ -769,14 +794,32 @@ export class FlightEngine {
     this.opts.onLoading("Pronto", 1);
     this.ready = true;
     this.opts.onReady();
+    // meteorologia seguindo o OBSERVADOR (etapa 4): verifica a cada ~45 s,
+    // busca só após ~20 km ou ~10 min, cache por célula geográfica e
+    // interpolação suave entre leituras (sem salto visual). Sem dado real
+    // mantém a leitura atual/preset simulado. O aeroporto segue sendo
+    // atualizado à parte (QNH/pista), sem trocar a do observador.
     this.wxTimer = window.setInterval(async () => {
-      if (!this.opts.liveWeather) return;
-      const w = await fetchWeather(ap.lat, ap.lon, 6000);
-      if (w.source === "live") {
-        this.wx = w;
-        this.applyWeather();
+      if (!this.opts.liveWeather || this.disposed) return;
+      const now = Date.now();
+      if (now - this.wxAirportFetchT > 600000) {
+        this.wxAirportFetchT = now;
+        const wa = await fetchWeather(ap.lat, ap.lon, 6000);
+        if (wa.source === "live") this.wxAirport = wa;
       }
-    }, 600000);
+      const followed = this.followHex ? this.live?.getFollowView(this.followHex)?.pos : null;
+      const obs = followed ?? (this.cameraMode === "tower" ? this.camera.position : this.pos);
+      const [lat, lon] = this.frame.toLatLon(obs.x, obs.z);
+      if (!shouldRefetchObserverWeather(this.wxObserverFix, lat, lon, now)) return;
+      const cell = weatherCellKey(lat, lon);
+      const hit = this.wxCellCache.get(cell);
+      const w = hit && now - hit.t < 600000 ? hit.wx : await fetchWeather(lat, lon, 6000);
+      if (w.source !== "live") return; // fallback: mantém a leitura atual
+      this.wxCellCache.set(cell, { t: now, wx: w });
+      this.wxObserverFix = { lat, lon, atMs: now };
+      this.wxTarget = w;
+      this.wxBlendApplyT = 0;
+    }, OBSERVER_WX_CHECK_MS);
     this.lastT = performance.now();
     this.loop(this.lastT);
   }
@@ -1286,6 +1329,58 @@ export class FlightEngine {
   /** Liga/desliga os efeitos calculados no mesmo voo (comparação A/B). */
   setCalculatedEffects(on: boolean) {
     this.calculatedEffectsOn = on;
+  }
+
+  /** Liga/desliga a atmosfera física no mesmo voo (comparação A/B de FPS).
+   *  Desligado: céu/fog clássicos exatos e luzes sem extinção. */
+  setPhysicalAtmosphere(on: boolean) {
+    this.physicalAtmosphereOn = on;
+    if (this.ready && this.world) this.world.setPhysicalAtmosphere(on);
+    if (!on) applyLightBrightness(this.scene, this.lightBrightness); // restaura luzes
+    this.envDirty = true;
+  }
+
+  /** Extinção atmosférica por aeronave (ADS-B/multiplayer/NPC): as luzes
+   *  pontuais (halos fog:false) são multiplicadas pela transmitância do
+   *  caminho observador->aeronave; o corpo já mistura com o airlight pelo
+   *  fog físico. Rótulos esmaecem junto. ~4 Hz, dezenas de objetos. */
+  private applyAtmosphericExtinction() {
+    if (!this.physicalAtmosphereOn || !this.world) return;
+    const st = this.world.atmosphereState();
+    if (!st.on) return;
+    const elevM = this.opts.airport.elevM;
+    const cam = this.camera.position;
+    const visit = (group: THREE.Object3D, pos: THREE.Vector3, label: THREE.Sprite | null) => {
+      const dist = cam.distanceTo(pos);
+      const ext = segmentExtinction(st.observerAltMslM, elevM + pos.y, dist, st.params);
+      if (label) this.labelExtinction.set(label, ext.luminance);
+      let cached = this.lightMatsCache.get(group);
+      if (!cached || cached.children !== group.children.length) {
+        const mats: THREE.Material[] = [];
+        group.traverse((o) => {
+          const m = o as THREE.Mesh;
+          const list = m.isMesh || (o as THREE.Sprite).isSprite
+            ? (Array.isArray(m.material) ? m.material : [m.material]) : [];
+          for (const mat of list as THREE.Material[]) {
+            if (mat?.userData?.lightBase && !mats.includes(mat)) mats.push(mat);
+          }
+        });
+        cached = { mats, children: group.children.length };
+        this.lightMatsCache.set(group, cached);
+      }
+      for (const mat of cached.mats) {
+        const base = mat.userData.lightBase as [number, number, number];
+        const inten = typeof mat.userData.lightIntensity === "number" ? mat.userData.lightIntensity : 1;
+        const k = this.lightBrightness * inten;
+        (mat as THREE.MeshBasicMaterial).color.setRGB(
+          base[0] * k * ext.transmittance[0],
+          base[1] * k * ext.transmittance[1],
+          base[2] * k * ext.transmittance[2]);
+      }
+    };
+    for (const pl of this.traffic.planes) if (pl.state === "ok") visit(pl.model.group, pl.pos, pl.label);
+    for (const r of this.remotes.values()) if (r.alive) visit(r.model.group, r.model.group.position, r.label);
+    if (this.live) for (const e of this.live.aircraftGroups()) visit(e.group, e.pos, e.label);
   }
 
   /** Dano a uma perna do trem (combate/pouso duro/lateral/cratera):
@@ -3096,7 +3191,8 @@ export class FlightEngine {
     const fov = this.camera.fov;
     const apply = (label: THREE.Sprite, worldPos: THREE.Vector3) => {
       const dist = this.camera.position.distanceTo(worldPos);
-      const op = this.labelsOn ? labelOpacity(dist) : 0;
+      const extK = this.physicalAtmosphereOn ? 0.2 + 0.8 * (this.labelExtinction.get(label) ?? 1) : 1;
+      const op = this.labelsOn ? labelOpacity(dist) * extK : 0;
       const mat = label.material as THREE.SpriteMaterial;
       mat.opacity = op;
       if (op <= 0) return;
@@ -3426,6 +3522,20 @@ export class FlightEngine {
     this.updateLabelScales();
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));
     this.lastCam.copy(this.camera.position);
+    // transição suave da meteorologia do observador entre leituras
+    if (this.wxTarget) {
+      this.wx = blendWeather(this.wx, this.wxTarget, 1 - Math.exp(-dt / 6));
+      this.wxBlendApplyT -= dt;
+      if (this.wxBlendApplyT <= 0) { this.wxBlendApplyT = 2; this.applyWeather(); }
+      if (Math.abs(this.wx.tempC - this.wxTarget.tempC) < 0.05 &&
+          Math.abs(this.wx.visM - this.wxTarget.visM) < 50) {
+        this.wx = this.wxTarget;
+        this.wxTarget = null;
+        this.applyWeather();
+      }
+    }
+    this.extinctionT -= dt;
+    if (this.extinctionT <= 0) { this.extinctionT = 0.25; this.applyAtmosphericExtinction(); }
     this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
@@ -3604,6 +3714,7 @@ export class FlightEngine {
       warDeclared: this.warDeclared,
       shapePhysics: this.shapePhysics,
       calculatedEffects: this.calculatedEffectsOn,
+      physicalAtmosphere: this.physicalAtmosphereOn,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
