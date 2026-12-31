@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { byId, computeMassKg } from "../aircraft";
 import { deriveParams, stepFlight, type FlightState } from "../flightModel";
 import {
-  npcPilotCommand, npcLod, separationAdjustment, throttleForThrust,
+  npcPilotCommand, npcLod, npcLineupAligned, separationAdjustment, throttleForThrust,
   type NpcPhase, type NpcVec,
 } from "../npcPilot";
 
@@ -25,9 +25,12 @@ function circuit(specId: string): WP[] {
   const pw = small ? 1300 : big ? 4600 : 3200, ph = small ? 200 : big ? 600 : 450;
   const ext = big ? 4600 : 3400, fin = small ? 2000 : big ? 6500 : 5000;
   const roll = Math.min(len * 0.72, 1700);
+  const entryAlong = Math.max(65, Math.min(175, len * 0.05));
+  const alignAlong = entryAlong + 170;
   return [
-    { pos: W(90, taxi, 0), speed: 0, phase: "hold", radius: 16 },
-    { pos: W(130, 0, 0), speed: 8, phase: "lineup", radius: 12 },
+    { pos: W(entryAlong, taxi, 0), speed: 0, phase: "hold", radius: 16 },
+    { pos: W(entryAlong, 0, 0), speed: 6, phase: "lineup", radius: 12 },
+    { pos: W(alignAlong, 0, 0), speed: 6, phase: "lineup", radius: 14 },
     { pos: W(len * 0.62, 0, 0), speed: vR, phase: "takeoff", radius: 70 },
     { pos: W(len + ext * 0.6, 0, ph * 0.6), speed: vC, phase: "climb", radius: 200 },
     { pos: W(len + ext, pw, ph), speed: vC, phase: "crosswind", radius: 230 },
@@ -38,7 +41,7 @@ function circuit(specId: string): WP[] {
     { pos: W(260, 0, 6), speed: vF * 0.95, phase: "flare", radius: 80 },
     { pos: W(roll, 0, 0), speed: 12, phase: "rollout", radius: 55 },
     { pos: W(roll + 60, taxi, 0), speed: 9, phase: "exit", radius: 26 },
-    { pos: W(90, taxi, 0), speed: 10, phase: "taxiback", radius: 18 },
+    { pos: W(entryAlong, taxi, 0), speed: 10, phase: "taxiback", radius: 18 },
   ];
 }
 
@@ -69,6 +72,8 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
   const visited: NpcPhase[] = ["hold"];
   let liftoffAt: number | null = null, touchdownVy: number | null = null, touchdownX: number | null = null;
   let maxBank = 0, maxAlt = 0, minAirSpeedRatio = 99, laps = 0;
+  let gateLateral: number | null = null, gateHeading: number | null = null;
+  let maxTakeoffLateral = 0, liftoffX: number | null = null, liftoffAlong: number | null = null;
   const dt = 1 / 60;
   for (let t = 0; t < maxSeconds; t += dt) {
     const wp = wps[wpIndex];
@@ -89,7 +94,12 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
     const abeam = (wp.pos.x - st.pos.x) * (wp.pos.x - prev.pos.x) + (wp.pos.z - st.pos.z) * (wp.pos.z - prev.pos.z) < 0;
     let advance = false;
     if (wp.phase === "hold") { holdTimer -= dt; advance = holdTimer <= 0; }
-    else if (wp.phase === "lineup") advance = Math.abs(st.pos.x) < 18 && Math.abs(heading) < 0.55 && st.pos.z < -50;
+    else if (wp.phase === "lineup") advance = next.phase === "lineup"
+      ? distH < wp.radius * 1.15
+      : npcLineupAligned({
+        lateral: st.pos.x, headingError: Math.abs(heading), along: -st.pos.z,
+        groundSpeed: gs, runwayWidth: 45, runwayLength: 3000,
+      });
     else if (wp.phase === "takeoff") advance = agl > spec.gearHeight + 6 || (abeam && distH < 500);
     else if (wp.phase === "flare") advance = agl <= spec.gearHeight + 0.35 && gs > 10;
     else if (wp.phase === "rollout") advance = gs < 15 && (distH < wp.radius * 1.8 || abeam);
@@ -107,7 +117,13 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
     }
     else if (["climb", "crosswind", "downwind"].includes(wp.phase)) advance = distH < wp.radius || abeam;
     else advance = distH < wp.radius * 1.15;
+    if (wp.phase === "takeoff" && agl <= spec.gearHeight + 2) {
+      maxTakeoffLateral = Math.max(maxTakeoffLateral, Math.abs(st.pos.x));
+    }
     if (advance) {
+      if (wp.phase === "lineup" && next.phase === "takeoff") {
+        gateLateral = st.pos.x; gateHeading = heading;
+      }
       wpIndex = (wpIndex + 1) % wps.length;
       if (wpIndex === 0) { laps++; holdTimer = 20; }
       if (visited[visited.length - 1] !== wps[wpIndex].phase) visited.push(wps[wpIndex].phase);
@@ -126,6 +142,7 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
       {
         phase: wp.phase, wp: wp.pos, wpSpeed: wp.speed, nextWp: next.pos, nextPhase: next.phase,
         prevWp: prev.pos, runwayThr: { x: 0, y: 0, z: 0 }, runwayDir: { x: 0, y: 0, z: -1 },
+        runwayWidth: 45, runwayLength: 3000,
         groundY: 0, groundAheadY: 0, speedOffset: 0, altOffset: 0, headingOffset: headingIntegral, holdShort: false,
       },
     );
@@ -166,7 +183,9 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
         "eng", eng.toFixed(2), "TkN", Math.round(thrustN / 1000), "flaps", flapsPos.toFixed(2), "gear", gearPos.toFixed(2));
     }
     alphaNow = ev.alpha;
-    if (liftoffAt === null && !ev.contact && st.pos.y > spec.gearHeight + 2) liftoffAt = t;
+    if (liftoffAt === null && !ev.contact && st.pos.y > spec.gearHeight + 2) {
+      liftoffAt = t; liftoffX = st.pos.x; liftoffAlong = -st.pos.z;
+    }
     if (ev.touchdown && liftoffAt !== null && touchdownVy === null && wp.phase !== "takeoff") {
       touchdownVy = ev.touchdown.vy; touchdownX = st.pos.x;
     }
@@ -177,7 +196,10 @@ function flyCircuit(specId: string, wind: NpcVec = { x: 0, y: 0, z: 0 }, maxSeco
       touchdownVy = Math.min(0, prevVy); touchdownX = st.pos.x;
     }
   }
-  return { visited, liftoffAt, touchdownVy, touchdownX, maxBank, maxAlt, minAirSpeedRatio, laps, st };
+  return {
+    visited, liftoffAt, touchdownVy, touchdownX, maxBank, maxAlt, minAirSpeedRatio, laps, st,
+    gateLateral, gateHeading, maxTakeoffLateral, liftoffX, liftoffAlong,
+  };
 }
 
 for (const id of ["b737", "a10"]) {
@@ -189,6 +211,12 @@ for (const id of ["b737", "a10"]) {
     // piores que no app): toque a até ~70 m do eixo e vy até -5,5 m/s são
     // o estado atual honesto do piloto — apertar aqui é trabalho futuro
     assert.ok(r.liftoffAt !== null, "saiu do solo");
+    // decolagem sobre a pista: portão no eixo, corrida e liftoff no pavimento
+    assert.ok(r.gateLateral !== null && Math.abs(r.gateLateral) <= 7, `portão lateral=${r.gateLateral?.toFixed(1)} m`);
+    assert.ok(r.gateHeading !== null && Math.abs(r.gateHeading) <= 0.075, `portão rumo=${((r.gateHeading ?? 9) * 57.3).toFixed(1)}°`);
+    assert.ok(r.maxTakeoffLateral <= 22.5, `corrida lateral máx=${r.maxTakeoffLateral.toFixed(1)} m`);
+    assert.ok(r.liftoffX !== null && Math.abs(r.liftoffX) <= 22.5, `liftoff lateral=${r.liftoffX?.toFixed(1)} m`);
+    assert.ok(r.liftoffAlong !== null && r.liftoffAlong > 300 && r.liftoffAlong < 2550, `liftoff along=${r.liftoffAlong?.toFixed(0)} m`);
     assert.ok(r.touchdownVy !== null && r.touchdownVy > -5.5, `toque vy=${r.touchdownVy?.toFixed(2)} m/s`);
     assert.ok(r.touchdownX !== null && Math.abs(r.touchdownX) < 75, `toque lateral x=${r.touchdownX?.toFixed(1)} m do eixo`);
     assert.ok(r.maxBank < 0.68, `banco máx=${(r.maxBank * 57.3).toFixed(0)}°`);
@@ -204,6 +232,8 @@ test("NPC c172: voa o circuito até a final (limitação conhecida do modelo)", 
   // documenta a limitação — não finge um pouso que o modelo não dá.
   const r = flyCircuit("c172");
   assert.ok(r.liftoffAt !== null, "saiu do solo");
+  assert.ok(r.maxTakeoffLateral <= 22.5, `corrida lateral máx=${r.maxTakeoffLateral.toFixed(1)} m`);
+  assert.ok(r.liftoffX !== null && Math.abs(r.liftoffX) <= 22.5, `liftoff lateral=${r.liftoffX?.toFixed(1)} m`);
   assert.ok(r.visited.includes("final"), `chegou à final: ${r.visited.join("→")}`);
   assert.ok(r.maxBank < 0.68, `banco máx=${(r.maxBank * 57.3).toFixed(0)}°`);
 });
@@ -212,6 +242,7 @@ test("NPC b737 com vento cruzado de 8 m/s: corrige e pousa no eixo", () => {
   const r = flyCircuit("b737", { x: 8, y: 0, z: 3 });
   assert.ok(r.touchdownVy !== null && r.touchdownVy > -5, `toque vy=${r.touchdownVy?.toFixed(2)}`);
   assert.ok(r.touchdownX !== null && Math.abs(r.touchdownX) < 60, `toque lateral x=${r.touchdownX?.toFixed(1)} m`);
+  assert.ok(r.maxTakeoffLateral <= 22.5, `corrida lateral máx=${r.maxTakeoffLateral.toFixed(1)} m`);
   assert.equal(r.laps, 1);
 });
 
@@ -328,6 +359,35 @@ test("separação solo: corrida com tráfego à frente aborta em baixa velocidad
       prevWp: { x: 0, y: 0, z: 0 }, runwayThr: { x: 0, y: 0, z: 0 }, runwayDir: { x: 0, y: 0, z: -1 },
       groundY: 0, groundAheadY: 0, speedOffset: 0, altOffset: 0, headingOffset: 0, holdShort: true },
   );
+  assert.equal(cmd.throttle, 0);
+  assert.equal(cmd.brakeForce, 1);
+});
+
+test("portão de alinhamento: diagonal/fora do eixo não entra em corrida", () => {
+  const base = { lateral: 2, headingError: 0.03, along: 320, groundSpeed: 5, runwayWidth: 45, runwayLength: 3000 };
+  assert.equal(npcLineupAligned(base), true);
+  assert.equal(npcLineupAligned({ ...base, lateral: 18 }), false, "18 m do eixo");
+  assert.equal(npcLineupAligned({ ...base, lateral: 40 }), false, "fora do pavimento");
+  assert.equal(npcLineupAligned({ ...base, headingError: 0.55 }), false, "31° atravessado");
+  assert.equal(npcLineupAligned({ ...base, along: 40 }), false, "antes do trecho de alinhamento");
+});
+
+test("corrida fora do pavimento em baixa velocidade aborta, não decola do gramado", () => {
+  const spec = byId("b737");
+  const mass = computeMassKg(spec, 0.85, { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0 }).totalKg;
+  const cmd = npcPilotCommand(
+    { pos: { x: 60, y: spec.gearHeight, z: -400 }, vel: { x: 0, y: 0, z: -18 },
+      heading: 0, bank: 0, pitchAtt: 0, omega: { x: 0, y: 0, z: 0 },
+      agl: spec.gearHeight, contact: true, alpha: 0 },
+    spec, mass, 1.225,
+    { phase: "takeoff", wp: { x: 0, y: 0, z: -1860 }, wpSpeed: 80,
+      nextWp: { x: 0, y: 360, z: -4680 }, nextPhase: "climb",
+      prevWp: { x: 0, y: 0, z: -360 }, runwayThr: { x: 0, y: 0, z: 0 },
+      runwayDir: { x: 0, y: 0, z: -1 }, runwayWidth: 45, runwayLength: 3000,
+      groundY: 0, groundAheadY: 0, speedOffset: 0, altOffset: 0,
+      headingOffset: 0, holdShort: false },
+  );
+  assert.equal(cmd.mode, "abort-off-runway");
   assert.equal(cmd.throttle, 0);
   assert.equal(cmd.brakeForce, 1);
 });

@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { byId, computeMassKg, type AircraftSpec } from "./aircraft";
 import { deriveParams, stepFlight, type FlightParams, type FlightState } from "./flightModel";
 import {
-  npcPilotCommand, npcLod, separationAdjustment, NPC_GROUND_PHASES,
+  npcPilotCommand, npcLod, npcLineupAligned, separationAdjustment, NPC_GROUND_PHASES,
   type NpcPhase, type NpcTrafficInfo,
 } from "./npcPilot";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
@@ -142,7 +142,7 @@ export class TrafficSystem {
     this.fx = fx;
     this.onRadio = onRadio;
     this.tpl = { "{TWR}": `Torre ${ctx.atcName}`, "{RWY}": L.activeIdent, "{GND}": ctx.gnd, "{WIND}": ctx.wind };
-    const starts = [0, 6, 4];
+    const starts = [0, 7, 5]; // hold / downwind / crosswind no circuito novo
     configs.forEach(([id, callsign], idx) => {
       const spec = byId(id);
       const model = buildAircraft(spec);
@@ -156,13 +156,18 @@ export class TrafficSystem {
       if (GROUND.includes(wp.phase)) pos.y = groundHeight(pos.x, pos.z) + spec.gearHeight;
       const next = wps[(start + 1) % wps.length].pos;
       const vel = GROUND.includes(wp.phase) ? new THREE.Vector3() : next.clone().sub(pos).setLength(wp.speed);
+      // spawn no solo já orientado pelo rumo da pista ativa (antes nascia
+      // p/ o norte qualquer que fosse a pista e taxiava torto até alinhar)
+      const groundQuat = new THREE.Quaternion().setFromAxisAngle(UP, Math.atan2(-this.L.dir.x, -this.L.dir.z));
+      const spawnQuat = GROUND.includes(wp.phase) ? groundQuat : new THREE.Quaternion();
       const plane: TrafficPlane = {
-        id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: new THREE.Quaternion(), bank: 0, prevHdg: 0,
+        id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: spawnQuat.clone(), bank: 0, prevHdg: 0,
         wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
         dmg: null as unknown as Damageable, shedStage: 0,
         phys: {
           pos: { x: pos.x, y: pos.y, z: pos.z }, vel: { x: vel.x, y: vel.y, z: vel.z },
-          quat: { x: 0, y: 0, z: 0, w: 1 }, omega: { x: 0, y: 0, z: 0 }, trim: -0.06,
+          quat: { x: spawnQuat.x, y: spawnQuat.y, z: spawnQuat.z, w: spawnQuat.w },
+          omega: { x: 0, y: 0, z: 0 }, trim: -0.06,
         },
         params: deriveParams(spec),
         // massa com 85% de combustível, sem consumo no circuito (limitação
@@ -171,7 +176,7 @@ export class TrafficSystem {
         eng: 0.18, throttleCmd: 0, gearPos: 1, flapsPos: 0.5, steerAngle: 0,
         alpha: 0, liftN: 0, contact: GROUND.includes(wp.phase),
         cmdFilt: { pitch: 0, roll: 0, throttle: 0 }, lodAcc: 0, lodTier: "perto",
-        prevPos: pos.clone(), prevQuat: new THREE.Quaternion(),
+        prevPos: pos.clone(), prevQuat: spawnQuat.clone(),
         goAroundFrom: null, scrapeT: 0,
         partDmg: createPartDamage(), envState: createEnvDamage(idx * 13 + 3),
         envFx: null, holes: makeHolePool(),
@@ -214,9 +219,17 @@ export class TrafficSystem {
     const pw = small ? 1300 : big ? 4600 : 3200, ph = small ? 200 : big ? 600 : 450;
     const ext = big ? 4600 : 3400, fin = small ? 2000 : big ? 6500 : 5000;
     const roll = Math.min(len * 0.72, 1700);
+    // Saída por taxiway de verdade: espera na taxiway paralela na altura
+    // da primeira conexão, entra perpendicular pelo conector até o eixo
+    // e só então alinha no sentido da pista. Antes era uma diagonal do
+    // ponto de espera direto p/ um ponto da pista, cruzando gramado e
+    // entrando em corrida ainda atravessado.
+    const entryAlong = Math.max(65, Math.min(175, len * 0.05));
+    const alignAlong = entryAlong + 170;
     return [
-      { pos: W(90, taxi, 0), speed: 0, phase: "hold", radius: 16, radio: [["{CS}", "{TWR}, {CS} no ponto de espera da pista {RWY}, pronto para decolagem."], ["TWR", "{CS}, vento {WIND}, pista {RWY}, autorizado alinhar e decolar."]] },
-      { pos: W(130, 0, 0), speed: 8, phase: "lineup", radius: 12 },
+      { pos: W(entryAlong, taxi, 0), speed: 0, phase: "hold", radius: 16, radio: [["{CS}", "{TWR}, {CS} no ponto de espera da pista {RWY}, pronto para decolagem."], ["TWR", "{CS}, vento {WIND}, pista {RWY}, autorizado alinhar e decolar."]] },
+      { pos: W(entryAlong, 0, 0), speed: 6, phase: "lineup", radius: 12 },
+      { pos: W(alignAlong, 0, 0), speed: 6, phase: "lineup", radius: 14 },
       { pos: W(len * 0.62, 0, 0), speed: vR, phase: "takeoff", radius: 70 },
       { pos: W(len + ext * 0.6, 0, ph * 0.6), speed: vC, phase: "climb", radius: 200, radio: [["TWR", "{CS}, após a decolagem curva à esquerda, mantenha o circuito de tráfego."]] },
       { pos: W(len + ext, pw, ph), speed: vC, phase: "crosswind", radius: 230 },
@@ -227,7 +240,7 @@ export class TrafficSystem {
       { pos: W(260, 0, 6), speed: vF * 0.95, phase: "flare", radius: 80 },
       { pos: W(roll, 0, 0), speed: 12, phase: "rollout", radius: 55, radio: [["TWR", "{CS}, livre a próxima à direita, chame o Solo {GND}. Bem-vindo."]] },
       { pos: W(roll + 60, taxi, 0), speed: 9, phase: "exit", radius: 26 },
-      { pos: W(90, taxi, 0), speed: 10, phase: "taxiback", radius: 18 },
+      { pos: W(entryAlong, taxi, 0), speed: 10, phase: "taxiback", radius: 18 },
     ];
   }
 
@@ -641,10 +654,23 @@ export class TrafficSystem {
         this.visual(p, dt, now, p.pos, p.quat, groundPhase);
         return;
       }
-      if (phase === "lineup" && Math.abs(lateral) < 48 && !this.runwayAheadBusy(p, player)) {
-        this.advance(p, now); // alinhado o bastante: corrida de decolagem
-        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
-        return;
+      if (phase === "lineup" && !this.runwayAheadBusy(p, player)) {
+        // watchdog NUNCA força corrida fora do eixo: só avança se já
+        // estiver alinhado de verdade (ou encostado no ponto de entrada)
+        const nextPhase = p.wps[(p.wpIndex + 1) % p.wps.length].phase;
+        const runwayHdgW = Math.atan2(this.L.dir.x, -this.L.dir.z);
+        let hErrW = Math.abs(heading - runwayHdgW);
+        if (hErrW > Math.PI) hErrW = Math.PI * 2 - hErrW;
+        const alignedW = npcLineupAligned({
+          lateral, headingError: hErrW, along, groundSpeed: gs,
+          runwayWidth: this.L.active.wid, runwayLength: this.L.active.len,
+        });
+        if ((nextPhase === "lineup" && distWp < wp.radius * 1.15)
+          || (nextPhase === "takeoff" && alignedW)) {
+          this.advance(p, now);
+          this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+          return;
+        }
       }
       if ((phase === "exit" || phase === "taxiback") && distWp < 85) {
         this.advance(p, now); // encostado no ponto: próxima perna
@@ -670,11 +696,18 @@ export class TrafficSystem {
       const runwayHdg = Math.atan2(this.L.dir.x, -this.L.dir.z);
       let hErr = Math.abs(heading - runwayHdg);
       if (hErr > Math.PI) hErr = Math.PI * 2 - hErr;
-      // só entra em corrida com a pista livre à frente; tráfego atrás
-      // na final não segura (expedita e libera), rollout/saída à
-      // frente seguram — antes alinhava e decolava atrás/encima deles
-      advance = Math.abs(lateral) < 18 && hErr < 0.55 && along > 50
-        && !sep.holdShort && !this.runwayAheadBusy(p, player);
+      const nextPhase = p.wps[(p.wpIndex + 1) % p.wps.length].phase;
+      // entrada pelo conector: encostou no eixo, segue p/ alinhar;
+      // corrida só pelo portão estrito (sobre o eixo, nariz no rumo da
+      // pista, trecho inicial) e com a pista livre à frente — tráfego
+      // atrás na final não segura (expedita e libera), rollout/saída à
+      // frente seguram
+      advance = !sep.holdShort && !this.runwayAheadBusy(p, player) && (nextPhase === "lineup"
+        ? distWp < wp.radius * 1.15
+        : npcLineupAligned({
+          lateral, headingError: hErr, along, groundSpeed: gs,
+          runwayWidth: this.L.active.wid, runwayLength: this.L.active.len,
+        }));
     } else if (phase === "takeoff") advance = agl > p.spec.gearHeight + 6 || (abeam && distWp < 500);
     else if (phase === "flare") advance = p.contact && gs > 10;
     else if (phase === "rollout") advance = gs < 15 && (distWp < wp.radius * 1.8 || abeam);
@@ -733,6 +766,7 @@ export class TrafficSystem {
         prevWp: { x: prevPos.x, y: prevPos.y, z: prevPos.z },
         runwayThr: { x: this.L.thr.x, y: this.L.thr.y, z: this.L.thr.z },
         runwayDir: { x: this.L.dir.x, y: 0, z: this.L.dir.z },
+        runwayWidth: this.L.active.wid, runwayLength: this.L.active.len,
         groundY: gy,
         groundAheadY: groundHeight(aheadPos.x, aheadPos.z),
         speedOffset: sep.speedOffset, altOffset: sep.altOffset,
@@ -885,6 +919,14 @@ export class TrafficSystem {
           const wp = p.wps[0];
           p.pos.copy(wp.pos).setY(groundHeight(wp.pos.x, wp.pos.z) + p.spec.gearHeight);
           p.vel.set(0, 0, 0);
+          // renasce no ponto de espera orientado pelo rumo da pista,
+          // não com a atitude do destroço
+          p.quat.setFromAxisAngle(UP, Math.atan2(-this.L.dir.x, -this.L.dir.z));
+          p.prevPos.copy(p.pos);
+          p.prevQuat.copy(p.quat);
+          p.phaseAge = 0;
+          p.stuckAge = 0;
+          p.steerAngle = 0;
           p.model.group.visible = true;
           p.label.visible = this.labels;
           p.dmg.alive = true;

@@ -93,6 +93,9 @@ export interface NpcTarget {
   /** cabeceira e sentido da pista ativa (p/ final/rollout/decolagem) */
   runwayThr: NpcVec;
   runwayDir: NpcVec; // unitário horizontal, sentido de pouso/decolagem
+  /** dimensões da pista ativa (m); ausentes = pista típica de 45 m */
+  runwayWidth?: number;
+  runwayLength?: number;
   /** solo sob a aeronave e à frente (evitar morro fora da final) */
   groundY: number;
   groundAheadY: number;
@@ -128,6 +131,31 @@ const wrapPi = (a: number) => {
 };
 export const headingTo = (from: NpcVec, to: NpcVec) => Math.atan2(to.x - from.x, -(to.z - from.z));
 export const headingError = (desired: number, current: number) => wrapPi(desired - current);
+
+/**
+ * Portão de entrada em corrida de decolagem: só libera potência de
+ * decolagem com a aeronave de fato sobre o eixo da pista ativa, nariz
+ * alinhado ao sentido da pista e ainda no trecho inicial dela. Sem
+ * isto, o NPC começava a corrida ainda cruzando a pista na diagonal
+ * (lateral de até 18 m e erro de rumo de até 31°) e rotacionava fora
+ * do pavimento — o relato do Chris em 31/12/2026.
+ */
+export function npcLineupAligned(args: {
+  lateral: number; // m do eixo (+ = direita do sentido da pista)
+  headingError: number; // rad p/ o rumo da pista
+  along: number; // m além da cabeceira
+  groundSpeed: number; // m/s
+  runwayWidth?: number;
+  runwayLength?: number;
+}): boolean {
+  const wid = args.runwayWidth ?? 45;
+  const len = args.runwayLength ?? 3000;
+  return Math.abs(args.lateral) <= clamp(wid * 0.16, 3.5, 7)
+    && Math.abs(args.headingError) <= 0.075
+    && args.along >= 90
+    && args.along <= Math.max(420, len * 0.38)
+    && args.groundSpeed <= 8.5;
+}
 
 /** Velocidade de estol aproximada na configuração (flap reduz). */
 export function npcStallSpeed(spec: NpcSpec, flaps: number, massKg: number): number {
@@ -188,19 +216,23 @@ export function npcPilotCommand(
   if (groundPhase && !rollingTakeoff) {
     // rumo desejado: ponto de mira; na corrida/rollout, o eixo da pista
     // (o ponto de saída só vira mira quando já está lento p/ sair)
+    const relRwy = { x: st.pos.x - tgt.runwayThr.x, z: st.pos.z - tgt.runwayThr.z };
+    const alongRwy = relRwy.x * tgt.runwayDir.x + relRwy.z * tgt.runwayDir.z;
+    const lateralRwy = relRwy.x * -tgt.runwayDir.z + relRwy.z * tgt.runwayDir.x;
     let desired = headingTo(st.pos, tgt.wp);
-    if (tgt.phase === "lineup") {
-      // mira um ponto do eixo à frente: entra alinhado, não só "chega" no ponto
-      desired = headingTo(st.pos, {
-        x: tgt.runwayThr.x + tgt.runwayDir.x * 220, y: st.pos.y,
-        z: tgt.runwayThr.z + tgt.runwayDir.z * 220,
-      });
+    if (tgt.phase === "lineup" && tgt.nextPhase !== "lineup") {
+      // perna de alinhamento: captura do eixo (centerline) com ângulo de
+      // interceptação que fecha conforme o desvio some — o nariz termina
+      // paralelo à pista sobre o eixo, não cruzando a pista na diagonal
+      const look = clamp(Math.abs(lateralRwy) * 2.4, 60, 190);
+      desired = runwayHdg - clamp(Math.atan2(lateralRwy, look), -0.62, 0.62);
     }
     if (tgt.phase === "takeoff" || (tgt.phase === "rollout" && gs > 16)) {
-      // eixo da pista com correção do desvio lateral (converge p/ o centro)
-      const rel = { x: st.pos.x - tgt.runwayThr.x, z: st.pos.z - tgt.runwayThr.z };
-      const lateral = rel.x * -tgt.runwayDir.z + rel.z * tgt.runwayDir.x;
-      desired = runwayHdg + Math.atan2(-lateral, 520);
+      // corrida/rollout: correção firme p/ o eixo, com lookahead pela
+      // velocidade (520 m fixos corrigiam tarde demais e a aeronave
+      // saía pela lateral antes de convergir)
+      const look = clamp(gs * 4.5, 150, 430);
+      desired = runwayHdg - clamp(Math.atan2(lateralRwy, look), -0.20, 0.20);
     }
     cmd.desiredHeading = desired;
     const hErr = headingError(desired, st.heading);
@@ -212,7 +244,15 @@ export function npcPilotCommand(
     // velocidade alvo no solo
     let vt = tgt.wpSpeed;
     if (tgt.phase === "hold") vt = 0;
-    else if (tgt.phase === "lineup") vt = clamp(distWp * 0.35, 2.5, 6.5);
+    else if (tgt.phase === "lineup") {
+      // entrada pela conexão: encosta devagar no eixo; alinhamento:
+      // devagar enquanto gira p/ o rumo da pista, só acelera alinhado
+      vt = tgt.nextPhase === "lineup"
+        ? clamp(Math.min(distWp * 0.22, 6), 2.4, 6)
+        : Math.abs(hErr) > 0.45 ? 2.8
+        : Math.abs(hErr) > 0.18 || Math.abs(lateralRwy) > 14 ? 3.8
+        : 5.8;
+    }
     else if (tgt.phase === "exit" || tgt.phase === "taxiback") {
       // curva fechada devagar; perto do ponto, encosta devagar
       vt = Math.min(tgt.wpSpeed, 3.2 + 7 * Math.max(0, 1 - Math.abs(hErr) / 1.2));
@@ -237,11 +277,27 @@ export function npcPilotCommand(
         cmd.mode = "abort-takeoff";
         return cmd;
       }
-      // corrida: potência de decolagem, nariz no chão até Vr, rotação suave
+      // Fora do pavimento (ou sem pista restante) em baixa velocidade:
+      // aborta em vez de decolar do gramado/taxiway. O portão de
+      // alinhamento torna isto raro; vento/separação não viram desculpa.
+      const halfWid = (tgt.runwayWidth ?? 45) / 2;
+      const rwyLen = tgt.runwayLength ?? 3000;
+      const offPavement = Math.abs(lateralRwy) > halfWid - 2;
+      const noRunwayLeft = alongRwy > rwyLen - 260;
+      if ((offPavement || noRunwayLeft) && gs < vs * 0.85) {
+        cmd.throttle = 0;
+        cmd.brakeForce = 1;
+        cmd.spoiler = 1;
+        cmd.mode = offPavement ? "abort-off-runway" : "abort-no-runway";
+        return cmd;
+      }
+      // corrida: potência de decolagem, nariz no chão até Vr, rotação
+      // suave — e só rotaciona sobre a pista (emergência só bem acima
+      // de Vr, quando parar já não é opção)
       cmd.throttle = spec.afterburner ? 0.9 : 1;
       cmd.brakeForce = 0;
       const vr = vs * 1.18;
-      if (speed > vr) {
+      if (speed > vr && (Math.abs(lateralRwy) <= halfWid || speed > vs * 1.32)) {
         const pitchTgt = spec.propeller ? 0.09 : spec.span > 30 ? 0.14 : 0.16;
         cmd.pitch = clamp(1.9 * clamp(0.55 / spec.pitchRate, 0.6, 1.8) * (pitchTgt - st.pitchAtt) - 0.55 * st.omega.x, -0.2, 0.9);
         cmd.mode = "rotate";

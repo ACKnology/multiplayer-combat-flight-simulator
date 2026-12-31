@@ -138,21 +138,32 @@ export async function probeMcpBridge(cfg: McpConfig): Promise<McpProbe> {
 export function startMcpBridge(engine: FlightEngine): () => void {
   const cfg = loadMcpConfig();
   if (!cfg.enabled || !cfg.token) return () => {};
+  engine.setMcpBridgeActive(true);
   const relay = cfg.mode === "relay";
   const base = relay ? "" : (normalizeMcpUrl(cfg.url) ?? MCP_DEFAULT_URL);
   let stopped = false;
   const headers = { "Content-Type": "application/json", "x-sim-token": cfg.token };
   const loop = async () => {
     while (!stopped) {
+      const epochAtPoll = engine.mcpControlEpoch;
       try {
         const r = relay
           ? await fetch("/api/mcp-relay", { method: "POST", headers, body: JSON.stringify({ op: "sim-poll" }) })
           : await fetch(`${base}/poll`, { method: "POST", headers, body: JSON.stringify({ state: engine.mcpState() }) });
         if (!r.ok) throw new Error(`ponte respondeu ${r.status}`);
-        const data = (await r.json()) as { commands?: { id: string; action: string; args: Record<string, unknown> }[] };
+        const data = (await r.json()) as { commands?: { id: string; action: string; args: Record<string, unknown>; ageMs?: number }[] };
+        // se o jogador travou/pausou ou houve spawn DURANTE este poll,
+        // o lote inteiro é pendente velho p/ controle (telemetria segue)
+        const staleBatch = engine.mcpControlEpoch !== epochAtPoll;
         for (const c of data.commands ?? []) {
           let result: unknown;
-          try { result = c.action === "__state" ? engine.mcpState() : engine.mcpControl(c.action, c.args ?? {}); }
+          try {
+            result = c.action === "__state"
+              ? engine.mcpState()
+              : engine.mcpControl(c.action, c.args ?? {}, {
+                  queuedAtMs: staleBatch ? 0 : Date.now() - Math.max(0, c.ageMs ?? 0),
+                });
+          }
           catch (e) { result = { ok: false, message: String(e) }; }
           await fetch(relay ? "/api/mcp-relay" : `${base}/ack`, {
             method: "POST", headers,
@@ -166,5 +177,5 @@ export function startMcpBridge(engine: FlightEngine): () => void {
     }
   };
   void loop();
-  return () => { stopped = true; };
+  return () => { stopped = true; engine.setMcpBridgeActive(false); };
 }

@@ -57,7 +57,9 @@ const server = http.createServer((req, res) => {
     }
     if (req.url === "/poll") {
       lastState = data.state; lastSeen = Date.now();
-      const commands = queue.splice(0, queue.length);
+      const now = Date.now();
+      const commands = queue.splice(0, queue.length)
+        .map((c) => ({ ...c, ageMs: Math.max(0, now - (c.queuedAtMs ?? now)) }));
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ commands }));
     }
@@ -102,7 +104,7 @@ async function command(action, args = {}, timeoutMs = 10000) {
   if (Date.now() - lastSeen > 10000)
     return Promise.reject(new Error("simulador não conectado: ligue o MCP no hangar (mesmo token/endereco da ponte) e entre no voo"));
   const id = crypto.randomUUID();
-  queue.push({ id, action, args });
+  queue.push({ id, action, args, queuedAtMs: Date.now() });
   return new Promise((resolve, reject) => {
     waiters.set(id, resolve);
     setTimeout(() => { if (waiters.delete(id)) reject(new Error("timeout aguardando o simulador")); }, timeoutMs);

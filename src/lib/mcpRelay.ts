@@ -59,7 +59,7 @@ async function cleanup(room: string): Promise<void> {
 }
 
 /** Navegador: marca presença e retira os comandos pendentes (claim). */
-export async function simulatorPoll(room: string): Promise<{ id: string; action: string; args: Record<string, unknown> }[]> {
+export async function simulatorPoll(room: string): Promise<{ id: string; action: string; args: Record<string, unknown>; ageMs: number }[]> {
   await touchRoom(room, "simulator");
   void cleanup(room);
   const claimed = await db.delete(mcpRelayQueue)
@@ -69,7 +69,9 @@ export async function simulatorPoll(room: string): Promise<{ id: string; action:
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
     .map((r) => {
       const p = (r.payload ?? {}) as { action?: string; args?: Record<string, unknown> };
-      return { id: r.id, action: String(p.action ?? ""), args: p.args ?? {} };
+      // idade na fila: comando pendente de antes de spawn/input local
+      // é descartado no navegador (prioridade absoluta do jogador)
+      return { id: r.id, action: String(p.action ?? ""), args: p.args ?? {}, ageMs: Math.max(0, Date.now() - r.createdAt.getTime()) };
     })
     .filter((c) => c.action);
 }

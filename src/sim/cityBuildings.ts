@@ -8,7 +8,7 @@ import type { FX } from "./fx";
 import type { Scars } from "./scars";
 import {
   OSM_BUILDING_RESPAWN_MS, OSM_CELL_M, OSM_MAX_ACTIVE, OSM_SPAWN_RADIUS_M,
-  buildingCapsules, buildingDisplayName, buildingHp, buildingState, cellOf,
+  airportDetailCoverage, buildingCapsules, buildingDisplayName, buildingHp, buildingState, cellOf,
   hash01, localRingMetrics, lodVisibleByAltitude, ringAreaCentroid,
   selectLod, simplifyRing, wallColor,
   type LocalPoint, type OsmFootprint,
@@ -217,7 +217,8 @@ export class CityBuildings {
               // fachada de aeroporto detalhado: painéis claros, faixa de
               // vidro envidraçada com montantes a cada 1,8 m, embasamento
               float mullion = step(fract(vFacade.x / 1.8), 0.07);
-              float band = smoothstep(2.6, 3.4, vFacade.y);
+              float band = smoothstep(2.6, 3.4, vFacade.y)
+                         * (1.0 - smoothstep(10.5, 12.5, vFacade.y));
               vec3 glass = mix(vec3(0.05, 0.10, 0.16), vec3(0.20, 0.32, 0.42),
                                step(0.7, osmHash12(vec2(floor(vFacade.x / 1.8), floor(vFacade.y / 3.1)))));
               diffuseColor.rgb = mix(diffuseColor.rgb * 0.72, diffuseColor.rgb, smoothstep(0.0, 2.6, vFacade.y));
@@ -244,7 +245,7 @@ export class CityBuildings {
             // muitos minutos seguidos, fade de ~3 s. Nada de pisca-pisca.
             if ((vFacade.w < 0.5 || (vFacade.w > 2.5 && vFacade.w < 3.5)) && uNight > 0.01) {
               vec4 win = osmWindow();
-              float occupancy = vFacade.w > 2.5 ? mix(0.12, 0.22, osmHash12(vec2(vFacade.z * 7.1, 9.3))) : mix(0.05, 0.14, osmHash12(vec2(vFacade.z * 13.7, 4.2))); // terminal aceso à noite
+              float occupancy = vFacade.w > 2.5 ? mix(0.24, 0.36, osmHash12(vec2(vFacade.z * 7.1, 9.3))) : mix(0.05, 0.14, osmHash12(vec2(vFacade.z * 13.7, 4.2))); // saguão aceso à noite, sem excesso
               float period = mix(2400.0, 4800.0, win.w); // 40–80 min
               float phase = fract(uTime / period + win.y);
               float fade = 3.0 / period;
@@ -275,6 +276,14 @@ export class CityBuildings {
     let n = 0;
     for (const a of this.active.values()) if (a.p.detail) n++;
     return n;
+  }
+  /** cobertura real do aeroporto detalhado: reserva procedural só
+   *  some quando terminal+hangares OSM estão ativos de verdade */
+  get detailCoverage() {
+    return airportDetailCoverage([...this.active.values()].map((a) => ({
+      detail: a.p.detail, alive: a.dmg.alive, areaM2: a.p.areaM2,
+      kind: a.p.fp.kind, name: a.p.fp.name,
+    })));
   }
   get cellCount() { return this.cells.size; }
 
@@ -468,11 +477,11 @@ export class CityBuildings {
     }
     const chosen = selectLod(cands, this.radiusM, this.maxActive);
     const chosenIds = new Set(chosen.map((p) => p.fp.id));
-    let diff = 0;
-    for (const id of chosenIds) if (!this.active.has(id)) diff++;
-    for (const id of this.active.keys()) if (!chosenIds.has(id)) diff++;
+    let diff = 0, detailDiff = 0;
+    for (const p of chosen) if (!this.active.has(p.fp.id)) { diff++; if (p.detail) detailDiff++; }
+    for (const [id, a] of this.active) if (!chosenIds.has(id)) { diff++; if (a.p.detail) detailDiff++; }
     this.dirtySelect = false;
-    if (!force && this.active.size && diff < 14) return; // mudança pequena: espera acumular
+    if (!force && this.active.size && diff < 14 && detailDiff === 0) return; // mudança pequena: espera acumular
     if (!chosen.length && !this.active.size) return;
     this.rebuild(chosen);
   }

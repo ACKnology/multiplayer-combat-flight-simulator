@@ -2144,6 +2144,37 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         >
           <Smartphone size={13} /> CONTROLES DE TELA
         </button>
+        {snap?.mcpControl && snap.mcpControl.mode !== "off" && (
+          <>
+            <div
+              data-testid="mcp-command-indicator"
+              title={snap.mcpControl.latched.length
+                ? `Canais travados pelo seu input local: ${snap.mcpControl.latched.join(", ")}. F8 libera o MCP.`
+                : "Quem está comandando a aeronave agora. Seu input local sempre vence o MCP."}
+              className={`flex min-h-[40px] shrink-0 items-center whitespace-nowrap rounded-xl border px-3 py-2 font-display text-[11px] font-bold tracking-widest backdrop-blur-md ${
+                snap.mcpControl.mode === "mcp"
+                  ? "border-violet-300/50 bg-violet-950/45 text-violet-100"
+                  : snap.mcpControl.mode === "paused"
+                    ? "border-amber-300/60 bg-amber-950/50 text-amber-100"
+                    : "border-emerald-300/50 bg-emerald-950/45 text-emerald-100"
+              }`}
+            >
+              COMANDO: {snap.mcpControl.mode === "mcp" ? "MCP"
+                : snap.mcpControl.mode === "paused" ? "VOCÊ · MCP PAUSADO"
+                : snap.mcpControl.mode === "shared" ? "VOCÊ + MCP" : "VOCÊ"}
+            </div>
+            <button
+              onClick={() => engineRef.current?.toggleMcpControl()}
+              className={topBtn(snap.mcpControl.mode === "paused" || snap.mcpControl.latched.length > 0)}
+              title={snap.mcpControl.mode === "mcp"
+                ? "Retomar o controle: pausa o controle MCP sem desconectar a telemetria (F8)"
+                : "Liberar o MCP: comandos novos voltam a valer (F8)"}
+              data-testid="mcp-toggle-control-btn"
+            >
+              <SatelliteDish size={12} /> {snap.mcpControl.mode === "mcp" ? "RETOMAR CONTROLE (F8)" : "LIBERAR MCP (F8)"}
+            </button>
+          </>
+        )}
         <button onClick={() => setShowHelp((v) => !v)} className={topBtn(showHelp)}><Keyboard size={12} /> AJUDA (H)</button>
       </div>
       ) : (
@@ -2183,6 +2214,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
+              ["F8", "MCP: retomar o controle (pausa o MCP, telemetria continua) / liberar o MCP — seu input local sempre vence o MCP na hora"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
               ["F7", "Silenciar SÓ o rádio/voz ATC (motor e ambiente continuam)"],
               ["Gavetinhas", "Arraste qualquer painel até a borda esquerda/direita: encaixa como gaveta com linguetinha; aperte a lingueta p/ deslizar, arraste p/ longe da borda p/ destacar/flutuar"],

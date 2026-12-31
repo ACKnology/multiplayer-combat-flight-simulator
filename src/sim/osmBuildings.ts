@@ -389,3 +389,29 @@ export function wallColor(id: number, kind: string): [number, number, number] {
   const v = 0.82 + hash01(id, 5) * 0.36;
   return [clamp(c[0] * v, 0, 1), clamp(c[1] * v, 0, 1), clamp(c[2] * v, 0, 1)];
 }
+
+/** Cobertura do aeroporto detalhado (Santos Dumont): a reserva
+ *  procedural (saguão/hangares do world.ts) só pode sumir quando o
+ *  OSM realmente trouxe terminal + hangares — não bastam 2 prédios
+ *  quaisquer da área (regressão 31/12: corredor operacional excluiu
+ *  terminal/hangares reais do OSM e 2 prédios vizinhos esconderam a
+ *  reserva; aeroporto ficou sem saguão e sem hangares). */
+export interface AirportDetailBuilding {
+  detail: boolean; alive: boolean; areaM2: number; kind: string; name: string;
+}
+export function airportDetailCoverage(buildings: AirportDetailBuilding[]): {
+  terminal: number; hangars: number; large: number; areaM2: number; ready: boolean;
+} {
+  let terminal = 0, hangars = 0, large = 0, areaM2 = 0;
+  for (const b of buildings) {
+    if (!b.detail || !b.alive) continue;
+    areaM2 += b.areaM2;
+    if (b.areaM2 >= 1200) large++;
+    const tag = `${b.kind} ${b.name}`.toLowerCase();
+    if (/transportation|terminal|aeroporto|airport/.test(tag) && b.areaM2 >= 800) terminal++;
+    if (/hangar/.test(tag) && b.areaM2 >= 500) hangars++;
+  }
+  const ready = (terminal >= 1 && hangars >= 2)
+    || (large >= 4 && areaM2 >= 9000 && terminal + hangars >= 2);
+  return { terminal, hangars, large, areaM2, ready };
+}

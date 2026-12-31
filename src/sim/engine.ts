@@ -64,6 +64,10 @@ import {
   OBSERVER_WX_CHECK_MS, type ObserverFix,
 } from "./atmosphere";
 import { CityBuildings } from "./cityBuildings";
+import {
+  createMcpArbitration, decideMcpCommand, localOverride, mcpCommandMode,
+  pauseMcp, releaseMcp, spawnBarrier, type McpChannel, type McpCommandMode,
+} from "./mcpArbitration";
 import { horizonDistanceM } from "./horizonOptics";
 import { localPrecipAt, type LocalPrecip } from "./wxField";
 import { applyCurvature, curvatureUniforms } from "./horizonRender";
@@ -134,6 +138,11 @@ export interface Snapshot {
   /** prédios destrutíveis do OpenStreetMap ligados + ativos no LOD */
   osmBuildings: boolean;
   osmBuildingsActive: number;
+  /** arbitragem local × MCP: quem comanda agora (indicador + botão F8) */
+  mcpControl: {
+    bridgeActive: boolean; paused: boolean; mode: McpCommandMode;
+    latched: McpChannel[]; autopilotOn: boolean;
+  };
   /** céu vivo (relógio astronômico + Lua física) ligado + fase atual */
   livingSky: boolean;
   moonIllumPct: number;
@@ -419,8 +428,14 @@ export class FlightEngine {
   private virtualFire = false;
   private virtualFlares = false;
   private virtualChaff = false;
-  /** MCP: leme virtual + piloto automático por alvos + log de rádio/eventos */
-  private virtualYaw = 0;
+  /** MCP: manche/manete PRÓPRIOS (separados do mobile — input local
+   *  cancela estes sem tocar nos controles de tela) + arbitragem */
+  private mcpStick = { pitch: 0, roll: 0, yaw: 0, active: false };
+  private mcpThrottle: number | null = null;
+  readonly mcpArb = createMcpArbitration();
+  /** OSM do aeroporto já provou cobertura (terminal+hangares): a
+   *  reserva procedural não volta a aparecer por LOD/distância */
+  private airportDetailReady = false;
   mcpAuto: { on: boolean; headingDeg: number | null; altitudeFt: number | null; speedKt: number | null; waypoint: { lat: number; lon: number } | null } =
     { on: false, headingDeg: null, altitudeFt: null, speedKt: null, waypoint: null };
   private mcpLog: { at: string; from: string; text: string; kind: string }[] = [];
@@ -1004,19 +1019,27 @@ export class FlightEngine {
         // (procedural desligado no world.ts) — só a pista continua fora,
         // e a torre procedural fica sem duplicata por perto.
         exclude: (x, z) => {
-          // corredor operacional livre: pista + taxiway paralela + saída/
-          // táxi de volta do NPC. Prédio OSM aqui = NPC nascendo/taxiando
-          // dentro/entre prédios e preso no fluxo de solo.
+          // corredor operacional livre SÓ nas superfícies que o NPC usa:
+          // faixa da pista, faixa da taxiway paralela e conectores.
+          // (A faixa larga pista→taxiway+55 excluía o terminal e os
+          // hangares REAIS do Santos Dumont, que ficam logo além da
+          // taxiway — regressão do saguão/hangares sumidos, 31/12.)
           const L = this.layout;
           const relX = x - L.thr.x, relZ = z - L.thr.z;
           const along = relX * L.dir.x + relZ * L.dir.z;
           const lat = relX * L.right.x + relZ * L.right.z;
           const outSign = Math.sign(L.out.dot(L.right)) || 1;
-          const taxiLat = outSign * (L.active.wid / 2 + 110);
-          const inCorridor = along > -260 && along < L.active.len + 260
-            && lat * outSign > -L.active.wid / 2 - 60
-            && lat * outSign < Math.abs(taxiLat) + 55;
-          if (inCorridor) return true;
+          const latOut = lat * outSign; // + p/ o lado do terminal
+          const taxiLat = L.active.wid / 2 + 110;
+          const inRunwayStrip = along > -140 && along < L.active.len + 140
+            && Math.abs(lat) < L.active.wid / 2 + 38;
+          const inTaxiwayStrip = along > -90 && along < L.active.len + 90
+            && Math.abs(latOut - taxiLat) < 27;
+          const connectorAlong = [0.05, 0.5, 0.95].some(
+            (f) => Math.abs(along - L.active.len * f) < 27);
+          const inConnector = connectorAlong
+            && latOut > L.active.wid / 2 - 6 && latOut < taxiLat + 27;
+          if (inRunwayStrip || inTaxiwayStrip || inConnector) return true;
           if (ap.icao === "SBRJ") {
             return !!insideRunway(L, x, z, 25)
               || Math.hypot(x - L.tower.x, z - L.tower.z) < 45;
@@ -1258,6 +1281,7 @@ export class FlightEngine {
     // QNH do altímetro: F3 −1 hPa · F4 +1 hPa (Shift = ±10); segurar repete
     if ((c === "F3" || c === "F4") && this.ready) {
       e.preventDefault();
+      this.localTakeover(["qnh"]);
       const step = (c === "F4" ? 1 : -1) * (e.shiftKey ? 10 : 1);
       const next = clampQnhSet(this.altimeterQnh + step);
       if (next !== this.altimeterQnh) {
@@ -1270,16 +1294,30 @@ export class FlightEngine {
     if (this.keys.has(c)) return;
     this.keys.add(c);
     if (!this.ready) return;
+    // F8: retomar controle / liberar MCP (telemetria nunca desconecta)
+    if (c === "F8") { e.preventDefault(); this.toggleMcpControl(); return; }
+    // prioridade absoluta do jogador: tecla local trava o canal do MCP
+    {
+      const stickKeys = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyQ", "KeyE", "Comma", "Period"];
+      if (stickKeys.includes(c)) this.localTakeover(["stick", "autopilot"]);
+      else if (c === "ShiftLeft" || c === "ShiftRight" || c === "ControlLeft" || c === "ControlRight") this.localTakeover(["throttle", "autopilot"]);
+      else if (c === "Backspace" || e.key === ";") this.localTakeover(["brake"]);
+      else if (c === "Insert" || c === "Home" || c === "PageUp" || c === "PageDown") this.localTakeover(["trim", "autopilot"]);
+      else if (c === "Space") this.localTakeover(["fire"]);
+      else if (c === "KeyZ" || c === "KeyX") this.localTakeover(["countermeasure"]);
+    }
     const say = (t: string) => this.opts.onRadio("SISTEMA", t, "system");
     // spoiler: suporta '/' em qualquer layout (ABNT2 IntlRo, US Slash, NumPad) ou tecla 9
     if (e.key === "/" || c === "Slash" || c === "IntlRo" || c === "NumpadDivide" || c === "Digit9") {
+      this.localTakeover(["spoiler"]);
       this.toggleSpoiler();
       return;
     }
     // declarar guerra / cessar-fogo: asterisco (teclado numérico ou Shift+8)
-    if (e.key === "*" || c === "NumpadMultiply") { e.preventDefault(); this.toggleWar(); return; }
+    if (e.key === "*" || c === "NumpadMultiply") { e.preventDefault(); this.localTakeover(["war"]); this.toggleWar(); return; }
     switch (c) {
       case "KeyG":
+        this.localTakeover(["gear"]);
         if (this.spec.fixedGear) say("O Cessna 172 tem trem de pouso fixo.");
         else if (this.onGroundNow && this.gear) say("Trem travado: peso sobre as rodas (WOW). Decole para recolher.");
         else {
@@ -1290,20 +1328,25 @@ export class FlightEngine {
           say(this.gear ? "Baixando trem de pouso…" : "Recolhendo trem de pouso…");
         }
         break;
-      case "KeyF": this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5; break;
+      case "KeyF": this.localTakeover(["flaps"]); this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5; break;
       case "F2":
       case "Semicolon": {
         e.preventDefault();
         if (this.crashed) break;
         if (!this.engineOn && this.fuel <= 0) { say("⚠ Sem combustível — motor não parte. Reabasteça no pátio."); break; }
+        // corte/partida local trava motor+manete+autopilot do MCP:
+        // desligado pelo jogador nunca reacende por comando MCP
+        this.localTakeover(["engine", "throttle", "autopilot"]);
         this.engineOn = !this.engineOn;
+        if (!this.engineOn) this.throttle = 0;
         say(this.engineOn
           ? "🔑 Partida do motor… aguardando spool até a marcha lenta. (F2/Ç corta)"
           : "🔑 Corte do motor — rotação caindo, sem empuxo. (F2/Ç dá partida)");
         break;
       }
-      case "KeyB": this.brake = !this.brake; break;
+      case "KeyB": this.localTakeover(["brake"]); this.brake = !this.brake; break;
       case "KeyC": {
+        this.localTakeover(["camera"]);
         if (this.followHex) {
           this.setFollowAdsb(null);
           break;
@@ -1323,21 +1366,21 @@ export class FlightEngine {
       case "Tab":
         this.toggleRudderCoupled();
         break;
-      case "Digit1": this.weapon = "cannon"; break;
-      case "Digit2": if (this.spec.loadout.bomb) this.weapon = "bomb"; break;
-      case "Digit3": if (this.spec.loadout.missileIR) this.weapon = "missileIR"; break;
-      case "Digit4": if (this.spec.loadout.missileRAD) this.weapon = "missileRAD"; break;
-      case "KeyN": this.toggleSpeedBrake(); break;
+      case "Digit1": this.localTakeover(["weapon"]); this.weapon = "cannon"; break;
+      case "Digit2": this.localTakeover(["weapon"]); if (this.spec.loadout.bomb) this.weapon = "bomb"; break;
+      case "Digit3": this.localTakeover(["weapon"]); if (this.spec.loadout.missileIR) this.weapon = "missileIR"; break;
+      case "Digit4": this.localTakeover(["weapon"]); if (this.spec.loadout.missileRAD) this.weapon = "missileRAD"; break;
+      case "KeyN": this.localTakeover(["speedBrake"]); this.toggleSpeedBrake(); break;
       case "F6": e.preventDefault(); this.toggleAntiIce(); break;
       case "KeyO":
         this.setMouseMode(!this.mouseMode);
         break;
       case "KeyU": this.toggleLiveTraffic(); break;
-      case "Digit5": this.toggleLight("nav"); break;
-      case "Digit6": this.toggleLight("beacon"); break;
-      case "Digit7": this.toggleLight("strobe"); break;
-      case "Digit8": this.toggleLight("landing"); break;
-      case "KeyL": this.toggleLight("cockpit"); break;
+      case "Digit5": this.localTakeover(["lights"]); this.toggleLight("nav"); break;
+      case "Digit6": this.localTakeover(["lights"]); this.toggleLight("beacon"); break;
+      case "Digit7": this.localTakeover(["lights"]); this.toggleLight("strobe"); break;
+      case "Digit8": this.localTakeover(["lights"]); this.toggleLight("landing"); break;
+      case "KeyL": this.localTakeover(["lights"]); this.toggleLight("cockpit"); break;
     }
   };
   /**
@@ -1374,6 +1417,9 @@ export class FlightEngine {
       // eixos relativos ao zero capturado ao acionar (não ao centro da tela)
       this.mouse.x = curve(clamp((e.clientX - this.mouseZero.x) / sc, -1, 1));
       this.mouse.y = curve(clamp((e.clientY - this.mouseZero.y) / sc, -1, 1));
+      if (Math.abs(this.mouse.x) > 0.08 || Math.abs(this.mouse.y) > 0.08) {
+        this.localTakeover(["stick", "autopilot"]);
+      }
       return;
     }
   };
@@ -1407,7 +1453,7 @@ export class FlightEngine {
       return;
     }
     if (this.mouseMode) {
-      if (e.button === 0) this.mouseFire = true;
+      if (e.button === 0) { this.mouseFire = true; this.localTakeover(["fire"]); }
       e.preventDefault();
       return;
     }
@@ -1441,6 +1487,8 @@ export class FlightEngine {
   private onWheel = (e: WheelEvent) => {
     if (this.mouseMode) {
       e.preventDefault();
+      this.localTakeover(["throttle", "autopilot"]);
+      this.virtualThrottle = null;
       this.throttle = clamp(this.throttle - Math.sign(e.deltaY) * 0.05, 0, 1);
       return;
     }
@@ -1464,8 +1512,43 @@ export class FlightEngine {
     Object.assign(this.clearance, c);
   }
 
+  // ---- arbitragem local × MCP (prioridade absoluta do jogador) ----
+  /** Ponte MCP ligada/desligada no hangar (indicador na tela). */
+  setMcpBridgeActive(on: boolean) { this.mcpArb.bridgeActive = on; }
+  get mcpControlEpoch() { return this.mcpArb.epoch; }
+  /** Input local num canal: trava o MCP nele e cancela o comando
+   *  MCP vigente (manche/manete/autopilot) na hora. */
+  private localTakeover(channels: McpChannel[]) {
+    localOverride(this.mcpArb, channels, Date.now());
+    if (channels.includes("stick") || channels.includes("autopilot")) {
+      this.mcpStick.active = false; this.mcpStick.pitch = 0; this.mcpStick.roll = 0; this.mcpStick.yaw = 0;
+      this.mcpAuto.on = false;
+    }
+    if (channels.includes("throttle") || channels.includes("engine") || channels.includes("autopilot")) {
+      this.mcpThrottle = null;
+      if (this.mcpAuto.on) this.mcpAuto.speedKt = null;
+    }
+    if (channels.includes("fire")) this.virtualFire = false;
+    if (channels.includes("countermeasure")) { this.virtualFlares = false; this.virtualChaff = false; }
+  }
+  /** Botão/tecla F8: se o MCP comanda, retoma (pausa o controle MCP,
+   *  telemetria continua); se travado/pausado, libera o MCP. */
+  toggleMcpControl() {
+    const a = this.mcpArb;
+    if (a.paused || a.latched.size) {
+      releaseMcp(a, Date.now());
+      this.opts.onRadio("SISTEMA", "🤖 MCP LIBERADO pelo jogador — comandos novos do MCP voltam a valer (pendentes velhos continuam descartados). F8 retoma o controle.", "system");
+    } else {
+      pauseMcp(a, Date.now());
+      this.mcpStick.active = false; this.mcpThrottle = null; this.mcpAuto.on = false;
+      this.virtualFire = false; this.virtualFlares = false; this.virtualChaff = false;
+      this.opts.onRadio("SISTEMA", "✋ VOCÊ RETOMOU O CONTROLE — controle MCP pausado (telemetria continua). F8 libera o MCP.", "system");
+    }
+  }
+
   /** Pausa/retoma a simulação (física, tráfego, relógio e áudio) mantendo o render ativo */
-  setPaused(p: boolean) {
+  setPaused(p: boolean, fromMcp = false) {
+    if (!fromMcp) this.localTakeover(["pause"]);
     if (this.paused === p) return;
     this.paused = p;
     if (this.audio) {
@@ -1526,6 +1609,7 @@ export class FlightEngine {
   // ---------- API dos controles virtuais (mobile) ----------
   /** Comando do manche virtual. pitch > 0 = puxar (nariz sobe); roll > 0 = rolar à direita. */
   setVirtualStick(pitch: number, roll: number) {
+    if (Math.abs(pitch) > 0.05 || Math.abs(roll) > 0.05) this.localTakeover(["stick", "autopilot"]);
     this.virtualStick.pitch = clamp(pitch, -1, 1);
     this.virtualStick.roll = clamp(roll, -1, 1);
     this.virtualStick.active = true;
@@ -1537,19 +1621,23 @@ export class FlightEngine {
   }
   /** Manete: 0 = mínimo, 1 = máximo (aplicada no próximo quadro). */
   setVirtualThrottle(v: number | null) {
+    if (v !== null) this.localTakeover(["throttle", "autopilot"]);
     this.virtualThrottle = v === null ? null : clamp(v, 0, 1);
   }
   setVirtualFire(on: boolean) {
+    if (on) this.localTakeover(["fire"]);
     this.virtualFire = on;
     if (on) this.initAudio();
   }
   setVirtualCountermeasure(kind: "flare" | "chaff", on: boolean) {
+    if (on) this.localTakeover(["countermeasure"]);
     if (kind === "flare") this.virtualFlares = on;
     else this.virtualChaff = on;
     if (on) this.initAudio();
   }
   /** Seleção de armamento por botão (valida a disponibilidade na aeronave). */
   setWeapon(w: WeaponKind) {
+    this.localTakeover(["weapon"]);
     if (w === "cannon" && this.spec.loadout.cannon === 0) return;
     if (w === "bomb" && this.spec.loadout.bomb === 0) return;
     if (w === "missileIR" && this.spec.loadout.missileIR === 0) return;
@@ -1558,10 +1646,12 @@ export class FlightEngine {
   }
   /** Disparo único (toque no botão de tiro). */
   fireVirtualOnce() {
+    this.localTakeover(["fire", "weapon"]);
     if (this.weapon === "cannon") return; // canhão é contínuo
     this.fireOnce();
   }
   toggleGearVirtual() {
+    this.localTakeover(["gear"]);
     if (this.spec.fixedGear) return;
     if (this.onGroundNow && this.gear) return;
     this.gear = !this.gear;
@@ -1570,14 +1660,17 @@ export class FlightEngine {
     this.audio?.playGearMove(this.gear);
   }
   cycleFlapsVirtual() {
+    this.localTakeover(["flaps"]);
     this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5;
   }
   toggleBrakeVirtual() {
+    this.localTakeover(["brake"]);
     this.brake = !this.brake;
   }
 
   /** Ciclo de câmera exposto aos botões virtuais (mobile). */
   cycleCamera() {
+    this.localTakeover(["camera"]);
     if (this.followHex) {
       this.setFollowAdsb(null);
       return;
@@ -1588,7 +1681,8 @@ export class FlightEngine {
   }
 
   /** Luzes externas pelo painel ou pelas teclas 5-8 (mesmo estado). */
-  toggleLight(key: keyof FlightEngine["lights"]) {
+  toggleLight(key: keyof FlightEngine["lights"], fromMcp = false) {
+    if (!fromMcp) this.localTakeover(["lights"]);
     this.lights[key] = !this.lights[key];
     const on = this.lights[key];
     const msg = {
@@ -1601,7 +1695,8 @@ export class FlightEngine {
     this.opts.onRadio("SISTEMA", msg, "system");
   }
 
-  toggleSpeedBrake() {
+  toggleSpeedBrake(fromMcp = false) {
+    if (!fromMcp) this.localTakeover(["speedBrake"]);
     this.speedBrake = !this.speedBrake;
     this.initAudio();
     this.audio?.playSpoiler(this.speedBrake);
@@ -1610,7 +1705,8 @@ export class FlightEngine {
       "system");
   }
 
-  toggleSpoiler() {
+  toggleSpoiler(fromMcp = false) {
+    if (!fromMcp) this.localTakeover(["spoiler"]);
     this.spoiler = !this.spoiler;
     this.initAudio();
     this.audio?.playSpoiler(this.spoiler);
@@ -1637,7 +1733,8 @@ export class FlightEngine {
   /** Declarar guerra / cessar-fogo (tecla * ou clique no indicador do HUD).
    *  Em paz os SAMs não rastreiam nem disparam; em guerra, engajam normalmente
    *  (ainda sem atirar com o jogador no solo). Renascer volta à paz. */
-  toggleWar() {
+  toggleWar(fromMcp = false) {
+    if (!fromMcp) this.localTakeover(["war"]);
     if (this.crashed) return;
     this.warDeclared = !this.warDeclared;
     // em guerra NENHUM dano do cenário se recupera (prédios, pista,
@@ -1761,6 +1858,7 @@ export class FlightEngine {
    *  atual exato. Em modo procedural não há pegada real (cidade própria). */
   setOsmBuildings(on: boolean) {
     this.osmBuildingsOn = on;
+    if (!on) this.airportDetailReady = false; // reserva procedural volta
     this.cityBuildings?.setEnabled(on);
   }
 
@@ -3053,10 +3151,20 @@ export class FlightEngine {
     this.quat.setFromAxisAngle(UP, yaw);
     this.throttle = 0;
     this.eng = 0;
-    this.engineOn = true;
-    this.rpm = 0.18;
+    // spawn limpa pendentes MCP e não reaplica comando velho; se o
+    // jogador desligou o motor (canal travado), nasce desligado —
+    // nunca reacende por comando pendente (relato do Chris)
+    spawnBarrier(this.mcpArb, Date.now());
+    this.mcpStick.active = false; this.mcpStick.pitch = 0; this.mcpStick.roll = 0; this.mcpStick.yaw = 0;
+    this.mcpThrottle = null;
+    this.mcpAuto.on = false; this.mcpAuto.speedKt = null;
+    this.virtualFire = false; this.virtualFlares = false; this.virtualChaff = false;
+    this.keys.clear(); this.brakeKeyCode = null;
+    const engineLatchedOff = this.mcpArb.latched.has("engine") && !this.engineOn;
+    this.engineOn = !engineLatchedOff;
+    this.rpm = this.engineOn ? 0.18 : 0;
     this.crashed = false;
-    this.audio?.setEngineDead(false); // renasceu: turbina volta no idle
+    this.audio?.setEngineDead(!this.engineOn); // renasceu: idle, salvo corte do jogador
     // proteção curta: evita colisão imediata caso outra aeronave chegue perto
     this.spawnProtectUntil = performance.now() + 4000;
     this.missileGrace = true;
@@ -3360,9 +3468,16 @@ export class FlightEngine {
       pitchIn += this.virtualStick.pitch;
       rollIn += this.virtualStick.roll;
     }
+    const localStickActive = Math.abs(pitchIn) > 0.02 || Math.abs(rollIn) > 0.02 || rawYaw !== 0;
+    const mcpCanFly = !this.mcpArb.paused && !this.mcpArb.latched.has("stick")
+      && !this.mcpArb.latched.has("autopilot") && !localStickActive;
+    if (mcpCanFly && this.mcpStick.active) {
+      pitchIn = this.mcpStick.pitch;
+      rollIn = this.mcpStick.roll;
+    }
     // MCP piloto automático: alvos de proa/altitude/velocidade/waypoint
     // viram manche+manete (a IA externa navega; a física continua a mesma)
-    if (this.mcpAuto.on && !this.crashed) {
+    if (this.mcpAuto.on && mcpCanFly && !this.crashed) {
       const fwdA = this.forward();
       let hdgA = (Math.atan2(fwdA.x, -fwdA.z) * 180) / Math.PI; if (hdgA < 0) hdgA += 360;
       let targetHdg = this.mcpAuto.headingDeg;
@@ -3384,23 +3499,36 @@ export class FlightEngine {
         const desiredVs = clamp((this.mcpAuto.altitudeFt - altFtA) * 4, -1800, 1800);
         pitchIn = clamp((desiredVs - this.vel.y * 196.85) / 2200, -0.7, 0.7);
       }
-      if (this.mcpAuto.speedKt !== null) {
+      if (this.mcpAuto.speedKt !== null && !this.mcpArb.latched.has("throttle")) {
         const gsKtA = this.vel.length() * KTS;
-        this.virtualThrottle = clamp(this.throttle + (this.mcpAuto.speedKt - gsKtA) / 220, 0, 1);
+        this.mcpThrottle = clamp(this.throttle + (this.mcpAuto.speedKt - gsKtA) / 220, 0, 1);
       }
     }
     pitchIn = clamp(pitchIn, -1, 1);
     rollIn = clamp(rollIn, -1, 1);
-    const yawIn = clamp(rawYaw + this.virtualYaw + (this.rudderCoupled ? rollIn * 0.45 : 0), -1, 1);
+    const yawIn = clamp(rawYaw + (mcpCanFly && this.mcpStick.active ? this.mcpStick.yaw : 0)
+      + (this.rudderCoupled ? rollIn * 0.45 : 0), -1, 1);
     const rate = Math.min(1, 7 * dt);
     this.ctl.pitch += (pitchIn - this.ctl.pitch) * rate;
     this.ctl.roll += (rollIn - this.ctl.roll) * rate;
     this.ctl.yaw += (yawIn - this.ctl.yaw) * rate;
-    if (k.has("ShiftLeft") || k.has("ShiftRight")) this.throttle = Math.min(1, this.throttle + 0.45 * dt);
     const ctrl = k.has("ControlLeft") || k.has("ControlRight");
-    if (ctrl) this.throttle = Math.max(0, this.throttle - 0.45 * dt);
-    // manete virtual: autoridade direta sobre a potência
-    if (this.virtualThrottle !== null) this.throttle = this.virtualThrottle;
+    const localThrottleActive = k.has("ShiftLeft") || k.has("ShiftRight") || ctrl;
+    if (!localThrottleActive && !this.mcpArb.paused && !this.mcpArb.latched.has("throttle")
+      && this.mcpThrottle !== null) {
+      this.throttle = this.mcpThrottle; // manete MCP (só sem input local)
+    } else if (!localThrottleActive && this.virtualThrottle !== null) {
+      this.throttle = this.virtualThrottle; // manete de tela (mobile)
+    }
+    // manete local por último: vence MCP/mobile no mesmo quadro
+    if (k.has("ShiftLeft") || k.has("ShiftRight")) {
+      this.virtualThrottle = null;
+      this.throttle = Math.min(1, this.throttle + 0.45 * dt);
+    }
+    if (ctrl) {
+      this.virtualThrottle = null;
+      this.throttle = Math.max(0, this.throttle - 0.45 * dt);
+    }
     const brakeHeld = k.has("Backspace") || (ctrl && this.throttle < 0.08);
     // freio progressivo: segurar ; aperta paulatinamente (~1,8 s até o máximo),
     // soltar alivia paulatinamente (~1,2 s)
@@ -5444,12 +5572,15 @@ export class FlightEngine {
       dt, this.followHex ? (this.live?.getFollowView(this.followHex)?.pos ?? this.pos) : this.pos,
       gAgl, this.world.state.dark, t,
     );
-    // Santos Dumont: reserva procedural some só quando o terminal/
-    // hangares OSM detalhado já estão ativos (sem aeroporto pelado
-    // esperando o Overpass, sem duplicata depois que ele chega)
+    // Santos Dumont: reserva procedural (saguão/hangares elegantes,
+    // acesos à noite) some SÓ quando o OSM provar cobertura real de
+    // terminal+hangares — 2 prédios quaisquer não bastam (regressão
+    // 31/12). Uma vez provada, não volta por LOD/distância.
     if (this.opts.airport.icao === "SBRJ") {
-      this.world.setAirportFallbackVisible(!this.cityBuildings || !this.osmBuildingsOn
-        || this.cityBuildings.detailActiveCount < 2);
+      if (this.osmBuildingsOn && this.cityBuildings?.detailCoverage.ready) {
+        this.airportDetailReady = true;
+      }
+      this.world.setAirportFallbackVisible(!this.airportDetailReady);
     }
     this.fx.update(dt);
     this.updateCamera(dt, t);
@@ -5693,6 +5824,11 @@ export class FlightEngine {
       geometryCollision: this.geometryCollisionOn,
       osmBuildings: this.osmBuildingsOn,
       osmBuildingsActive: this.cityBuildings?.activeCount ?? 0,
+      mcpControl: {
+        bridgeActive: this.mcpArb.bridgeActive, paused: this.mcpArb.paused,
+        mode: mcpCommandMode(this.mcpArb, this.mcpAuto.on, this.mcpStick.active),
+        latched: [...this.mcpArb.latched], autopilotOn: this.mcpAuto.on,
+      },
       livingSky: this.livingSkyOn,
       moonIllumPct: Math.round(this.world.skyState().moonIllum * 100),
       moonPhase: this.world.skyState().moonPhase,
@@ -5805,6 +5941,11 @@ export class FlightEngine {
         controls: { ...this.ctl, trimPilot: this.trimPilot, throttle: this.throttle, eng: this.eng },
         omegaRadS: { ...this.omega }, windMs: { x: this.windVec.x, y: this.windVec.y, z: this.windVec.z },
         clearance: this.clearance, autopilot: this.mcpAuto,
+        control: {
+          mode: mcpCommandMode(this.mcpArb, this.mcpAuto.on, this.mcpStick.active),
+          paused: this.mcpArb.paused, latched: [...this.mcpArb.latched],
+          note: "jogador local tem prioridade absoluta; canal travado só libera com F8/botão",
+        },
         partDamage: this.partDmg, envDamage: this.envState, envHazard: this.envHazard,
         telemetry: snap,
       },
@@ -5848,15 +5989,26 @@ export class FlightEngine {
     };
   }
 
-  /** Controle completo via MCP (pilotagem, armas, ATC, tráfego, simulação). */
-  mcpControl(action: string, a: Record<string, unknown> = {}): { ok: boolean; message: string } {
+  /** Controle via MCP (pilotagem, armas, ATC, tráfego, simulação) —
+   *  SEMPRE atrás da arbitragem: jogador local vence, pendente velho
+   *  morre, pausa bloqueia controle (telemetria continua). */
+  mcpControl(
+    action: string, a: Record<string, unknown> = {},
+    meta: { queuedAtMs?: number } = {},
+  ): { ok: boolean; message: string } {
+    const decision = decideMcpCommand(this.mcpArb, action, meta.queuedAtMs, Date.now());
+    if (!decision.allowed) return { ok: false, message: decision.reason };
+    this.mcpArb.lastMcpAt = Date.now();
     const num = (k: string, d = 0) => (typeof a[k] === "number" && Number.isFinite(a[k] as number) ? (a[k] as number) : d);
     const bool = (k: string, d = false) => (typeof a[k] === "boolean" ? (a[k] as boolean) : d);
     const str = (k: string, d = "") => (typeof a[k] === "string" ? (a[k] as string) : d);
     switch (action) {
-      case "stick": this.mcpAuto.on = false; this.setVirtualStick(num("pitch"), num("roll")); this.virtualYaw = clamp(num("yaw"), -1, 1); break;
-      case "release_stick": this.releaseVirtualStick(); this.virtualYaw = 0; break;
-      case "throttle": this.setVirtualThrottle(a.value === null ? null : clamp(num("value"), 0, 1)); break;
+      case "stick":
+        this.mcpAuto.on = false;
+        this.mcpStick = { pitch: clamp(num("pitch"), -1, 1), roll: clamp(num("roll"), -1, 1), yaw: clamp(num("yaw"), -1, 1), active: true };
+        break;
+      case "release_stick": this.mcpStick.active = false; this.mcpStick.yaw = 0; break;
+      case "throttle": this.mcpThrottle = a.value === null ? null : clamp(num("value"), 0, 1); break;
       case "autopilot":
         this.mcpAuto = {
           on: bool("on", true),
@@ -5867,24 +6019,50 @@ export class FlightEngine {
             ? (a.waypoint as { lat: number; lon: number })
             : a.waypoint === null ? null : this.mcpAuto.waypoint,
         };
-        if (!this.mcpAuto.on) { this.releaseVirtualStick(); this.setVirtualThrottle(null); }
+        if (!this.mcpAuto.on) { this.mcpStick.active = false; this.mcpThrottle = null; }
         break;
-      case "gear": { const want = bool("down", !this.gear); if (want !== this.gear) this.toggleGearVirtual(); break; }
+      case "gear": {
+        const want = bool("down", !this.gear);
+        if (want !== this.gear && !this.spec.fixedGear && !(this.onGroundNow && this.gear)) {
+          this.gear = want; this.gearPrevMoving = true; this.gearWarned.clear();
+          this.audio?.playGearMove(this.gear);
+        }
+        break;
+      }
       case "flaps": this.flaps = clamp(num("value"), 0, 1); break;
       case "brake": this.brake = bool("on", !this.brake); break;
-      case "engine": this.engineOn = bool("on", !this.engineOn); break;
+      case "engine": {
+        const on = bool("on", !this.engineOn);
+        if (on && this.fuel <= 0) return { ok: false, message: "sem combustível — motor não parte" };
+        this.engineOn = on;
+        if (!on) { this.throttle = 0; this.mcpThrottle = null; }
+        break;
+      }
       case "trim": this.trimPilot = clamp(num("value"), -1, 1); break;
-      case "spoiler": if (bool("on", !this.spoiler) !== this.spoiler) this.toggleSpoiler(); break;
-      case "speed_brake": if (bool("on", !this.speedBrake) !== this.speedBrake) this.toggleSpeedBrake(); break;
-      case "weapon": this.setWeapon(str("weapon", "cannon") as WeaponKind); break;
-      case "fire": this.setVirtualFire(bool("on", true)); if (!bool("on", true)) this.setVirtualFire(false); break;
-      case "fire_once": this.fireVirtualOnce(); break;
-      case "countermeasure": this.setVirtualCountermeasure(str("kind", "flare") as "flare" | "chaff", bool("on", true)); break;
-      case "war": if (bool("declared", !this.warDeclared) !== this.warDeclared) this.toggleWar(); break;
+      case "spoiler": if (bool("on", !this.spoiler) !== this.spoiler) this.toggleSpoiler(true); break;
+      case "speed_brake": if (bool("on", !this.speedBrake) !== this.speedBrake) this.toggleSpeedBrake(true); break;
+      case "weapon": {
+        const w = str("weapon", "cannon") as WeaponKind;
+        if (w === "cannon" && this.spec.loadout.cannon === 0) break;
+        if (w === "bomb" && this.spec.loadout.bomb === 0) break;
+        if (w === "missileIR" && this.spec.loadout.missileIR === 0) break;
+        if (w === "missileRAD" && this.spec.loadout.missileRAD === 0) break;
+        this.weapon = w;
+        break;
+      }
+      case "fire": this.virtualFire = bool("on", true); if (this.virtualFire) this.initAudio(); break;
+      case "fire_once": if (this.weapon !== "cannon") this.fireOnce(); break;
+      case "countermeasure": {
+        const on = bool("on", true);
+        if (str("kind", "flare") === "flare") this.virtualFlares = on; else this.virtualChaff = on;
+        if (on) this.initAudio();
+        break;
+      }
+      case "war": if (bool("declared", !this.warDeclared) !== this.warDeclared) this.toggleWar(true); break;
       case "camera": this.cameraMode = str("mode", "chase") as CameraMode; break;
-      case "lights": this.toggleLight(str("light", "nav") as keyof FlightEngine["lights"]); break;
+      case "lights": this.toggleLight(str("light", "nav") as keyof FlightEngine["lights"], true); break;
       case "respawn": this.respawn(); break;
-      case "pause": this.setPaused(bool("on", true)); break;
+      case "pause": this.setPaused(bool("on", true), true); break;
       case "time_scale": this.setTimeScale(clamp(num("value", 1), 0.1, 16)); break;
       case "shift_time": this.shiftTime(num("hours")); break;
       case "qnh": this.altimeterQnh = clampQnhSet(num("hpa", 1013)); break;

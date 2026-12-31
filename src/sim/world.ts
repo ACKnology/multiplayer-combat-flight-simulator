@@ -938,14 +938,44 @@ export function buildWorld(c: {
       roof.rotation.z = Math.PI / 2;
       roof.position.y = o.h;
       g.add(roof);
-      const door = new THREE.Mesh(new THREE.BoxGeometry(0.4, o.h * 0.85, o.d * 0.8), new THREE.MeshStandardMaterial({ color: 0x3b4148, metalness: 0.6, roughness: 0.4 }));
+      const doorMat = new THREE.MeshStandardMaterial({ color: 0x3b4148, metalness: 0.6, roughness: 0.4 });
+      const door = new THREE.Mesh(new THREE.BoxGeometry(0.4, o.h * 0.85, o.d * 0.8), doorMat);
       door.position.set(-o.w / 2, o.h * 0.43, 0);
       g.add(door);
+      // painéis do portão + faixa de janelas discreta nas laterais
+      // (acesa à noite pelo winMat, sem excesso de janela)
+      for (let i = -3; i <= 3; i++) {
+        const seam = new THREE.Mesh(new THREE.BoxGeometry(0.5, o.h * 0.85, 0.35), mat);
+        seam.position.set(-o.w / 2, o.h * 0.43, i * o.d * 0.11);
+        g.add(seam);
+      }
+      for (const side of [-1, 1]) {
+        const strip = new THREE.Mesh(new THREE.BoxGeometry(o.w * 0.82, 1.6, 0.3), winMat);
+        strip.position.set(0, o.h * 0.72, side * (o.d / 2 + 0.1));
+        g.add(strip);
+      }
     }
     if (o.glass) {
-      const band = new THREE.Mesh(new THREE.BoxGeometry(o.w + 0.3, o.h * 0.32, o.d + 0.3), winMat);
-      band.position.y = o.h * 0.6;
+      // saguão elegante: faixa de vidro única com montantes, platibanda
+      // e marquise — acesa à noite (winMat emissivo), sem grade de
+      // janelinhas (versão que o Chris preferiu)
+      const band = new THREE.Mesh(new THREE.BoxGeometry(o.w + 0.3, o.h * 0.34, o.d + 0.3), winMat);
+      band.position.y = o.h * 0.58;
       g.add(band);
+      const trimMat = new THREE.MeshStandardMaterial({ color: 0x596068, roughness: 0.55, metalness: 0.35 });
+      const parapet = new THREE.Mesh(new THREE.BoxGeometry(o.w + 1.6, 1.1, o.d + 1.6), trimMat);
+      parapet.position.y = o.h + 0.4;
+      g.add(parapet);
+      for (const side of [-1, 1]) {
+        const canopy = new THREE.Mesh(new THREE.BoxGeometry(o.w * 0.72, 0.5, 5.5), trimMat);
+        canopy.position.set(0, o.h * 0.34, side * (o.d / 2 + 2.6));
+        g.add(canopy);
+        for (let i = -4; i <= 4; i++) {
+          const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.45, o.h * 0.34, 0.4), trimMat);
+          mullion.position.set(i * o.w * 0.11, o.h * 0.58, side * (o.d / 2 + 0.25));
+          g.add(mullion);
+        }
+      }
     }
     o.extra?.(g);
     g.traverse((ob) => {
@@ -1503,7 +1533,7 @@ export function buildWorld(c: {
     lightMat.color.setScalar(THREE.MathUtils.lerp(0, 7, Math.min(1, dark * 1.6)));
     // azul quase roxo sem lavar: teto baixo de intensidade mantém a cor
     edgeMat.color.setScalar(THREE.MathUtils.lerp(0, 2.6, Math.min(1, dark * 1.6)));
-    winMat.emissiveIntensity = dark * 0.9;
+    winMat.emissiveIntensity = dark * 1.15;
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
     nightLights?.setDark(dark * (1 - 0.35 * over));

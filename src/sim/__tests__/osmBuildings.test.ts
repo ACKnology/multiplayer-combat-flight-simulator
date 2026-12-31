@@ -167,3 +167,23 @@ test("hash e cor de parede determinísticos", () => {
   };
   assert.equal(fp.heightM, 20);
 });
+
+test("cobertura do aeroporto: reserva só some com terminal+hangares OSM de verdade", async () => {
+  const { airportDetailCoverage } = await import("../osmBuildings");
+  const b = (kind: string, name: string, areaM2: number, detail = true, alive = true) =>
+    ({ kind, name, areaM2, detail, alive });
+  // regressão: 2 prédios quaisquer da área NÃO escondem a reserva
+  assert.equal(airportDetailCoverage([b("yes", "", 900), b("commercial", "Loja", 1500)]).ready, false);
+  // terminal sozinho também não (hangares continuariam sumidos)
+  assert.equal(airportDetailCoverage([b("transportation", "Terminal", 6000)]).ready, false);
+  // terminal + 2 hangares: cobertura real, reserva pode sumir
+  assert.equal(airportDetailCoverage([
+    b("transportation", "Terminal de Passageiros", 6000),
+    b("hangar", "Hangar 1", 2400), b("hangar", "Hangar 2", 2400),
+  ]).ready, true);
+  // prédio destruído/fora da área detalhada não conta
+  assert.equal(airportDetailCoverage([
+    b("transportation", "Terminal", 6000, true, false),
+    b("hangar", "Hangar 1", 2400), b("hangar", "Hangar 2", 2400, false),
+  ]).ready, false);
+});
