@@ -14,6 +14,16 @@ export interface NodeRef {
   occurrence: number;
 }
 
+/** Corte geométrico de UM mesh por um plano (malha de verdade, não só nó). */
+export interface MeshCutDef {
+  /** normal do plano no espaço LOCAL da geometria do mesh de origem */
+  normal: [number, number, number];
+  /** constante do plano: normal·p + constant = 0 (espaço local) */
+  constant: number;
+  /** nome do nó da segunda parte (a primeira usa `name`) */
+  nameB: string;
+}
+
 export interface SeparationDef {
   id: string;
   /** nome do nó novo, dado pelo usuário (aparece na hierarquia) */
@@ -22,6 +32,8 @@ export interface SeparationDef {
   sources: NodeRef[];
   /** onde o nó novo nasce; null = pai do primeiro mesh de origem */
   parent: NodeRef | null;
+  /** presente = cortar a malha do único mesh de origem em duas partes nomeadas */
+  cut?: MeshCutDef;
 }
 
 export const MAX_SEPARATIONS = 128;
@@ -57,6 +69,18 @@ function sanitizeRef(raw: unknown): NodeRef | null {
   return { name: o.name.slice(0, MAX_NAME), ancestors, occurrence };
 }
 
+function sanitizeCut(raw: unknown): MeshCutDef | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const o = raw as Record<string, unknown>;
+  const n = Array.isArray(o.normal) ? o.normal : [];
+  const normal = [0, 1, 2].map((i) => (typeof n[i] === "number" && Number.isFinite(n[i]) ? n[i] : 0)) as [number, number, number];
+  const len = Math.hypot(normal[0], normal[1], normal[2]);
+  if (len < 1e-9 || typeof o.constant !== "number" || !Number.isFinite(o.constant)) return undefined;
+  const nameB = typeof o.nameB === "string" ? o.nameB.trim().slice(0, MAX_NAME) : "";
+  if (!nameB) return undefined;
+  return { normal: [normal[0] / len, normal[1] / len, normal[2] / len], constant: o.constant / len, nameB };
+}
+
 /** Registros antigos (sem `separations`) e entradas inválidas viram lista vazia/parcial. */
 export function sanitizeSeparations(raw: unknown): SeparationDef[] {
   if (!Array.isArray(raw)) return [];
@@ -73,7 +97,7 @@ export function sanitizeSeparations(raw: unknown): SeparationDef[] {
     let id = typeof o.id === "string" && o.id ? o.id.slice(0, 80) : nextSeparationId();
     if (ids.has(id)) id = nextSeparationId();
     ids.add(id);
-    out.push({ id, name, sources, parent: sanitizeRef(o.parent) });
+    out.push({ id, name, sources, parent: sanitizeRef(o.parent), cut: sanitizeCut(o.cut) });
   }
   return out;
 }

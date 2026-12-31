@@ -44,7 +44,7 @@ import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
 import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
 import {
-  applySeparations, separateObjects, regroupSeparation, findSeparatedNode, nodeRefOf,
+  applySeparations, separateObjects, regroupSeparation, findSeparatedNode, nodeRefOf, cutMeshByPlane,
   allNodeNames, separationIdOf, sanitizeSeparations, uniqueSeparationName, nextSeparationId,
   type SeparationDef,
 } from "@/lib/aircraft/separation";
@@ -424,7 +424,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const separationsRef = useRef<SeparationDef[]>([]);
   separationsRef.current = separations;
   type IsoOp = {
-    kind: "separate" | "regroup" | "rename";
+    kind: "separate" | "regroup" | "rename" | "cut";
     def: SeparationDef;
     /** nome anterior (rename) p/ atualizar articulações e cancelar */
     oldName?: string;
@@ -452,6 +452,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   /** meshes marcados p/ separar juntos num mesmo nó novo */
   const [isoChecked, setIsoChecked] = useState<Set<string>>(new Set());
   const [isoMsg, setIsoMsg] = useState<string | null>(null);
+  /** corte de mesh: eixo do plano, posição % na caixa do mesh, nome da 2ª parte */
+  const [cutAxis, setCutAxis] = useState<"x" | "y" | "z">("x");
+  const [cutPos, setCutPos] = useState(50);
+  const [cutNameB, setCutNameB] = useState("");
 
 
   // ---------------- engine persistente (monta 1×) ----------------
@@ -2316,7 +2320,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     let list = [...separationsRef.current];
     const renames: { oldName: string; newName: string }[] = [];
     for (const op of iso.ops) {
-      if (op.kind === "separate") list = [...list.filter((d) => d.id !== op.def.id), op.def];
+      if (op.kind === "separate" || op.kind === "cut") list = [...list.filter((d) => d.id !== op.def.id), op.def];
       else if (op.kind === "regroup") list = list.filter((d) => d.id !== op.def.id);
       else if (op.kind === "rename") {
         list = list.map((d) => (d.id === op.def.id ? { ...d, name: op.def.name } : d));
@@ -2352,7 +2356,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     if (!e || !iso) return;
     let lastGroup: THREE.Object3D | null = null;
     if (save) {
-      const sepOps = iso.ops.filter((o) => o.kind === "separate");
+      const sepOps = iso.ops.filter((o) => o.kind === "separate" || o.kind === "cut");
       commitIsolation();
       const def = sepOps[sepOps.length - 1]?.def;
       if (def && e.model) lastGroup = findSeparatedNode(e.model, def);
@@ -2435,6 +2439,62 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
     if (!obj || obj === iso.root) { setIsoMsg("Clique num mesh (ou marque vários na lista) e dê o nome do nó novo."); return; }
     stageSeparate([obj], isoName, obj.parent ?? iso.root);
+  };
+
+  /**
+   * Corta o mesh selecionado DE VERDADE em duas partes (malha recortada
+   * pelo plano eixo+posição), gerando dois nós nomeados. Pendente e
+   * desfazível como as outras operações; o plano fica gravado na
+   * definição e o corte é refeito a cada carga do modelo.
+   */
+  const stageCut = () => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return;
+    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
+    const mesh = obj as THREE.Mesh | null;
+    if (!mesh?.isMesh || mesh === (iso.root as unknown)) {
+      setIsoMsg("Selecione um mesh (não um grupo) para cortar a malha em duas partes.");
+      return;
+    }
+    mesh.geometry.computeBoundingBox();
+    const bb = mesh.geometry.boundingBox;
+    if (!bb) return;
+    const axisIdx = cutAxis === "x" ? 0 : cutAxis === "y" ? 1 : 2;
+    const min = bb.min.getComponent(axisIdx);
+    const max = bb.max.getComponent(axisIdx);
+    if (max - min < 1e-9) { setIsoMsg("Este mesh não tem espessura nesse eixo para cortar."); return; }
+    const at = min + (max - min) * Math.min(0.98, Math.max(0.02, cutPos / 100));
+    const normal = new THREE.Vector3(axisIdx === 0 ? 1 : 0, axisIdx === 1 ? 1 : 0, axisIdx === 2 ? 1 : 0);
+    const plane = new THREE.Plane(normal, -at);
+    const taken = allNodeNames(e.model);
+    const nameA = uniqueSeparationName(isoName || `${mesh.name || "mesh"} parte A`, taken);
+    const nameB = uniqueSeparationName(cutNameB || `${mesh.name || "mesh"} parte B`, [...taken, nameA]);
+    const def: SeparationDef = {
+      id: nextSeparationId(),
+      name: nameA,
+      sources: [nodeRefOf(glbRootOf(e.model), mesh)],
+      parent: null,
+      cut: { normal: [normal.x, normal.y, normal.z], constant: -at, nameB },
+    };
+    const op: IsoOp = { kind: "cut", def, undo: () => undefined, redo: () => undefined };
+    const apply = () => {
+      const r = cutMeshByPlane(mesh, plane, def.name, nameB, def.id);
+      if (r) { op.undo = r.undo; selectNodeForce(r.groupA); }
+      return r;
+    };
+    if (!apply()) {
+      setIsoMsg("O plano não dividiu o mesh em duas partes (tente outra posição/eixo).");
+      return;
+    }
+    op.redo = () => { apply(); };
+    iso.ops.push(op);
+    iso.redoStack = [];
+    setIsoName("");
+    setCutNameB("");
+    setIsoMsg(`Mesh cortado em "${nameA}" + "${nameB}" (pendente). SALVAR grava; VOLTAR SEM SALVAR restaura o mesh original.`);
+    refreshTree();
+    bumpIso();
   };
 
   /** Desagrupar: cada filho direto vira um nó próprio nomeado (editável na lista). */
@@ -2783,6 +2843,31 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     DESAGRUPAR FILHOS
                   </button>
                 </div>
+                <div className="mb-2 rounded border border-red-900/60 bg-red-950/20 px-2 py-2">
+                  <div className="mb-1 text-[9px] font-black tracking-widest text-red-300">CORTAR O MESH EM DUAS PARTES</div>
+                  <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
+                    Recorta a malha do mesh selecionado pelo plano (eixo + posição). Nascem dois nós: o nome acima é a parte A; a parte B vai abaixo. A superfície do corte fica aberta.
+                  </div>
+                  <div className="mb-1.5 flex items-center gap-1.5">
+                    {(["x", "y", "z"] as const).map((ax) => (
+                      <button key={ax} onClick={() => setCutAxis(ax)} className={`rounded px-2 py-1 text-[9px] font-black ${cutAxis === ax ? "bg-red-500 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`} title={`Plano perpendicular ao eixo ${ax.toUpperCase()} do mesh`}>
+                        {ax.toUpperCase()}
+                      </button>
+                    ))}
+                    <input type="range" min={2} max={98} step={1} value={cutPos} onChange={(e) => setCutPos(Number(e.target.value))} className="min-w-0 flex-1 accent-red-400" aria-label="Posição do corte no mesh (%)" data-testid="iso-cut-pos" />
+                    <span className="shrink-0 font-mono text-[9px] text-slate-300">{cutPos}%</span>
+                  </div>
+                  <input
+                    value={cutNameB}
+                    onChange={(e) => setCutNameB(e.target.value)}
+                    placeholder="Nome da parte B (ex.: Ponta da asa)"
+                    className="mb-1.5 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-red-400"
+                    data-testid="iso-cut-name-b"
+                  />
+                  <button onClick={stageCut} className="w-full rounded bg-red-600 px-2 py-2 text-[10px] font-black tracking-widest text-white transition hover:bg-red-500" data-testid="iso-cut-btn" title="Corta a malha do mesh selecionado em duas partes nomeadas (pendente até SALVAR; desfazível)">
+                    ✂ CORTAR MESH
+                  </button>
+                </div>
                 <div className="mb-1 flex items-center justify-between">
                   <span className="text-[9px] font-bold tracking-widest text-slate-400">ELEMENTOS DO OBJETO ({isoRows.length})</span>
                   <span className="text-[8px] text-slate-600">☑ = separar juntos</span>
@@ -2826,9 +2911,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       {isoOps.map((op, i) => (
                         <div key={`${op.def.id}-${i}`} className="flex items-center gap-1.5 rounded border border-amber-800/50 bg-amber-950/30 px-2 py-1 text-[10px]">
                           <span className="shrink-0 rounded bg-amber-500/20 px-1 text-[8px] font-bold text-amber-300">
-                            {op.kind === "separate" ? "SEPARAR" : op.kind === "regroup" ? "REAGRUPAR" : "RENOMEAR"}
+                            {op.kind === "separate" ? "SEPARAR" : op.kind === "cut" ? "CORTAR" : op.kind === "regroup" ? "REAGRUPAR" : "RENOMEAR"}
                           </span>
-                          {op.kind === "separate" ? (
+                          {op.kind === "separate" || op.kind === "cut" ? (
                             <input
                               defaultValue={op.def.name}
                               className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-100 outline-none focus:border-amber-400"
@@ -2863,7 +2948,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                           <input
                             defaultValue={d.name}
                             className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-amber-400"
-                            title="Renomear o nó separado (Enter ou sair do campo; pendente até SALVAR)"
+                            title={d.cut ? `Corte de mesh: "${d.name}" + "${d.cut.nameB}"` : "Renomear o nó separado (Enter ou sair do campo; pendente até SALVAR)"}
                             onBlur={(e) => { stageRename(d, e.target.value); e.target.value = d.name; }}
                           />
                           <button onClick={() => stageRegroup(d)} className="shrink-0 rounded border border-slate-600 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-red-400 hover:text-red-300" title="Desfazer esta separação: os meshes voltam ao pai original (pendente até SALVAR)">
