@@ -88,6 +88,14 @@ export interface ArticulationDef {
    */
   rangeStart?: number;
   rangeEnd?: number;
+  /**
+   * Trilha de keyframes do MESMO nó numa única animação: ângulo (graus) em
+   * frações do curso do comando, interpolação linear entre pontos.
+   * Ex.: porta do trem fechada→aberta→fechada→aberta→fechada sincronizada
+   * ao curso do trem: [{0,0},{0.2,90},{0.45,0},{0.55,0},{0.8,90},{1,0}].
+   * Presente (≥2 pontos), manda no ângulo (neutro/ganho viram referência).
+   */
+  keyframes?: { at: number; value: number }[];
   confidence?: number;
   source?: "alias" | "manual" | "preset";
 }
@@ -289,6 +297,34 @@ export function rangeProgress(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd"
   return clamp((clamp(t, 0, 1) - start) / (end - start), 0, 1);
 }
 
+/** keyframes saneados: ordenados, at em 0..1 sem duplicar, ângulo limitado */
+export function sanitizeKeyframes(raw: unknown): { at: number; value: number }[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const pts = raw
+    .filter((k): k is { at: number; value: number } =>
+      !!k && typeof k === "object" && Number.isFinite((k as { at?: unknown }).at) && Number.isFinite((k as { value?: unknown }).value))
+    .map((k) => ({ at: clamp(k.at, 0, 1), value: clamp(k.value, -360, 360) }))
+    .sort((a, b) => a.at - b.at)
+    .filter((k, i, arr) => i === 0 || k.at > arr[i - 1].at + 1e-6)
+    .slice(0, 24);
+  return pts.length >= 2 ? pts : undefined;
+}
+
+/** ângulo da trilha de keyframes no curso t (0..1), interpolação linear */
+export function keyframeValue(d: Pick<ArticulationDef, "keyframes">, t: number): number | null {
+  const pts = sanitizeKeyframes(d.keyframes);
+  if (!pts) return null;
+  const x = clamp(t, 0, 1);
+  if (x <= pts[0].at) return pts[0].value;
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i].at) {
+      const a = pts[i - 1], b = pts[i];
+      return a.value + ((b.value - a.value) * (x - a.at)) / (b.at - a.at);
+    }
+  }
+  return pts[pts.length - 1].value;
+}
+
 /** comando do canal → curso 0..1 do acionamento */
 export function cmdToTravel(channel: LabChannel, cmd: number): number {
   return BIPOLAR_CHANNELS.includes(channel) ? clamp((cmd + 1) / 2, 0, 1) : clamp(cmd, 0, 1);
@@ -337,6 +373,7 @@ const cloneDef = (d: ArticulationDef): ArticulationDef => ({
   translate: d.translate
     ? { vector: [...d.translate.vector] as [number, number, number], distance: d.translate.distance }
     : undefined,
+  keyframes: d.keyframes ? d.keyframes.map((k) => ({ ...k })) : undefined,
 });
 
 /**
@@ -601,7 +638,10 @@ export class ArticulationEngine {
       const raw = (d.reverse ? -cmd : cmd) * d.gain + d.neutral;
       const lo = Math.min(d.min, d.max) + d.neutral;
       const hi = Math.max(d.min, d.max) + d.neutral;
-      const desired = clamp(raw, lo, hi);
+      // trilha de keyframes (porta do trem etc.): ângulo direto do curso,
+      // interpolado entre os pontos; sem trilha, o cálculo linear de sempre
+      const kf = keyframeValue(d, cmdToTravel(d.channel, cmd));
+      const desired = kf !== null ? clamp(kf, -360, 360) : clamp(raw, lo, hi);
       const k = d.slew > 0 ? 1 - Math.exp(-d.slew * dt) : 1;
       b.value = THREE.MathUtils.lerp(b.value, desired, k);
       this.applyValue(b, b.value);
@@ -686,21 +726,76 @@ const stores = (): { get(k: string): string | null; set(k: string, v: string): v
   },
 ];
 
-export function saveLabSession(cfg: LabConfig) {
+// Histórico da sessão salva: cada salvamento que muda a configuração guarda
+// a anterior (até 15), para voltar atrás DEPOIS de salvar. Restaurar também
+// guarda a atual no histórico — nada se perde.
+const HISTORY_KEY = (id: string) => `sbvs-lab-history:${id}`;
+const HISTORY_MAX = 15;
+export interface LabHistoryEntry { savedAt: number; cfg: LabConfig }
+
+function parseLabConfig(raw: string | null): LabConfig | null {
+  if (!raw) return null;
+  try {
+    const c = JSON.parse(raw) as LabConfig;
+    return c.version === 1 && Array.isArray(c.articulations) ? { ...c, separations: sanitizeSeparations(c.separations) } : null;
+  } catch { return null; }
+}
+const sameLabConfig = (a: LabConfig, b: LabConfig) =>
+  JSON.stringify({ ...a, updatedAt: 0 }) === JSON.stringify({ ...b, updatedAt: 0 });
+
+export function listLabSessionHistory(id: string): LabHistoryEntry[] {
+  const raw = stores().map((s) => s.get(HISTORY_KEY(id))).find((x) => x !== null) ?? mem.get(HISTORY_KEY(id)) ?? null;
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw) as LabHistoryEntry[];
+    return Array.isArray(arr)
+      ? arr.filter((e) => e && typeof e.savedAt === "number" && parseLabConfig(JSON.stringify(e.cfg))).slice(0, HISTORY_MAX)
+      : [];
+  } catch { return []; }
+}
+
+function writeLabHistory(id: string, entries: LabHistoryEntry[]) {
+  const raw = JSON.stringify(entries.slice(0, HISTORY_MAX));
+  for (const s of stores()) s.set(HISTORY_KEY(id), raw);
+  mem.set(HISTORY_KEY(id), raw);
+}
+
+function writeLabSession(cfg: LabConfig) {
   const raw = JSON.stringify(cfg);
   for (const s of stores()) s.set(KEY(cfg.aircraftId), raw);
   mem.set(KEY(cfg.aircraftId), raw);
 }
 
+export function saveLabSession(cfg: LabConfig) {
+  const prev = loadLabSession(cfg.aircraftId);
+  if (prev && !sameLabConfig(prev, cfg)) {
+    const entries = listLabSessionHistory(cfg.aircraftId)
+      .filter((e) => !(e.savedAt === (prev.updatedAt || 0) && sameLabConfig(e.cfg, prev)));
+    writeLabHistory(cfg.aircraftId, [{ savedAt: prev.updatedAt || Date.now(), cfg: prev }, ...entries]);
+  }
+  writeLabSession(cfg);
+}
+
+/** Restaura uma versão anterior da sessão; a atual entra no histórico. */
+export function restoreLabSessionHistory(id: string, savedAt: number): LabConfig | null {
+  const entries = listLabSessionHistory(id);
+  const entry = entries.find((e) => e.savedAt === savedAt);
+  if (!entry) return null;
+  const current = loadLabSession(id);
+  const rest = entries.filter((e) => e !== entry);
+  if (current && !sameLabConfig(current, entry.cfg)) {
+    writeLabHistory(id, [{ savedAt: current.updatedAt || Date.now(), cfg: current }, ...rest]);
+  } else {
+    writeLabHistory(id, rest);
+  }
+  const restored = { ...entry.cfg, aircraftId: id, updatedAt: Date.now() };
+  writeLabSession(restored);
+  return restored;
+}
+
 export function loadLabSession(id: string): LabConfig | null {
   const raw = stores().map((s) => s.get(KEY(id))).find((x) => x !== null) ?? mem.get(KEY(id)) ?? null;
-  if (!raw) return null;
-  try {
-    const c = JSON.parse(raw as string) as LabConfig;
-    return c.version === 1 && Array.isArray(c.articulations) ? { ...c, separations: sanitizeSeparations(c.separations) } : null;
-  } catch {
-    return null;
-  }
+  return parseLabConfig(raw);
 }
 
 export function clearLabSession(id: string) {

@@ -383,3 +383,52 @@ test("faixa no curso (keyframes): sequência 0–40 / 40–75 / 75–100, padrã
   e2.update(1, state({ gear: 0.5 }));
   assert.ok(Math.abs(e2.valueOf("a1") - 45) < 0.01);
 });
+
+test("MESMO objeto no keyframe inicial E no final: duas articulações, poses interpoladas por faixa", () => {
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const e = new ArticulationEngine(g);
+  // mesmo nó, mesmo canal: 1ª pose 0–40% (gira X 0→60°), 2ª pose 60–100% (gira Y 0→45°)
+  e.setDefs([
+    def(node, { id: "inicio", channel: "gear", axis: [1, 0, 0], gain: 60, min: 0, max: 60, rangeStart: 0, rangeEnd: 0.4 }),
+    def(node, { id: "final", channel: "gear", axis: [0, 1, 0], gain: 45, min: 0, max: 45, rangeStart: 0.6, rangeEnd: 1 }),
+  ]);
+  e.update(1, state({ gear: 0 }));
+  assert.deepEqual([e.valueOf("inicio"), e.valueOf("final")], [0, 0], "curso 0%: pose inicial");
+  e.update(1, state({ gear: 0.2 }));
+  assert.ok(Math.abs(e.valueOf("inicio") - 30) < 0.01 && e.valueOf("final") === 0, "20%: interpola a 1ª pose, 2ª parada");
+  e.update(1, state({ gear: 0.5 }));
+  assert.ok(Math.abs(e.valueOf("inicio") - 60) < 0.01 && e.valueOf("final") === 0, "50%: 1ª pose completa e segurada");
+  e.update(1, state({ gear: 0.8 }));
+  assert.ok(Math.abs(e.valueOf("inicio") - 60) < 0.01 && Math.abs(e.valueOf("final") - 22.5) < 0.01, "80%: interpola a pose final sobre a inicial");
+  e.update(1, state({ gear: 1 }));
+  assert.ok(Math.abs(e.valueOf("inicio") - 60) < 0.01 && Math.abs(e.valueOf("final") - 45) < 0.01, "100%: pose final completa");
+  e.dispose();
+});
+
+test("porta do trem: única animação fechada→aberta→fechada→aberta→fechada no curso do trem", async () => {
+  const { keyframeValue, sanitizeKeyframes } = await import("../articulation");
+  const door = { keyframes: [
+    { at: 0, value: 0 }, { at: 0.2, value: 90 }, { at: 0.45, value: 0 },
+    { at: 0.55, value: 0 }, { at: 0.8, value: 90 }, { at: 1, value: 0 },
+  ] };
+  assert.equal(keyframeValue(door, 0), 0, "fechada");
+  assert.equal(keyframeValue(door, 0.1), 45, "abrindo p/ o trem sair (interpola)");
+  assert.equal(keyframeValue(door, 0.2), 90, "aberta");
+  assert.equal(keyframeValue(door, 0.5), 0, "fechada com o trem fora");
+  assert.equal(keyframeValue(door, 0.8), 90, "abre p/ o trem entrar");
+  assert.equal(keyframeValue(door, 1), 0, "fechada no fim");
+  assert.equal(sanitizeKeyframes([{ at: 2, value: 999 }]), undefined, "ponto único não é trilha");
+  // no motor: mesmo nó/canal, sincronizado ao gear
+  const g = model();
+  const node = g.getObjectByName("Gear_Nose")!;
+  const e = new ArticulationEngine(g);
+  e.setDefs([def(node, { id: "porta", channel: "gear", axis: [0, 0, 1], gain: 0, min: 0, max: 0, keyframes: door.keyframes })]);
+  e.update(1, state({ gear: 0.2 }));
+  assert.ok(Math.abs(e.valueOf("porta") - 90) < 0.01);
+  e.update(1, state({ gear: 0.5 }));
+  assert.ok(Math.abs(e.valueOf("porta")) < 0.01);
+  e.update(1, state({ gear: 0.8 }));
+  assert.ok(Math.abs(e.valueOf("porta") - 90) < 0.01);
+  e.dispose();
+});

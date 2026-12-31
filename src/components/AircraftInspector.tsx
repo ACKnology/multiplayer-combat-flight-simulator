@@ -32,7 +32,11 @@ import {
 import AnimationLab from "./AnimationLab";
 import FilterableSelect from "./FilterableSelect";
 import CatalogPanel, { type ImportedConfig } from "./CatalogPanel";
-import { loadCatalog, refFromEntry, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
+import { loadCatalog, refFromEntry, listInspectorHistory, appendInspectorHistory, type CatalogEntryDto } from "@/lib/aircraft/catalog/client";
+import {
+  describeSnapshotDiff, groupHistoryByDay, snapshotKey, loadLocalHistory, appendLocalHistory,
+  type InspectorHistoryEntry,
+} from "@/lib/aircraft/inspectorHistory";
 import { createAircraftVisual } from "@/lib/aircraft/factory";
 import { detectManifestPoints } from "@/lib/aircraft/catalog/detectPoints";
 import { validateManifest, DEFAULT_LIGHT_DIRECTION, lightAimVector, lightModeOf, clampLightCone, sanitizeLightFields, clampLightIntensity, clampLightHalo, clampLightLens, sanitizeCockpit, sanitizeNodeOffset, COCKPIT_EYE_LIMIT, type ManifestCockpit, type ManifestEmitter, type ManifestLight, type LightKind, type LightMode, type Vec3 } from "@/lib/aircraft/catalog/manifest";
@@ -369,7 +373,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [matInfo, setMatInfo] = useState<{ name: string; type: string; color: string; metal: number | null; rough: number | null; opacity: number; transparent: boolean; slots: { slot: string; size: string }[] }[]>([]);
   const [localName, setLocalName] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat">("hier");
+  const [tab, setTab] = useState<"hier" | "mats" | "anims" | "lab" | "cat" | "hist">("hier");
   // catálogo persistente (GLB do banco + aeronaves novas) e fonte do display
   const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
   const [dbSource, setDbSource] = useState<"procedural" | "imported">(initialSource ?? "imported");
@@ -415,6 +419,16 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [clipLoop, setClipLoop] = useState(true);
   const [showPivots, setShowPivots] = useState(false);
   const [labMsg, setLabMsg] = useState<string | null>(null);
+  // histórico completo de alterações (banco + fallback local), por modelo
+  const [histEntries, setHistEntries] = useState<InspectorHistoryEntry[]>([]);
+  const [histMsg, setHistMsg] = useState<string | null>(null);
+  const [histBusy, setHistBusy] = useState(false);
+  /** ponto atual na lista (0 = mais recente); desfazer anda p/ trás, refazer p/ frente */
+  const [histPointer, setHistPointer] = useState(0);
+  const histLastKeyRef = useRef<string | null>(null);
+  const histLoadedForRef = useRef<string>("");
+  const histSuppressRef = useRef(false);
+  const pendingRestoreRef = useRef<ImportedConfig | null>(null);
   const [manualT, setManualT] = useState(0);
   void manualT;
 
@@ -1302,6 +1316,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       setClipIdx(saved.clip.idx);
     }
     if (saved) setLabMsg(`Configuração de sessão restaurada (${saved.articulations.length} articulações).`);
+    // restauração do histórico que exigiu recarregar o modelo (separações):
+    // aplica luzes/câmera/escala/orientação do ponto restaurado por cima
+    if (pendingRestoreRef.current) {
+      const cfg = pendingRestoreRef.current;
+      pendingRestoreRef.current = null;
+      applyConfigFields(cfg);
+    }
     else if (defs.length) setLabMsg(`${defs.length} articulações sugeridas por nome de nó — calibre eixos/sentidos no LABORATÓRIO.`);
   }
 
@@ -1445,6 +1466,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     setLabMsg(useInSim
       ? "Para usar na simulação, cadastre o GLB no Registry e abra esta aeronave pelo catálogo."
       : `Sessão salva: ${cfg.articulations.length} articulações (${id}).`);
+    window.setTimeout(() => void recordHistoryRef.current("salvar", "Sessão salva (poses/articulações)"), 0);
   };
   /** Miniatura (PRD 03): renderiza a vista atual sem auxiliares e recorta em 384×216 (WebP; PNG se o navegador não suportar). */
   const captureThumbnail = useCallback(async (): Promise<Blob | null> => {
@@ -1747,6 +1769,146 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     };
   }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, vehicleType, lights, exhausts, cockpit, matOverrides, calib, baseScale, importedConfig, orientation]);
 
+  /** Aplica os campos de uma configuração (histórico/importação) no estado atual. */
+  function applyConfigFields(cfg: ImportedConfig) {
+    if (cfg.lab?.articulations) {
+      setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
+      if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
+      setVehicleType(cfg.lab.vehicleType ?? "aircraft");
+    }
+    if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })));
+    if (cfg.exhausts) setExhausts(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })));
+    if (cfg.cockpit) { setCockpit(sanitizeCockpit(cfg.cockpit)); setEyeEstimate(null); }
+    if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
+    if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
+    if (cfg.orientation) {
+      orientationDirtyRef.current = false;
+      setOrientation(clampOrientation(cfg.orientation));
+      applyOrientationToModel(clampOrientation(cfg.orientation));
+    }
+    setImportedConfig(cfg);
+  }
+
+  // ---------------- histórico completo de alterações (banco + local) ----------------
+  const histModelKey = () => labSessionId || labSessionIdFromMode();
+  const currentConfigRef = useRef(currentConfig);
+  currentConfigRef.current = currentConfig;
+
+  /** Grava uma alteração no log (banco; fallback local se indisponível). */
+  const recordHistory = useCallback(async (
+    kind: string,
+    description: string,
+    snapshot?: Record<string, unknown>,
+    force = false,
+  ) => {
+    const modelKey = labSessionId || (mode === "local" ? `imported:${localName ?? "modelo"}` : selectedId);
+    if (!modelKey) return;
+    const snap = snapshot ?? (currentConfigRef.current() as unknown as Record<string, unknown>);
+    const key = snapshotKey(snap);
+    if (!force && histLastKeyRef.current === key) return;
+    histLastKeyRef.current = key;
+    const aircraftId = (snap.aircraftId as string) || selectedId || modelKey;
+    const localEntry: InspectorHistoryEntry = {
+      id: null, aircraftId, modelKey, kind, description, snapshot: snap,
+      createdAt: new Date().toISOString(), source: "local",
+    };
+    try {
+      const saved = await appendInspectorHistory(aircraftId, { modelKey, kind, description, snapshot: snap });
+      setHistEntries((list) => [saved, ...list.filter((e) => e.id !== saved.id)]);
+      setHistPointer(0);
+    } catch {
+      appendLocalHistory(localEntry);
+      setHistEntries((list) => [localEntry, ...list]);
+      setHistPointer(0);
+      setHistMsg("Histórico gravado localmente (banco/token admin indisponível) — nada se perdeu; ao salvar no catálogo com token, as próximas alterações vão para o banco.");
+    }
+  }, [labSessionId, mode, localName, selectedId]);
+  const recordHistoryRef = useRef(recordHistory);
+  recordHistoryRef.current = recordHistory;
+
+  /** Carrega o log do modelo ao abrir/trocar (banco + entradas só locais). */
+  useEffect(() => {
+    const modelKey = labSessionId;
+    if (!modelKey || histLoadedForRef.current === modelKey) return;
+    histLoadedForRef.current = modelKey;
+    let alive = true;
+    void (async () => {
+      const local = loadLocalHistory(modelKey);
+      let db: InspectorHistoryEntry[] = [];
+      try {
+        db = await listInspectorHistory(selectedId || modelKey, modelKey);
+      } catch { /* banco indisponível: fica o local */ }
+      if (!alive) return;
+      const seen = new Set(db.map((e) => `${e.createdAt}|${e.description}`));
+      const merged = [...db, ...local.filter((e) => !seen.has(`${e.createdAt}|${e.description}`))]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      setHistEntries(merged);
+      setHistPointer(0);
+      histLastKeyRef.current = merged[0] ? snapshotKey(merged[0].snapshot) : null;
+    })();
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [labSessionId]);
+
+  /** Registro automático: qualquer alteração de configuração entra no log. */
+  useEffect(() => {
+    if (!labSessionId || histLoadedForRef.current !== labSessionId || histSuppressRef.current) return;
+    const snap = currentConfig() as unknown as Record<string, unknown>;
+    const key = snapshotKey(snap);
+    if (histLastKeyRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      if (histSuppressRef.current) return;
+      const now = currentConfigRef.current() as unknown as Record<string, unknown>;
+      if (snapshotKey(now) === histLastKeyRef.current) return;
+      setHistEntries((list) => {
+        const desc = describeSnapshotDiff(list[0]?.snapshot ?? null, now) ?? "Configuração alterada";
+        void recordHistoryRef.current("alteracao", desc, now);
+        return list;
+      });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [currentConfig, labSessionId]);
+
+  /** Restaura qualquer ponto do histórico — cria nova entrada, nunca apaga. */
+  const restoreHistoryEntry = async (entry: InspectorHistoryEntry, pointerAfter: number) => {
+    if (histBusy) return;
+    setHistBusy(true);
+    histSuppressRef.current = true;
+    try {
+      const cfg = entry.snapshot as unknown as ImportedConfig;
+      const modelKey = histModelKey();
+      // sessão do laboratório volta junto (poses/separações ao recarregar)
+      if (cfg.lab) {
+        saveLabSession({
+          version: 1, aircraftId: modelKey, name: cfg.name ?? modelKey,
+          preset: cfg.lab.preset ?? "none", vehicleType: cfg.lab.vehicleType ?? "aircraft",
+          articulations: (cfg.lab.articulations ?? []).map((a) => ({ ...a, manual: null })),
+          separations: sanitizeSeparations(cfg.lab.separations),
+          clip: cfg.lab.clip ?? { idx: -1, speed: 1, loop: true },
+          updatedAt: Date.now(),
+        });
+      }
+      const sepsNow = JSON.stringify(separationsRef.current);
+      const sepsTarget = JSON.stringify(sanitizeSeparations(cfg.lab?.separations));
+      if (sepsNow !== sepsTarget) {
+        // separações/cortes só reaplicam limpos num modelo recarregado
+        pendingRestoreRef.current = cfg;
+        if (mode === "local" && sourceFilesRef.current?.length) await importLocal(sourceFilesRef.current);
+        else await loadRegistry();
+      } else {
+        applyConfigFields(cfg);
+      }
+      const when = new Date(entry.createdAt).toLocaleString("pt-BR");
+      await recordHistory("restauracao", `Restaurado ponto de ${when} — ${entry.description}`,
+        entry.snapshot, true);
+      setHistPointer(pointerAfter);
+      setHistMsg(`Ponto de ${when} restaurado. O histórico foi mantido inteiro — a restauração entrou como nova entrada. Confira e salve no catálogo para valer no voo.`);
+    } finally {
+      histSuppressRef.current = false;
+      setHistBusy(false);
+    }
+  };
+
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
     downloadBlob(new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" }), `config-${cfg.aircraftId}.json`);
@@ -1817,6 +1979,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       setImportedConfig(cfg);
       setConfigMsg(`Configuração aplicada: ${cfg.lab?.articulations.length ?? 0} articulações, ${cfg.lights?.length ?? 0} luzes, ${cfg.exhausts?.length ?? 0} exaustões${cfg.cockpit?.eye ? ", câmera do cockpit" : ""}${cfg.customSpec ? ", parâmetros da aeronave" : ""}. Confira no LABORATÓRIO e salve na aba CATÁLOGO.`);
       setTab("lab");
+      window.setTimeout(() => void recordHistoryRef.current("importacao", "Configuração lida do disco aplicada"), 0);
     } catch (err) {
       setConfigMsg(`Não foi possível ler a configuração: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -2535,9 +2698,15 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         if (op.oldName && op.oldName !== newName) renames.push({ oldName: op.oldName, newName });
       }
     }
+    const opsDesc = iso.ops.map((op) =>
+      op.kind === "cut" ? `Cortou mesh → "${op.def.name}" + "${op.def.cut?.nameB ?? "parte B"}"`
+      : op.kind === "separate" ? `Separou "${op.def.name}"${op.def.restName ? ` (restante: "${op.def.restName}")` : ""}`
+      : op.kind === "regroup" ? `Reagrupou "${op.def.name}"`
+      : `Renomeou "${op.oldName ?? ""}" → "${op.renamedTo ?? op.def.name}"`).join(" · ");
     iso.ops = [];
     iso.redoStack = [];
     setSeparations(list);
+    if (opsDesc) window.setTimeout(() => void recordHistoryRef.current("separacao", opsDesc), 0);
     separationsRef.current = list;
     // articulação presa ao nó renomeado acompanha o nome novo
     if (renames.length) {
@@ -3763,8 +3932,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             {(
               [
                 ["hier", "HIERARQUIA"], ["mats", `MATERIAIS (${matInfo.length})`],
-                ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`], ["cat", "CATÁLOGO"],
-              ] as ["hier" | "mats" | "anims" | "lab" | "cat", string][]
+                ["anims", `CLIPS (${clips.length})`], ["lab", `LABORATÓRIO (${lab.length})`], ["cat", "CATÁLOGO"], ["hist", "HISTÓRICO"],
+              ] as ["hier" | "mats" | "anims" | "lab" | "cat" | "hist", string][]
             ).map(([k, l]) => (
               <button key={k} onClick={() => { setTab(k); if (k === "lab") ensureEyeEstimate(); }} className={`flex-1 py-1.5 transition ${tab === k ? "bg-slate-800 text-amber-300" : "text-slate-500 hover:text-slate-300"}`}>{l}</button>
             ))}
@@ -3919,6 +4088,60 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     </label>
                   </div>
                 )}
+              </div>
+            )}
+
+            {tab === "hist" && (
+              <div data-testid="inspector-history">
+                <div className="mb-2 flex items-center gap-1.5">
+                  <button
+                    onClick={() => { const t = histEntries[histPointer + 1]; if (t) void restoreHistoryEntry(t, histPointer + 2); }}
+                    disabled={histBusy || histPointer + 1 >= histEntries.length}
+                    className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40"
+                    title="Voltar ao ponto anterior do histórico (mesmo depois de salvar; nada é apagado)"
+                  >↩ DESFAZER</button>
+                  <button
+                    onClick={() => { const t = histEntries[histPointer - 1]; if (t) void restoreHistoryEntry(t, histPointer); }}
+                    disabled={histBusy || histPointer <= 0}
+                    className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40"
+                    title="Refazer: avançar de novo no histórico"
+                  >↪ REFAZER</button>
+                </div>
+                <p className="mb-2 text-[8px] leading-3 text-slate-500">
+                  Todas as alterações deste modelo (separar/cortar/renomear, poses e keyframes, câmera do cockpit, luzes, escala…),
+                  gravadas no banco por data/hora. Restaurar qualquer ponto cria uma nova entrada — o histórico nunca é apagado.
+                  Depois de restaurar, salve na aba CATÁLOGO para valer no voo (lá também dá para voltar à versão anterior do GLB).
+                </p>
+                {histMsg && <div className="mb-2 rounded border border-emerald-700/60 bg-emerald-950/40 px-2 py-1.5 text-[9px] leading-4 text-emerald-200">{histMsg}</div>}
+                {!histEntries.length && <p className="text-[9px] text-slate-500">Nenhuma alteração registrada ainda para este modelo — mexa em qualquer coisa e ela entra aqui.</p>}
+                {groupHistoryByDay(histEntries).map((g) => (
+                  <div key={g.day} className="mb-2">
+                    <div className="mb-1 font-mono text-[9px] font-bold uppercase tracking-widest text-amber-300/90">{g.label}</div>
+                    <div className="space-y-1">
+                      {g.entries.map((e) => {
+                        const idx = histEntries.indexOf(e);
+                        return (
+                          <div key={`${e.id ?? "local"}-${e.createdAt}-${idx}`} className={`flex items-start gap-1.5 rounded border px-1.5 py-1 ${idx === histPointer ? "border-amber-500/60 bg-amber-500/10" : "border-slate-800 bg-slate-950/60"}`}>
+                            <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                              {new Date(e.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                            </span>
+                            <span className="min-w-0 flex-1 text-[9px] leading-3.5 text-slate-200">
+                              {e.description}
+                              {e.source === "local" && <span className="ml-1 rounded bg-slate-700/60 px-1 text-[8px] font-bold text-slate-300">local</span>}
+                              {idx === histPointer && <span className="ml-1 rounded bg-amber-500/25 px-1 text-[8px] font-bold text-amber-200">atual</span>}
+                            </span>
+                            <button
+                              onClick={() => void restoreHistoryEntry(e, idx + 1)}
+                              disabled={histBusy}
+                              className="shrink-0 rounded border border-sky-700 px-1.5 py-0.5 text-[8px] font-bold text-sky-300 transition enabled:hover:border-sky-400 disabled:opacity-40"
+                              title="Restaurar a configuração exatamente como estava neste ponto (cria nova entrada no histórico)"
+                            >RESTAURAR</button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
 

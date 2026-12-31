@@ -16,7 +16,7 @@
  *    do modelo, então os pontos acompanham a geometria. Quando `node` é informado,
  *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
  */
-import type { ArticulationDef, LabChannel, LabConfig } from "../articulation";
+import { sanitizeKeyframes, type ArticulationDef, type LabChannel, type LabConfig } from "../articulation";
 import { sanitizeSeparations } from "../separationDef";
 import type { CustomAircraftParams } from "@/sim/aircraft";
 export type { CustomAircraftParams };
@@ -503,6 +503,8 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
       if (rangeEnd !== o.rangeEnd) v.warn(`${path}.rangeEnd`, "fim da faixa fora do curso — ajustado ao limite");
     } else v.warn(`${path}.rangeEnd`, "fim da faixa inválido — ignorado, vale 100%");
   }
+  const keyframes = o.keyframes === undefined || o.keyframes === null ? undefined : sanitizeKeyframes(o.keyframes);
+  if (o.keyframes !== undefined && o.keyframes !== null && !keyframes) v.warn(`${path}.keyframes`, "trilha de keyframes inválida — ignorada, vale o cálculo linear");
   const source = o.source === undefined ? undefined : v.oneOf(o.source, `${path}.source`, ["alias", "manual", "preset"] as const);
   return {
     id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
@@ -510,6 +512,7 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
     pivot, autoPivot, enabled, manual: null,
     ...(rangeStart !== undefined ? { rangeStart } : {}),
     ...(rangeEnd !== undefined ? { rangeEnd } : {}),
+    ...(keyframes ? { keyframes } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
     ...(source ? { source } : {}),
   };

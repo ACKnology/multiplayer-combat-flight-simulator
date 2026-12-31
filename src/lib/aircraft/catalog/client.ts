@@ -313,3 +313,34 @@ export async function deleteAircraftRemote(aircraftId: string): Promise<{ aircra
   await invalidateGlbCache(aircraftId);
   return r;
 }
+
+// ------------------------------------------------------------------ histórico do Inspector (banco)
+export interface InspectorHistoryEntryDto {
+  id: number | null;
+  aircraftId: string;
+  modelKey: string;
+  kind: string;
+  description: string;
+  snapshot: Record<string, unknown>;
+  createdAt: string;
+  source: "db" | "local";
+}
+
+/** Lê o log de alterações do modelo no banco (mais recentes primeiro). */
+export async function listInspectorHistory(aircraftId: string, modelKey: string, limit = 200): Promise<InspectorHistoryEntryDto[]> {
+  const q = new URLSearchParams({ modelKey, limit: String(limit) });
+  const d = await fetchJson<{ entries: InspectorHistoryEntryDto[] }>(
+    `${API}/${encodeURIComponent(aircraftId)}/history?${q}`, { cache: "no-store", timeoutMs: 15000 });
+  return d.entries ?? [];
+}
+
+/** Grava uma alteração no log do banco (admin). Lança em falha — o chamador guarda fallback local. */
+export async function appendInspectorHistory(
+  aircraftId: string,
+  entry: { modelKey: string; kind: string; description: string; snapshot: Record<string, unknown> },
+): Promise<InspectorHistoryEntryDto> {
+  const d = await fetchJson<{ entry: InspectorHistoryEntryDto }>(
+    `${API}/${encodeURIComponent(aircraftId)}/history`,
+    { method: "POST", headers: { "content-type": "application/json", ...adminHeaders() }, body: JSON.stringify(entry), timeoutMs: 20000 });
+  return d.entry;
+}

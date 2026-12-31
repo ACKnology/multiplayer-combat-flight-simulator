@@ -178,3 +178,29 @@ export const mcpRelayQueue = pgTable(
   },
   (t) => [index("mcp_relay_queue_room_idx").on(t.room, t.direction, t.createdAt)],
 );
+
+/**
+ * Histórico completo de alterações do Inspector por modelo (log no banco,
+ * não só na sessão local): cada alteração (separar/cortar/renomear, poses,
+ * câmera do cockpit, luzes, escala…) grava uma linha com data/hora,
+ * descrição e o snapshot completo da configuração. Restaurar um ponto cria
+ * uma NOVA linha — o histórico nunca é apagado nem reescrito.
+ */
+export const inspectorHistory = pgTable(
+  "inspector_history",
+  {
+    id: serial("id").primaryKey(),
+    aircraftId: text("aircraft_id").notNull(),
+    /** chave do modelo no Inspector (id da sessão; imported:<nome> p/ arquivo local) */
+    modelKey: text("model_key").notNull(),
+    kind: text("kind").notNull().default("alteracao"),
+    description: text("description").notNull(),
+    /** snapshot completo da configuração do Inspector naquele ponto */
+    snapshot: jsonb("snapshot").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("inspector_history_aircraft_idx").on(t.aircraftId, t.id),
+    index("inspector_history_model_idx").on(t.modelKey, t.id),
+  ],
+);

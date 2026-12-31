@@ -195,7 +195,7 @@ export default function AnimationLab(p: Props) {
   // neutro/mín/máx/ganho/invertido mudam (slew e faixa são preservados).
   const startCalib = (d: ArticulationDef) => {
     setCalibs((s) => ({ ...s, [d.id]: { backup: d, angleDeg: 0, startDeg: null, endDeg: null, restPose: null } }));
-    patch(d.id, { neutral: 0, min: -180, max: 180, gain: 180, reverse: false, slew: 0, rangeStart: 0, rangeEnd: 1 });
+    patch(d.id, { neutral: 0, min: -180, max: 180, gain: 180, reverse: false, slew: 0, rangeStart: 0, rangeEnd: 1, keyframes: undefined });
     setManual(d, 0);
   };
   const moveCalib = (d: ArticulationDef, deg: number) => {
@@ -221,7 +221,7 @@ export default function AnimationLab(p: Props) {
         ...(isBipolar(d.channel) || !c.restPose
           ? calibrationFromPoses(d.channel, c.startDeg, c.endDeg)
           : calibrationFromRest(d.channel, c.restPose, c.restPose === "start" ? c.endDeg : c.startDeg)),
-        slew: c.backup.slew, rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+        slew: c.backup.slew, rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd, keyframes: c.backup.keyframes,
       });
       p.onMessage(isBipolar(d.channel)
         ? `${d.label}: calibrado por poses (${REST_LABEL} no centro · ${ACTION_LABEL} − ${fmt(c.startDeg)}° · ${ACTION_LABEL} + ${fmt(c.endDeg)}°). Confira com as prévias e salve a sessão.`
@@ -230,7 +230,7 @@ export default function AnimationLab(p: Props) {
       patch(d.id, {
         neutral: c.backup.neutral, min: c.backup.min, max: c.backup.max,
         gain: c.backup.gain, reverse: c.backup.reverse, slew: c.backup.slew,
-        rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+        rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd, keyframes: c.backup.keyframes,
       });
     }
     clearManual(d);
@@ -247,7 +247,7 @@ export default function AnimationLab(p: Props) {
         return {
           ...d, neutral: c.backup.neutral, min: c.backup.min, max: c.backup.max,
           gain: c.backup.gain, reverse: c.backup.reverse, slew: c.backup.slew,
-          rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
+          rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd, keyframes: c.backup.keyframes,
         };
       }));
       setCalibs({});
@@ -677,7 +677,41 @@ export default function AnimationLab(p: Props) {
                         />
                       </div>
                     ))}
-                    <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes.{calibs[d.id] ? " Durante a calibração por poses a faixa fica em 0–100% e volta à anterior ao aplicar/cancelar — ajuste a faixa fora da calibração." : ""}</p>
+                    {/* trilha de keyframes do mesmo nó: vários intervalos numa
+                        única animação (porta do trem abre/fecha/abre/fecha) */}
+                    <div className="mt-1.5 border-t border-sky-900/60 pt-1.5">
+                      <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
+                        <span className="text-sky-300">KEYFRAMES DO MESMO NÓ</span>
+                        <span className="text-sky-200">{d.keyframes?.length ? `${d.keyframes.length} pontos` : "sem trilha"}</span>
+                      </div>
+                      {(d.keyframes ?? []).map((k, i) => (
+                        <div key={i} className="mb-1 flex items-center gap-1.5">
+                          <input type="number" min={0} max={100} step={1} value={Math.round(k.at * 100)}
+                            onChange={(e) => { const v = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100; patch(d.id, { keyframes: (d.keyframes ?? []).map((x, j) => (j === i ? { ...x, at: v } : x)) }); }}
+                            className="w-14 shrink-0 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100" aria-label={`Curso % do keyframe ${i + 1} de ${d.label}`} />
+                          <span className="font-mono text-[8px] text-slate-500">% →</span>
+                          <input type="number" min={-360} max={360} step={1} value={Math.round(k.value)}
+                            onChange={(e) => { const v = Math.max(-360, Math.min(360, Number(e.target.value) || 0)); patch(d.id, { keyframes: (d.keyframes ?? []).map((x, j) => (j === i ? { ...x, value: v } : x)) }); }}
+                            className="w-16 shrink-0 rounded border border-sky-800/70 bg-slate-950 px-1 py-0.5 text-[9px] text-sky-100" aria-label={`Ângulo do keyframe ${i + 1} de ${d.label}`} />
+                          <span className="font-mono text-[8px] text-slate-500">°</span>
+                          <button onClick={() => patch(d.id, { keyframes: (d.keyframes ?? []).filter((_, j) => j !== i) })}
+                            className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-red-400 hover:text-red-300" title="Remover este keyframe">×</button>
+                        </div>
+                      ))}
+                      <div className="flex flex-wrap gap-1.5">
+                        <button onClick={() => patch(d.id, { keyframes: [...(d.keyframes ?? [{ at: 0, value: 0 }, { at: 1, value: 0 }]), { at: 0.5, value: 0 }] })}
+                          className="rounded border border-sky-700 px-1.5 py-1 text-[8px] font-bold text-sky-300 hover:border-sky-400" title="Adicionar um ponto (curso % → ângulo °); interpola linear entre os pontos">+ KEYFRAME</button>
+                        <button onClick={() => patch(d.id, { keyframes: [{ at: 0, value: 0 }, { at: 0.2, value: 90 }, { at: 0.45, value: 0 }, { at: 0.55, value: 0 }, { at: 0.8, value: 90 }, { at: 1, value: 0 }] })}
+                          className="rounded border border-amber-700 px-1.5 py-1 text-[8px] font-bold text-amber-300 hover:border-amber-400"
+                          title="Porta do trem: fechada → abre p/ o trem sair → fecha → abre p/ o trem entrar → fecha, sincronizada ao curso do comando (ajuste os ângulos, ex.: 90 → -90, conforme o lado)">PORTA DO TREM</button>
+                        {!!d.keyframes?.length && (
+                          <button onClick={() => patch(d.id, { keyframes: undefined })}
+                            className="rounded border border-slate-700 px-1.5 py-1 text-[8px] font-bold text-slate-300 hover:border-red-400 hover:text-red-300" title="Apagar a trilha e voltar ao cálculo linear (neutro/ganho)">SEM TRILHA</button>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[8px] leading-3 text-slate-600">Vários intervalos no mesmo nó, numa animação só: cada ponto é curso do comando (%) → ângulo (°), interpolando entre eles. Ex.: porta do trem fechada–aberta–fechada–aberta–fechada no curso do trem. Vale no SIMPLES e no CLÁSSICO e entra no histórico/salvamento.</p>
+                    </div>
+                    <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes. O MESMO objeto pode ter duas articulações (ADICIONAR, mesmo nó e canal): uma na faixa inicial e outra na final, cada uma com sua pose — os movimentos compõem e interpolam dentro de cada faixa.{calibs[d.id] ? " Durante a calibração por poses a faixa fica em 0–100% e volta à anterior ao aplicar/cancelar — ajuste a faixa fora da calibração." : ""}</p>
                   </div>
 
                   {/* slider manual — clássico */}
