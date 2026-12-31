@@ -197,10 +197,21 @@ function MapTiles({ state }: { state: AuxState }) {
   );
 }
 
-function Card({ title, children, className = "" }: { title: string; children: React.ReactNode; className?: string }) {
+function Card({ title, children, className = "", onClose, hidden = false }: {
+  title: string; children: React.ReactNode; className?: string; onClose?: () => void; hidden?: boolean;
+}) {
+  if (hidden) return null;
   return (
     <section className={`rounded-xl border border-slate-800 bg-slate-950/80 p-3 ${className}`}>
-      <h2 className="mb-2 text-[10px] font-black tracking-[0.25em] text-slate-500">{title}</h2>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h2 className="text-[10px] font-black tracking-[0.25em] text-slate-500">{title}</h2>
+        {onClose && (
+          <button onClick={onClose} aria-label={`Fechar ${title}`} title="Fechar janela"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-slate-700 text-sm font-black leading-none text-slate-400 transition hover:border-red-500 hover:text-red-300">
+            ×
+          </button>
+        )}
+      </div>
       {children}
     </section>
   );
@@ -225,6 +236,7 @@ export default function AuxDisplayPage() {
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
+  const [closedCards, setClosedCards] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [hostStale, setHostStale] = useState(false);
@@ -374,8 +386,24 @@ export default function AuxDisplayPage() {
           </Card>
         </div>
       ) : (
+        <>
+        {closedCards.length > 0 && (
+          <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-1.5 px-3 pt-3">
+            <span className="text-[9px] font-black tracking-widest text-slate-500">JANELAS FECHADAS:</span>
+            {closedCards.map((t) => (
+              <button key={t} onClick={() => setClosedCards((c) => c.filter((x) => x !== t))}
+                className="rounded border border-slate-700 px-2 py-1 text-[9px] font-bold text-slate-300 transition hover:border-sky-500 hover:text-sky-200">
+                + {t}
+              </button>
+            ))}
+            <button onClick={() => setClosedCards([])}
+              className="rounded border border-sky-800 px-2 py-1 text-[9px] font-bold text-sky-300 transition hover:border-sky-500">
+              MOSTRAR TODAS
+            </button>
+          </div>
+        )}
         <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-3 p-3 sm:grid-cols-2 xl:grid-cols-4">
-          <Card title="HORIZONTE ARTIFICIAL">
+          <Card title="HORIZONTE ARTIFICIAL" hidden={closedCards.includes("HORIZONTE ARTIFICIAL")} onClose={() => setClosedCards((c) => [...c, "HORIZONTE ARTIFICIAL"])}>
             <div className="mx-auto aspect-square max-w-[320px]">
               <Horizon pitch={t?.pitchDeg ?? 0} roll={t?.rollDeg ?? 0} heading={t?.headingDeg ?? 0} />
             </div>
@@ -386,7 +414,7 @@ export default function AuxDisplayPage() {
             </div>
           </Card>
 
-          <Card title="TELEMETRIA">
+          <Card title="TELEMETRIA" hidden={closedCards.includes("TELEMETRIA")} onClose={() => setClosedCards((c) => [...c, "TELEMETRIA"])}>
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
               <Big label="SOLO GS" value={String(t?.gsKt ?? 0)} unit="kt" />
               <Big label="MACH" value={(t?.mach ?? 0).toFixed(2)} />
@@ -414,15 +442,15 @@ export default function AuxDisplayPage() {
             </div>
           </Card>
 
-          <Card title="RADAR">
+          <Card title="RADAR" hidden={closedCards.includes("RADAR")} onClose={() => setClosedCards((c) => [...c, "RADAR"])}>
             {state ? <Radar state={state} /> : <p className="p-4 text-center text-xs text-slate-500">Aguardando voo…</p>}
           </Card>
 
-          <Card title="MAPA">
+          <Card title="MAPA" hidden={closedCards.includes("MAPA")} onClose={() => setClosedCards((c) => [...c, "MAPA"])}>
             {state ? <MapTiles state={state} /> : <p className="p-4 text-center text-xs text-slate-500">Aguardando voo…</p>}
           </Card>
 
-          <Card title="ARMAMENTO">
+          <Card title="ARMAMENTO" hidden={closedCards.includes("ARMAMENTO")} onClose={() => setClosedCards((c) => [...c, "ARMAMENTO"])}>
             <div className="grid grid-cols-2 gap-1.5">
               {AUX_WEAPONS.map((weapon) => {
                 const selected = w?.selected === weapon;
@@ -453,7 +481,7 @@ export default function AuxDisplayPage() {
             </p>
           </Card>
 
-          <Card title="PILOTO AUTOMÁTICO">
+          <Card title="PILOTO AUTOMÁTICO" hidden={closedCards.includes("PILOTO AUTOMÁTICO")} onClose={() => setClosedCards((c) => [...c, "PILOTO AUTOMÁTICO"])}>
             <p className="mb-2 font-mono text-[11px] text-slate-400">
               {ap?.on
                 ? `ligado · proa ${ap.headingDeg ?? "—"}° · alt ${ap.altitudeFt?.toLocaleString("pt-BR") ?? "—"} ft · vel ${ap.speedKt ?? "—"} kt`
@@ -491,7 +519,7 @@ export default function AuxDisplayPage() {
             </p>
           </Card>
 
-          <Card title="COMPUTADOR DE BORDO / FMC" className="sm:col-span-2 xl:col-span-2">
+          <Card title="COMPUTADOR DE BORDO / FMC" hidden={closedCards.includes("COMPUTADOR DE BORDO / FMC")} onClose={() => setClosedCards((c) => [...c, "COMPUTADOR DE BORDO / FMC"])} className="sm:col-span-2 xl:col-span-2">
             <p className="text-xs leading-5 text-slate-500">
               Em breve: rota, waypoints e performance aqui, com a mesma aprovação e permissões.
               Por enquanto este espaço mostra o resumo do voo:
@@ -502,6 +530,7 @@ export default function AuxDisplayPage() {
             {error && <p className="mt-2 text-xs font-bold text-red-400">{error}</p>}
           </Card>
         </div>
+        </>
       )}
     </main>
   );

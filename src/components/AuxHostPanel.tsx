@@ -14,7 +14,7 @@ import { qrSvg } from "@/lib/qrCode";
  * uso único (QR ou digitar) + aprovação manual aqui, com permissões
  * por dispositivo e revogação a qualquer momento.
  */
-export default function AuxHostPanel({ compact = false }: { compact?: boolean }) {
+export default function AuxHostPanel({ compact = false, onClose }: { compact?: boolean; onClose?: () => void }) {
   const [view, setView] = useState<AuxHostView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -126,10 +126,18 @@ export default function AuxHostPanel({ compact = false }: { compact?: boolean })
           <MonitorSmartphone size={15} className={session ? "text-sky-400" : "text-slate-500"} />
           DISPLAY AUXILIAR — CELULAR / TABLET / OUTRO PC
         </span>
-        <span className="shrink-0 text-[9px] font-bold text-slate-500">
+        <span className="flex shrink-0 items-center gap-2">
+        <span className="text-[9px] font-bold text-slate-500">
           {!session ? "desligado"
             : view?.online ? `${approved.length} conectado${approved.length === 1 ? "" : "s"}${pending.length ? ` · ${pending.length} aguardando` : ""}`
             : "reconectando…"}
+        </span>
+        {onClose && (
+          <button onClick={onClose} aria-label="Fechar display auxiliar" title="Fechar"
+            className="flex h-6 w-6 items-center justify-center rounded border border-slate-700 text-slate-400 transition hover:border-red-500 hover:text-red-300">
+            <X size={13} />
+          </button>
+        )}
         </span>
       </div>
       <p className="mt-1 text-[9px] leading-3.5 text-slate-500">

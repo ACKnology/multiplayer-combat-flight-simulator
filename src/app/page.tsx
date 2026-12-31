@@ -2222,7 +2222,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
       {auxOpen && (
         <div className="absolute right-2 top-14 z-40 max-h-[calc(100vh-80px)] w-[520px] max-w-[94vw] overflow-y-auto rounded-xl bg-slate-950/95 p-2 shadow-2xl backdrop-blur">
-          <AuxHostPanel compact />
+          <AuxHostPanel compact onClose={() => setAuxOpen(false)} />
         </div>
       )}
 
