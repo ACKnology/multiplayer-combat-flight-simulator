@@ -6,7 +6,7 @@ import {
   dbzColor, groundEchoDbz, specificAttenuationDbPerKm, tiltFactor,
 } from "@/sim/wxField";
 import { Radar, Tag, X, Plus, Minus, Navigation, Compass, GripHorizontal, GripVertical, CloudRain, PanelLeft, PictureInPicture2 } from "lucide-react";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 
 const RANGES = [2, 5, 10, 20, 40, 80]; // milhas náuticas
 const NM = 1852;
@@ -33,6 +33,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   const opts = useRef({ rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb });
   opts.current = { rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb };
   const drawer = useDrawer("radar", { x: 14, y: 215 }, "sbvs-radar");
+  const [rolled, setRolled] = useRolled("radar");
   const trails = useRef(new Map<string, { x: number; z: number; altFt: number }[]>());
   const lastTrail = useRef(0);
   const loaded = useRef(false);
@@ -120,6 +121,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       width={geo.size}
       drawer={drawer}
       className="relative rounded-lg border border-emerald-800/80 bg-[#020a05]/95 shadow-[0_10px_40px_rgba(0,0,0,0.6)]"
+      onOpenDrawer={() => setRolled(false)}
     >
       {(api) => (
       <>
@@ -145,9 +147,11 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
           </button>
           <button title="Mostrar/ocultar indicativos (L)" onClick={() => setLabels(!labels)} className={`${btn} ${labels ? "bg-emerald-500/30 text-emerald-200 ring-1 ring-emerald-500" : "bg-emerald-900/40 text-emerald-700"}`}><Tag size={11} /></button>
           <button title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"} onClick={api.toggleDock} className={`${btn} text-emerald-600 hover:text-emerald-300`}>{api.docked ? <PictureInPicture2 size={12} /> : <PanelLeft size={12} />}</button>
+          <RollToggle api={api} rolled={rolled} onToggleRolled={() => setRolled(!rolled)} size={12} className={`${btn} text-emerald-600 hover:text-emerald-300`} />
           <button title="Fechar (R)" onClick={onClose} className={`${btn} text-emerald-600 hover:text-red-400`}><X size={12} /></button>
         </div>
       </div>
+      <RollUp rolled={rolled}>
       {wxOn && (
         <div className="flex select-none items-center gap-1 border-b border-emerald-900/60 bg-emerald-950/40 px-1.5 py-0.5">
           <span className="text-[9px] font-bold tracking-wider text-sky-300/80">WX</span>
@@ -171,6 +175,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       <div onPointerDown={dragSize} title="Arraste para redimensionar" className="absolute bottom-0 right-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-0.5 text-emerald-600 hover:text-emerald-300">
         <GripHorizontal size={12} className="rotate-[-45deg]" />
       </div>
+      </RollUp>
       </>
       )}
     </DrawerPanel>

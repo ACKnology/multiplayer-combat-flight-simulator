@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, GripVertical } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GripVertical } from "lucide-react";
 import {
   clampFloatPos, floatState, moveTabY, releaseDrag, sanitizeDrawer, shouldUndock,
   snapSide, toggleDrawer, TAB_WIDTH,
@@ -97,6 +97,82 @@ function useDrawerTabNames(): boolean {
     return () => window.removeEventListener("sbvs-options-changed", read);
   }, []);
   return on;
+}
+
+/**
+ * Recolher como a janela do rádio (pedido do Chris, 31/12/2026): TODA
+ * janelinha rola/recolhe para cima virando uma faixa (só o cabeçalho)
+ * quando flutuante, e rola para o lado quando encaixada/vinculada à
+ * lateral (a linguetinha fica para reabrir). RollUp é o corpo que rola;
+ * RollToggle é o botãozinho do cantinho, que escolhe a direção sozinho.
+ */
+
+/** estado "rolado p/ cima" de uma janela, persistido no navegador */
+export function useRolled(storageKey: string): [boolean, (v: boolean) => void] {
+  const [rolled, setRolledState] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return localStorage.getItem(`sbvs-rolled:${storageKey}`) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const setRolled = (v: boolean) => {
+    setRolledState(v);
+    try {
+      localStorage.setItem(`sbvs-rolled:${storageKey}`, v ? "1" : "0");
+    } catch {
+      /* storage bloqueado */
+    }
+  };
+  return [rolled, setRolled];
+}
+
+/** corpo da janela rolando para cima/baixo com animação (fica montado:
+ *  canvas/estado não se perdem ao recolher e reabrir) */
+export function RollUp({ rolled, children }: { rolled: boolean; children: ReactNode }) {
+  return (
+    <div
+      aria-hidden={rolled || undefined}
+      className="grid transition-[grid-template-rows] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+      style={{
+        gridTemplateRows: rolled ? "0fr" : "1fr",
+        pointerEvents: rolled ? "none" : undefined,
+      }}
+    >
+      <div className="min-h-0 overflow-hidden">{children}</div>
+    </div>
+  );
+}
+
+/**
+ * Botão de recolher igual ao do rádio: encaixada na lateral, rola para
+ * o lado (some p/ fora, linguetinha fica); flutuante, rola para cima
+ * virando faixa / desenrola para baixo.
+ */
+export function RollToggle({
+  api, rolled, onToggleRolled, className = "", size = 13,
+}: {
+  api: DrawerApi;
+  rolled: boolean;
+  onToggleRolled: () => void;
+  className?: string;
+  size?: number;
+}) {
+  return (
+    <button
+      onClick={() => (api.docked ? api.toggle() : onToggleRolled())}
+      title={api.docked
+        ? "Rolar para o lado (a linguetinha fica p/ reabrir)"
+        : rolled ? "Desenrolar a janela" : "Rolar para cima (vira uma faixa)"}
+      aria-label={api.docked ? "Rolar para o lado" : rolled ? "Desenrolar a janela" : "Rolar para cima"}
+      className={className}
+    >
+      {api.docked
+        ? (api.state.dock === "left" ? <ChevronLeft size={size} /> : <ChevronRight size={size} />)
+        : rolled ? <ChevronDown size={size} /> : <ChevronUp size={size} />}
+    </button>
+  );
 }
 
 interface Props {

@@ -5,9 +5,9 @@ import { loadImage, merc, mercDeltaX, tileUrls } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
   Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X,
-  GripVertical, GripHorizontal, ChevronDown, ChevronUp, PanelLeft, PictureInPicture2,
+  GripVertical, GripHorizontal, PanelLeft, PictureInPicture2,
 } from "lucide-react";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import { initialMapCenter, panCenter, type LatLon } from "@/lib/mapPan";
 
 type MapStyle = "esri" | "osm";
@@ -53,7 +53,7 @@ function getTile(style: MapStyle, z: number, x: number, y: number, onLoad: () =>
  */
 export default function MapView({ engineRef, open, onClose, labels, setLabels, onSelectFlight }: Props) {
   const [geo, setGeo] = useState({ x: 420, y: 215, w: 420, h: 360 });
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useRolled("map");
   const [style, setStyle] = useState<MapStyle>("esri");
   const [zoom, setZoom] = useState(12);
   const [follow, setFollow] = useState(true);
@@ -260,16 +260,14 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
           <button onClick={api.toggleDock} title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"} className={`${btn} text-sky-500 hover:text-sky-200`}>
             {api.docked ? <PictureInPicture2 size={12} /> : <PanelLeft size={12} />}
           </button>
-          <button onClick={() => (api.docked ? api.toggle() : setCollapsed(!collapsed))} title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : collapsed ? "Expandir" : "Recolher"} className={`${btn} text-sky-500 hover:text-sky-200`}>
-            {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-          </button>
+          <RollToggle api={api} rolled={collapsed} onToggleRolled={() => setCollapsed(!collapsed)} className={`${btn} text-sky-500 hover:text-sky-200`} />
           <button onClick={onClose} title="Fechar (M)" className={`${btn} text-sky-600 hover:text-red-400`}>
             <X size={12} />
           </button>
         </div>
       </div>
 
-      {!collapsed && (
+      <RollUp rolled={collapsed}>
         <div className="relative">
           <canvas
             ref={canvasRef}
@@ -295,7 +293,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
             <GripHorizontal size={12} className="-rotate-45" />
           </div>
         </div>
-      )}
+      </RollUp>
       </>
       )}
     </DrawerPanel>

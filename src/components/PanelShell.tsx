@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, X, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import { X, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
+import DrawerPanel, { RollToggle, RollUp, useDrawer } from "./DrawerPanel";
 
 const ACCENT = {
   sky: "border-sky-900/50 bg-sky-950/40 text-sky-300",
@@ -40,8 +40,10 @@ interface Props {
  * para longe da borda destaca e volta a flutuar (ou vira gavetinha do
  * outro lado). O botão de gaveta no cabeçalho encaixa/destaca sem arrastar.
  *
- * Recolher NUNCA faz o painel sumir: flutuando, recolhe para o cabeçalho;
- * encaixado, desliza para fora e a linguetinha fica para reabrir.
+ * Recolher NUNCA faz o painel sumir: flutuando, rola para cima virando
+ * uma faixa (só o cabeçalho); encaixado, rola para o lado e a
+ * linguetinha fica para reabrir. É o comportamento da janela do rádio,
+ * válido para todas as janelinhas (RollUp/RollToggle no DrawerPanel).
  * O arraste fica restrito à alça/título para os botões funcionarem.
  */
 export default function PanelShell({
@@ -129,17 +131,12 @@ export default function PanelShell({
                 {api.docked ? <PictureInPicture2 size={13} /> : <PanelLeft size={13} />}
               </button>
               {collapsible && (
-                <button
-                  onClick={() => (api.docked ? api.toggle() : setShown(!shown))}
-                  title={api.docked
-                    ? "Recolher para a lateral (a linguetinha fica p/ reabrir)"
-                    : shown ? "Recolher" : "Expandir"}
+                <RollToggle
+                  api={api}
+                  rolled={!shown}
+                  onToggleRolled={() => setShown(!shown)}
                   className="rounded p-1 text-current/70 transition hover:bg-white/10 hover:text-current"
-                >
-                  {api.docked
-                    ? (api.state.dock === "left" ? <ChevronLeft size={13} /> : <ChevronRight size={13} />)
-                    : shown ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                </button>
+                />
               )}
               {closable && (
                 <button onClick={onClose} title="Fechar e encerrar o stream"
@@ -149,7 +146,9 @@ export default function PanelShell({
               )}
             </span>
           </div>
-          {shown && <div className="max-h-[calc(100vh-220px)] overflow-y-auto">{children}</div>}
+          <RollUp rolled={!shown}>
+            <div className="max-h-[calc(100vh-220px)] overflow-y-auto">{children}</div>
+          </RollUp>
         </>
       )}
     </DrawerPanel>

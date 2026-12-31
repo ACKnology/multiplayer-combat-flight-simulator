@@ -3,9 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
-import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical, ChevronUp, ChevronDown } from "lucide-react";
+import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical } from "lucide-react";
 import PanelShell from "./PanelShell";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import DrawerPanel, { RollToggle, RollUp, useDrawer } from "./DrawerPanel";
 
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d, minimumFractionDigits: d });
 
@@ -694,13 +694,11 @@ export default function Cockpit({
             className={`pointer-events-auto rounded px-1.5 py-0.5 font-mono text-[9px] font-black tracking-wider transition hover:brightness-125 active:scale-95 ${snap.warDeclared ? "animate-pulse bg-red-600/85 text-white" : "bg-emerald-800/70 text-emerald-200"}`}>
             {snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ"} <span className="opacity-70">W</span>
           </button>
-          <button title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : statusOpen ? "Recolher" : "Expandir"}
-            onClick={() => { if (api.docked) { api.toggle(); return; } const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
-            className="pointer-events-auto ml-auto rounded p-0.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200">
-            {statusOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
+          <RollToggle api={api} rolled={!statusOpen}
+            onToggleRolled={() => { const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
+            className="pointer-events-auto ml-auto rounded p-0.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200" />
         </div>
-        {statusOpen && (<>
+        <RollUp rolled={!statusOpen}>
         <div className="mt-1 font-mono text-[10px] leading-4 text-slate-400">
           <div>{fmt(snap.speedKt)} kt GS · {fmt(snap.altFt)} ft MSL</div>
           <div className={snap.onGround ? "text-amber-300" : "text-emerald-400"}>{snap.onGround ? "NO SOLO" : "EM VOO"} · RWY {snap.runway} · AGL {fmt(snap.aglFt)} ft</div>
@@ -716,7 +714,7 @@ export default function Cockpit({
         {(armed || snap.score !== 0) && (
           <div className="mt-1 font-mono text-[10px] text-amber-300">🏆 {fmt(snap.score)} pts · {snap.kills} abates</div>
         )}
-        </>)}
+        </RollUp>
         </div>
         )}
       </DrawerPanel>

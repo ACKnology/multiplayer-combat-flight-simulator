@@ -2,8 +2,8 @@
 import type { LiveFollowState } from "@/sim/liveTraffic";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
 import { useEffect, useState } from "react";
-import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain, GripVertical, ChevronDown, ChevronUp, PanelLeft, PictureInPicture2 } from "lucide-react";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
+import DrawerPanel, { RollToggle, RollUp, useDrawer } from "./DrawerPanel";
 
 const fmt = (n: number) => n.toLocaleString("pt-BR", { maximumFractionDigits: 0 });
 
@@ -76,10 +76,8 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
           className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200">
           {api.docked ? <PictureInPicture2 size={14} /> : <PanelLeft size={14} />}
         </button>
-        <button onClick={() => (api.docked ? api.toggle() : toggleOpen())} title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : open ? "Recolher" : "Expandir"}
-          className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200">
-          {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-        </button>
+        <RollToggle api={api} rolled={!open} onToggleRolled={toggleOpen} size={14}
+          className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200" />
         <button
           onClick={onExit}
           className="flex shrink-0 items-center gap-1.5 rounded bg-sky-500 px-2.5 py-1.5 text-[10px] font-black tracking-wider text-slate-950 transition hover:bg-sky-400"
@@ -88,7 +86,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
         </button>
       </div>
 
-      {open && (<>
+      <RollUp rolled={!open}>
       {flight.ruptured && (
         <div className="mt-2.5 rounded-md border border-red-500/60 bg-red-950/50 px-3 py-2">
           <div className="text-[10px] font-black tracking-wider text-red-300">
@@ -160,7 +158,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
         <span>🖱 Arraste o mouse p/ girar · Roda p/ zoom · Duplo clique centraliza</span>
         <span className="font-mono">{flight.distKm.toFixed(1)} km{flight.squawk ? ` · SQK ${flight.squawk}` : ""}</span>
       </div>
-      </>)}
+      </RollUp>
       </div>
       )}
     </DrawerPanel>

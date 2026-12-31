@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
-import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import type { OceanMode } from "@/sim/ocean";
 
 export interface SimOptions {
@@ -224,6 +224,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
     x: typeof window !== "undefined" ? Math.max(8, window.innerWidth / 2 - 165) : 400,
     y: 56,
   });
+  const [rolled, setRolled] = useRolled("options");
   useEffect(() => {
     if (!open || !snap) return;
     const d = new Date(snap.simMs);
@@ -241,6 +242,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       drawer={drawer}
       zIndex={50}
       className="pointer-events-auto relative rounded-xl border border-slate-700 bg-slate-950/96 shadow-2xl backdrop-blur-md"
+      onOpenDrawer={() => setRolled(false)}
     >
       {(api) => (
       <>
@@ -257,10 +259,12 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100">
             {api.docked ? <PictureInPicture2 size={14} /> : <PanelLeft size={14} />}
           </button>
+          <RollToggle api={api} rolled={rolled} onToggleRolled={() => setRolled(!rolled)} size={14} className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100" />
           <button onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100" aria-label="Fechar opções"><X size={15} /></button>
         </span>
       </div>
 
+      <RollUp rolled={rolled}>
       <div className="max-h-[70vh] space-y-2.5 overflow-y-auto p-3">
         {/* hora da simulação */}
         <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
@@ -469,6 +473,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           No desktop, tudo continua funcionando pelas teclas.
         </div>
       </div>
+      </RollUp>
       </>
       )}
     </DrawerPanel>
