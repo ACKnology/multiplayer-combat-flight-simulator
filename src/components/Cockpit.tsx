@@ -488,13 +488,8 @@ export default function Cockpit({
   const armed = spec.loadout.cannon > 0;
   const weaponIcon = { cannon: <Crosshair size={13} />, bomb: <Bomb size={13} />, missileIR: <Flame size={13} />, missileRAD: <RadioTower size={13} /> };
   const hpPct = snap.hp / snap.hpMax;
-  // splash de aeronave perdida: espera 3 s para o piloto ver a explosão
-  const [crashSplash, setCrashSplash] = useState(false);
-  useEffect(() => {
-    if (!snap.crashed) { setCrashSplash(false); return; }
-    const t = window.setTimeout(() => setCrashSplash(true), 3000);
-    return () => window.clearTimeout(t);
-  }, [snap.crashed]);
+  // aviso de aeronave perdida: tarja baixa, logo acima do dashboard —
+  // nunca no meio da tela, p/ a explosão/destroços ficarem visíveis
   // quadro de placar/dano: gavetinha lateral como os outros painéis
   const statusDrawer = useDrawer("status", { x: 12, y: 12 }, "sbvs-hud-status-pos");
   const [statusOpen, setStatusOpen] = useState(true);
@@ -719,19 +714,19 @@ export default function Cockpit({
         )}
       </DrawerPanel>
 
-      {/* crash */}
-      {snap.crashed && crashSplash && (
-        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center transition-opacity duration-700" style={{ background: "rgba(69,10,10,0.32)" }}>
-          <div className="rounded-lg border-2 border-red-500/80 bg-slate-950/55 px-10 py-6 text-center shadow-2xl">
-            <TriangleAlert size={40} className="mx-auto text-red-500" />
-            <div className="mt-2 font-display text-3xl font-black tracking-widest text-red-400">AERONAVE PERDIDA</div>
-            <div className="mt-1 font-mono text-sm text-slate-400">Renascimento automático… ou pressione <kbd className="rounded bg-slate-800 px-1.5 text-slate-200">ENTER</kbd></div>
-            {onRespawn && (
-              <button onClick={onRespawn} className="pointer-events-auto mt-3 rounded bg-red-600/90 px-4 py-1.5 text-xs font-bold tracking-wider text-white hover:bg-red-500">
-                RENASCER AGORA
-              </button>
-            )}
+      {/* crash: tarja vermelha logo acima do dashboard (centro livre) */}
+      {snap.crashed && (
+        <div className={`pointer-events-none absolute ${panelHidden ? "bottom-16" : armed ? "bottom-[292px]" : "bottom-[252px]"} left-1/2 z-30 flex max-w-[94vw] -translate-x-1/2 items-center gap-3 rounded-md border border-red-500/80 bg-red-950/75 px-4 py-2 shadow-2xl backdrop-blur-sm`}>
+          <TriangleAlert size={20} className="shrink-0 text-red-400" />
+          <div className="min-w-0">
+            <div className="font-display text-base font-black tracking-widest text-red-400">AERONAVE PERDIDA</div>
+            <div className="font-mono text-[11px] text-red-200/90">Renascimento automático… ou pressione <kbd className="rounded bg-red-900 px-1.5 text-red-100">ENTER</kbd></div>
           </div>
+          {onRespawn && (
+            <button onClick={onRespawn} className="pointer-events-auto shrink-0 rounded bg-red-600/90 px-3 py-1.5 text-[11px] font-bold tracking-wider text-white hover:bg-red-500">
+              RENASCER AGORA
+            </button>
+          )}
         </div>
       )}
     </>

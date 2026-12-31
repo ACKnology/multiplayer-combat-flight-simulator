@@ -153,16 +153,18 @@ export function classifyImpact(inp: ImpactInput): ImpactResult {
   // água amortece o normal mas "agarra" o tangencial (desaceleração brutal)
   // tangencial pesa pouco no trem (corrida normal não é impacto), muito
   // na barriga/ponta de asa (arrastar despedaça) e na água (agarra)
-  const tWeight = water ? 0.42
+  const tWeight = water ? 0.55
     : inp.contact === "gear" ? 0.05
     : inp.belly || inp.contact === "wingtipL" || inp.contact === "wingtipR" ? 0.3 : 0.22;
-  const eff = Math.hypot(water ? n * 0.85 : n, t * tWeight);
+  const eff = Math.hypot(water ? n * 0.9 : n, t * tWeight);
   const severity = clamp01(eff / 70);
 
   if (water) {
-    // NUNCA explode na água. Suave: boia e afunda devagar (wrecked mesmo
-    // assim — aeronave perdida, mas sem fogo). Forte: despedaça no splash.
-    const cls: ImpactClass = eff < 7 ? "leve" : eff < 16 ? "moderado" : eff < 34 ? "forte" : "catastrofico";
+    // NUNCA explode na água. Suave: flash/splash, segue deslizando pela
+    // inércia com arrasto da água e afunda devagar (sem fogo). Dependendo
+    // da velocidade, a água agarra e DESFAZ a aeronave: forte/catastrófico
+    // despedaça no splash (peças saem voando e caem na água).
+    const cls: ImpactClass = eff < 9 ? "leve" : eff < 16 ? "moderado" : eff < 30 ? "forte" : "catastrofico";
     const breakup = cls === "forte" || cls === "catastrofico" ? [...BREAKUP_PARTS] : [];
     const parts = cls === "moderado" ? partsForContact(inp.contact).slice(0, 1) : breakup;
     return {

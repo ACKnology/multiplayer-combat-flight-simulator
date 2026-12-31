@@ -2756,7 +2756,7 @@ export class FlightEngine {
     if (this.hp <= 0) {
       // morreu do dano já no solo/água: amassa e fica inutilizável, sem explodir
       if (this.onGroundNow || isWater(this.pos.x, this.pos.z)) {
-        this.crashWreck(cause, by, isWater(this.pos.x, this.pos.z), r.severity);
+        this.crashWreck(cause, by, isWater(this.pos.x, this.pos.z), r.severity, r);
       } else this.crash(cause, by);
       return true;
     }
@@ -2782,9 +2782,16 @@ export class FlightEngine {
     this.model.group.visible = true;
     if (water) {
       const at = this.pos.clone().setY(gy + 0.4);
-      this.fx.splash(at, Math.max(10, this.spec.span * 0.9), clamp(0.3 + severity, 0, 1));
+      const broke = (impact?.breakup.length ?? 0) > 0;
+      this.fx.splash(at, Math.max(10, this.spec.span * (broke ? 1.5 : 0.9)), clamp(0.3 + severity, 0, 1));
+      if (broke) this.fx.breakBurst(this.pos.clone(), this.spec.span * 1.3, this.vel);
       this.audio?.playSplash(clamp(0.3 + severity, 0, 1));
-      this.vel.multiplyScalar(0.25);
+      // inércia respeitada: NÃO bate e para. A água agarra (arrasto forte
+      // no physics do destroço), mas a aeronave segue deslizando, com
+      // flash/spray, desacelerando e afundando. Quebrada perde mais embalo.
+      this.vel.x *= broke ? 0.45 : 0.78;
+      this.vel.z *= broke ? 0.45 : 0.78;
+      this.vel.y = Math.min(0, this.vel.y * 0.25);
     } else {
       this.audio?.playImpact(Math.max(0.5, severity));
       this.fx.dust(this.pos.clone().setY(gy + 1), false);
@@ -3265,17 +3272,33 @@ export class FlightEngine {
     if (this.crashed) {
       this.crashTimer -= dt;
       if (this.crashKind === "water") {
-        // boia um pouco e afunda devagar, adernando — sem fogo
+        // física da água pós-impacto: segue pela inércia deslizando, com
+        // arrasto hidrodinâmico (cresce com a velocidade), spray enquanto
+        // tem embalo, boia um pouco e afunda devagar adernando — sem fogo,
+        // e sem nunca bater e parar de repente.
         this.sinkT += dt;
         const gy = groundHeight(this.pos.x, this.pos.z);
-        const floatY = gy + this.spec.gearHeight * 0.35;
-        if (this.sinkT < 2.2) this.pos.y += (floatY - this.pos.y) * Math.min(1, 2.2 * dt);
-        else this.pos.y -= dt * 0.55;
+        const gsW = Math.hypot(this.vel.x, this.vel.z);
+        const dragK = 0.45 + gsW * 0.022; // arrasto da água ~ v²
+        const keep = Math.exp(-dragK * dt);
+        this.vel.x *= keep;
+        this.vel.z *= keep;
+        this.pos.x += this.vel.x * dt;
+        this.pos.z += this.vel.z * dt;
+        // vertical: mergulha com o embalo, empuxo traz de volta à linha de
+        // flutuação e, enchendo de água, afunda cada vez mais fundo
+        const sinkDepth = Math.min(6, Math.max(0, this.sinkT - 2.2) * 0.4);
+        const floatY = gy + this.spec.gearHeight * 0.35 - sinkDepth;
+        this.vel.y += ((floatY - this.pos.y) * 2.4 - this.vel.y * 2.2) * dt;
+        this.pos.y += this.vel.y * dt;
         this.model.group.position.copy(this.pos);
         this.model.group.quaternion.copy(this.quat);
         this.model.group.rotateZ(Math.min(0.5, this.sinkT * 0.05));
         this.model.group.rotateX(Math.min(0.35, this.sinkT * 0.035));
-        if (Math.random() < dt * 6) {
+        // flash/spray proporcional ao embalo + borbulha do afundamento
+        if (gsW > 2.5 && Math.random() < dt * Math.min(40, 6 + gsW)) {
+          this.fx.puff(this.pos.clone().setY(gy + 0.5), [1.9, 2.0, 2.1], clamp(gsW / 45, 0.25, 1), 2, 7, 1.6);
+        } else if (Math.random() < dt * 6) {
           this.fx.puff(this.pos.clone().setY(gy + 0.5), [1.8, 1.9, 2.0], 0.5, 2, 7, 1.6);
         }
       } else if (this.crashKind === "wreck") {
