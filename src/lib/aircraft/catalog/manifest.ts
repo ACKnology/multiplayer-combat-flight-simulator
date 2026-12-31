@@ -17,6 +17,7 @@
  *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
  */
 import type { ArticulationDef, LabChannel, LabConfig } from "../articulation";
+import { sanitizeSeparations } from "../separationDef";
 import type { CustomAircraftParams } from "@/sim/aircraft";
 export type { CustomAircraftParams };
 
@@ -304,7 +305,7 @@ export interface ManifestCockpit {
 }
 
 /** Recorte do LabConfig (PRD 02) embutido no manifesto — mesmo formato, sem paralelo. */
-export type ManifestLab = Pick<LabConfig, "preset" | "vehicleType" | "articulations" | "clip">;
+export type ManifestLab = Pick<LabConfig, "preset" | "vehicleType" | "articulations" | "separations" | "clip">;
 
 export interface AircraftAssetManifest {
   schema: typeof MANIFEST_SCHEMA;
@@ -645,6 +646,12 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     if (ids.has(a.id)) v.err(`lab.articulations[${i}].id`, "id duplicado");
     ids.add(a.id);
   });
+  // elementos separados (nós novos nomeados no Inspector): saneamento
+  // tolerante — manifesto antigo sem o campo = nenhuma separação
+  const separations = sanitizeSeparations(labRaw?.separations);
+  if (Array.isArray(labRaw?.separations) && separations.length < labRaw.separations.length) {
+    v.warn("lab.separations", "separações inválidas foram descartadas na normalização");
+  }
   const clipRaw = v.obj(labRaw?.clip ?? { idx: -1, speed: 1, loop: true }, "lab.clip");
   const clip = {
     idx: (v.num(clipRaw?.idx, "lab.clip.idx", { min: -1, max: 10000, int: true }) as number | undefined) ?? -1,
@@ -858,7 +865,17 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   for (const m of materials) if (m.texture && !textures.includes(m.texture)) v.err("materials", `textura "${m.texture}" não listada em textures`);
   if (opts.textures) for (const t of textures) if (!opts.textures.has(t)) v.err("textures", `textura "${t}" não foi enviada`);
   if (opts.nodeNames) {
-    const has = (n: string) => opts.nodeNames!.has(n);
+    // nó novo de uma separação não existe no GLB, mas nasce na carga do
+    // modelo (reparenting) — articulação/luz presa a ele é válida
+    const separatedNames = new Set(separations.map((d) => d.name));
+    const has = (n: string) => opts.nodeNames!.has(n) || separatedNames.has(n);
+    for (const d of separations) {
+      for (const src of d.sources) {
+        if (!opts.nodeNames.has(src.name)) {
+          v.warn("lab.separations", `separação "${d.name}": mesh de origem "${src.name}" não existe neste GLB — ela será ignorada na carga`);
+        }
+      }
+    }
     arts.forEach((a, i) => {
       if (!a.enabled || !a.objectName || has(a.objectName)) return;
       if (a.objectName.startsWith("__")) {
@@ -899,7 +916,7 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   const manifest: AircraftAssetManifest = {
     schema: MANIFEST_SCHEMA, schemaVersion: MANIFEST_SCHEMA_VERSION, id, name, model: "model.glb", format: "glb",
     version, scale, orientation, alignment, offset, dimensions, units: { length: "meters", angles: "degrees" },
-    components, lab: { preset, vehicleType, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
+    components, lab: { preset, vehicleType, articulations: arts, separations, clip }, animations, hardpoints, emitters, engines, lights,
     landingGear, materials, lods, cockpit, textures, thumbnail, createdAt,
     ...(customSpec ? { customSpec } : {}),
     ...(notes ? { notes } : {}),
@@ -942,6 +959,7 @@ export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
     preset: m.lab.preset,
     vehicleType: m.lab.vehicleType ?? "aircraft",
     articulations: m.lab.articulations.map((a) => ({ ...a, manual: null })),
+    separations: sanitizeSeparations(m.lab.separations),
     clip: { ...m.lab.clip },
     updatedAt: Date.parse(m.createdAt) || 0,
   };
@@ -979,7 +997,7 @@ export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifes
     dimensions: { ...input.dimensions },
     units: { length: "meters", angles: "degrees" },
     components: componentsFromArticulations(arts),
-    lab: { preset: input.lab.preset, vehicleType: input.lab.vehicleType ?? "aircraft", articulations: arts, clip: { ...input.lab.clip } },
+    lab: { preset: input.lab.preset, vehicleType: input.lab.vehicleType ?? "aircraft", articulations: arts, separations: sanitizeSeparations(input.lab.separations), clip: { ...input.lab.clip } },
     animations: (input.clips ?? []).filter(Boolean).map((c) => ({ name: c, clip: c, loop: true, speed: 1, channel: null })),
     hardpoints: p.hardpoints ?? [],
     emitters: p.emitters ?? [],

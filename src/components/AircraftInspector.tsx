@@ -43,6 +43,11 @@ import { clampOrientation, clampPanelWidth, yawSliderValue, DEFAULT_ORIENTATION,
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
 import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
+import {
+  applySeparations, separateObjects, regroupSeparation, findSeparatedNode, nodeRefOf,
+  allNodeNames, separationIdOf, sanitizeSeparations, uniqueSeparationName, nextSeparationId,
+  type SeparationDef,
+} from "@/lib/aircraft/separation";
 
 /**
  * Pose de REPOUSO do nó no referencial do modelo (referência do delta que
@@ -412,6 +417,41 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [labMsg, setLabMsg] = useState<string | null>(null);
   const [manualT, setManualT] = useState(0);
   void manualT;
+
+  // ---------------- separação de elemento/mesh (vista isolada) ----------------
+  /** separações salvas do modelo atual (nós novos nomeados; vão p/ sessão/config/catálogo) */
+  const [separations, setSeparations] = useState<SeparationDef[]>([]);
+  const separationsRef = useRef<SeparationDef[]>([]);
+  separationsRef.current = separations;
+  type IsoOp = {
+    kind: "separate" | "regroup" | "rename";
+    def: SeparationDef;
+    /** nome anterior (rename) p/ atualizar articulações e cancelar */
+    oldName?: string;
+    undo: () => void;
+    redo: () => void;
+  };
+  /** vista isolada ativa: só o subgrafo deste objeto aparece no display */
+  const [isolation, setIsolation] = useState<{ uuid: string; name: string } | null>(null);
+  const isoRef = useRef<{
+    root: THREE.Object3D;
+    /** ramos ocultados ao entrar (restaurados ao voltar) */
+    hiddenBranches: { obj: THREE.Object3D; visible: boolean }[];
+    /** meshes ocultados pelo olhinho dentro da vista (restaurados ao voltar) */
+    hiddenMeshes: Map<string, { obj: THREE.Object3D; visible: boolean }>;
+    ops: IsoOp[];
+    redoStack: IsoOp[];
+    cam: { pos: THREE.Vector3; target: THREE.Vector3 };
+  } | null>(null);
+  const [isoTick, setIsoTick] = useState(0);
+  const bumpIso = () => setIsoTick((x) => x + 1);
+  void isoTick;
+  /** nome digitado p/ o nó novo */
+  const [isoName, setIsoName] = useState("");
+  const [isoSearch, setIsoSearch] = useState("");
+  /** meshes marcados p/ separar juntos num mesmo nó novo */
+  const [isoChecked, setIsoChecked] = useState<Set<string>>(new Set());
+  const [isoMsg, setIsoMsg] = useState<string | null>(null);
 
 
   // ---------------- engine persistente (monta 1×) ----------------
@@ -932,7 +972,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       groundModel();
       frame("persp");
       setMatInfo(collectMats(visual.group));
-      setupLab(e, selectedId, visual.group);
+      setupLab(e, selectedId, visual.group, ref && dbSource === "imported" ? ref.manifest.lab.separations : undefined);
       setClips([]);
       e.clips = [];
       e.mixer = null;
@@ -1030,10 +1070,23 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     });
   }
   /** Instala o mesmo mecanismo de articulação usado pela simulação. */
-  function setupLab(e: Engine, id: string, root: THREE.Object3D) {
+  function setupLab(e: Engine, id: string, root: THREE.Object3D, seedSeparations?: SeparationDef[]) {
+    // troca de modelo encerra qualquer vista isolada do modelo anterior
+    isoRef.current = null;
+    setIsolation(null);
+    setIsoChecked(new Set());
     e.art?.dispose();
     const art = new ArticulationEngine(root);
     const saved = loadLabSession(id);
+    // elementos separados: manifesto do catálogo (já aplicados no visual,
+    // idempotente) ou sessão salva — aplicados ANTES das articulações
+    const merged = new Map<string, SeparationDef>();
+    for (const d of sanitizeSeparations(seedSeparations)) merged.set(d.id, d);
+    for (const d of sanitizeSeparations(saved?.separations)) merged.set(d.id, d);
+    const seps = [...merged.values()];
+    if (seps.length) applySeparations(root, seps);
+    setSeparations(seps);
+    setTree(buildTree(root));
     // sessão antiga pode ter articulação presa a nó sintético do visual
     // (__afterburner etc.), que não existe no GLB e invalidava o salvamento
     const savedDefs = (saved?.articulations ?? []).filter((d) => !d.objectName?.startsWith("__"));
@@ -1182,7 +1235,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       return;
     }
     const id = labSessionId || labSessionIdFromMode();
-    const cfg = e.art.serialize(id, mode === "local" ? localName ?? "Importado" : selected?.name ?? id, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType);
+    const cfg = e.art.serialize(id, mode === "local" ? localName ?? "Importado" : selected?.name ?? id, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType, separationsRef.current);
     saveLabSession({ ...cfg, aircraftId: id });
     if (useInSim && mode !== "local" && selected?.origin === "glb") {
       // chave que buildGlbVisual lê na simulação
@@ -1478,13 +1531,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const currentConfig = useCallback((): ImportedConfig & { schema: string } => {
     const e = engineRef.current;
     const labCfg = e?.art
-      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType)
+      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType, separationsRef.current)
       : null;
     return {
       schema: "sbvs.aircraft-config",
       aircraftId: mode === "local" ? importedConfig?.aircraftId ?? selectedId : selectedId,
       name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
-      lab: labCfg ? { preset: labCfg.preset, vehicleType: labCfg.vehicleType, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
+      lab: labCfg ? { preset: labCfg.preset, vehicleType: labCfg.vehicleType, articulations: labCfg.articulations, separations: labCfg.separations, clip: labCfg.clip } : undefined,
       lights,
       exhausts,
       cockpit,
@@ -1532,9 +1585,18 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         const m = v.manifest;
         cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), cockpit: m.cockpit, materials: m.materials, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
       } else if (Array.isArray(raw.articulations)) {
-        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", vehicleType: (raw.vehicleType as VehicleType) ?? "aircraft", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
+        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", vehicleType: (raw.vehicleType as VehicleType) ?? "aircraft", articulations: raw.articulations as ArticulationDef[], separations: sanitizeSeparations(raw.separations), clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
       } else {
         cfg = raw as ImportedConfig;
+      }
+      if (cfg.lab?.separations) {
+        const seps = sanitizeSeparations(cfg.lab.separations);
+        const e = engineRef.current;
+        if (e?.model && seps.length) {
+          applySeparations(e.model, seps);
+          setTree(buildTree(e.model));
+        }
+        setSeparations(seps);
       }
       if (cfg.lab?.articulations) {
         setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
@@ -1949,7 +2011,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
-      ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType)
+      ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType, separationsRef.current)
       : null;
     const payload = {
       id: mode === "local" ? "imported-aircraft" : selectedId,
@@ -2055,6 +2117,16 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       for (let o: THREE.Object3D | null = obj; o && o !== e.scene; o = o.parent) chain.push(o);
       return chain;
     };
+    // vista isolada de separação: clique seleciona o mesh e sugere o nome
+    if (isoRef.current) {
+      const mh = hits.find((h) => chainOf(h.object).includes(e.model!));
+      if (mh) {
+        selectNodeForce(mh.object);
+        setIsoName(`${mh.object.name || "elemento"} separado`);
+        setIsoMsg(null);
+      }
+      return;
+    }
     // 1) marcador etiquetado (luz/exaustão/olho) em qualquer hit
     for (const h of hits) {
       const tag = resolvePickTag(chainOf(h.object).map((o) => o.userData.inspectorPick));
@@ -2170,6 +2242,294 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     };
   }, [identifyOn]);
 
+
+  // ---------------- vista isolada: separar elemento/mesh ----------------
+  // Fluxo do Chris: isolar o objeto (só ele no display) → selecionar o mesh
+  // (clique, lista ou raio X) → nomear o nó novo → SEPARAR ELEMENTO →
+  // SALVAR SEPARAÇÃO → VOLTAR ao objeto total já com o elemento separado.
+  // Nada é gravado antes de salvar: cancelar desfaz tudo e volta ao estado
+  // anterior. Salvar persiste na sessão (e segue p/ config/catálogo como as
+  // demais calibrações, via LabConfig.separations).
+
+  const refreshTree = () => {
+    const e = engineRef.current;
+    if (e?.model) setTree(buildTree(e.model));
+  };
+
+  /** Enquadra a câmera num objeto qualquer (vista isolada). */
+  const frameObject = (obj: THREE.Object3D) => {
+    const e = engineRef.current;
+    if (!e) return;
+    obj.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) return;
+    const c = box.getCenter(new THREE.Vector3());
+    const r = Math.max(0.05, box.getBoundingSphere(new THREE.Sphere()).radius);
+    const d = r * 2.9;
+    e.controls.target.copy(c);
+    e.persp.position.set(c.x + d * 0.72, c.y + r * 0.8, c.z + d * 0.72);
+    e.ortho.position.copy(e.persp.position);
+    const hs = r * 1.5;
+    e.ortho.top = hs; e.ortho.bottom = -hs;
+    const asp = (e.hostW() || 1) / (e.hostH() || 1);
+    e.ortho.left = -hs * asp; e.ortho.right = hs * asp;
+    e.ortho.updateProjectionMatrix();
+    e.controls.update();
+  };
+
+  const enterIsolation = () => {
+    const e = engineRef.current;
+    const obj = selNode ? e?.scene.getObjectByProperty("uuid", selNode.uuid) : null;
+    if (!e?.model || !obj) return;
+    if (obj === e.model) { setIsoMsg("Selecione um objeto dentro do modelo para isolar."); return; }
+    if (isoRef.current) return;
+    // oculta tudo que não é o objeto nem ancestral dele
+    const hiddenBranches: { obj: THREE.Object3D; visible: boolean }[] = [];
+    const isAncestor = (n: THREE.Object3D) => {
+      for (let o: THREE.Object3D | null = obj; o; o = o.parent) if (o === n) return true;
+      return false;
+    };
+    const walk = (n: THREE.Object3D) => {
+      if (n === obj) return;
+      if (isAncestor(n)) { n.children.forEach(walk); return; }
+      hiddenBranches.push({ obj: n, visible: n.visible });
+      n.visible = false;
+    };
+    e.model.children.forEach(walk);
+    isoRef.current = {
+      root: obj, hiddenBranches, hiddenMeshes: new Map(), ops: [], redoStack: [],
+      cam: { pos: e.persp.position.clone(), target: e.controls.target.clone() },
+    };
+    setIsolation({ uuid: obj.uuid, name: obj.name || `(${obj.type})` });
+    setIsoChecked(new Set());
+    setIsoSearch("");
+    setIsoName("");
+    setIsoMsg(null);
+    frameObject(obj);
+    bumpIso();
+  };
+
+  /** Grava as operações pendentes nas separações salvas + sessão. */
+  const commitIsolation = (): SeparationDef[] => {
+    const iso = isoRef.current;
+    if (!iso) return separationsRef.current;
+    let list = [...separationsRef.current];
+    const renames: { oldName: string; newName: string }[] = [];
+    for (const op of iso.ops) {
+      if (op.kind === "separate") list = [...list.filter((d) => d.id !== op.def.id), op.def];
+      else if (op.kind === "regroup") list = list.filter((d) => d.id !== op.def.id);
+      else if (op.kind === "rename") {
+        list = list.map((d) => (d.id === op.def.id ? { ...d, name: op.def.name } : d));
+        if (op.oldName && op.oldName !== op.def.name) renames.push({ oldName: op.oldName, newName: op.def.name });
+      }
+    }
+    iso.ops = [];
+    iso.redoStack = [];
+    setSeparations(list);
+    separationsRef.current = list;
+    // articulação presa ao nó renomeado acompanha o nome novo
+    if (renames.length) {
+      setLab((defs) => defs.map((d) => {
+        const r = renames.find((x) => x.oldName === d.objectName);
+        return r ? { ...d, objectName: r.newName } : d;
+      }));
+    }
+    // persiste na sessão já (como SALVAR SESSÃO do laboratório)
+    const e = engineRef.current;
+    if (e?.art) {
+      const id = labSessionId || labSessionIdFromMode();
+      const cfg = e.art.serialize(id, mode === "local" ? localName ?? "Importado" : selected?.name ?? id, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType, list);
+      saveLabSession({ ...cfg, aircraftId: id });
+      if (mode !== "local" && selected?.origin === "glb") saveLabSession({ ...cfg, aircraftId: selected.id });
+    }
+    refreshTree();
+    return list;
+  };
+
+  const exitIsolation = (save: boolean) => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e || !iso) return;
+    let lastGroup: THREE.Object3D | null = null;
+    if (save) {
+      const sepOps = iso.ops.filter((o) => o.kind === "separate");
+      commitIsolation();
+      const def = sepOps[sepOps.length - 1]?.def;
+      if (def && e.model) lastGroup = findSeparatedNode(e.model, def);
+    } else {
+      // cancelar sem salvar: desfaz tudo, estado anterior intacto
+      for (const op of [...iso.ops].reverse()) op.undo();
+      iso.ops = [];
+      iso.redoStack = [];
+    }
+    for (const h of iso.hiddenBranches) h.obj.visible = h.visible;
+    for (const h of iso.hiddenMeshes.values()) h.obj.visible = h.visible;
+    e.persp.position.copy(iso.cam.pos);
+    e.controls.target.copy(iso.cam.target);
+    e.controls.update();
+    isoRef.current = null;
+    setIsolation(null);
+    setIsoChecked(new Set());
+    setIsoMsg(null);
+    refreshTree();
+    // volta ao objeto total já com o elemento separado selecionado
+    if (lastGroup) selectNodeForce(lastGroup);
+    bumpIso();
+  };
+
+  /** Separa os meshes para um nó novo nomeado (operação pendente, desfazível). */
+  const stageSeparate = (sources: THREE.Object3D[], desiredName: string, parent: THREE.Object3D) => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return false;
+    // sem o próprio objeto isolado, sem descendente de outro selecionado
+    const src = sources.filter((x) => x !== iso.root && x.parent);
+    const top = src.filter((x) => !src.some((y) => y !== x && isDescendantOf(x, y)));
+    if (!top.length) { setIsoMsg("Selecione um mesh/elemento dentro do objeto isolado."); return false; }
+    const name = uniqueSeparationName(desiredName || `${top[0].name || "elemento"} separado`, allNodeNames(e.model));
+    const def: SeparationDef = {
+      id: nextSeparationId(),
+      name,
+      sources: top.map((x) => nodeRefOf(glbRootOf(e.model!), x)),
+      parent: top.length === 1 && top[0].parent === parent ? null
+        : parent.name && !parent.name.startsWith("__") ? nodeRefOf(glbRootOf(e.model), parent) : null,
+    };
+    const op: IsoOp = {
+      kind: "separate", def,
+      undo: () => undefined, redo: () => undefined,
+    };
+    const apply = () => {
+      const r = separateObjects(top, def.name, parent, def.id);
+      if (r) { op.undo = r.undo; selectNodeForce(r.group); }
+      return r;
+    };
+    if (!apply()) { setIsoMsg("Não foi possível separar este elemento."); return false; }
+    op.redo = () => { apply(); };
+    iso.ops.push(op);
+    iso.redoStack = [];
+    setIsoChecked(new Set());
+    setIsoName("");
+    setIsoMsg(`"${name}" criado (pendente). SALVAR SEPARAÇÃO grava; VOLTAR SEM SALVAR desfaz.`);
+    refreshTree();
+    bumpIso();
+    return true;
+  };
+
+  const isDescendantOf = (obj: THREE.Object3D, ancestor: THREE.Object3D) => {
+    for (let o = obj.parent; o; o = o.parent) if (o === ancestor) return true;
+    return false;
+  };
+
+  const separateSelected = () => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return;
+    const checked = [...isoChecked]
+      .map((uuid) => e.scene.getObjectByProperty("uuid", uuid))
+      .filter((o): o is THREE.Object3D => Boolean(o));
+    if (checked.length) {
+      // vários meshes → um mesmo nó novo, filho do objeto isolado
+      stageSeparate(checked, isoName || "Elementos separados", iso.root);
+      return;
+    }
+    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
+    if (!obj || obj === iso.root) { setIsoMsg("Clique num mesh (ou marque vários na lista) e dê o nome do nó novo."); return; }
+    stageSeparate([obj], isoName, obj.parent ?? iso.root);
+  };
+
+  /** Desagrupar: cada filho direto vira um nó próprio nomeado (editável na lista). */
+  const ungroupChildren = () => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return;
+    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
+    const target = obj && obj !== iso.root ? obj : iso.root;
+    const kids = target.children.filter((c) => !c.name.startsWith("__") && !separationIdOf(c));
+    if (!kids.length) { setIsoMsg(`"${target.name || "objeto"}" não tem filhos para desagrupar.`); return; }
+    let done = 0;
+    for (const kid of kids) {
+      if (stageSeparate([kid], `${kid.name || "elemento"} separado`, target)) done++;
+    }
+    if (done) setIsoMsg(`${done} filho(s) desagrupado(s) em nós próprios (pendente). Renomeie na lista e SALVE.`);
+  };
+
+  const undoIso = () => {
+    const iso = isoRef.current;
+    const op = iso?.ops.pop();
+    if (!iso || !op) return;
+    op.undo();
+    iso.redoStack.push(op);
+    refreshTree();
+    bumpIso();
+  };
+
+  const redoIso = () => {
+    const iso = isoRef.current;
+    const op = iso?.redoStack.pop();
+    if (!iso || !op) return;
+    op.redo();
+    iso.ops.push(op);
+    refreshTree();
+    bumpIso();
+  };
+
+  /** Reagrupar uma separação salva (pendente até salvar; cancelar restaura). */
+  const stageRegroup = (def: SeparationDef) => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return;
+    const group = findSeparatedNode(e.model, def);
+    if (!group) { setIsoMsg(`Nó "${def.name}" não está no modelo atual.`); return; }
+    const op: IsoOp = { kind: "regroup", def, undo: () => undefined, redo: () => undefined };
+    const apply = () => {
+      const g = findSeparatedNode(e.model!, def);
+      const r = g ? regroupSeparation(g) : null;
+      if (r) op.undo = r.undo;
+      return r;
+    };
+    if (!apply()) return;
+    op.redo = () => { apply(); };
+    iso.ops.push(op);
+    iso.redoStack = [];
+    setIsoMsg(`"${def.name}" reagrupado (pendente). SALVAR confirma; cancelar restaura.`);
+    refreshTree();
+    bumpIso();
+  };
+
+  /** Renomear o nó de uma separação salva (pendente até salvar). */
+  const stageRename = (def: SeparationDef, desired: string) => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return;
+    const group = findSeparatedNode(e.model, def);
+    const clean = desired.trim();
+    if (!group || !clean || clean === def.name) return;
+    const taken = allNodeNames(e.model).filter((n) => n !== def.name);
+    const name = uniqueSeparationName(clean, taken);
+    const oldName = def.name;
+    const newDef = { ...def, name };
+    const op: IsoOp = {
+      kind: "rename", def: newDef, oldName,
+      undo: () => { group.name = oldName; },
+      redo: () => { group.name = name; },
+    };
+    group.name = name;
+    iso.ops.push(op);
+    iso.redoStack = [];
+    setIsoMsg(`Renomeado para "${name}" (pendente). SALVAR confirma.`);
+    refreshTree();
+    bumpIso();
+  };
+
+  /** Ocultar/mostrar um mesh que atrapalha (só nesta vista; volta ao sair). */
+  const toggleIsoHidden = (obj: THREE.Object3D) => {
+    const iso = isoRef.current;
+    if (!iso) return;
+    if (!iso.hiddenMeshes.has(obj.uuid)) iso.hiddenMeshes.set(obj.uuid, { obj, visible: obj.visible });
+    obj.visible = !obj.visible;
+    bumpIso();
+  };
+
   const toggleVisible = (id: string) => {
     const e = engineRef.current;
     const obj = e?.scene.getObjectByProperty("uuid", id);
@@ -2226,6 +2586,35 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       </div>
     );
   };
+
+  // lista de elementos do objeto isolado (busca + seleção + ocultar)
+  const isoRootObj = isolation ? isoRef.current?.root ?? null : null;
+  const isoRows: { obj: THREE.Object3D; depth: number; path: string }[] = [];
+  if (isoRootObj) {
+    const walkIso = (n: THREE.Object3D, depth: number, path: string) => {
+      for (const c of n.children) {
+        if (c.name.startsWith("__")) continue;
+        const pth = path ? `${path} / ${c.name || `(${c.type})`}` : c.name || `(${c.type})`;
+        isoRows.push({ obj: c, depth, path: pth });
+        walkIso(c, depth + 1, pth);
+      }
+    };
+    walkIso(isoRootObj, 0, "");
+  }
+  const isoRowsShown = isoSearch.trim()
+    ? isoRows.filter((r) => (r.obj.name || "").toLowerCase().includes(isoSearch.trim().toLowerCase()))
+    : isoRows;
+  const selPath = (() => {
+    if (!selectedObj || !isoRootObj) return null;
+    const names: string[] = [];
+    for (let o: THREE.Object3D | null = selectedObj; o && o !== isoRootObj.parent; o = o.parent) {
+      if (o.name && !o.name.startsWith("__")) names.unshift(o.name);
+      if (o === isoRootObj) break;
+    }
+    return names.join(" / ");
+  })();
+  const isoOps = isoRef.current?.ops ?? [];
+  const isoRedo = isoRef.current?.redoStack ?? [];
 
   return (
     <div className="fixed inset-0 z-[70] flex flex-col bg-slate-950/97">
@@ -2361,6 +2750,156 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               )}
             </div>
           )}
+          {/* vista isolada: separar elemento/mesh do objeto (fluxo do Chris) */}
+          {isolation && isoRootObj && (
+            <div className="absolute right-2 top-14 z-20 flex max-h-[calc(100%-4.5rem)] w-[330px] max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-lg border border-amber-500/60 bg-slate-950/95 shadow-2xl backdrop-blur" data-testid="isolation-panel">
+              <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2">
+                <div className="text-[10px] font-black tracking-widest text-amber-300">VISTA ISOLADA — SEPARAR ELEMENTO</div>
+                <div className="truncate font-mono text-[11px] font-bold text-slate-100" title={isolation.name}>{isolation.name}</div>
+                <div className="text-[9px] leading-4 text-slate-400">
+                  Só este objeto está visível. Clique num mesh (ou use o MODO RAIO X / a lista), dê o nome do nó novo e separe.
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+                {isoMsg && <div className="mb-2 rounded border border-sky-800/60 bg-sky-950/40 px-2 py-1.5 text-[9px] leading-4 text-sky-200">{isoMsg}</div>}
+                <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">SELECIONADO</div>
+                <div className="mb-2 rounded border border-slate-800 bg-slate-900/60 px-2 py-1.5 font-mono text-[10px] text-slate-200">
+                  {selNode ? <><b className="text-amber-300">{selNode.name}</b> <span className="text-slate-500">({selNode.kind})</span>{selPath && <div className="truncate text-[9px] text-slate-500" title={selPath}>{selPath}</div>}</> : "nenhum — clique num mesh"}
+                </div>
+                <label className="mb-1 block text-[9px] font-bold tracking-widest text-slate-400" htmlFor="iso-new-name">NOME DO NOVO NÓ</label>
+                <input
+                  id="iso-new-name"
+                  value={isoName}
+                  onChange={(e) => setIsoName(e.target.value)}
+                  placeholder="ex.: Porta do trem esquerda"
+                  className="mb-2 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-slate-100 outline-none focus:border-amber-400"
+                  data-testid="iso-new-name"
+                />
+                <div className="mb-2 flex gap-1.5">
+                  <button onClick={separateSelected} className="flex-1 rounded bg-amber-500 px-2 py-2 text-[10px] font-black tracking-widest text-slate-950 transition hover:bg-amber-400" data-testid="iso-separate-btn">
+                    SEPARAR ELEMENTO{isoChecked.size > 1 ? ` (${isoChecked.size} meshes)` : ""}
+                  </button>
+                  <button onClick={ungroupChildren} className="rounded border border-amber-700 bg-amber-950/40 px-2 py-2 text-[9px] font-bold text-amber-300 hover:border-amber-400" title="Cada filho direto do objeto selecionado vira um nó próprio nomeado (renomeável na lista de pendentes)">
+                    DESAGRUPAR FILHOS
+                  </button>
+                </div>
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="text-[9px] font-bold tracking-widest text-slate-400">ELEMENTOS DO OBJETO ({isoRows.length})</span>
+                  <span className="text-[8px] text-slate-600">☑ = separar juntos</span>
+                </div>
+                <input
+                  value={isoSearch}
+                  onChange={(e) => setIsoSearch(e.target.value)}
+                  placeholder="Buscar por nome…"
+                  className="mb-1.5 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-100 outline-none focus:border-amber-400"
+                />
+                <div className="mb-2 max-h-44 overflow-y-auto rounded border border-slate-800 bg-slate-900/40 p-1">
+                  {isoRowsShown.length === 0 && <div className="p-1.5 text-[9px] text-slate-500">Nenhum elemento{isoSearch ? " com esse nome" : " dentro do objeto"}.</div>}
+                  {isoRowsShown.slice(0, 300).map(({ obj, depth, path }) => (
+                    <div key={obj.uuid} className={`flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] ${selNode?.uuid === obj.uuid ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`} style={{ paddingLeft: 4 + depth * 10 }}>
+                      <input
+                        type="checkbox"
+                        checked={isoChecked.has(obj.uuid)}
+                        onChange={(e) => setIsoChecked((prev) => { const n = new Set(prev); if (e.target.checked) n.add(obj.uuid); else n.delete(obj.uuid); return n; })}
+                        className="shrink-0 accent-amber-400"
+                        title="Marcar para separar junto com outros meshes num mesmo nó novo"
+                      />
+                      <button
+                        className="min-w-0 flex-1 truncate text-left"
+                        title={path}
+                        onClick={() => { selectNodeForce(obj); setIsoName(`${obj.name || "elemento"} separado`); setIsoMsg(null); }}
+                      >
+                        <span className={(obj as THREE.Mesh).isMesh ? "text-emerald-300" : "text-slate-300"}>{obj.name || `(${obj.type})`}</span>
+                        {separationIdOf(obj) && <span className="ml-1 rounded bg-emerald-500/20 px-1 text-[8px] text-emerald-300">separado</span>}
+                      </button>
+                      <button className="shrink-0 rounded p-0.5 text-slate-500 hover:text-slate-200" title={obj.visible ? "Ocultar nesta vista (volta ao sair)" : "Mostrar de novo"} onClick={() => toggleIsoHidden(obj)}>
+                        {obj.visible ? <Eye size={11} /> : <EyeOff size={11} />}
+                      </button>
+                    </div>
+                  ))}
+                  {isoRowsShown.length > 300 && <div className="p-1 text-[8px] text-slate-600">…e mais {isoRowsShown.length - 300} (refine a busca)</div>}
+                </div>
+                {isoOps.length > 0 && (
+                  <>
+                    <div className="mb-1 text-[9px] font-bold tracking-widest text-amber-300">PENDENTE (ainda não salvo)</div>
+                    <div className="mb-2 space-y-1">
+                      {isoOps.map((op, i) => (
+                        <div key={`${op.def.id}-${i}`} className="flex items-center gap-1.5 rounded border border-amber-800/50 bg-amber-950/30 px-2 py-1 text-[10px]">
+                          <span className="shrink-0 rounded bg-amber-500/20 px-1 text-[8px] font-bold text-amber-300">
+                            {op.kind === "separate" ? "SEPARAR" : op.kind === "regroup" ? "REAGRUPAR" : "RENOMEAR"}
+                          </span>
+                          {op.kind === "separate" ? (
+                            <input
+                              defaultValue={op.def.name}
+                              className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-100 outline-none focus:border-amber-400"
+                              title="Nome do nó novo (Enter ou sair do campo aplica)"
+                              onBlur={(e) => {
+                                const v = e.target.value.trim();
+                                if (!v || v === op.def.name) return;
+                                const e3 = engineRef.current;
+                                const group = e3?.model ? findSeparatedNode(e3.model, op.def) : null;
+                                const name = uniqueSeparationName(v, allNodeNames(e3?.model ?? isoRootObj).filter((n) => n !== op.def.name));
+                                op.def = { ...op.def, name };
+                                if (group) group.name = name;
+                                e.target.value = name;
+                                refreshTree();
+                                bumpIso();
+                              }}
+                            />
+                          ) : (
+                            <span className="min-w-0 flex-1 truncate font-mono text-slate-200">{op.kind === "rename" ? `${op.oldName} → ${op.def.name}` : op.def.name}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {separations.length > 0 && (
+                  <>
+                    <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">SEPARAÇÕES SALVAS NESTE MODELO</div>
+                    <div className="space-y-1">
+                      {separations.map((d) => (
+                        <div key={`${d.id}-${d.name}`} className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900/60 px-2 py-1 text-[10px]">
+                          <input
+                            defaultValue={d.name}
+                            className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-amber-400"
+                            title="Renomear o nó separado (Enter ou sair do campo; pendente até SALVAR)"
+                            onBlur={(e) => { stageRename(d, e.target.value); e.target.value = d.name; }}
+                          />
+                          <button onClick={() => stageRegroup(d)} className="shrink-0 rounded border border-slate-600 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-red-400 hover:text-red-300" title="Desfazer esta separação: os meshes voltam ao pai original (pendente até SALVAR)">
+                            REAGRUPAR
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+              <div className="shrink-0 border-t border-slate-800 px-3 py-2">
+                <div className="mb-1.5 flex gap-1.5">
+                  <button onClick={undoIso} disabled={!isoOps.length} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40">↩ DESFAZER</button>
+                  <button onClick={redoIso} disabled={!isoRedo.length} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40">↪ REFAZER</button>
+                  <button
+                    onClick={() => { commitIsolation(); setIsoMsg("Separação salva na sessão. Para valer no catálogo/voo, salve também na aba CATÁLOGO (ou SALVAR CONFIG)."); bumpIso(); }}
+                    disabled={!isoOps.length}
+                    className="flex-1 rounded bg-emerald-600 px-2 py-1.5 text-[9px] font-black tracking-wide text-white transition enabled:hover:bg-emerald-500 disabled:opacity-40"
+                    data-testid="iso-save-btn"
+                  >
+                    SALVAR SEPARAÇÃO
+                  </button>
+                </div>
+                <div className="flex gap-1.5">
+                  <button onClick={() => exitIsolation(true)} className="flex-1 rounded bg-amber-500 px-2 py-2 text-[10px] font-black tracking-widest text-slate-950 transition hover:bg-amber-400" data-testid="iso-save-back-btn">
+                    SALVAR E VOLTAR
+                  </button>
+                  <button onClick={() => exitIsolation(false)} className="flex-1 rounded border border-slate-600 px-2 py-2 text-[9px] font-bold text-slate-300 transition hover:border-red-400 hover:text-red-300" title="Cancela tudo que está pendente e volta ao objeto total como estava">
+                    VOLTAR SEM SALVAR
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* toolbar de visualização (topo do viewport) */}
           <div className="absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px]">
             {(
@@ -2397,6 +2936,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               <input type="checkbox" checked={identifyOn} onChange={(e) => setIdentifyOn(e.target.checked)} className="accent-yellow-400" />
               MODO RAIO X
             </label>
+            {selNode && !isolation && (
+              <button onClick={enterIsolation} className="rounded border border-amber-500 bg-amber-500/20 px-2 py-1 font-bold text-amber-200 backdrop-blur hover:bg-amber-500/35" title={`Isolar "${selNode.name}" numa visualização só dele para separar um mesh/elemento num nó novo nomeado`}>
+                ISOLAR OBJETO
+              </button>
+            )}
             <button onClick={() => setBg(bg === "dark" ? "light" : bg === "light" ? "grid" : "dark")} className="rounded border border-slate-700 bg-slate-950/85 px-2 py-1 font-bold text-slate-300 backdrop-blur hover:border-amber-400" title="Fundo">
               <Grid3x3 size={9} className="mr-1 inline" />
               {bg.toUpperCase()}
@@ -2635,6 +3179,24 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       <span>{selNode.kind}</span>
                     </div>
                     <div className="text-amber-300/80">pos {tf.pos.join(", ")} · rot {tf.rot.join(", ")}° · scale {tf.scl.join(", ")}</div>
+                    {!isolation && (
+                      <button
+                        onClick={enterIsolation}
+                        className="mt-1.5 w-full rounded bg-amber-500 px-2 py-1.5 text-[10px] font-black tracking-widest text-slate-950 transition hover:bg-amber-400"
+                        title="Abre uma visualização 3D só deste objeto, isolado do resto, para separar um mesh/elemento dele num nó novo nomeado"
+                        data-testid="isolate-object-btn"
+                      >
+                        ISOLAR OBJETO (separar elemento)
+                      </button>
+                    )}
+                    {selectedObj && separationIdOf(selectedObj) && (
+                      <div className="mt-1 text-emerald-300">✓ nó criado por separação — calibre/articule no LABORATÓRIO; renomear/reagrupar na vista isolada.</div>
+                    )}
+                  </div>
+                )}
+                {separations.length > 0 && !isolation && (
+                  <div className="mb-2 rounded border border-emerald-800/60 bg-emerald-950/30 px-2 py-1.5 text-[9px] leading-4 text-emerald-200">
+                    Elementos separados neste modelo: {separations.map((d) => d.name).join(" · ")}
                   </div>
                 )}
                 <div className="rounded border border-slate-800 bg-slate-900/40 p-1">
@@ -2760,7 +3322,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 getLab={() => {
                   const e = engineRef.current;
                   if (!e?.art) return null;
-                  return e.art.serialize(labSessionId || labSessionIdFromMode(), localName ?? "Importado", { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType);
+                  return e.art.serialize(labSessionId || labSessionIdFromMode(), localName ?? "Importado", { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType, separationsRef.current);
                 }}
                 getSourceFiles={() => (mode === "local" ? sourceFilesRef.current : null)}
                 packGltf={packGltf}

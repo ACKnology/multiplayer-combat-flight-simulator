@@ -17,6 +17,7 @@ import { byId as proceduralById, type AircraftSpec } from "@/sim/aircraft";
 import { loadAircraft, unloadAircraft, type LoadedAircraft } from "./loader";
 import { AircraftController, type AircraftState } from "./controller";
 import { ArticulationEngine, loadLabSession, toArticulationState } from "./articulation";
+import { applySeparations } from "./separation";
 import type { AircraftConfiguration } from "./types";
 
 /** Interface única devolvida para qualquer origem de geometria. */
@@ -110,6 +111,8 @@ export async function buildGlbVisual(
     // MESMO mecanismo de articulação do laboratório: se houver config de sessão
     // (salva no Inspector), o motor de voo passa a movimentar os nós mapeados.
     const lab = loadLabSession(config.id);
+    // elementos separados no Inspector nascem na carga, antes das articulações
+    if (lab?.separations?.length) applySeparations(controller.group, lab.separations);
     const articulations = lab && lab.articulations.length ? new ArticulationEngine(controller.group) : null;
     if (articulations) articulations.setDefs(lab!.articulations);
     return {

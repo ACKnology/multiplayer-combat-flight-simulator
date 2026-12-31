@@ -23,6 +23,7 @@ import { inspectGlb } from "./catalog/files";
 import { fetchCatalogFileCached, onGlbCacheInvalidate, parseCatalogFileUrl } from "./catalog/glbCache";
 import { labConfigFromManifest, validateManifest, type AircraftAssetManifest, type HardpointKind, type EmitterKind, type Vec3, lightAimVector, lightModeOf, clampLightCone } from "./catalog/manifest";
 import { boundWorldPosition, nodeLocalQuaternion, nodeLocalDeltaQuaternion } from "./nodeBinding";
+import { applySeparations } from "./separation";
 
 const isCatalogUrl = (url: string) => url.startsWith("/api/aircraft-assets/");
 
@@ -313,8 +314,12 @@ export async function buildImportedVisual(o: ImportedVisualOptions): Promise<Imp
       return root.worldToLocal(boundWorldPosition(n, nodeOffset));
     };
 
-    // ---------- articulações (mesmo motor do laboratório)
+    // ---------- elementos separados no Inspector: nós novos nomeados nascem
+    // na carga (reparenting), ANTES das articulações p/ poderem ser articulados
     const lab = labConfigFromManifest(m);
+    applySeparations(scene, lab.separations);
+
+    // ---------- articulações (mesmo motor do laboratório)
     const art = lab.articulations.length ? new ArticulationEngine(scene) : null;
     art?.setDefs(lab.articulations);
     const bound = art ? lab.articulations.filter((a) => a.enabled && Boolean(scene.getObjectByName(a.objectName))).length : 0;

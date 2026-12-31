@@ -15,6 +15,9 @@
  *  - serialize/deserialize para config de sessão e exportação.
  */
 import * as THREE from "three";
+import { sanitizeSeparations, type SeparationDef } from "./separationDef";
+
+export type { SeparationDef };
 
 export type LabChannel =
   | "aileron" | "elevator" | "rudder" | "flaps" | "spoiler" | "gear"
@@ -130,6 +133,8 @@ export interface LabConfig {
   /** tipo de veículo; ausente em configs antigas = "aircraft" */
   vehicleType?: VehicleType;
   articulations: ArticulationDef[];
+  /** elementos separados pelo usuário (nós novos nomeados); ausente = nenhum (configs antigas) */
+  separations?: SeparationDef[];
   clip: { idx: number; speed: number; loop: boolean };
   updatedAt: number;
 }
@@ -640,10 +645,11 @@ export class ArticulationEngine {
     return this.bounds.get(id)?.value ?? 0;
   }
 
-  serialize(aircraftId: string, name: string, clip: LabConfig["clip"], preset: LabConfig["preset"], vehicleType: VehicleType = "aircraft"): LabConfig {
+  serialize(aircraftId: string, name: string, clip: LabConfig["clip"], preset: LabConfig["preset"], vehicleType: VehicleType = "aircraft", separations: SeparationDef[] = []): LabConfig {
     return {
       version: 1, aircraftId, name, preset, vehicleType,
       articulations: this.defs.map((d) => ({ ...d, manual: null })),
+      separations: separations.map((d) => ({ ...d, sources: d.sources.map((x) => ({ ...x, ancestors: [...x.ancestors] })), parent: d.parent ? { ...d.parent, ancestors: [...d.parent.ancestors] } : null })),
       clip, updatedAt: Date.now(),
     };
   }
@@ -685,7 +691,7 @@ export function loadLabSession(id: string): LabConfig | null {
   if (!raw) return null;
   try {
     const c = JSON.parse(raw as string) as LabConfig;
-    return c.version === 1 && Array.isArray(c.articulations) ? c : null;
+    return c.version === 1 && Array.isArray(c.articulations) ? { ...c, separations: sanitizeSeparations(c.separations) } : null;
   } catch {
     return null;
   }

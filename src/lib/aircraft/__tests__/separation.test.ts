@@ -1,0 +1,174 @@
+// Testes da separação lógica de elemento/mesh (Inspector): nó novo nomeado
+// por reparenting em runtime, persistido em LabConfig.separations.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as THREE from "three";
+import {
+  applySeparations, separateObjects, regroupSeparation, nodeRefOf,
+  resolveNodeRef, findSeparatedNode, separationIdOf,
+} from "../separation";
+import { sanitizeSeparations, uniqueSeparationName, type SeparationDef } from "../separationDef";
+import { manifestFromLab, validateManifest, labConfigFromManifest } from "../catalog/manifest";
+import type { LabConfig } from "../articulation";
+
+function mesh(name: string, x = 0): THREE.Mesh {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  m.name = name;
+  m.position.set(x, 0, 0);
+  return m;
+}
+
+/** Fuselagem > TremEsq > (Perna, Porta grudada, Roda) + TremDir > Porta (homônima) */
+function model(): THREE.Group {
+  const root = new THREE.Group();
+  root.name = "Aviao";
+  const fus = new THREE.Group(); fus.name = "Fuselagem";
+  const trem = new THREE.Group(); trem.name = "TremEsq"; trem.position.set(-2, -1, 0);
+  trem.add(mesh("Perna", 0), mesh("Porta", 0.3), mesh("Roda", 0));
+  const tremDir = new THREE.Group(); tremDir.name = "TremDir"; tremDir.position.set(2, -1, 0);
+  tremDir.add(mesh("Porta", -0.3));
+  fus.add(trem, tremDir);
+  root.add(fus);
+  root.updateMatrixWorld(true);
+  return root;
+}
+
+const worldPos = (o: THREE.Object3D) => o.getWorldPosition(new THREE.Vector3());
+
+test("separar um mesh: nó novo nomeado no mesmo pai, mesmo pivô, mundo intacto", () => {
+  const root = model();
+  const porta = root.getObjectByName("TremEsq")!.getObjectByName("Porta")!;
+  const before = worldPos(porta);
+  const def: SeparationDef = {
+    id: "sep-1", name: "Porta do trem esquerda",
+    sources: [nodeRefOf(root, porta)], parent: null,
+  };
+  const { applied, skipped } = applySeparations(root, [def]);
+  assert.deepEqual(applied, ["sep-1"]);
+  assert.deepEqual(skipped, []);
+  const group = root.getObjectByName("Porta do trem esquerda")!;
+  assert.equal(separationIdOf(group), "sep-1");
+  assert.equal(group.parent?.name, "TremEsq");
+  assert.equal(group.children[0], porta);
+  assert.ok(worldPos(porta).distanceTo(before) < 1e-9, "mesh não se move no mundo");
+  // pivô do nó novo = transformação antiga do mesh (articular gira igual)
+  assert.ok(Math.abs(group.position.x - 0.3) < 1e-9);
+  assert.ok(porta.position.length() < 1e-9);
+});
+
+test("aplicação idempotente e origem ausente é pulada sem quebrar", () => {
+  const root = model();
+  const porta = root.getObjectByName("TremEsq")!.getObjectByName("Porta")!;
+  const def: SeparationDef = { id: "sep-1", name: "Porta separada", sources: [nodeRefOf(root, porta)], parent: null };
+  applySeparations(root, [def]);
+  const again = applySeparations(root, [def]);
+  assert.deepEqual(again.applied, ["sep-1"]);
+  let count = 0;
+  root.traverse((o) => { if (o.name === "Porta separada") count++; });
+  assert.equal(count, 1, "não duplica o nó novo");
+  const missing: SeparationDef = {
+    id: "sep-x", name: "Fantasma",
+    sources: [{ name: "NaoExiste", ancestors: [], occurrence: 0 }], parent: null,
+  };
+  assert.deepEqual(applySeparations(root, [missing]).skipped, ["sep-x"]);
+});
+
+test("homônimos: ancestrais distinguem a Porta esquerda da direita", () => {
+  const root = model();
+  const esquerda = root.getObjectByName("TremEsq")!.getObjectByName("Porta")!;
+  const ref = nodeRefOf(root, esquerda);
+  assert.deepEqual(ref.ancestors, ["Fuselagem", "TremEsq"]);
+  // recarrega um modelo novo (uuids novos): resolve pelo nome+ancestrais
+  const root2 = model();
+  const resolved = resolveNodeRef(root2, ref)!;
+  assert.equal(resolved.parent?.name, "TremEsq");
+  const def: SeparationDef = { id: "sep-2", name: "Porta E", sources: [ref], parent: null };
+  applySeparations(root2, [def]);
+  assert.equal(root2.getObjectByName("TremDir")!.getObjectByName("Porta")!.parent?.name, "TremDir");
+});
+
+test("vários meshes num mesmo nó novo + desfazer restaura pai/índice/transformação", () => {
+  const root = model();
+  const trem = root.getObjectByName("TremEsq")!;
+  const perna = trem.getObjectByName("Perna")!;
+  const roda = trem.getObjectByName("Roda")!;
+  const before = [worldPos(perna), worldPos(roda)];
+  const op = separateObjects([perna, roda], "Conjunto do trem", trem, "sep-3")!;
+  assert.equal(op.group.children.length, 2);
+  assert.ok(worldPos(perna).distanceTo(before[0]) < 1e-9);
+  assert.ok(worldPos(roda).distanceTo(before[1]) < 1e-9);
+  op.undo();
+  assert.equal(perna.parent, trem);
+  assert.equal(roda.parent, trem);
+  assert.deepEqual(trem.children.map((c) => c.name), ["Perna", "Porta", "Roda"]);
+  assert.equal(root.getObjectByName("Conjunto do trem"), undefined);
+});
+
+test("reagrupar dissolve o nó novo preservando o mundo; undo reconstrói", () => {
+  const root = model();
+  const porta = root.getObjectByName("TremEsq")!.getObjectByName("Porta")!;
+  const def: SeparationDef = { id: "sep-4", name: "Porta separada", sources: [nodeRefOf(root, porta)], parent: null };
+  applySeparations(root, [def]);
+  const group = findSeparatedNode(root, def)!;
+  const before = worldPos(porta);
+  const r = regroupSeparation(group)!;
+  assert.equal(porta.parent?.name, "TremEsq");
+  assert.ok(worldPos(porta).distanceTo(before) < 1e-9);
+  assert.equal(root.getObjectByName("Porta separada"), undefined);
+  r.undo();
+  assert.equal(porta.parent?.name, "Porta separada");
+  assert.ok(worldPos(porta).distanceTo(before) < 1e-9);
+});
+
+test("saneamento tolerante: antigo sem campo, entradas inválidas, ids duplicados", () => {
+  assert.deepEqual(sanitizeSeparations(undefined), []);
+  assert.deepEqual(sanitizeSeparations("lixo"), []);
+  const out = sanitizeSeparations([
+    { id: "a", name: " Porta ", sources: [{ name: "Porta", ancestors: ["Trem"], occurrence: 0 }], parent: null },
+    { id: "a", name: "Outra", sources: [{ name: "Roda" }] },
+    { name: "", sources: [{ name: "X" }] },
+    { name: "Sem origem", sources: [] },
+    null,
+  ]);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].name, "Porta");
+  assert.notEqual(out[0].id, out[1].id);
+  assert.equal(uniqueSeparationName("Porta", ["Porta", "Porta 2"]), "Porta 3");
+  assert.equal(uniqueSeparationName("  ", []), "Elemento separado");
+});
+
+test("manifesto: separação sobrevive ao round-trip e articulação no nó novo é válida", () => {
+  const lab: LabConfig = {
+    version: 1, aircraftId: "f16", name: "F-16", preset: "none", vehicleType: "aircraft",
+    articulations: [{
+      id: "a1", label: "Porta do trem", channel: "gear", object: "", objectName: "Porta do trem esquerda",
+      axis: [1, 0, 0], reverse: false, neutral: 0, min: 0, max: 90, slew: 0, gain: 90,
+      pivot: null, autoPivot: false, enabled: true, manual: null,
+    }],
+    separations: [{
+      id: "sep-9", name: "Porta do trem esquerda",
+      sources: [{ name: "Porta", ancestors: ["Fuselagem", "TremEsq"], occurrence: 0 }],
+      parent: null,
+    }],
+    clip: { idx: -1, speed: 1, loop: true }, updatedAt: 0,
+  };
+  const manifest = manifestFromLab({
+    aircraftId: "f16", name: "F-16", lab, scale: 1,
+    orientation: { x: 0, y: 0, z: 0 },
+    dimensions: { length: 15, wingspan: 10, height: 5 },
+  });
+  assert.equal(manifest.lab.separations?.[0].name, "Porta do trem esquerda");
+  // GLB não tem o nó novo (nasce na carga), mas tem o mesh de origem
+  const nodeNames = new Set(["Aviao", "Fuselagem", "TremEsq", "Perna", "Porta", "Roda"]);
+  const v = validateManifest(JSON.parse(JSON.stringify(manifest)), { nodeNames });
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+  const back = labConfigFromManifest(v.manifest!);
+  assert.equal(back.separations?.[0].sources[0].name, "Porta");
+  // manifesto antigo, sem separations: continua válido
+  const old = JSON.parse(JSON.stringify(manifest));
+  delete old.lab.separations;
+  old.lab.articulations = [];
+  const vOld = validateManifest(old, { nodeNames });
+  assert.equal(vOld.ok, true, JSON.stringify(vOld.errors));
+  assert.deepEqual(vOld.manifest!.lab.separations, []);
+});
