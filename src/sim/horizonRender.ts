@@ -128,6 +128,7 @@ export class HorizonDisc {
       uSunDir: { value: new THREE.Vector3(0, 1, 0) },
       uGlint: { value: 0 },
       uHazeDist: { value: 65000 },
+      uFogDensity: { value: 0.00003 },
     };
     const mat = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
@@ -155,13 +156,21 @@ export class HorizonDisc {
         uniform vec3 uSunDir;
         uniform float uGlint;
         uniform float uHazeDist;
+        uniform float uFogDensity;
         varying vec3 vWorld;
         varying float vDist;
         #include <logdepthbuf_pars_fragment>
         void main() {
           #include <logdepthbuf_fragment>
-          // airlight: a superfície distante vira a cor do horizonte
-          float haze = 1.0 - exp(-vDist / uHazeDist);
+          // airlight: a superfície distante vira a cor do horizonte.
+          // MESMA curva FogExp2 da cena (1-exp(-(densidade*d)^2)): o
+          // plano do mar/terreno e este disco convergem p/ a mesma cor
+          // de fog na mesma distância, então não existe limite visível
+          // entre eles — o fog só acaba no horizonte, em degradê. A
+          // curva por visibilidade entra como piso p/ o disco sempre
+          // fechar na cor do horizonte mesmo com fog ralo em altitude.
+          float fogF = 1.0 - exp(-pow(uFogDensity * vDist, 2.0));
+          float haze = max(fogF, 1.0 - exp(-vDist / uHazeDist));
           vec3 col = mix(uBase, uFog, clamp(haze, 0.0, 1.0));
           // glint do Sol espalhado pela ondulação (só mar): lóbulo largo,
           // sem espelho de céu — o princípio do oceano fosco do Chris
@@ -170,7 +179,7 @@ export class HorizonDisc {
             vec3 n = vec3(0.0, 1.0, 0.0);
             vec3 hv = normalize(viewDir + uSunDir);
             float spec = pow(max(dot(n, hv), 0.0), 90.0);
-            col += vec3(1.0, 0.9, 0.75) * spec * uGlint * (1.0 - haze * 0.7);
+            col += vec3(1.0, 0.9, 0.75) * spec * uGlint * (1.0 - haze);
           }
           gl_FragColor = vec4(col, 1.0);
           #include <tonemapping_fragment>
@@ -189,13 +198,14 @@ export class HorizonDisc {
 
   setAppearance(o: {
     base: THREE.Color; fog: THREE.Color; sunDir: THREE.Vector3;
-    glint: number; hazeDistM: number;
+    glint: number; hazeDistM: number; fogDensity?: number;
   }) {
     (this.uniforms.uBase.value as THREE.Color).copy(o.base);
     (this.uniforms.uFog.value as THREE.Color).copy(o.fog);
     (this.uniforms.uSunDir.value as THREE.Vector3).copy(o.sunDir);
     this.uniforms.uGlint.value = o.glint;
     this.uniforms.uHazeDist.value = Math.max(8000, o.hazeDistM);
+    if (o.fogDensity !== undefined) this.uniforms.uFogDensity.value = Math.max(0, o.fogDensity);
   }
 }
 

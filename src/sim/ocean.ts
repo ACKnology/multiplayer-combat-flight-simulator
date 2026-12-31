@@ -107,3 +107,22 @@ export const OCEAN_SNAP_M = 1024;
 export const OCEAN_NORMAL_PERIOD_M = 16;
 /** repeat do normal map no plano de 140 km p/ período de 16 m */
 export const OCEAN_NORMAL_REPEAT = 140000 / OCEAN_NORMAL_PERIOD_M;
+
+/** Raio do disco do plano do mar (segue a câmera). Era um QUADRADO de
+ *  140 km: de altitude (13 mil pés no litoral do Rio) a borda reta do
+ *  quadrado aparecia como um retângulo esbranquiçado no mar — o plano,
+ *  já lavado pelo fog/Fresnel, terminava de repente contra o disco do
+ *  horizonte, que usava OUTRA curva de haze. Agora o plano é circular
+ *  e o alfa some em degradê radial longo antes da borda, revelando o
+ *  disco do horizonte, que mistura p/ a MESMA cor de fog pela MESMA
+ *  curva FogExp2 da cena: o fog só "acaba" no horizonte, sem limite
+ *  visível (pedido do Chris). */
+export const OCEAN_PLANE_RADIUS_M = 70000;
+export const OCEAN_EDGE_FADE_START_M = 52000;
+export const OCEAN_EDGE_FADE_END_M = 68500;
+
+/** 1 = plano cheio, 0 = sumiu (só o disco do horizonte). Degradê
+ *  radial de ~16 km: nenhuma borda, em nenhuma direção. */
+export function oceanEdgeFade(distM: number): number {
+  return 1 - oceanSmooth(OCEAN_EDGE_FADE_START_M, OCEAN_EDGE_FADE_END_M, Math.max(0, distM));
+}

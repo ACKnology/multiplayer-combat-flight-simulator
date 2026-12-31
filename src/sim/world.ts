@@ -30,7 +30,8 @@ import {
   horizonDipDeg, horizonDistanceM, precipOpticsIntensity, rainAhead01,
 } from "./horizonOptics";
 import {
-  DEFAULT_OCEAN_MODE, OCEAN_NORMAL_REPEAT, OCEAN_SNAP_M,
+  DEFAULT_OCEAN_MODE, OCEAN_EDGE_FADE_END_M, OCEAN_EDGE_FADE_START_M,
+  OCEAN_NORMAL_REPEAT, OCEAN_PLANE_RADIUS_M, OCEAN_SNAP_M,
   oceanMaterialParams, sanitizeOceanMode, type OceanMode,
 } from "./ocean";
 
@@ -469,27 +470,42 @@ export function buildWorld(c: {
   // vale p/ todos os modos (applyCurvature encadeia o shader realista).
   const waterMats: THREE.MeshStandardMaterial[] = [];
   const waterNormals: THREE.Texture[] = [];
-  const waterMat = (opacity: number, repeat: number, matte = false) => {
+  const waterMat = (opacity: number, repeat: number, matte = false, edgeFade = false) => {
     // textura própria por material: o repeat é da textura, e compartilhar
     // fazia o último material (lagos) mandar no período do oceano
     const normal = waterNormalTexture();
     normal.repeat.set(repeat, repeat);
     waterNormals.push(normal);
-    const m = applyCurvature(new THREE.MeshStandardMaterial({
+    const m = new THREE.MeshStandardMaterial({
       color: 0x1d4a63,
       roughness: matte ? 0.45 : 0.07,
       metalness: matte ? 0 : 0.1,
       envMapIntensity: matte ? 0.2 : 1,
       normalMap: normal,
       normalScale: new THREE.Vector2(matte ? 0.55 : 0.35, matte ? 0.55 : 0.35),
-      transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
+      transparent: opacity < 1 || edgeFade, opacity, depthWrite: opacity >= 1 && !edgeFade,
       // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
       // mar em rampa a partir de -3 m e terra >= +1,5 m); o offset negativo
       // fazia a água "invadir" praias. Continua disponível nas Opções.
       polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
-    }));
+    });
+    if (edgeFade) {
+      // alfa some em degradê radial longo antes da borda do disco do
+      // plano (espelho de oceanEdgeFade em ocean.ts): nenhuma borda
+      // reta/visível contra o disco do horizonte, em nenhum modo
+      m.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader
+          .replace("#include <common>", "#include <common>\nvarying vec2 vOceanEdgeLocal;")
+          .replace("#include <begin_vertex>", "#include <begin_vertex>\nvOceanEdgeLocal = position.xz;");
+        shader.fragmentShader = shader.fragmentShader
+          .replace("#include <common>", "#include <common>\nvarying vec2 vOceanEdgeLocal;")
+          .replace("#include <color_fragment>", `#include <color_fragment>
+            diffuseColor.a *= 1.0 - smoothstep(${OCEAN_EDGE_FADE_START_M.toFixed(1)}, ${OCEAN_EDGE_FADE_END_M.toFixed(1)}, length(vOceanEdgeLocal));`);
+      };
+      m.customProgramCacheKey = () => "oceano-borda-fade";
+    }
     waterMats.push(m);
-    return m;
+    return applyCurvature(m);
   };
 
   // ---- shader do oceano realista (uniforms compartilhados, 1 material)
@@ -639,6 +655,10 @@ export function buildWorld(c: {
             col = mix(col, uOceanSky, fres * 0.38 * dayK);
             float alpha = mix(0.34, 0.90, depthK);
             alpha = mix(alpha, 0.92, farK);
+            // degradê radial longo até sumir antes da borda do disco
+            // (oceanEdgeFade): o mar vira o disco do horizonte, que já
+            // está na mesma cor de fog — sem retângulo, sem limite
+            alpha *= 1.0 - smoothstep(52000.0, 68500.0, camDist);
             alpha *= smoothstep(0.08, 0.55, weight);
             alpha = max(alpha, foam * 0.8);
             diffuseColor.rgb = col;
@@ -660,12 +680,12 @@ export function buildWorld(c: {
             normal = normalize(mix(normal, normalize(uOceanViewRot * nWorld), 0.85));
           }`);
     };
-    m.customProgramCacheKey = () => "oceano-realista1";
+    m.customProgramCacheKey = () => "oceano-realista2";
     waterMats.push(m);
     return applyCurvature(m);
   })();
-  const oceanMatteMat = waterMat(0.42, OCEAN_NORMAL_REPEAT, true);
-  const oceanMirrorMat = waterMat(0.5, OCEAN_NORMAL_REPEAT, false);
+  const oceanMatteMat = waterMat(0.42, OCEAN_NORMAL_REPEAT, true, true);
+  const oceanMirrorMat = waterMat(0.5, OCEAN_NORMAL_REPEAT, false, true);
   let oceanMode: OceanMode = DEFAULT_OCEAN_MODE;
   let ocean: THREE.Mesh | null = null;
   // voo longo: o plano do mar existe em todo modo mapa, não só com partida
@@ -673,8 +693,13 @@ export function buildWorld(c: {
   // dele (segue a câmera). Sobre terra ele fica abaixo do terreno visual
   // (terra >= +1,5 m MSL, plano em seaY), então não alaga o interior.
   if (terrain.mode === "map") {
-    // segmentado (96×96): a queda por curvatura interpola por vértice
-    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000, 96, 96).rotateX(-Math.PI / 2), oceanRealMat);
+    // DISCO circular em anéis (não quadrado): a queda por curvatura
+    // interpola por vértice e não existe canto/borda reta p/ desenhar
+    // retângulo no mar; o alfa some em degradê radial antes do raio
+    ocean = new THREE.Mesh(
+      new THREE.RingGeometry(0, OCEAN_PLANE_RADIUS_M, 128, 24).rotateX(-Math.PI / 2),
+      oceanRealMat,
+    );
     ocean.position.y = terrain.seaY + 0.3;
     ocean.renderOrder = 1;
     scene.add(ocean);
@@ -1603,6 +1628,7 @@ export function buildWorld(c: {
           sunDir,
           glint: terrain.coastal ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0,
           hazeDistM: THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000),
+          fogDensity: (scene.fog as THREE.FogExp2).density,
         });
       }
       // oceano acompanha a câmera SEMPRE (voo longo: com ou sem

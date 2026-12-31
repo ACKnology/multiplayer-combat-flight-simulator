@@ -3,8 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  DEFAULT_OCEAN_MODE, OCEAN_NORMAL_PERIOD_M, OCEAN_NORMAL_REPEAT, OCEAN_SNAP_M,
-  oceanAlpha, oceanDepthK, oceanFoamK, oceanFresnel, oceanMaterialParams,
+  DEFAULT_OCEAN_MODE, OCEAN_EDGE_FADE_END_M, OCEAN_EDGE_FADE_START_M, OCEAN_NORMAL_PERIOD_M,
+  OCEAN_NORMAL_REPEAT, OCEAN_PLANE_RADIUS_M, OCEAN_SNAP_M,
+  oceanAlpha, oceanDepthK, oceanEdgeFade, oceanFoamK, oceanFresnel, oceanMaterialParams,
   oceanRippleFade, sanitizeOceanMode,
 } from "../ocean";
 
@@ -73,4 +74,20 @@ test("ondulação detalhada some com a distância; snap não faz o padrão nadar
   // snap múltiplo exato do período do normal map e da grade das ondas
   assert.equal(OCEAN_SNAP_M % OCEAN_NORMAL_PERIOD_M, 0);
   assert.equal(140000 / OCEAN_NORMAL_REPEAT, OCEAN_NORMAL_PERIOD_M);
+});
+
+test("borda do plano do mar some em degradê radial, sem retângulo", () => {
+  assert.equal(oceanEdgeFade(0), 1);
+  assert.equal(oceanEdgeFade(OCEAN_EDGE_FADE_START_M), 1);
+  assert.equal(oceanEdgeFade(OCEAN_EDGE_FADE_END_M), 0);
+  assert.equal(oceanEdgeFade(OCEAN_PLANE_RADIUS_M), 0);
+  // degradê longo e contínuo: nenhum degrau p/ desenhar borda
+  let prev = 1;
+  for (let d = OCEAN_EDGE_FADE_START_M; d <= OCEAN_EDGE_FADE_END_M; d += 500) {
+    const f = oceanEdgeFade(d);
+    assert.ok(f <= prev && prev - f < 0.08, `${d}: ${prev} -> ${f}`);
+    prev = f;
+  }
+  // o fade termina antes da borda física do disco
+  assert.ok(OCEAN_EDGE_FADE_END_M < OCEAN_PLANE_RADIUS_M);
 });
