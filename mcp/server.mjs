@@ -45,6 +45,10 @@ const server = http.createServer((req, res) => {
   req.on("data", (c) => { body += c; if (body.length > 8e6) req.destroy(); });
   req.on("end", () => {
     let data = {}; try { data = JSON.parse(body || "{}"); } catch {}
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: true, simulatorConnected: Date.now() - lastSeen < 10000 }));
+    }
     if (req.url === "/poll") {
       lastState = data.state; lastSeen = Date.now();
       const commands = queue.splice(0, queue.length);
@@ -59,12 +63,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(404); res.end("{}");
   });
 });
-server.listen(PORT, "127.0.0.1", () =>
-  console.error(`[sim-mcp] ponte em http://127.0.0.1:${PORT} token=${TOKEN} — abra o simulador com ?mcp=${TOKEN}`));
+server.listen(PORT, HOST, () =>
+  console.error(`[sim-mcp] ponte em http://${HOST}:${PORT} — no hangar do simulador, ligue o MCP e cole o mesmo token (SIM_MCP_TOKEN) e este endereco.`));
 
 function command(action, args = {}, timeoutMs = 8000) {
   if (Date.now() - lastSeen > 10000)
-    return Promise.reject(new Error("simulador não conectado: abra o simulador com ?mcp=TOKEN e entre no voo"));
+    return Promise.reject(new Error("simulador não conectado: ligue o MCP no hangar (mesmo token/endereco da ponte) e entre no voo"));
   const id = crypto.randomUUID();
   queue.push({ id, action, args });
   return new Promise((resolve, reject) => {

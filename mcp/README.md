@@ -15,9 +15,13 @@ como um **controlador de tráfego aéreo** externo.
 1. No computador do Chris, na pasta do projeto:
    `SIM_MCP_TOKEN=escolha-um-token npm run mcp`
    (sem token definido, o servidor gera um e mostra no terminal).
-2. Abra o simulador uma vez com o token na URL e entre no voo:
-   `https://sbvs-teste.vercel.app/?mcp=escolha-um-token`
-   (o token fica salvo no navegador; nas próximas vezes não precisa).
+2. No **hangar** do simulador, ligue **MCP — CONTROLE EXTERNO**, cole
+   o mesmo token (ou gere um lá e use o mesmo na ponte) e confira o
+   endereço da ponte (`http://127.0.0.1:8790` no próprio PC). O status
+   mostra conectado/não conectado; a configuração fica salva. Entrar no
+   voo liga a ponte. (Legado: abrir uma vez com `?mcp=TOKEN` também
+   grava a mesma configuração.) Sem o repositório, rode a ponte pelo
+   executável avulso **`sbvs-mcp-bridge.exe`** (pacote mínimo).
 3. Configure o cliente MCP (a Joy, Muse, etc.) para rodar o servidor:
 
 ```json
@@ -42,7 +46,8 @@ como um **controlador de tráfego aéreo** externo.
 ## Segurança
 
 - Ponte só em `127.0.0.1:8790` (nada exposto na rede) e só com o token;
-  sem `?mcp=TOKEN` o navegador nem tenta conectar.
+  com o MCP desligado no hangar (ou sem token) o navegador nem tenta
+  conectar. A página não inicia o servidor local sozinha.
 - Quem tem o token tem controle total, inclusive armas: trate como senha.
 
 ## Joy alcançando o MCP via Tailscale (rede do Chris)
@@ -67,9 +72,9 @@ HTTPS evita o bloqueio de conteúdo misto do navegador (página
    `tailscale serve --bg --https=8443 http://127.0.0.1:8790`
    Isso expõe `https://<maquina>.<tailnet>.ts.net:8443` apenas para
    quem está na tailnet, com certificado válido.
-4. Chris abre o simulador uma vez apontando p/ a ponte:
-   `https://sbvs-teste.vercel.app/?mcp=TOKEN&mcpUrl=https://<maquina>.<tailnet>.ts.net:8443`
-   Token e URL ficam salvos no navegador dele.
+4. Chris, no hangar, liga o MCP, cola o token e põe o endereço
+   `https://<maquina>.<tailnet>.ts.net:8443`. Fica salvo no navegador
+   dele. (Legado: `?mcp=TOKEN&mcpUrl=https://<maquina>.<tailnet>.ts.net:8443`.)
 5. Conferir: `tailscale serve status` na máquina da Joy;
    para desligar: `tailscale serve --https=8443 off`.
 
@@ -81,8 +86,8 @@ HTTPS evita o bloqueio de conteúdo misto do navegador (página
    `SIM_MCP_HOST=100.x.y.z SIM_MCP_TOKEN=<redacted>
    O servidor recusa qualquer host que não seja loopback ou faixa
    da tailnet (`100.64.0.0/10`), e recusa subir sem token forte.
-3. Chris abre:
-   `https://sbvs-teste.vercel.app/?mcp=TOKEN&mcpUrl=http://100.x.y.z:8790`
+3. Chris, no hangar, liga o MCP, cola o token e põe o endereço
+   `http://100.x.y.z:8790`. (Legado: `?mcp=TOKEN&mcpUrl=http://100.x.y.z:8790`.)
    Atenção: alguns navegadores bloqueiam `http://` a partir de
    página `https://` fora do loopback; se não conectar, use a
    Opção A.

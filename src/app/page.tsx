@@ -24,7 +24,7 @@ import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
 import { BUILD_INFO } from "@/lib/buildInfo";
-import { startMcpBridge } from "@/lib/mcpBridge";
+import { startMcpBridge, loadMcpConfig, saveMcpConfig, generateMcpToken, normalizeMcpUrl, probeMcpBridge, MCP_DEFAULT_URL, type McpConfig, type McpProbe } from "@/lib/mcpBridge";
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
 import type { Quality } from "@/sim/terrain";
@@ -98,6 +98,121 @@ function AirportThumb({ ap }: { ap: Airport }) {
         <div className="font-display text-lg font-bold tracking-wider text-white">{ap.flag} {ap.icao} {ap.iata && <span className="text-slate-300">/ {ap.iata}</span>}</div>
         <div className="text-[10px] text-slate-300">{ap.lat.toFixed(4)}°, {ap.lon.toFixed(4)}° · elev. {ap.elevFt.toLocaleString("pt-BR")} ft</div>
       </div>
+    </div>
+  );
+}
+
+
+// ============================= MCP NO HANGAR =============================
+// Habilitação/configuração do MCP sem depender de ?mcp=TOKEN na URL:
+// ligar/desligar, token (campo + gerador), endereço da ponte, status e
+// instruções curtas. Persiste em localStorage (ver lib/mcpBridge.ts).
+// A página não inicia o servidor local sozinha: a ponte roda fora
+// (sbvs-mcp-bridge.exe / Node no PC do Chris, ou Joy via Tailscale).
+function McpHangarPanel() {
+  const [cfg, setCfg] = useState<McpConfig>({ enabled: false, token: "", url: MCP_DEFAULT_URL });
+  const [showToken, setShowToken] = useState(false);
+  const [probe, setProbe] = useState<McpProbe | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => { setCfg(loadMcpConfig()); }, []);
+  const update = (patch: Partial<McpConfig>) => {
+    setCfg((cur) => {
+      const next = { ...cur, ...patch };
+      saveMcpConfig(next);
+      return next;
+    });
+    setProbe(null);
+  };
+  const check = async () => {
+    setChecking(true);
+    setProbe(await probeMcpBridge(cfg));
+    setChecking(false);
+  };
+  // status automático ao ligar / trocar token ou endereço (com debounce)
+  useEffect(() => {
+    if (!cfg.enabled || !cfg.token) { setProbe(null); return; }
+    const t = setTimeout(() => { void check(); }, 600);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfg.enabled, cfg.token, cfg.url]);
+  const urlOk = normalizeMcpUrl(cfg.url) !== null;
+  const status = !cfg.enabled
+    ? { dot: "bg-slate-600", text: "desligado", cls: "text-slate-500" }
+    : checking
+      ? { dot: "bg-amber-400 animate-pulse", text: "testando a ponte…", cls: "text-amber-300" }
+      : probe?.status === "connected"
+        ? { dot: "bg-emerald-400", text: probe.simulatorConnected ? "conectado (voo ao vivo)" : "ponte conectada — entra no voo p/ ligar", cls: "text-emerald-300" }
+        : probe?.status === "unauthorized"
+          ? { dot: "bg-red-400", text: "ponte respondeu, token recusado", cls: "text-red-300" }
+          : { dot: "bg-red-400", text: "não conectado (ponte fora do ar?)", cls: "text-red-300" };
+  return (
+    <div className={`mt-3 rounded border px-3 py-2.5 transition ${cfg.enabled ? "border-violet-500/60 bg-violet-500/10" : "border-slate-700 bg-slate-900"}`}>
+      <button onClick={() => update({ enabled: !cfg.enabled })} className="flex w-full items-center justify-between">
+        <span className="flex items-center gap-2 text-[11px] font-bold tracking-wide text-slate-300">
+          <SatelliteDish size={15} className={cfg.enabled ? "text-violet-400" : "text-slate-500"} /> MCP — CONTROLE EXTERNO (IA / ATC)
+        </span>
+        <span className={`relative h-5 w-9 shrink-0 rounded-full transition ${cfg.enabled ? "bg-violet-500" : "bg-slate-700"}`}>
+          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${cfg.enabled ? "left-[18px]" : "left-0.5"}`} />
+        </span>
+      </button>
+      <div className="mt-1.5 flex items-center gap-1.5 text-[10px] font-bold">
+        <span className={`h-2 w-2 rounded-full ${status.dot}`} />
+        <span className={status.cls}>{status.text}</span>
+        {cfg.enabled && (
+          <button onClick={() => void check()} className="ml-auto rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[9px] font-bold text-slate-400 transition hover:text-slate-200">
+            TESTAR
+          </button>
+        )}
+      </div>
+      {cfg.enabled && (
+        <div className="mt-2 space-y-2">
+          <label className="block">
+            <span className="text-[9px] font-bold tracking-widest text-slate-500">TOKEN (MESMO DA PONTE — TRATE COMO SENHA)</span>
+            <span className="mt-1 flex gap-1.5">
+              <input
+                type={showToken ? "text" : "password"}
+                value={cfg.token}
+                onChange={(e) => update({ token: e.target.value.trim() })}
+                placeholder="cole o token ou gere um"
+                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-violet-500"
+              />
+              <button onClick={() => setShowToken(!showToken)} title={showToken ? "Ocultar token" : "Mostrar token"} className="rounded border border-slate-700 bg-slate-900 px-2 text-slate-400 transition hover:text-slate-200">
+                {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+              <button
+                onClick={() => { void navigator.clipboard?.writeText(cfg.token).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => undefined); }}
+                title="Copiar token"
+                className="rounded border border-slate-700 bg-slate-900 px-2 text-slate-400 transition hover:text-slate-200"
+              >
+                {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+              </button>
+              <button onClick={() => update({ token: generateMcpToken() })} className="shrink-0 rounded border border-violet-700 bg-violet-950/60 px-2 text-[9px] font-bold text-violet-300 transition hover:border-violet-500">
+                GERAR
+              </button>
+            </span>
+            {cfg.token.length > 0 && cfg.token.length < 16 && (
+              <span className="mt-1 block text-[9px] text-amber-400">Token curto: fora do seu PC (Tailscale) a ponte exige 16+ caracteres.</span>
+            )}
+          </label>
+          <label className="block">
+            <span className="text-[9px] font-bold tracking-widest text-slate-500">ENDEREÇO DA PONTE</span>
+            <input
+              type="text"
+              value={cfg.url}
+              onChange={(e) => update({ url: e.target.value })}
+              placeholder={MCP_DEFAULT_URL}
+              className={`mt-1 w-full rounded border bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-violet-500 ${urlOk ? "border-slate-700" : "border-red-700"}`}
+            />
+            {!urlOk && <span className="mt-1 block text-[9px] text-red-400">Endereço recusado: só https ou http local/Tailscale (nada de internet pública).</span>}
+          </label>
+          <p className="text-[9px] leading-3.5 text-slate-500">
+            A página não liga o servidor sozinha: rode a ponte fora dela — <b className="text-slate-400">sbvs-mcp-bridge.exe</b> no seu PC
+            (ou a Joy via Tailscale) — com o <b className="text-slate-400">mesmo token</b> e o endereço acima. Ligado aqui, vale já no voo
+            que você iniciar; quem conecta pelo MCP lê tudo e pode pilotar/comandar o tráfego.
+          </p>
+        </div>
+      )}
     </div>
   );
 }
@@ -793,6 +908,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
               </span>
             </button>
             <p className="mt-1.5 text-[10px] leading-4 text-slate-500">{arcade ? "Física assistida, pousos tolerantes, auto-nivelamento e consumo de combustível rápido (gameplay)." : "Física realista: estol, fator G, peso de combustível/armas, amortecedores, torre cobrando autorizações e consumo de combustível realista (autonomia de horas em cruzeiro)."}</p>
+
+            <McpHangarPanel />
 
             <button onClick={start} className="mt-4 w-full rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 py-3.5 font-display text-base font-black tracking-[0.25em] text-slate-950 shadow-[0_8px_30px_rgba(245,158,11,0.35)] transition hover:brightness-110 active:scale-[0.98]">
               ▶ DECOLAR DE {ap.icao}
@@ -1532,7 +1649,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       });
       engineRef.current = engine;
       (window as unknown as { __sim?: FlightEngine }).__sim = engine; // gancho de depuração/testes
-      stopMcp = startMcpBridge(engine); // MCP: só liga com ?mcp=TOKEN (ver mcp/README.md)
+      stopMcp = startMcpBridge(engine); // MCP: configuração do hangar (ligar/token/endereço; ?mcp=TOKEN legado)
     })();
     return () => {
       cancelled = true;
