@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, GripVertical } from "lucide-react";
 import {
-  clampFloatPos, floatState, releaseDrag, sanitizeDrawer, shouldUndock,
+  clampFloatPos, floatState, moveTabY, releaseDrag, sanitizeDrawer, shouldUndock,
   snapSide, toggleDrawer, TAB_WIDTH,
   type DrawerSide, type DrawerState,
 } from "@/lib/drawer";
@@ -105,6 +105,9 @@ export default function DrawerPanel({
   } | null>(null);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [snapHint, setSnapHint] = useState<DrawerSide | null>(null);
+  // alça da linguetinha: arrastar p/ cima/baixo move a gaveta na lateral;
+  // clique sem arrastar continua abrindo/fechando
+  const tabDrag = useRef<{ sy: number; oy: number; moved: boolean } | null>(null);
 
   const docked = state.dock !== null;
   const closed = docked && !state.drawerOpen && !dragPos;
@@ -202,14 +205,27 @@ export default function DrawerPanel({
         {/* linguetinha: fica para fora da gaveta, aberta ou recolhida */}
         {docked && !dragPos && (
           <button
-            onClick={toggle}
-            title={state.drawerOpen ? `Recolher ${title} para a lateral` : `Abrir ${title}`}
+            onClick={() => { if (!tabDrag.current?.moved) toggle(); tabDrag.current = null; }}
+            onPointerDown={(e) => {
+              tabDrag.current = { sy: e.clientY, oy: state.y, moved: false };
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const d = tabDrag.current;
+              if (!d) return;
+              const dy = e.clientY - d.sy;
+              if (Math.abs(dy) > 4) d.moved = true;
+              if (d.moved) setState(moveTabY(state, d.oy + dy, window.innerHeight));
+            }}
+            onPointerUp={() => { /* clique tratado no onClick; arrasto já moveu */ }}
+            onPointerCancel={() => { tabDrag.current = null; }}
+            title={`${state.drawerOpen ? `Recolher ${title} para a lateral` : `Abrir ${title}`} · arraste a alça para cima/baixo p/ mover a gaveta na lateral`}
             aria-label={state.drawerOpen ? `Recolher ${title}` : `Abrir ${title}`}
             style={{
               width: TAB_WIDTH,
               ...(state.dock === "left" ? { right: -TAB_WIDTH } : { left: -TAB_WIDTH }),
             }}
-            className={`absolute top-3 flex min-h-[84px] flex-col items-center justify-center gap-1 border border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
+            className={`absolute top-3 flex min-h-[84px] cursor-grab touch-none flex-col items-center justify-center gap-1 border active:cursor-grabbing border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
               state.dock === "left" ? "rounded-r-lg border-l-0" : "rounded-l-lg border-r-0"
             }`}
           >
@@ -222,6 +238,7 @@ export default function DrawerPanel({
             >
               {title}
             </span>
+            <GripVertical size={12} className="opacity-60" aria-hidden />
           </button>
         )}
         <div

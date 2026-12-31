@@ -21,6 +21,7 @@ import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic"
 import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
+import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
@@ -750,8 +751,11 @@ export class FlightEngine {
     window.addEventListener("blur", this.onBlur);
     window.addEventListener("resize", this.onResize);
     window.addEventListener("mousemove", this.onMouseMove);
+    window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
+    window.addEventListener("pointercancel", this.onPointerUp);
     const cvs = this.renderer.domElement;
+    cvs.style.touchAction = "none"; // dedo no canvas = gesto da câmera, sem scroll/zoom do navegador
     cvs.addEventListener("pointerdown", this.onPointerDown);
     cvs.addEventListener("dblclick", this.onDblClick);
     cvs.addEventListener("wheel", this.onWheel, { passive: false });
@@ -1299,14 +1303,26 @@ export class FlightEngine {
       this.mouse.y = curve(clamp((e.clientY - this.mouseZero.y) / sc, -1, 1));
       return;
     }
-    if (this.camOrbit.dragging) {
-      const dx = e.clientX - this.camOrbit.lx;
-      const dy = e.clientY - this.camOrbit.ly;
-      this.camOrbit.lx = e.clientX;
-      this.camOrbit.ly = e.clientY;
-      this.camOrbit.yaw -= dx * 0.0065;
-      this.camOrbit.pitch = clamp(this.camOrbit.pitch + dy * 0.006, -0.7, 1.42);
+  };
+  /** toques/mouse ativos no canvas p/ gesto da câmera externa */
+  private camPointers = new Map<number, { x: number; y: number }>();
+  private pinchPrev = 0;
+  private onPointerMove = (e: PointerEvent) => {
+    if (!this.camPointers.has(e.pointerId)) return;
+    const prev = this.camPointers.get(e.pointerId)!;
+    this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const pts = [...this.camPointers.values()];
+    if (pts.length >= 2) {
+      // pinch: aproxima/afasta; ponto médio também orbita
+      const d = touchDist(pts[0], pts[1]);
+      if (this.pinchPrev > 0) Object.assign(this.camOrbit, pinchZoom(this.camOrbit, this.pinchPrev, d));
+      this.pinchPrev = d;
+      Object.assign(this.camOrbit, orbitDrag(this.camOrbit, (e.clientX - prev.x) / 2, (e.clientY - prev.y) / 2));
+    } else {
+      Object.assign(this.camOrbit, orbitDrag(this.camOrbit, e.clientX - prev.x, e.clientY - prev.y));
     }
+    this.camOrbit.lx = e.clientX;
+    this.camOrbit.ly = e.clientY;
   };
   private onPointerDown = (e: PointerEvent) => {
     this.initAudio();
@@ -1322,16 +1338,25 @@ export class FlightEngine {
       e.preventDefault();
       return;
     }
-    // câmera externa livre com o mouse (chase, orbit ou acompanhando ADS-B)
+    // câmera externa livre: mouse OU dedo (chase, orbit ou ADS-B).
+    // 1 dedo arrasta = orbita ao redor; 2 dedos = pinch zoom.
     if (e.button === 0 && (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
       this.camOrbit.dragging = true;
       this.camOrbit.lx = e.clientX;
       this.camOrbit.ly = e.clientY;
+      this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.camPointers.size === 2) {
+        const pts = [...this.camPointers.values()];
+        this.pinchPrev = touchDist(pts[0], pts[1]);
+      }
+      try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* mouse sem captura */ }
     }
   };
   private onPointerUp = (e: PointerEvent) => {
     if (e.button === 0) this.mouseFire = false;
-    this.camOrbit.dragging = false;
+    this.camPointers.delete(e.pointerId);
+    if (this.camPointers.size < 2) this.pinchPrev = 0;
+    if (this.camPointers.size === 0) this.camOrbit.dragging = false;
   };
   private onDblClick = () => {
     if (!this.mouseMode && (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
@@ -5511,7 +5536,9 @@ export class FlightEngine {
     window.removeEventListener("blur", this.onBlur);
     window.removeEventListener("resize", this.onResize);
     window.removeEventListener("mousemove", this.onMouseMove);
+    window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
+    window.removeEventListener("pointercancel", this.onPointerUp);
     const cvs = this.renderer.domElement;
     cvs.removeEventListener("pointerdown", this.onPointerDown);
     cvs.removeEventListener("dblclick", this.onDblClick);

@@ -143,6 +143,16 @@ export function shouldUndock(side: DrawerSide, dx: number): boolean {
   return side === "left" ? dx > UNDOCK_DISTANCE : dx < -UNDOCK_DISTANCE;
 }
 
+/**
+ * Alça (handle) da linguetinha: arrastar a aba para cima/baixo move a
+ * gaveta ao longo da lateral, para organizar ordem/posição das gavetas
+ * sem precisar abrir nem destacar. y preso à tela (aba sempre alcançável).
+ */
+export function moveTabY(state: DrawerState, y: number, viewportHeight: number): DrawerState {
+  if (!state.dock) return state;
+  return { ...state, y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 44)) };
+}
+
 /** saneamento do estado persistido (localStorage pode vir de versão antiga) */
 export function sanitizeDrawer(raw: unknown, fallback: DrawerState): DrawerState {
   if (!raw || typeof raw !== "object") return fallback;

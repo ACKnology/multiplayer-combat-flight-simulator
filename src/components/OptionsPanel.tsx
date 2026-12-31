@@ -420,7 +420,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
 
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
-          label="Barra superior auto-recolhível" hint="Recolhe sozinha; reaparece ao aproximar o cursor/toque do topo" />
+          label="Menu superior em gavetinha" hint="Recolhe o menu de botões; abre/fecha só clicando na linguetinha MENU no topo (sem abrir ao aproximar o mouse)" />
 
         {/* controles virtuais */}
         <Toggle on={options.showVirtualControls} onClick={() => set({ showVirtualControls: !options.showVirtualControls })}

@@ -2936,6 +2936,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               <input type="checkbox" checked={identifyOn} onChange={(e) => setIdentifyOn(e.target.checked)} className="accent-yellow-400" />
               MODO RAIO X
             </label>
+            <button
+              onClick={() => setTestLights((v) => !v)}
+              className={`rounded border px-2 py-1 font-bold backdrop-blur ${testLights ? "border-amber-300 bg-amber-500/25 text-amber-100" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-amber-400"}`}
+              title="Testar as luzes como no voo, sem sair da área 3D (o mesmo botão do laboratório): escurece o ambiente, pisca beacon/strobe e mostra o feixe"
+              data-testid="test-lights-3d-btn"
+            >
+              {testLights ? "■ DESLIGAR TESTE DE LUZES" : "💡 TESTAR LUZES"}
+            </button>
             {selNode && !isolation && (
               <button onClick={enterIsolation} className="rounded border border-amber-500 bg-amber-500/20 px-2 py-1 font-bold text-amber-200 backdrop-blur hover:bg-amber-500/35" title={`Isolar "${selNode.name}" numa visualização só dele para separar um mesh/elemento num nó novo nomeado`}>
                 ISOLAR OBJETO

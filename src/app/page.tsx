@@ -1014,8 +1014,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const [glare, setGlareState] = useState(config.glare ?? 0.5);
-  /** barra superior: hover/toque no topo revela quando o auto-recolher está ativo */
-  const [toolbarHover, setToolbarHover] = useState(false);
+  /** barra superior como gavetinha: abre/fecha só por CLIQUE na linguetinha
+      (hover no topo atrapalhava: ao aproximar o mouse p/ clicar em outra
+      janela, o menu aparecia na frente — pedido do Chris) */
+  const [toolbarOpen, setToolbarOpen] = useState(false);
   /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla \\) */
   const [windowsVisible, setWindowsVisible] = useState(true);
   const [toolbarVisible, setToolbarVisible] = useState(true);
@@ -1713,21 +1715,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAtcTarget((prev) => (prev ? { ...prev, aircraft: undefined, route: undefined, source: "auto", autoPlay: false } : prev));
   }, []);
 
-  /** barra auto-recolhível: revela perto do topo e esconde ao afastar */
+  // gavetinha do menu superior: sem hover — só a linguetinha clicável
+  // abre/fecha (ver render da barra); desligar o auto-recolher mostra tudo
   useEffect(() => {
-    if (!options.autoHideToolbar) {
-      setToolbarHover(false);
-      return;
-    }
-    const check = (y: number) => setToolbarHover(y <= 96);
-    const onMove = (e: PointerEvent) => check(e.clientY);
-    const onDown = (e: PointerEvent) => check(e.clientY);
-    window.addEventListener("pointermove", onMove, { passive: true });
-    window.addEventListener("pointerdown", onDown, { passive: true });
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerdown", onDown);
-    };
+    if (!options.autoHideToolbar) setToolbarOpen(true);
   }, [options.autoHideToolbar]);
 
   // atalhos de interface: R Radar · M Mapa · T Tags/rótulos · L luz do cockpit (motor) · J Rádio · Y Live ATC · Enter chat
@@ -1871,13 +1862,24 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onSelectFlight={onSelectFlight}
       />
 
+      {toolbarVisible && options.autoHideToolbar && (
+        <button
+          onClick={() => setToolbarOpen((v) => !v)}
+          title={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
+          aria-label={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
+          aria-expanded={toolbarOpen}
+          data-testid="toolbar-tab-btn"
+          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest backdrop-blur transition ${toolbarOpen ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-emerald-500 hover:text-emerald-300"}`}
+        >
+          MENU {toolbarOpen ? "▴" : "▾"}
+        </button>
+      )}
       {toolbarVisible ? (
       <div
         className={`absolute left-1/2 top-2 z-40 flex w-max max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 transition-transform duration-300 ${
-          options.autoHideToolbar && !toolbarHover ? "-translate-y-[130%] opacity-0" : "translate-y-0 opacity-100"
+          options.autoHideToolbar && !toolbarOpen ? "pointer-events-none -translate-y-[130%] opacity-0" : "translate-y-0 opacity-100"
         }`}
-        onPointerEnter={() => setToolbarHover(true)}
-        onPointerDown={() => setToolbarHover(true)}
+        aria-hidden={options.autoHideToolbar && !toolbarOpen || undefined}
       >
         <button onClick={onExit} className={`${topBtn(false)} hover:!border-red-500 hover:!text-red-400`}><LogOut size={12} /> HANGAR</button>
         <div className="shrink-0 whitespace-nowrap rounded border border-slate-700 bg-slate-950/80 px-3 py-1.5 font-display text-[11px] font-bold tracking-widest text-amber-300">
@@ -1939,14 +1941,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         </button>
       )}
 
-      {toolbarVisible && options.autoHideToolbar && (
-        <div
-          className="absolute inset-x-0 top-0 z-30 h-10"
-          onPointerEnter={() => setToolbarHover(true)}
-          onPointerDown={() => setToolbarHover(true)}
-          aria-hidden
-        />
-      )}
 
       {windowsVisible && showHelp && (
         <div className="absolute left-1/2 top-14 z-30 flex max-h-[calc(100vh-96px)] w-[600px] max-w-[94vw] -translate-x-1/2 flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-950/95 shadow-2xl backdrop-blur">

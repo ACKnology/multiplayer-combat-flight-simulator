@@ -222,7 +222,7 @@ export class FlightAudio {
     this.isProp = spec.propeller;
     this.specClassKey = spec.propeller ? "prop" : spec.afterburner ? "jet" : "bypass";
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new Ctor();
+    const ctx = new Ctor({ latencyHint: "playback" }); // buffer maior = sem cortes em quadro pesado
     this.ctx = ctx;
 
     const master = ctx.createGain();
@@ -230,11 +230,15 @@ export class FlightAudio {
     this.baseVolume = 0.58;
     // compressor suave para evitar distorção em pós-combustão + explosões
     const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -13;
-    comp.knee.value = 7;
-    comp.ratio.value = 9; // limitador: soma de emissores/boom/impacto não clipa
-    comp.attack.value = 0.003;
-    comp.release.value = 0.24;
+    // Só rede de segurança contra clipping, NÃO limitador agressivo: o
+    // ratio 9 / threshold -13 bombeava com emissores+boom e cortava a
+    // turbina do jogador (rádio, em outro contexto, ficava ok). Suave:
+    // quase nunca atua no voo normal, só segura pico de explosão/boom.
+    comp.threshold.value = -8;
+    comp.knee.value = 18;
+    comp.ratio.value = 3;
+    comp.attack.value = 0.012;
+    comp.release.value = 0.4;
     master.connect(comp).connect(ctx.destination);
     this.master = master;
 
@@ -489,31 +493,38 @@ export class FlightAudio {
 
   private makeWhite(sec: number): AudioBuffer {
     const len = Math.floor(this.ctx.sampleRate * sec);
+    const fade = 4096;
+    const raw = new Float32Array(len + fade);
+    for (let i = 0; i < raw.length; i++) raw[i] = Math.random() * 2 - 1;
     const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = b.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-    this.loopFade(d);
+    b.getChannelData(0).set(this.loopCrossfade(raw, len, fade));
     return b;
   }
 
-  /** Crossfade nas pontas p/ o loop não clicar a cada volta do buffer
-      (rosa 4 s / branco 3 s clicando = pipoco periódico no fundo). */
-  private loopFade(d: Float32Array) {
-    const fade = 2048;
-    const len = d.length;
+  /**
+   * Loop sem clique de verdade: gera `fade` amostras ALÉM do fim e as
+   * mistura no início. A amostra 0 vira a continuação natural da última
+   * (raw[len] segue raw[len-1]) e o crossfade devolve ao sinal original.
+   * O fade antigo misturava o rabo no início sem tocar o rabo: na volta
+   * do loop havia salto = clique periódico na turbina/vento.
+   */
+  private loopCrossfade(raw: Float32Array, len: number, fade: number): Float32Array {
+    const d = raw.slice(0, len);
     for (let i = 0; i < fade; i++) {
       const k = i / fade;
-      d[i] = d[i] * k + d[len - fade + i] * (1 - k);
+      d[i] = d[i] * k + raw[len + i] * (1 - k);
     }
+    return d;
   }
 
   /** Ruído rosa (1/f, Voss-McCartney / Paul Kellet) — soa natural como vento e jato */
   private makePink(sec: number): AudioBuffer {
     const len = Math.floor(this.ctx.sampleRate * sec);
-    const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = b.getChannelData(0);
+    const fade = 8192;
+    const raw = new Float32Array(len + fade);
+    const d = raw;
     let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < raw.length; i++) {
       const w = Math.random() * 2 - 1;
       b0 = 0.99886 * b0 + w * 0.0555179;
       b1 = 0.99332 * b1 + w * 0.0750759;
@@ -524,27 +535,24 @@ export class FlightAudio {
       d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
       b6 = w * 0.115926;
     }
-    this.loopFade(d);
+    const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    b.getChannelData(0).set(this.loopCrossfade(raw, len, fade));
     return b;
   }
 
   /** Ruído marrom (1/f²) com fade de loop perfeito — soa como sub-grave de turbina */
   private makeBrown(sec: number): AudioBuffer {
     const len = Math.floor(this.ctx.sampleRate * sec);
-    const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = b.getChannelData(0);
+    const fade = 8192;
+    const raw = new Float32Array(len + fade);
     let last = 0;
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < raw.length; i++) {
       const w = Math.random() * 2 - 1;
       last = (last + 0.025 * w) / 1.025;
-      d[i] = clamp(last * 3.2, -1, 1);
+      raw[i] = clamp(last * 3.2, -1, 1);
     }
-    // crossfade nos extremos para loop sem cliques
-    const fade = 512;
-    for (let i = 0; i < fade; i++) {
-      const k = i / fade;
-      d[i] = d[i] * k + d[len - fade + i] * (1 - k);
-    }
+    const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    b.getChannelData(0).set(this.loopCrossfade(raw, len, fade));
     return b;
   }
 
@@ -636,7 +644,7 @@ export class FlightAudio {
       this.sp(this.jetRoarGain.gain, (0.03 + 0.26 * e) * extMul * rearFactor * distAtt, t, 0.08);
 
       // pós-combustão: rugido/estalo de plasma
-      this.sp(this.abSrc.playbackRate, (0.9 + Math.random() * 0.18) * doppler, t, 0.04);
+      this.sp(this.abSrc.playbackRate, 0.99 * doppler, t, 0.12); // sem sorteio a 20 Hz: era tremolo na turbina
       this.sp(this.abGain.gain, p.ab ? (p.cockpit ? 0.09 : 0.28) * rearFactor * distAtt : 0, t, 0.06);
 
       // assovio de turbina (mais audível em marcha lenta/média e de frente/cabine)
@@ -681,7 +689,7 @@ export class FlightAudio {
     const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
     // pneu rolando SÓ dentro do cockpit (torre/externa não ouvem rolagem)
     const rollVol = p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 : 0;
-    const jitter = 0.78 + Math.random() * 0.44; // irregularidade do terreno
+    const jitter = 1; // sem sorteio a 20 Hz nos ganhos: modulava/cortava o som
     // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
     const wheelHz = gs / (2 * Math.PI * 0.55);
     const toneHz = clamp(wheelHz * 14, 45, 950) * doppler; // harmônico da banda de rodagem

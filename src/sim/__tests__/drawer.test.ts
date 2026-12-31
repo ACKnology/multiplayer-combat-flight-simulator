@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   clampFloatPos, dockPos, drawerOffsetPx, floatState, releaseDrag,
-  sanitizeDrawer, shouldUndock, snapSide, toggleDrawer,
+  moveTabY, sanitizeDrawer, shouldUndock, snapSide, toggleDrawer,
 } from "../../lib/drawer";
 
 const VW = 1600, VH = 900, W = 300;
@@ -81,4 +81,12 @@ test("posições presas à tela e saneamento do persistido", () => {
     { dock: "right", drawerOpen: false, x: 1, y: 2 },
   );
   assert.deepEqual(sanitizeDrawer({ dock: "topo", x: "a" }, fb), { dock: null, drawerOpen: true, x: 12, y: 56 });
+});
+
+test("alça da linguetinha move a gaveta na lateral, presa à tela", () => {
+  const docked = { dock: "right" as const, drawerOpen: false, x: VW - W, y: 100 };
+  assert.equal(moveTabY(docked, 300, VH).y, 300);
+  assert.equal(moveTabY(docked, -50, VH).y, 2);
+  assert.equal(moveTabY(docked, VH + 500, VH).y, VH - 44);
+  assert.deepEqual(moveTabY(floatState(10, 10), 300, VH), floatState(10, 10));
 });
