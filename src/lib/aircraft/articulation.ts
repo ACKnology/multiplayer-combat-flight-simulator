@@ -649,7 +649,13 @@ export class ArticulationEngine {
     return {
       version: 1, aircraftId, name, preset, vehicleType,
       articulations: this.defs.map((d) => ({ ...d, manual: null })),
-      separations: separations.map((d) => ({ ...d, sources: d.sources.map((x) => ({ ...x, ancestors: [...x.ancestors] })), parent: d.parent ? { ...d.parent, ancestors: [...d.parent.ancestors] } : null })),
+      separations: separations.map((d) => ({
+        ...d,
+        sources: d.sources.map((x) => ({ ...x, ancestors: [...x.ancestors] })),
+        parent: d.parent ? { ...d.parent, ancestors: [...d.parent.ancestors] } : null,
+        cut: d.cut ? { ...d.cut, normal: [...d.cut.normal] as [number, number, number] } : undefined,
+        restTarget: d.restTarget ? { ...d.restTarget, ancestors: [...d.restTarget.ancestors] } : d.restTarget,
+      })),
       clip, updatedAt: Date.now(),
     };
   }

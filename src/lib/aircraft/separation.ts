@@ -198,9 +198,46 @@ export function findSeparatedNode(root: THREE.Object3D, def: SeparationDef): THR
   return null;
 }
 
+/** Nó de uma parte pelo id marcado (`def.id` = A/nó novo, `${def.id}:b` = parte B do corte). */
+export function findSeparationNodeById(root: THREE.Object3D, separationId: string): THREE.Object3D | null {
+  let found: THREE.Object3D | null = null;
+  root.traverse((o) => { if (!found && separationIdOf(o) === separationId) found = o; });
+  return found;
+}
+
+/**
+ * Resolve uma referência mesmo depois que separações moveram o nó (a cadeia
+ * de ancestrais ganhou o nó novo no meio): tenta a referência exata e, se
+ * falhar, o nome original na mesma ocorrência entre homônimos.
+ */
+function resolveNodeRefFlexible(root: THREE.Object3D, ref: NodeRef): THREE.Object3D | null {
+  const exact = resolveNodeRef(root, ref);
+  if (exact) return exact;
+  const byName: THREE.Object3D[] = [];
+  root.traverse((o) => { if (o !== root && o.name === ref.name && !separationIdOf(o)) byName.push(o); });
+  return byName[ref.occurrence] ?? byName[0] ?? null;
+}
+
+/** Renomeia um nó (e o mesh filho homônimo das partes de corte) preservando o resto. */
+export function renameSeparationNode(node: THREE.Object3D, name: string) {
+  const old = node.name;
+  node.name = name;
+  for (const c of node.children) if (c.name === old) c.name = name;
+}
+
+/** Aplica o nome do objeto que fica (restante), se a definição tiver um. */
+function applyRestName(root: THREE.Object3D, def: SeparationDef) {
+  if (!def.restName || !def.restTarget) return;
+  const target = resolveNodeRefFlexible(root, def.restTarget);
+  if (target && target.name !== def.restName) renameSeparationNode(target, def.restName);
+}
+
 /**
  * Aplica as separações persistidas na carga do modelo. Idempotente e
  * tolerante: origem ausente (GLB trocado) é pulada e reportada, nunca quebra.
+ * Separar/cortar primeiro; renomear (restante e renameOnly) depois, para as
+ * referências com nome original resolverem antes de qualquer nome mudar —
+ * é isso que faz os DOIS nomes persistirem ao recarregar.
  */
 export function applySeparations(
   root: THREE.Object3D,
@@ -208,10 +245,23 @@ export function applySeparations(
 ): { applied: string[]; skipped: string[] } {
   const applied: string[] = [];
   const skipped: string[] = [];
-  for (const def of defs ?? []) {
-    if (findSeparatedNode(root, def)) { applied.push(def.id); continue; }
+  const list = defs ?? [];
+  // 1ª passada: separar/cortar (referências ainda com os nomes originais)
+  for (const def of list) {
+    if (def.renameOnly) continue;
+    const existing = findSeparatedNode(root, def);
+    if (existing) {
+      // já aplicado (visual do catálogo/Inspector): sincroniza os nomes A/B
+      if (existing.name !== def.name) renameSeparationNode(existing, def.name);
+      if (def.cut) {
+        const partB = findSeparationNodeById(root, `${def.id}:b`);
+        if (partB && partB.name !== def.cut.nameB) renameSeparationNode(partB, def.cut.nameB);
+      }
+      applied.push(def.id);
+      continue;
+    }
     const sources = def.sources
-      .map((s) => resolveNodeRef(root, s))
+      .map((s) => resolveNodeRefFlexible(root, s))
       .filter((o): o is THREE.Object3D => o !== null);
     if (!sources.length) { skipped.push(def.id); continue; }
     if (def.cut) {
@@ -224,10 +274,24 @@ export function applySeparations(
       if (cut) applied.push(def.id); else skipped.push(def.id);
       continue;
     }
-    const parent = (def.parent ? resolveNodeRef(root, def.parent) : null) ?? sources[0].parent ?? root;
+    const parent = (def.parent ? resolveNodeRefFlexible(root, def.parent) : null) ?? sources[0].parent ?? root;
     const op = separateObjects(sources, def.name, parent, def.id);
     if (op) applied.push(def.id);
     else skipped.push(def.id);
+  }
+  // 2ª passada: nomes do restante + renomear qualquer nó (renameOnly)
+  for (const def of list) {
+    applyRestName(root, def);
+    if (!def.renameOnly) continue;
+    const target = def.sources[0] ? resolveNodeRefFlexible(root, def.sources[0]) : null;
+    if (target) {
+      if (target.name !== def.name) renameSeparationNode(target, def.name);
+      applied.push(def.id);
+    } else if (root.getObjectByName(def.name)) {
+      applied.push(def.id); // já renomeado numa aplicação anterior
+    } else {
+      skipped.push(def.id);
+    }
   }
   return { applied, skipped };
 }

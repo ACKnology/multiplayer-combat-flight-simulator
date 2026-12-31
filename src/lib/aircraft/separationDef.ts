@@ -26,7 +26,7 @@ export interface MeshCutDef {
 
 export interface SeparationDef {
   id: string;
-  /** nome do nó novo, dado pelo usuário (aparece na hierarquia) */
+  /** nome do nó novo / parte A, dado pelo usuário (aparece na hierarquia) */
   name: string;
   /** mesh(es) de origem que passam a morar dentro do nó novo */
   sources: NodeRef[];
@@ -34,6 +34,19 @@ export interface SeparationDef {
   parent: NodeRef | null;
   /** presente = cortar a malha do único mesh de origem em duas partes nomeadas */
   cut?: MeshCutDef;
+  /**
+   * Nome do OUTRO objeto, o que FICA (restante/objeto isolado), quando o
+   * usuário nomeia as duas partes ao separar. Ausente = mantém o nome do GLB.
+   */
+  restName?: string;
+  /** nó restante que recebe `restName` (referência com o nome ORIGINAL do GLB) */
+  restTarget?: NodeRef | null;
+  /**
+   * true = só renomear o nó de `sources[0]` para `name` (renomear qualquer
+   * nó selecionado na janela de edição), sem separar/cortar nada. A
+   * referência guarda o nome original, então recarregar reaplica o nome novo.
+   */
+  renameOnly?: boolean;
 }
 
 export const MAX_SEPARATIONS = 128;
@@ -97,7 +110,12 @@ export function sanitizeSeparations(raw: unknown): SeparationDef[] {
     let id = typeof o.id === "string" && o.id ? o.id.slice(0, 80) : nextSeparationId();
     if (ids.has(id)) id = nextSeparationId();
     ids.add(id);
-    out.push({ id, name, sources, parent: sanitizeRef(o.parent), cut: sanitizeCut(o.cut) });
+    const restName = typeof o.restName === "string" ? o.restName.trim().slice(0, MAX_NAME) : "";
+    out.push({
+      id, name, sources, parent: sanitizeRef(o.parent), cut: sanitizeCut(o.cut),
+      ...(restName ? { restName, restTarget: sanitizeRef(o.restTarget) } : {}),
+      ...(o.renameOnly === true ? { renameOnly: true } : {}),
+    });
   }
   return out;
 }

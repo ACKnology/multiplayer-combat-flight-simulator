@@ -172,3 +172,71 @@ test("manifesto: separação sobrevive ao round-trip e articulação no nó novo
   assert.equal(vOld.ok, true, JSON.stringify(vOld.errors));
   assert.deepEqual(vOld.manifest!.lab.separations, []);
 });
+
+test("corte: os DOIS nomes (A que fica + B que sai) persistem ao recarregar", () => {
+  const mk = () => {
+    const root = new THREE.Group(); root.name = "Aviao";
+    const asa = mesh("Asa", 0); root.add(asa); root.updateMatrixWorld(true);
+    return { root, asa };
+  };
+  const { root, asa } = mk();
+  const def: SeparationDef = {
+    id: "cut-1", name: "Asa esquerda",
+    sources: [nodeRefOf(root, asa)], parent: null,
+    cut: { normal: [1, 0, 0], constant: 0, nameB: "Ponta da asa" },
+  };
+  // recarrega: modelo novo do GLB + definição saneada (sessão/catálogo)
+  const fresh = mk().root;
+  const [saved] = sanitizeSeparations(JSON.parse(JSON.stringify([def])));
+  assert.equal(saved.name, "Asa esquerda");
+  assert.equal(saved.cut?.nameB, "Ponta da asa");
+  assert.deepEqual(applySeparations(fresh, [saved]).applied, ["cut-1"]);
+  assert.ok(fresh.getObjectByName("Asa esquerda"), "parte A com o nome dado");
+  assert.ok(fresh.getObjectByName("Ponta da asa"), "parte B com o nome dado");
+  assert.equal(fresh.getObjectByName("Asa"), undefined, "mesh original virou as duas partes");
+  // reaplicar (já aplicado) mantém os dois nomes, sem duplicar
+  applySeparations(fresh, [saved]);
+  let a = 0, b = 0;
+  fresh.traverse((o) => { if (o.name === "Asa esquerda") a++; if (o.name === "Ponta da asa") b++; });
+  assert.equal(a, 2); // grupo A + mesh filho homônimo
+  assert.equal(b, 2); // grupo B + mesh filho homônimo
+});
+
+test("separar nomeando as duas partes: que sai + que fica persistem ao recarregar", () => {
+  const root = model();
+  const trem = root.getObjectByName("TremEsq")!;
+  const porta = trem.getObjectByName("Porta")!;
+  const def: SeparationDef = {
+    id: "sep-rest", name: "Porta do trem esquerda",
+    sources: [nodeRefOf(root, porta)], parent: null,
+    restName: "Trem esquerdo completo", restTarget: nodeRefOf(root, trem),
+  };
+  const fresh = model();
+  const [saved] = sanitizeSeparations(JSON.parse(JSON.stringify([def])));
+  assert.equal(saved.restName, "Trem esquerdo completo");
+  assert.equal(saved.restTarget?.name, "TremEsq");
+  applySeparations(fresh, [saved]);
+  assert.ok(fresh.getObjectByName("Porta do trem esquerda"), "parte que sai");
+  assert.ok(fresh.getObjectByName("Trem esquerdo completo"), "objeto que fica renomeado");
+  assert.equal(fresh.getObjectByName("TremEsq"), undefined);
+  // a porta separada continua dentro do restante renomeado
+  assert.equal(fresh.getObjectByName("Porta do trem esquerda")!.parent?.name, "Trem esquerdo completo");
+});
+
+test("renomear qualquer nó (renameOnly) persiste ao recarregar, sem separar", () => {
+  const root = model();
+  const roda = root.getObjectByName("TremEsq")!.getObjectByName("Roda")!;
+  const def: SeparationDef = {
+    id: "ren-1", name: "Roda dianteira esquerda",
+    sources: [nodeRefOf(root, roda)], parent: null, renameOnly: true,
+  };
+  const fresh = model();
+  const [saved] = sanitizeSeparations(JSON.parse(JSON.stringify([def])));
+  assert.equal(saved.renameOnly, true);
+  assert.deepEqual(applySeparations(fresh, [saved]).applied, ["ren-1"]);
+  const renamed = fresh.getObjectByName("Roda dianteira esquerda")!;
+  assert.equal(renamed.parent?.name, "TremEsq", "só renomeou, não separou");
+  assert.equal(fresh.getObjectByName("TremDir")!.getObjectByName("Porta")!.name, "Porta");
+  // reaplicar é idempotente
+  assert.deepEqual(applySeparations(fresh, [saved]).applied, ["ren-1"]);
+});
