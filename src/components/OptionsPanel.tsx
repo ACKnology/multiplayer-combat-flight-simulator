@@ -40,6 +40,12 @@ export interface SimOptions {
       aeronaves/luzes/estrelas distantes e meteorologia seguindo o
       observador. Nasce LIGADA nesta branch; desligado = céu/fog atuais. */
   physicalAtmosphere: boolean;
+  /** colisão pela geometria (Frente 1 item 4): volumes por peça
+      (fuselagem/asa/estabilizador/deriva/nacelas), esfera só como
+      filtro — asa sobre asa com folga não é toque, impulso e dano
+      nascem do ponto/peça reais, tiro acerta a peça onde pegou.
+      Nasce LIGADA nesta branch; desligado = esfera clássica exata. */
+  geometryCollision: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -58,6 +64,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   gearLegsPhysics: true,
   calculatedEffects: true,
   physicalAtmosphere: true,
+  geometryCollision: true,
 };
 
 interface Props {
@@ -195,6 +202,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Efeitos calculados (exaustão + condensação)" hint="Heat haze pela temperatura da turbina no regime (marcha lenta/militar/pós-combustão) misturando com o ar ambiente real: dia frio contrasta mais, altitude enfraquece, motor desligado some. Condensação pelo ponto de orvalho: cone de Mach 1, fitas de ponta de asa e névoa sobre a asa em curva forte — dia seco não aparece nada, nem a 7G. Desligado = constantes atuais, p/ comparar FPS no mesmo cenário" />
         <Toggle on={options.physicalAtmosphere ?? true} onClick={() => set({ physicalAtmosphere: !(options.physicalAtmosphere ?? true) })}
           label="Atmosfera física (Sol/céu/extinção)" hint="Uma atmosfera calculada p/ tudo: disco do Sol avermelha no amanhecer/entardecer pela extinção Rayleigh/Mie/ozônio (e clareia em altitude), zênite escurece p/ azul profundo acima da camada, horizonte vira airlight no lugar do fog, aeronaves/luzes/estrelas distantes esmaecem pela transmitância do caminho. A meteorologia segue o observador (sua aeronave ou o ADS-B acompanhado), com transição suave. Desligado = céu/fog atuais, p/ comparar FPS no mesmo cenário" />
+        <Toggle on={options.geometryCollision ?? true} onClick={() => set({ geometryCollision: !(options.geometryCollision ?? true) })}
+          label="Colisão pela geometria (volumes por peça)" hint="Cada aeronave vira cápsulas por peça (fuselagem, semiasas, estabilizador, deriva, nacelas): estacionar asa sobre asa no pátio ou passar em formação com folga vertical NÃO é colisão; encostar ponta de asa na fuselagem do outro empurra/gira pelo ponto real e quebra a peça que encostou, raspão solta faísca com dano progressivo. Em paz há empurrão sem dano; em guerra o dano vale. Tiro também acerta a peça real (passar entre as asas não acerta). Desligado = esfera clássica, p/ comparar FPS/sensação no mesmo cenário" />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

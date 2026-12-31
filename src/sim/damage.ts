@@ -1,5 +1,8 @@
 import * as THREE from "three";
 import { RecoveryClock } from "./recovery";
+import {
+  segmentVsVolumes, type CapsuleVolume, type VolumePart,
+} from "./collisionVolumes";
 
 export type DmgKind = "building" | "vehicle" | "ship" | "aircraft" | "drone" | "remote" | "structure";
 export type Team = "hostile" | "friendly" | "neutral";
@@ -23,15 +26,30 @@ export interface Damageable {
   respawnMs: number;
   deadUntil: number;
   owner?: string; // id do jogador remoto
+  /** colisão pela geometria (etapa 5): cápsulas por peça no referencial
+   *  local + quatérnio vivo da pose (referência do modelo/dono, atualizado
+   *  no lugar). Ausente = esfera/caixa clássicas. */
+  volumes?: CapsuleVolume[];
+  poseQuat?: THREE.Quaternion;
+  /** raio envolvente dos volumes (broad phase); ausente = radius */
+  boundingRadius?: number;
+  /** massa aproximada (kg) p/ repartir impulso de colisão */
+  massKg?: number;
+  /** última peça atingida (Frente 7: dano localizado onde o tiro pegou) */
+  lastHitPart?: VolumePart;
   lastHit: number;
-  onHit?: (dmg: number, at: THREE.Vector3, w: WeaponType) => void;
+  onHit?: (dmg: number, at: THREE.Vector3, w: WeaponType, part?: VolumePart) => void;
   onDestroyed?: (w: WeaponType, at: THREE.Vector3) => void;
   onRespawn?: () => void;
 }
 
 export type DamageableInit = Partial<Damageable> & Pick<Damageable, "id" | "name" | "kind" | "center" | "radius" | "hp">;
 
-export interface HitResult { item: Damageable; point: THREE.Vector3; t: number; normal: THREE.Vector3 }
+export interface HitResult {
+  item: Damageable; point: THREE.Vector3; t: number; normal: THREE.Vector3;
+  /** peça real atingida (colisão pela geometria); ausente no clássico */
+  part?: VolumePart;
+}
 
 function hitNormal(d: Damageable, p: THREE.Vector3): THREE.Vector3 {
   if (d.half) {
@@ -96,6 +114,9 @@ export class DamageRegistry {
   explosionListeners: ((c: THREE.Vector3, r: number, dmg: number, w: WeaponType) => void)[] = [];
   destroyListeners: ((d: Damageable, w: WeaponType, byPlayer: boolean) => void)[] = [];
   remoteHit: ((owner: string, dmg: number, w: WeaponType) => void) | null = null;
+  /** colisão pela geometria ligada (Opções): projétil testa as cápsulas
+   *  por peça e acerta a peça real; desligada volta à esfera clássica */
+  geometryCollisionOn = true;
 
   add(init: DamageableInit): Damageable {
     const d: Damageable = {
@@ -127,11 +148,27 @@ export class DamageRegistry {
     const len = a.distanceTo(b);
     for (const d of this.items) {
       if (!d.alive || d === ignore) continue;
-      // rejeição rápida por esfera envolvente
-      const reach = d.radius + pad + len;
+      // rejeição rápida por esfera envolvente (broad phase)
+      const reach = (this.geometryCollisionOn ? (d.boundingRadius ?? d.radius) : d.radius) + pad + len;
       if (d.center.distanceToSquared(a) > reach * reach) continue;
       let t: number | null;
-      if (d.half) {
+      let part: VolumePart | undefined;
+      let geoNormal: THREE.Vector3 | null = null;
+      if (this.geometryCollisionOn && d.volumes?.length && d.poseQuat) {
+        // fase fina: segmento × cápsulas por peça (Frente 7) — tiro que
+        // passa entre as asas NÃO acerta; tiro no leme acerta o leme
+        const hit = segmentVsVolumes(
+          { x: a.x, y: a.y, z: a.z }, { x: b.x, y: b.y, z: b.z },
+          d.volumes,
+          { pos: { x: d.center.x, y: d.center.y, z: d.center.z }, quat: d.poseQuat },
+          pad,
+        );
+        t = hit ? hit.t : null;
+        if (hit) {
+          part = hit.part;
+          geoNormal = new THREE.Vector3(hit.normal.x, hit.normal.y, hit.normal.z);
+        }
+      } else if (d.half) {
         toLocal(a, d, _a);
         toLocal(b, d, _b);
         t = segAABB(_a, _b, d.half, pad);
@@ -140,7 +177,7 @@ export class DamageRegistry {
       }
       if (t !== null && (!best || t < best.t)) {
         const point = a.clone().lerp(b, t);
-        best = { item: d, t, point, normal: hitNormal(d, point) };
+        best = { item: d, t, point, normal: geoNormal ?? hitNormal(d, point), part };
       }
     }
     return best;
@@ -155,16 +192,17 @@ export class DamageRegistry {
     return null;
   }
 
-  damage(d: Damageable, dmg: number, at: THREE.Vector3, w: WeaponType, byPlayer: boolean, now: number): boolean {
+  damage(d: Damageable, dmg: number, at: THREE.Vector3, w: WeaponType, byPlayer: boolean, now: number, part?: VolumePart): boolean {
     if (!d.alive || dmg <= 0) return false;
     d.lastHit = now;
+    if (part) d.lastHitPart = part;
     if (d.kind === "remote") {
       if (d.owner && this.remoteHit) this.remoteHit(d.owner, dmg, w);
-      d.onHit?.(dmg, at, w);
+      d.onHit?.(dmg, at, w, part);
       return false;
     }
     d.hp -= dmg;
-    d.onHit?.(dmg, at, w);
+    d.onHit?.(dmg, at, w, part);
     if (d.hp <= 0) {
       d.alive = false;
       d.hp = 0;

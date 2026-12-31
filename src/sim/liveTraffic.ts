@@ -11,6 +11,9 @@ import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importe
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
 import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
+import {
+  boundingRadius, buildAircraftVolumes, buildHelicopterVolumes, dimsForSpec,
+} from "./collisionVolumes";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
 import type { AdsbTowerContact } from "@/lib/atc/adsbTower";
 
@@ -335,6 +338,7 @@ export class LiveTraffic {
         const arr = this.pool.get(e.poolKey) ?? [];
         if (arr.length < 10) arr.push(old);
         this.pool.set(e.poolKey, arr);
+        e.dmg.poseQuat = iv.model.group.quaternion; // colisão segue o visual novo
         e.model = {
           group: iv.model.group, gear: iv.model.gear, prop: null,
           strobes: iv.model.strobes, beacons: iv.model.beacons,
@@ -448,9 +452,16 @@ export class LiveTraffic {
         this.scene.add(model.group);
         const pos = new THREE.Vector3(w.x, altY + (a.onGround ? model.gearH : 0), w.z);
         model.group.position.copy(pos);
+        // colisão pela geometria: volumes da spec resolvida na escala do
+        // modelo (helicóptero tem volumes próprios); pose viva do grupo
+        const volumes = HELI_TYPES.test(a.type || "")
+          ? buildHelicopterVolumes(model.span)
+          : buildAircraftVolumes(dimsForSpec(spec, scale));
         const dmg = this.registry.add({
           id: `adsb-${a.hex}`, name: `${cs} (TRÁFEGO REAL)`, kind: "aircraft", team: "neutral",
           center: pos.clone(), radius: Math.max(6, model.span * 0.42), hp: 160, points: -500, heat: 0.8, respawnMs: 0,
+          volumes, poseQuat: model.group.quaternion,
+          boundingRadius: boundingRadius(volumes), massKg: spec.mass * scale ** 3,
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,

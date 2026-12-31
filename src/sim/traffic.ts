@@ -6,6 +6,7 @@ import type { Layout } from "./world";
 import type { DamageRegistry, Damageable } from "./damage";
 import type { FX } from "./fx";
 import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
+import { boundingRadius, buildAircraftVolumes, dimsForSpec } from "./collisionVolumes";
 
 type Phase = "hold" | "lineup" | "takeoff" | "climb" | "crosswind" | "downwind" | "base" | "final" | "flare" | "rollout" | "exit" | "taxiback";
 
@@ -88,9 +89,12 @@ export class TrafficSystem {
         wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
         dmg: null as unknown as Damageable, shedStage: 0,
       };
+      const volumes = buildAircraftVolumes(dimsForSpec(spec));
       plane.dmg = registry.add({
         id: plane.id, name: callsign, kind: "aircraft", team: "friendly", center: pos.clone(), radius: spec.span * 0.42,
         hp: spec.hp * 0.8, points: -500, heat: spec.afterburner ? 0.95 : 0.8, respawnMs: 0,
+        // colisão pela geometria: cápsulas por peça + pose viva do NPC
+        volumes, poseQuat: plane.quat, boundingRadius: boundingRadius(volumes), massKg: spec.mass,
         onDestroyed: () => this.shotDown(plane),
       });
       if (vel.lengthSq() > 1) this.orient(plane, 1, true);

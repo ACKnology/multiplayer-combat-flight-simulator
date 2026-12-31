@@ -898,6 +898,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setGearLegsOn(o.gearLegsPhysics ?? true);
     engineRef.current?.setCalculatedEffects(o.calculatedEffects ?? true);
     engineRef.current?.setPhysicalAtmosphere(o.physicalAtmosphere ?? true);
+    engineRef.current?.setGeometryCollision(o.geometryCollision ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -938,6 +939,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setGearLegsOn(next.gearLegsPhysics ?? true);
       engineRef.current?.setCalculatedEffects(next.calculatedEffects ?? true);
       engineRef.current?.setPhysicalAtmosphere(next.physicalAtmosphere ?? true);
+      engineRef.current?.setGeometryCollision(next.geometryCollision ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1400,6 +1402,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setGearLegsOn(optionsRef.current.gearLegsPhysics ?? true);
           engineRef.current?.setCalculatedEffects(optionsRef.current.calculatedEffects ?? true);
           engineRef.current?.setPhysicalAtmosphere(optionsRef.current.physicalAtmosphere ?? true);
+          engineRef.current?.setGeometryCollision(optionsRef.current.geometryCollision ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

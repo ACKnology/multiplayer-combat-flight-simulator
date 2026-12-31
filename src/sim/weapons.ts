@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { groundHeight, isWater, type Terrain } from "./terrain";
 import { segSphere, type DamageRegistry, type Damageable, type WeaponType } from "./damage";
+import type { VolumePart } from "./collisionVolumes";
 import type { FX } from "./fx";
 import type { Layout } from "./world";
 import type { Scars } from "./scars";
@@ -429,13 +430,13 @@ export class WeaponSystem {
   }
 
   // ------------------------------------------------------------------ impactos
-  private detonate(p: Projectile, at: THREE.Vector3, hit: { item: Damageable; normal: THREE.Vector3 } | null, now: number) {
+  private detonate(p: Projectile, at: THREE.Vector3, hit: { item: Damageable; normal: THREE.Vector3; part?: VolumePart } | null, now: number) {
     const w: WeaponType = p.kind === "bullet" ? "bullet" : p.kind;
     const direct = hit?.item ?? null;
     const solid = direct && ["building", "structure", "vehicle", "ship"].includes(direct.kind);
     if (p.kind === "bullet") {
       if (direct) {
-        this.registry.damage(direct, p.dmg, at, "bullet", true, now);
+        this.registry.damage(direct, p.dmg, at, "bullet", true, now, hit?.part);
         this.fx.spark(at);
         if (solid && hit) this.scars.wall(at, hit.normal);
       } else {
@@ -451,7 +452,7 @@ export class WeaponSystem {
     const size = p.kind === "bomb" ? 34 : p.kind === "radio" ? 18 : 14;
     const blastR = p.kind === "bomb" ? 48 : p.kind === "radio" ? 24 : 18;
     const blastDmg = p.kind === "bomb" ? 380 : p.kind === "radio" ? 120 : 90;
-    if (direct) this.registry.damage(direct, p.dmg, at, w, true, now);
+    if (direct) this.registry.damage(direct, p.dmg, at, w, true, now, hit?.part);
     const gy = groundHeight(at.x, at.z);
     const water = isWater(at.x, at.z) && at.y - gy < 5;
     this.fx.explosion(at, size, water ? { water: true } : { groundY: gy });

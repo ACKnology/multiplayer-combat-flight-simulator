@@ -48,6 +48,11 @@ import {
   blendWeather, segmentExtinction, shouldRefetchObserverWeather, weatherCellKey,
   OBSERVER_WX_CHECK_MS, type ObserverFix,
 } from "./atmosphere";
+import {
+  boundingRadius, buildAircraftVolumes, contactKindForVolume, contactKinematics,
+  dimsForSpec, partIdsForVolume, rotateVec, sweptContactVolumes, worldToLocal,
+  VOLUME_PART_LABEL, type CapsuleVolume, type Pose, type VolumeContact,
+} from "./collisionVolumes";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -93,6 +98,8 @@ export interface Snapshot {
   calculatedEffects: boolean;
   /** atmosfera física (Sol/céu/airlight/extinção calculados) ligada */
   physicalAtmosphere: boolean;
+  /** colisão pela geometria (volumes por peça) ligada */
+  geometryCollision: boolean;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -314,6 +321,18 @@ export class FlightEngine {
    *  extinção calculados + meteorologia seguindo o observador. Nasce
    *  LIGADA nesta branch de teste; desligar volta ao céu/fog clássicos. */
   physicalAtmosphereOn = true;
+  /** colisão pela GEOMETRIA (Frente 1 item 4 — etapa 5): cápsulas por
+   *  peça, esfera só como filtro; asa sobre asa com folga não é toque,
+   *  impulso/torque e dano nascem do ponto/peça reais. Nasce LIGADA
+   *  nesta branch de teste; desligar volta à esfera clássica exata. */
+  geometryCollisionOn = true;
+  private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
+  /** último dano de impacto por aeronave (evita triturar em contato contínuo) */
+  private collisionDamageAt = new Map<string, number>();
+  private scrapeSparkAt = 0;
+  private scrapeRadioAt = 0;
+  private peaceTouchRadioAt = 0;
+  private scrapeDmgAcc = 0;
   /** meteorologia do aeroporto de partida (QNH/pista/decolagem) — a do
    *  observador (this.wx) segue a aeronave/câmera/ADS-B acompanhada */
   private wxAirport: Weather = { ...DEFAULT_WX };
@@ -1340,6 +1359,14 @@ export class FlightEngine {
     this.envDirty = true;
   }
 
+  /** Liga/desliga a colisão pela geometria no mesmo voo (A/B de FPS).
+   *  Desligada: esfera clássica exata (aeronave×aeronave e projéteis). */
+  setGeometryCollision(on: boolean) {
+    this.geometryCollisionOn = on;
+    if (this.registry) this.registry.geometryCollisionOn = on;
+    this.collisionDamageAt.clear();
+  }
+
   /** Extinção atmosférica por aeronave (ADS-B/multiplayer/NPC): as luzes
    *  pontuais (halos fog:false) são multiplicadas pela transmitância do
    *  caminho observador->aeronave; o corpo já mistura com o airlight pelo
@@ -2121,9 +2148,12 @@ export class FlightEngine {
         model.group.position.set(r.x, r.y, r.z);
         model.group.quaternion.set(r.qx, r.qy, r.qz, r.qw);
         this.scene.add(model.group);
+        const volumes = buildAircraftVolumes(dimsForSpec(spec));
         const dmg = this.registry.add({
           id: `remote-${r.id}`, name: r.callsign, kind: "remote", team: "neutral", owner: r.id,
           center: new THREE.Vector3(r.x, r.y, r.z), radius: spec.span * 0.42, hp: 100, points: 0, heat: 0.9, respawnMs: 0,
+          volumes, poseQuat: model.group.quaternion,
+          boundingRadius: boundingRadius(volumes), massKg: spec.mass,
         });
         e = { model, label, st: r, t: now, dmg, alive: r.alive, lastHitByMe: -1e9, spec, fl: r.flares ?? 0, ch: r.chaff ?? 0 };
         this.remotes.set(r.id, e);
@@ -3211,6 +3241,324 @@ export class FlightEngine {
   }
 
   private collisions(now: number, dt: number) {
+    if (this.geometryCollisionOn) this.collisionsGeometry(now, dt);
+    else this.collisionsClassic(now, dt);
+  }
+
+  /** volumes do jogador (cache por tipo/geometria medida; peça já
+   *  desprendida não colide mais) */
+  private playerVolumesNow(): CapsuleVolume[] {
+    const geo = this.shapePhysics ? this.shapeGeometry : null;
+    const key = geo
+      ? `${this.spec.id}|geo|${geo.wingY.toFixed(2)}|${geo.wingZ.toFixed(2)}|${geo.tailZ.toFixed(2)}`
+      : `${this.spec.id}|ficha`;
+    if (!this.playerVolumesCache || this.playerVolumesCache.key !== key) {
+      const dims = dimsForSpec(this.spec, 1, geo ? {
+        wingY: geo.wingY, wingZ: geo.wingZ, mac: geo.mac,
+        tailY: geo.tailY, tailZ: geo.tailZ, finY: geo.finY, height: geo.height,
+      } : undefined);
+      this.playerVolumesCache = { key, vols: buildAircraftVolumes(dims) };
+    }
+    const lost = this.lostParts;
+    if (!lost.size) return this.playerVolumesCache.vols;
+    return this.playerVolumesCache.vols.filter((v) => {
+      if (v.part === "wingL") return !lost.has("wingL");
+      if (v.part === "wingR") return !lost.has("wingR");
+      if (v.part === "stabL" || v.part === "stabR") return !lost.has("elevator");
+      if (v.part.startsWith("fin")) return !lost.has("rudder");
+      if (v.part === "canopy") return !lost.has("cockpit");
+      return true;
+    });
+  }
+
+  /**
+   * Colisão pela geometria (etapa 5): a esfera envolvente é só o filtro
+   * barato (broad phase, com margem do passo); perto, a fase fina testa
+   * cápsula×cápsula varrido no passo e o contato real (ponto, normal,
+   * par de peças) manda na resposta — impulso e torque no ponto, dano
+   * pela velocidade normal NO PONTO, raspão com faísca/dano progressivo.
+   * Asa sobre asa com folga vertical passa livre (pátio/formação).
+   * Em PAZ (sem guerra declarada) há separação física/empurrão, mas sem
+   * dano nem perda de peça — vale p/ NPC, multiplayer e ADS-B real.
+   */
+  private collisionsGeometry(now: number, dt: number) {
+    const vols = this.playerVolumesNow();
+    const boundP = boundingRadius(vols);
+    const poseNow: Pose = { pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }, quat: this.quat };
+    const posePrev: Pose = { pos: { x: this.prevPos.x, y: this.prevPos.y, z: this.prevPos.z }, quat: this.quat };
+    const protectedNow = now < this.spawnProtectUntil;
+    let narrow = 0;
+    for (const d of this.registry.items) {
+      if (!d.alive) continue;
+      if (d.kind === "aircraft" || d.kind === "remote" || d.kind === "drone") {
+        if (protectedNow && (d.kind === "remote" || d.kind === "aircraft")) continue;
+        const otherVel = d.vel ?? ZERO_VEL;
+        const relStep = this.vel.clone().sub(otherVel).length() * dt;
+        // broad phase: esferas envolventes + distância varrida no passo
+        const broad = boundP + (d.boundingRadius ?? d.radius) + relStep + 0.5;
+        if (d.center.distanceToSquared(this.pos) > broad * broad) continue;
+        if (narrow >= 6) continue; // teto de pares na fase fina por quadro
+        narrow++;
+        // sem volumes (drone/SAM): esfera vira cápsula pontual do raio dela
+        const otherVols = d.volumes?.length ? d.volumes
+          : [{ part: "fuselage" as const, a: { x: 0, y: 0, z: 0 }, b: { x: 0, y: 0, z: 0 }, radius: d.radius }];
+        const otherQuat = d.poseQuat ?? { x: 0, y: 0, z: 0, w: 1 };
+        const hit = sweptContactVolumes(
+          vols, posePrev, poseNow,
+          otherVols,
+          {
+            pos: {
+              x: d.center.x - otherVel.x * dt,
+              y: d.center.y - otherVel.y * dt,
+              z: d.center.z - otherVel.z * dt,
+            },
+            quat: otherQuat,
+          },
+          { pos: { x: d.center.x, y: d.center.y, z: d.center.z }, quat: otherQuat },
+          Math.max(1, Math.min(8, Math.ceil(relStep / 0.6))),
+        );
+        if (!hit) continue; // perto na esfera, livre na geometria
+        if (this.handleAircraftContact(d, hit.contact, now, dt)) return;
+      } else if (this.registry.distanceTo(d, this.pos) < this.spec.span * 0.42 * 0.3) {
+        // prédios/estruturas/veículos: mesmo desfecho clássico por ora
+        // (Frente 4 troca a caixa por volumes destrutíveis do mesmo sistema)
+        const name = d.name;
+        const speed = this.vel.length();
+        const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose", fuelKg: this.fuelKgNow(), span: this.spec.span });
+        this.registry.damage(d, rI.cls === "leve" ? 40 : 600, this.pos.clone(), "collision", true, now);
+        if (rI.cls === "leve" || rI.cls === "moderado") {
+          this.vel.multiplyScalar(-0.25);
+          this.applyImpact(rI, `colidiu com ${name}`);
+        } else if (rI.cls === "forte" && !this.onGroundNow) {
+          for (const p of rI.parts) this.detachPart(p, `colidiu com ${name}`, true);
+          this.hp = Math.min(this.hp, this.hpMax * 0.15);
+          this.audio?.playImpact(0.9);
+        } else {
+          this.applyImpact(rI, `colidiu com ${name}`);
+        }
+        return;
+      }
+    }
+    this.npcNpcCollisions(now, dt);
+  }
+
+  /** resposta a um contato aeronave×aeronave pela geometria.
+   *  Devolve true se a aeronave do jogador acabou (crash/destroço). */
+  private handleAircraftContact(d: Damageable, c: VolumeContact, now: number, dt: number): boolean {
+    const name = d.name;
+    const n = new THREE.Vector3(c.normal.x, c.normal.y, c.normal.z);
+    const point = new THREE.Vector3(c.point.x, c.point.y, c.point.z);
+    const otherVel = d.vel ?? ZERO_VEL;
+    const omegaWorld = rotateVec(this.omega, this.quat);
+    const kin = contactKinematics(
+      c,
+      { x: this.pos.x, y: this.pos.y, z: this.pos.z },
+      { x: this.vel.x, y: this.vel.y, z: this.vel.z },
+      omegaWorld,
+      { x: d.center.x, y: d.center.y, z: d.center.z },
+      { x: otherVel.x, y: otherVel.y, z: otherVel.z },
+    );
+    const massP = this.currentMassKg > 0 ? this.currentMassKg : this.spec.mass;
+    const massO = d.massKg && d.massKg > 0 ? d.massKg : this.spec.mass;
+    // NPC do circuito pode ser empurrado; remoto/ADS-B têm a verdade
+    // fora (rede/feed real) — quem separa é o jogador
+    const npc = d.kind === "aircraft"
+      ? this.traffic.planes.find((p) => p.id === d.id && p.state === "ok")
+      : undefined;
+    const shareP = npc ? massO / (massP + massO) : 1;
+
+    // separação posicional ao longo da normal (sem afundar no solo)
+    const push = Math.min(c.depth + 0.02, 1.5);
+    const nPush = n.clone();
+    if (this.onGroundNow && nPush.y < 0) nPush.y = 0;
+    if (nPush.lengthSq() > 0.04) {
+      nPush.normalize();
+      this.pos.addScaledVector(nPush, push * shareP);
+      if (npc) {
+        npc.pos.addScaledVector(nPush, -push * (1 - shareP));
+        npc.dmg.center.copy(npc.pos);
+      }
+    }
+
+    // impulso normal no ponto de contato + torque correspondente
+    if (kin.closing > 0) {
+      const restitution = kin.closing < 3 ? 0.35 : kin.closing < 10 ? 0.22 : 0.08;
+      const dv = kin.closing * (1 + restitution) * shareP * 0.9;
+      this.vel.addScaledVector(n, dv);
+      const r = point.clone().sub(this.pos);
+      const inertia = massP * (0.24 * this.spec.length) ** 2;
+      const dOmegaWorld = r.cross(n.clone().multiplyScalar(dv * massP)).divideScalar(inertia);
+      if (dOmegaWorld.length() > 1.1) dOmegaWorld.setLength(1.1);
+      if (this.onGroundNow) dOmegaWorld.multiplyScalar(0.3); // trem/freio seguram
+      const dOmegaBody = dOmegaWorld.applyQuaternion(this.quat.clone().invert());
+      this.omega = {
+        x: this.omega.x + dOmegaBody.x,
+        y: this.omega.y + dOmegaBody.y,
+        z: this.omega.z + dOmegaBody.z,
+      };
+      if (npc) npc.vel.addScaledVector(n, -kin.closing * (1 + restitution) * (1 - shareP) * 0.9);
+    }
+
+    // raspão: deslizando tangencialmente com contato — atrito, faísca e
+    // (em guerra) dano progressivo, sem o tranco do impacto normal
+    const scrape = kin.tangential > 4 && kin.closing < kin.tangential * 0.6;
+    if (scrape) {
+      const tangVec = kin.relVel;
+      const vn = tangVec.x * n.x + tangVec.y * n.y + tangVec.z * n.z;
+      const tang = new THREE.Vector3(
+        tangVec.x - vn * n.x, tangVec.y - vn * n.y, tangVec.z - vn * n.z,
+      );
+      if (tang.lengthSq() > 0.01) {
+        tang.normalize();
+        this.vel.addScaledVector(tang, -Math.min(kin.tangential, 9 * dt) * shareP);
+      }
+      if (now - this.scrapeSparkAt > 90) {
+        this.scrapeSparkAt = now;
+        this.fx.spark(point);
+        this.audio?.playImpact(Math.min(0.45, kin.tangential / 70));
+      }
+    }
+
+    // em paz: separação física sim, dano não (NPC/multiplayer/ADS-B)
+    if (!this.warDeclared) {
+      if ((kin.closing > 2.5 || scrape) && now - this.peaceTouchRadioAt > 8000) {
+        this.peaceTouchRadioAt = now;
+        this.opts.onRadio("SISTEMA",
+          `🕊 Toque com ${name} (${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]}) — em paz só empurrão, sem dano. (* declara guerra)`,
+          "system");
+      }
+      return false;
+    }
+
+    // impacto: dano pela velocidade normal NO PONTO (faixas clássicas:
+    // leve <~29 km/h de fechamento não perde peça; moderado perde a
+    // peça real do contato; forte despedaça)
+    const lastDmg = this.collisionDamageAt.get(d.id) ?? -1e9;
+    if (kin.closing > 1.2 && now - lastDmg > 700) {
+      this.collisionDamageAt.set(d.id, now);
+      const local = worldToLocal(c.point, {
+        pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }, quat: this.quat,
+      });
+      const contact = contactKindForVolume(c.partA, local, this.spec.length);
+      let r = classifyImpact({
+        normalSpeed: kin.closing * 0.8, tangentialSpeed: kin.tangential * 0.45,
+        surface: "aircraft", contact, fuelKg: this.fuelKgNow(), span: this.spec.span,
+      });
+      if (r.cls === "moderado") {
+        // a peça que quebra é a que encostou (ponta de asa, deriva…)
+        const cand = partIdsForVolume(c.partA).filter((p) => !this.lostParts.has(p));
+        r = { ...r, parts: cand.slice(0, 1) };
+      }
+      const otherSpeed = Math.min(60, kin.closing * 1.4 + kin.tangential * 0.35);
+      this.registry.damage(d, collisionDamage(otherSpeed), point, "collision", true, now, c.partB);
+      const kmh = Math.round(kin.closing * 3.6);
+      if (r.cls === "leve" || r.cls === "moderado") {
+        if (this.applyImpact(r, `colisão com ${name}`, d.kind === "remote" ? name : null)) return true;
+        this.opts.onRadio("SISTEMA",
+          `💥 Colisão com ${name} — ${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]} a ${kmh} km/h de fechamento${r.parts.length ? `; ${PART_LABEL[r.parts[0]]} danificada` : ""}!`,
+          "system");
+      } else if (r.cls === "forte" && !this.onGroundNow) {
+        for (const p of r.parts) this.detachPart(p, `colisão com ${name}`, true);
+        this.hp = Math.min(this.hp, this.hpMax * 0.15);
+        this.audio?.playImpact(0.9);
+        this.opts.onRadio("SISTEMA", `💥 COLISÃO GRAVE com ${name} (${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]}) — aeronave despedaçando!`, "system");
+      } else {
+        return this.applyImpact(r, `colisão em voo com ${name}`, d.kind === "remote" ? name : null);
+      }
+      return false;
+    }
+
+    // raspão em guerra: dano progressivo dos dois lados enquanto desliza
+    if (scrape) {
+      const rate = kin.tangential / 10;
+      this.hp -= this.hpMax * 0.006 * rate * dt;
+      this.scrapeDmgAcc += 3.2 * rate * dt;
+      if (this.scrapeDmgAcc > 1.5) {
+        this.registry.damage(d, this.scrapeDmgAcc, point, "collision", true, now, c.partB);
+        this.scrapeDmgAcc = 0;
+      }
+      if (now - this.scrapeRadioAt > 6000) {
+        this.scrapeRadioAt = now;
+        this.opts.onRadio("SISTEMA",
+          `🔥 Raspão em ${name} (${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]}) — faísca e dano progressivo enquanto deslizar!`,
+          "system");
+      }
+      if (this.hp <= 0) {
+        if (this.onGroundNow || isWater(this.pos.x, this.pos.z)) {
+          this.crashWreck(`raspão em ${name}`, null, isWater(this.pos.x, this.pos.z), 0.5);
+        } else this.crash(`raspão em ${name}`, null);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** NPC×NPC do circuito (são poucos): mesma geometria, separação pela
+   *  massa e dano mútuo em guerra; em paz só se empurram */
+  private npcNpcCollisions(now: number, dt: number) {
+    const planes = this.traffic.planes.filter((p) => p.state === "ok" && p.dmg.volumes?.length);
+    for (let i = 0; i < planes.length; i++) {
+      for (let j = i + 1; j < planes.length; j++) {
+        const a = planes[i], b = planes[j];
+        const relStep = a.vel.clone().sub(b.vel).length() * dt;
+        const broad = (a.dmg.boundingRadius ?? a.dmg.radius)
+          + (b.dmg.boundingRadius ?? b.dmg.radius) + relStep + 0.5;
+        if (a.pos.distanceToSquared(b.pos) > broad * broad) continue;
+        const pose = (p: typeof a, back: boolean): Pose => ({
+          pos: {
+            x: p.pos.x - (back ? p.vel.x * dt : 0),
+            y: p.pos.y - (back ? p.vel.y * dt : 0),
+            z: p.pos.z - (back ? p.vel.z * dt : 0),
+          },
+          quat: p.quat,
+        });
+        const hit = sweptContactVolumes(
+          a.dmg.volumes!, pose(a, true), pose(a, false),
+          b.dmg.volumes!, pose(b, true), pose(b, false),
+          Math.max(1, Math.min(8, Math.ceil(relStep / 0.6))),
+        );
+        if (!hit) continue;
+        const c = hit.contact;
+        const n = new THREE.Vector3(c.normal.x, c.normal.y, c.normal.z);
+        const point = new THREE.Vector3(c.point.x, c.point.y, c.point.z);
+        const kin = contactKinematics(
+          c,
+          { x: a.pos.x, y: a.pos.y, z: a.pos.z }, { x: a.vel.x, y: a.vel.y, z: a.vel.z }, { x: 0, y: 0, z: 0 },
+          { x: b.pos.x, y: b.pos.y, z: b.pos.z }, { x: b.vel.x, y: b.vel.y, z: b.vel.z },
+        );
+        const massA = a.spec.mass, massB = b.spec.mass;
+        const shareA = massB / (massA + massB);
+        const push = Math.min(c.depth + 0.02, 1.5);
+        a.pos.addScaledVector(n, push * shareA);
+        b.pos.addScaledVector(n, -push * (1 - shareA));
+        a.dmg.center.copy(a.pos);
+        b.dmg.center.copy(b.pos);
+        if (kin.closing > 0) {
+          const dv = kin.closing * 1.2;
+          a.vel.addScaledVector(n, dv * shareA);
+          b.vel.addScaledVector(n, -dv * (1 - shareA));
+        }
+        if (kin.tangential > 4 && now - this.scrapeSparkAt > 90) {
+          this.scrapeSparkAt = now;
+          this.fx.spark(point);
+        }
+        const key = `npc:${a.id}:${b.id}`;
+        if (this.warDeclared && kin.closing > 3 && now - (this.collisionDamageAt.get(key) ?? -1e9) > 900) {
+          this.collisionDamageAt.set(key, now);
+          const dmg = collisionDamage(Math.min(60, kin.closing * 1.4 + kin.tangential * 0.35));
+          this.registry.damage(a.dmg, dmg, point, "collision", false, now, c.partA);
+          this.registry.damage(b.dmg, dmg, point, "collision", false, now, c.partB);
+          this.opts.onRadio("SISTEMA",
+            `💥 Colisão entre ${a.callsign} e ${b.callsign} (${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]})!`,
+            "system");
+        }
+      }
+    }
+  }
+
+  /** colisão clássica por esfera (toggle desligado): comportamento
+   *  anterior exato, p/ A/B de FPS e de sensação */
+  private collisionsClassic(now: number, dt: number) {
     const r = this.spec.span * 0.42;
     const protectedNow = now < this.spawnProtectUntil;
     for (const d of this.registry.items) {
@@ -3715,6 +4063,7 @@ export class FlightEngine {
       shapePhysics: this.shapePhysics,
       calculatedEffects: this.calculatedEffectsOn,
       physicalAtmosphere: this.physicalAtmosphereOn,
+      geometryCollision: this.geometryCollisionOn,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
