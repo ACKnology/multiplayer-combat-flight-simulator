@@ -283,7 +283,6 @@ export default function AnimationLab(p: Props) {
     }
     if (!c) {
       const [a, b] = posesFromDef(d);
-      const r = articulationRange(d);
       return (
         <div className="space-y-1.5 rounded border border-emerald-800/50 bg-slate-950/60 p-2">
           <div className="flex items-center justify-between font-mono text-[9px]">
@@ -300,11 +299,6 @@ export default function AnimationLab(p: Props) {
           <button onClick={() => startCalib(d)} className={`${btn} ${activeBtn} w-full`}>
             CALIBRAR POR POSES
           </button>
-          {(r.start > 0 || r.end < 1) && (
-            <p className="text-[8px] leading-3 text-sky-300/80">
-              Faixa no curso (keyframes): {fmt(r.start * 100)}%–{fmt(r.end * 100)}% — editar no modo CLÁSSICO.
-            </p>
-          )}
           <p className="text-[8px] leading-3 text-slate-600">
             Graus relativos à pose em que o modelo foi autorado no GLB (repouso = 0°).
           </p>
@@ -584,8 +578,9 @@ export default function AnimationLab(p: Props) {
                   </label>
                   )}
 
-                  {/* faixa de atuação no curso (keyframes) — editar no clássico */}
-                  {labMode === "classico" && (
+                  {/* faixa de atuação no curso (keyframes) — editável nos dois modos:
+                      movimento composto (ex.: gira em X e em Y) precisa da faixa
+                      também no SIMPLES, como era antes da calibração por poses */}
                   <div className="rounded border border-sky-800/50 bg-slate-950/60 p-1.5">
                     <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
                       <span className="text-sky-300">FAIXA NO CURSO (keyframes)</span>
@@ -629,9 +624,8 @@ export default function AnimationLab(p: Props) {
                         />
                       </div>
                     ))}
-                    <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes.</p>
+                    <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes.{calibs[d.id] ? " Durante a calibração por poses a faixa fica em 0–100% e volta à anterior ao aplicar/cancelar — ajuste a faixa fora da calibração." : ""}</p>
                   </div>
-                  )}
 
                   {/* slider manual — clássico */}
                   {labMode === "classico" && (
