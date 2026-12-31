@@ -300,8 +300,24 @@ class CondensationRibbon {
       const last = this.pts[0];
       if (!last || last.p.distanceToSquared(head) > spacing * spacing) {
         const sCoord = last ? last.s + last.p.distanceTo(head) * 0.09 : 0;
+        // INERCIAL (Chris, 31/12/2026): a fumaça já emitida fica na
+        // trajetória do MUNDO — não sacode junto com a aeronave na
+        // turbulência. O ponto novo nasce amortecido em direção à
+        // trajetória prevista pelos dois pontos anteriores (só 45% do
+        // desvio instantâneo da cabeça), e a orientação da fita idem:
+        // a sacudida de alta frequência não entra na fita; curva
+        // sustentada entra, porque o desvio persiste quadro a quadro.
+        // Depois de emitido, o ponto só advecta c/ o vento (update).
+        let emitP = head.clone();
+        let emitSide = side.clone();
+        const prev = this.pts[1];
+        if (last && prev) {
+          const predicted = last.p.clone().add(last.p.clone().sub(prev.p));
+          emitP = predicted.add(head.clone().sub(predicted).multiplyScalar(0.45));
+          emitSide = last.side.clone().lerp(side, 0.5).normalize();
+        }
         this.pts.unshift({
-          p: head.clone(), side: side.clone(), age: 0, str: strength,
+          p: emitP, side: emitSide, age: 0, str: strength,
           vx: initVel?.x ?? 0, vy: initVel?.y ?? 0, vz: initVel?.z ?? 0, s: sCoord,
         });
         if (this.pts.length > this.o.max) this.pts.pop();
