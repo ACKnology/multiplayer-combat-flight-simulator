@@ -1790,7 +1790,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           onClick={() => setCollapsedPoints((st) => { const n = new Set(st); const k = `${kind}:${id}`; if (n.has(k)) n.delete(k); else n.add(k); return n; })}
           className="shrink-0 rounded bg-emerald-900/50 px-1 font-mono text-[8px] font-bold text-emerald-300 hover:bg-emerald-800/60"
           title={collapsedPoints.has(`${kind}:${id}`) ? "Mostrar os elementos da árvore" : "Esconder os elementos da árvore"}
-        >{collapsedPoints.has(`${kind}:${id}`) ? "▸" : "▾"} árvore · {subtreeIds(kind === "light" ? lights : exhausts, id).length}</button>
+        >{collapsedPoints.has(`${kind}:${id}`) ? "▸" : "▾"} árvore · {kind === "light" ? subtreeIds(lights, id).length : subtreeIds(exhausts, id).length}</button>
       )}
       {depth > 0 && parentId && (
         <button
