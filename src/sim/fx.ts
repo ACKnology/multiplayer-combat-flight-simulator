@@ -232,13 +232,20 @@ export class ParticleLayer {
 }
 
 interface Emitter {
+  id: number;
   pos: THREE.Vector3; until: number; size: number; acc: number; smokeOnly: boolean;
   follow?: () => THREE.Vector3 | null;
 }
 
 const R = (a: number, b: number) => a + Math.random() * (b - a);
 
-interface RibbonOpts { color: [number, number, number]; life: number; width0: number; width1: number; alpha: number; spacing: number; max: number; tauS?: number; noise01?: number }
+interface RibbonOpts { color: [number, number, number]; life: number; width0: number; width1: number; alpha: number; spacing: number; max: number; tauS?: number; noise01?: number;
+  /** cor na cauda (gradiente ao longo da fita — chama: amarelo-branco -> laranja-vermelho) */
+  colorTail?: [number, number, number];
+  /** mistura aditiva (chama brilha sobre o fundo, sem forma sólida) */
+  additive?: boolean;
+  /** cabeça é o ponto mais forte e desvanece p/ a cauda (chama), em vez de nascer suave */
+  headBright?: boolean }
 
 /** Fita contínua semitransparente (condensação / fumaça de exaustão) — sem bolotinhas. */
 class CondensationRibbon {
@@ -250,6 +257,7 @@ class CondensationRibbon {
   private alphaAttr: THREE.BufferAttribute;
   private edgeAttr: THREE.BufferAttribute;
   private sAttr: THREE.BufferAttribute;
+  private kAttr: THREE.BufferAttribute;
   constructor(o: RibbonOpts = { color: [1.05, 1.06, 1.08], life: 1.7, width0: 0.22, width1: 1.72, alpha: 0.55, spacing: 1.2, max: 140 }) {
     this.o = o;
     const geo = new THREE.BufferGeometry();
@@ -257,6 +265,7 @@ class CondensationRibbon {
     this.alphaAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
     this.edgeAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
     this.sAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
+    this.kAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
     for (let i = 0; i < o.max; i++) { this.edgeAttr.setX(i * 2, -1); this.edgeAttr.setX(i * 2 + 1, 1); }
     const idx: number[] = [];
     for (let i = 0; i < o.max - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
@@ -265,16 +274,25 @@ class CondensationRibbon {
     geo.setAttribute("aAlpha", this.alphaAttr);
     geo.setAttribute("aEdge", this.edgeAttr);
     geo.setAttribute("aS", this.sAttr);
+    geo.setAttribute("aK", this.kAttr);
     geo.setDrawRange(0, 0);
     const mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
-      vertexShader: "attribute float aAlpha; attribute float aEdge; attribute float aS; varying float vA; varying float vE; varying float vS;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; vS=aS; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
-      uniforms: { uColor: { value: new THREE.Vector3(...o.color) }, uNoise: { value: o.noise01 ?? 0.35 } },
-      fragmentShader: "uniform vec3 uColor; uniform float uNoise; varying float vA; varying float vE; varying float vS;\n#include <logdepthbuf_pars_fragment>\nfloat hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); float n = vnoise(vec2(vS, vE * 1.6)) * 0.65 + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35; float a = vA * edge * edge * mix(1.0, 0.35 + 0.95 * n, uNoise); gl_FragColor=vec4(uColor, a); }",
+      blending: o.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      vertexShader: "attribute float aAlpha; attribute float aEdge; attribute float aS; attribute float aK; varying float vA; varying float vE; varying float vS; varying float vK;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; vS=aS; vK=aK; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
+      uniforms: { uColor: { value: new THREE.Vector3(...o.color) }, uColorTail: { value: new THREE.Vector3(...(o.colorTail ?? o.color)) }, uNoise: { value: o.noise01 ?? 0.35 } },
+      fragmentShader: "uniform vec3 uColor; uniform vec3 uColorTail; uniform float uNoise; varying float vA; varying float vE; varying float vS; varying float vK;\n#include <logdepthbuf_pars_fragment>\nfloat hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); float n = vnoise(vec2(vS, vE * 1.6)) * 0.65 + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35; float a = vA * edge * edge * mix(1.0, 0.35 + 0.95 * n, uNoise); gl_FragColor=vec4(mix(uColor, uColorTail, vK), a); }",
     });
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.frustumCulled = false;
-    this.mesh.renderOrder = 5;
+    this.mesh.renderOrder = o.additive ? 11 : 5;
+  }
+  /** ajusta largura/alfa/cor sem recriar a fita (intensidade muda com o dano) */
+  configure(o: Partial<RibbonOpts>) {
+    Object.assign(this.o, o);
+    const u = (this.mesh.material as THREE.ShaderMaterial).uniforms;
+    if (o.color) u.uColor.value.set(...o.color);
+    if (o.colorTail) u.uColorTail.value.set(...o.colorTail);
   }
   /** head=null: só envelhece a cauda. side: direção lateral da fita (normalizada). */
   push(head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing = this.o.spacing, initVel?: THREE.Vector3) {
@@ -310,14 +328,17 @@ class CondensationRibbon {
     for (let i = 0; i < n; i++) {
       const q = this.pts[i], k = q.age / LIFE;
       const w = this.o.width0 + k * (this.o.width1 - this.o.width0);
-      const a = q.str * this.o.alpha * Math.pow(1 - k, 1.4) * Math.min(1, q.age * 6 + 0.25);
+      const a = this.o.headBright
+        ? q.str * this.o.alpha * Math.pow(1 - k, 0.85)
+        : q.str * this.o.alpha * Math.pow(1 - k, 1.4) * Math.min(1, q.age * 6 + 0.25);
       this.posAttr.setXYZ(i * 2, q.p.x - q.side.x * w, q.p.y - q.side.y * w, q.p.z - q.side.z * w);
       this.posAttr.setXYZ(i * 2 + 1, q.p.x + q.side.x * w, q.p.y + q.side.y * w, q.p.z + q.side.z * w);
       this.alphaAttr.setX(i * 2, a); this.alphaAttr.setX(i * 2 + 1, a);
       this.sAttr.setX(i * 2, q.s); this.sAttr.setX(i * 2 + 1, q.s);
+      this.kAttr.setX(i * 2, k); this.kAttr.setX(i * 2 + 1, k);
     }
     this.mesh.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6));
-    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true; this.sAttr.needsUpdate = true;
+    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true; this.sAttr.needsUpdate = true; this.kAttr.needsUpdate = true;
     this.mesh.visible = n > 1;
   }
 }
@@ -344,6 +365,7 @@ export interface WreckOpts {
 }
 
 interface WreckBody {
+  id: number;
   obj: THREE.Object3D; own: boolean; pos: THREE.Vector3; vel: THREE.Vector3;
   quat: THREE.Quaternion; axis: THREE.Vector3; spin: number; span: number;
   acc: number; age: number; minor: boolean; quiet?: boolean;
@@ -382,6 +404,8 @@ export class FX {
   private ringGeo = new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2);
   private rings: { m: THREE.Mesh; t: number; max: number; size: number }[] = [];
   private emitters: Emitter[] = [];
+  private emitterSeq = 0;
+  private wreckSeq = 0;
   private ribbons: CondensationRibbon[] = [];
   private exhaustRibbons: CondensationRibbon[] = [];
   private damageRibbons = new Map<string, [CondensationRibbon, CondensationRibbon]>();
@@ -590,22 +614,45 @@ export class FX {
   damageTrail(
     key: string, head: THREE.Vector3 | null,
     sideA: THREE.Vector3, sideB: THREE.Vector3, strength: number,
-    o: { color: [number, number, number]; alpha: number; width0: number; width1: number; lifeS?: number; tauS?: number },
+    o: { color: [number, number, number]; alpha: number; width0: number; width1: number; lifeS?: number; tauS?: number;
+      spacing?: number; colorTail?: [number, number, number]; additive?: boolean; headBright?: boolean; noise01?: number },
     initVel?: THREE.Vector3,
   ) {
     let pair = this.damageRibbons.get(key);
     if (!pair) {
       const mk = () => new CondensationRibbon({
-        color: o.color, life: o.lifeS ?? 5, width0: o.width0, width1: o.width1,
-        alpha: o.alpha, spacing: 1.1, max: 320,
-        tauS: o.tauS ?? ADVECT_TAU.damageSmoke, noise01: 0.85,
+        color: o.color, colorTail: o.colorTail, additive: o.additive, headBright: o.headBright,
+        life: o.lifeS ?? 5, width0: o.width0, width1: o.width1,
+        alpha: o.alpha, spacing: o.spacing ?? 1.1, max: 320,
+        tauS: o.tauS ?? ADVECT_TAU.damageSmoke, noise01: o.noise01 ?? 0.85,
       });
       pair = [mk(), mk()];
       this.damageRibbons.set(key, pair);
       this.scene.add(pair[0].mesh, pair[1].mesh);
     }
-    pair[0].push(head, sideA, strength, 1.1, initVel);
-    pair[1].push(head, sideB, strength, 1.1, initVel);
+    pair[0].configure({ width0: o.width0, width1: o.width1, alpha: o.alpha, color: o.color, colorTail: o.colorTail });
+    pair[1].configure({ width0: o.width0, width1: o.width1, alpha: o.alpha, color: o.color, colorTail: o.colorTail });
+    pair[0].push(head, sideA, strength, o.spacing ?? 1.1, initVel);
+    pair[1].push(head, sideB, strength, o.spacing ?? 1.1, initVel);
+  }
+
+  /**
+   * Chama de dano CONTÍNUA (Chris, 31/12/2026): fita cruzada aditiva
+   * com gradiente amarelo-branco na base -> laranja-vermelho na ponta,
+   * afinando até sumir em poucos metros — sem bolotinhas/esferas.
+   * Depois da chama, só a fumaça contínua (damageTrail) continua.
+   * Chamar a cada quadro; head=null só envelhece a cauda.
+   */
+  damageFlame(
+    key: string, head: THREE.Vector3 | null,
+    sideA: THREE.Vector3, sideB: THREE.Vector3, strength: number,
+    size: number, initVel?: THREE.Vector3,
+  ) {
+    this.damageTrail(key, head, sideA, sideB, strength, {
+      color: [3.4, 2.0, 0.6], colorTail: [1.7, 0.38, 0.05],
+      alpha: 0.8, width0: Math.max(0.12, size * 0.5), width1: Math.max(0.02, size * 0.05),
+      lifeS: 0.3, tauS: 0.35, spacing: 0.3, additive: true, headBright: true, noise01: 0.9,
+    }, initVel);
   }
 
   /** vaporzinho branco leve do pneu no toque do pouso (intensity 0..1) */
@@ -648,7 +695,7 @@ export class FX {
 
   /** foco de incêndio persistente */
   burn(p: THREE.Vector3, size: number, ms: number, follow?: () => THREE.Vector3 | null, smokeOnly = false) {
-    this.emitters.push({ pos: p.clone(), until: performance.now() + ms, size, acc: 0, smokeOnly, follow });
+    this.emitters.push({ id: ++this.emitterSeq, pos: p.clone(), until: performance.now() + ms, size, acc: 0, smokeOnly, follow });
   }
 
   /** coluna de fumaça densa e persistente (impacto no solo) */
@@ -682,6 +729,7 @@ export class FX {
     const quat = o.quat?.clone() ?? obj.quaternion.clone();
     obj.quaternion.copy(quat);
     this.wrecks.push({
+      id: ++this.wreckSeq,
       obj, own, pos: o.pos, vel: o.vel.clone(), quat,
       axis: new THREE.Vector3().randomDirection(),
       spin: R(0.7, 1.9) * (Math.random() < 0.5 ? -1 : 1),
@@ -699,6 +747,7 @@ export class FX {
       chunk.position.copy(cp);
       this.scene.add(chunk);
       this.wrecks.push({
+        id: ++this.wreckSeq,
         obj: chunk, own: true, pos: cp,
         vel: o.vel.clone().multiplyScalar(R(0.75, 1.02)).add(new THREE.Vector3().randomDirection().multiplyScalar(R(4, 14))),
         quat: new THREE.Quaternion().random(), axis: new THREE.Vector3().randomDirection(),
@@ -791,7 +840,8 @@ export class FX {
     }
     w.obj.position.copy(w.pos);
     w.obj.quaternion.copy(w.quat);
-    if (!w.quiet && sp > 1) this.flame(w.pos, Math.max(1.2, w.span * 0.18));
+    if (!w.quiet && sp > 1) this.damageFlame(`wreck-flame-${w.id}`, w.pos, new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 1),
+      0.9, Math.max(1.2, w.span * 0.3), new THREE.Vector3(-w.vel.x * 0.25, 2.5, -w.vel.z * 0.25));
     if (sp > 2.5 && Math.random() < dt * 8) this.dust(w.pos, false);
   }
 
@@ -808,20 +858,16 @@ export class FX {
       w.quat.multiply(new THREE.Quaternion().setFromAxisAngle(w.axis, w.spin * dt));
       w.obj.position.copy(w.pos);
       w.obj.quaternion.copy(w.quat);
-      // fogo + rastro de fumaça bem longo (partículas de vida longa, por distância)
-      if (!w.quiet) w.acc += w.vel.length() * dt;
-      const step = w.minor ? 7 : Math.max(2.6, w.span * 0.11);
-      while (w.acc >= step) {
-        w.acc -= step;
-        const g = R(0.05, 0.12);
-        this.smoke.spawn({
-          x: w.pos.x + R(-0.06, 0.06) * w.span, y: w.pos.y + R(-0.04, 0.08) * w.span, z: w.pos.z + R(-0.06, 0.06) * w.span,
-          vx: w.vel.x * 0.06 + R(-1, 1), vy: R(0.5, 2.5), vz: w.vel.z * 0.06 + R(-1, 1),
-          life: R(9, 15), s0: Math.max(1.6, w.span * 0.2), s1: Math.max(7, w.span * 1.15),
-          c0: [g, g * 0.97, g * 0.94, 0.82], c1: [0.4, 0.39, 0.38, 0], drag: 0.32, grav: -0.22,
-        });
-        this.flame(w.pos, Math.max(1.6, w.span * 0.24));
-        if (!w.minor) this.flame(w.pos, Math.max(1.2, w.span * 0.16));
+      // chama CONTÍNUA de poucos metros + fumaça em fita bem longa
+      // atrás (sem bolotinhas — Chris, 31/12/2026)
+      if (!w.quiet) {
+        const sideA = new THREE.Vector3(1, 0, 0), sideB = new THREE.Vector3(0, 0, 1);
+        const back = w.vel.clone().multiplyScalar(-0.16); back.y += 2;
+        this.damageFlame(`wreck-flame-${w.id}`, w.pos, sideA, sideB, 1,
+          Math.max(1.6, w.span * 0.34), back);
+        this.damageTrail(`wreck-smoke-${w.id}`, w.pos, sideA, sideB, 0.95,
+          { color: [0.08, 0.08, 0.08], alpha: 0.6, width0: Math.max(0.8, w.span * 0.16), width1: Math.max(4, w.span * 0.9), lifeS: 10, spacing: 2.2 },
+          w.vel.clone().multiplyScalar(0.06).add(new THREE.Vector3(0, 1, 0)));
       }
       const gy = groundHeight(w.pos.x, w.pos.z);
       if (w.pos.y <= gy + Math.max(0.6, w.span * 0.07) || w.age > 180) {
@@ -858,23 +904,17 @@ export class FX {
         }
         e.pos.copy(f);
       }
-      e.acc += dt;
       const fade = Math.min(1, (e.until - now) / 4000);
-      while (e.acc > 0.05) {
-        e.acc -= 0.05;
-        if (!e.smokeOnly) {
-          this.flame(e.pos, e.size * 0.8 * fade + 0.5);
-          this.flame(e.pos, e.size * 0.6 * fade + 0.5);
-        }
-        if (Math.random() < 0.55) {
-          const g = R(0.06, 0.14);
-          this.smoke.spawn({
-            x: e.pos.x + R(-0.4, 0.4) * e.size, y: e.pos.y + e.size * 0.5, z: e.pos.z + R(-0.4, 0.4) * e.size,
-            vx: R(-1, 1) + 2, vy: R(4, 8), vz: R(-1, 1), life: R(5, 9), s0: e.size * 0.8, s1: e.size * R(3, 4.5),
-            c0: [g, g, g, 0.7 * fade + 0.1], c1: [0.35, 0.34, 0.33, 0], drag: 0.25, grav: -0.4,
-          });
-        }
+      // chama contínua subindo + coluna de fumaça em fita (sem bolotinhas)
+      const sideA = new THREE.Vector3(1, 0, 0), sideB = new THREE.Vector3(0, 0, 1);
+      if (!e.smokeOnly) {
+        this.damageFlame(`burn-flame-${e.id}`, e.pos, sideA, sideB, fade,
+          e.size * 1.5 + 0.6, new THREE.Vector3(0, 3.5 + e.size * 0.7, 0));
       }
+      this.damageTrail(`burn-smoke-${e.id}`,
+        e.pos.clone().add(new THREE.Vector3(0, e.size * 0.5, 0)), sideA, sideB, fade,
+        { color: [0.09, 0.09, 0.09], alpha: 0.55, width0: e.size * 0.55, width1: e.size * 2.4, lifeS: 7, spacing: 1.4 },
+        new THREE.Vector3(1.2, 4.5, 0));
     }
     for (const s of this.lights) {
       if (s.t <= 0) {

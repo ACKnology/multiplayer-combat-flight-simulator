@@ -571,6 +571,8 @@ export class FlightEngine {
   };
   private wakeInducedMs = 0;
   private wakeBuffet = 0;
+  /** nível de turbulência atmosférica suavizado (p/ sacudida da câmera) */
+  private turbLevel = 0;
   private contrailPlayer = { forms: false, marginC: 0, rhIce01: 0, persistent: false };
   private contrailStateT = 0;
   /** tranco visual do NPC (banco extra amortecido por aeronave) */
@@ -647,7 +649,6 @@ export class FlightEngine {
   private repairT = 0;
   private orbitAng = 0;
   private gForce = 1;
-  private trailT = 0;
   private flybyPos = new THREE.Vector3();
   /** tempo de flyby (Opções, 2–10 s, padrão 3): vê vir e espera ir igual */
   flybySeconds = 3;
@@ -696,7 +697,6 @@ export class FlightEngine {
   private partDmg: PartDamageState = createPartDamage();
   private holes: HolePool = makeHolePool();
   private flapPos = 0;
-  private dmgFxAcc = 0;
   private leakAnnounced = false;
   /** modelo de voo por pontos aerodinâmicos (flightModel.ts) */
   private flightParams: FlightParams;
@@ -3738,12 +3738,15 @@ export class FlightEngine {
       this.envDamageOn ? this.envHazard.turb01 * 2.2 : 0, // CB localizado
     );
     const turbK = Math.max(wxTurb, cloudTurb) * (contactNow ? 0.12 : 1);
+    this.turbLevel += (clamp(turbK, 0, 2) - this.turbLevel) * Math.min(1, 2.5 * dt);
     const extraAccel = { x: 0, y: 0, z: 0 };
     if (turbK > 0.02) {
       this.turb.x += (Math.sin(now * 0.0037) * 5 + Math.cos(now * 0.011) * 3 - this.turb.x) * Math.min(1, 3 * dt);
       this.turb.y += (Math.sin(now * 0.0053 + 2) * 6.5 - this.turb.y) * Math.min(1, 3.5 * dt);
       this.turb.z += (Math.sin(now * 0.0029 + 4) * 5 - this.turb.z) * Math.min(1, 3 * dt);
-      const tk = turbK * (0.55 + 0.55 * Math.min(1, V / 80));
+      // turbulência forte sacode a AERONAVE de verdade (vista externa
+      // mostra o tranco); teto p/ não virar catapulta
+      const tk = Math.min(2.4, turbK * (0.55 + 0.55 * Math.min(1, V / 80)) * (1 + 0.55 * clamp(turbK - 0.7, 0, 1.3)));
       extraAccel.x = this.turb.x * tk; extraAccel.y = this.turb.y * tk; extraAccel.z = this.turb.z * tk;
     }
     const gsNow = Math.hypot(this.vel.x, this.vel.z);
@@ -3863,7 +3866,7 @@ export class FlightEngine {
       // visual conta o estado: fumaça/vazamento em FITA CONTÍNUA a
       // cada quadro (sem bolotinhas — Chris: "não existe fumaça em
       // bolotinhas"), nascendo com o jato p/ trás e relaxando p/ o
-      // mesmo vento da esteira; chama localizada ~12 Hz.
+      // mesmo vento da esteira; chama contínua em fita (sem bolotinhas).
       {
         const back = new THREE.Vector3(0, 0, 1).applyQuaternion(this.quat);
         const upS = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quat);
@@ -3886,16 +3889,17 @@ export class FlightEngine {
         this.fx.damageTrail("engine-smoke", engStr > 0 ? partWorld("engine") : null, upS, rightS, engStr,
           { color: [0.1, 0.1, 0.1], alpha: 0.62, width0: 0.55, width1: 5.5, lifeS: 4.5 },
           jetVel.clone().multiplyScalar(0.75));
-        this.dmgFxAcc += dt;
-        const flameTick = this.dmgFxAcc >= 0.08;
-        if (flameTick) this.dmgFxAcc = 0;
         for (const id of Object.keys(this.partDmg.fire) as HealthPartId[]) {
           const f = this.partDmg.fire[id];
           const at = f > 0.03 ? partWorld(id) : null;
-          if (at && flameTick) {
-            this.fx.flame(at, s.span * 0.05 * (0.4 + f));
-            this.fx.flame(at, s.span * 0.04 * (0.4 + f));
-          }
+          // chama CONTÍNUA de poucos metros p/ trás (fita, sem
+          // bolotinhas); depois dela, só a fumaça contínua abaixo
+          const flameVel = jetVel.clone();
+          const fl = flameVel.length();
+          if (fl > 14) flameVel.multiplyScalar(14 / fl);
+          flameVel.y += 1.6;
+          this.fx.damageFlame(`flame-${id}`, at, upS, rightS, Math.min(1, f * 1.3),
+            s.span * 0.09 * (0.4 + f), flameVel);
           this.fx.damageTrail(`fire-${id}`, at, upS, rightS, Math.min(1, f * 1.2),
             { color: [0.07, 0.07, 0.07], alpha: 0.72, width0: 0.8, width1: 8, lifeS: 5 },
             jetVel.clone().multiplyScalar(0.85));
@@ -4410,15 +4414,19 @@ export class FlightEngine {
             { color: [0.12, 0.11, 0.1], alpha: 0.78, width0: 0.7, width1: 8.5, lifeS: 5 },
             jetVel);
         });
-      this.trailT -= dt;
-      if (this.trailT <= 0) {
-        this.trailT = 0.04;
-        if (hpFrac < 0.3) {
-          for (const ex of mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)]) {
-            this.fx.flame(mdl.group.localToWorld(ex.clone()), 1.6);
-          }
-        }
-      }
+      // chama contínua atrás da turbina quando o dano é grave;
+      // depois de poucos metros, só a fumaça contínua acima
+      (mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)])
+        .slice(0, 4).forEach((ex, i) => {
+          const flameVel = jetVel.clone();
+          const fl = flameVel.length();
+          if (fl > 14) flameVel.multiplyScalar(14 / fl);
+          flameVel.y += 1.6;
+          this.fx.damageFlame(`hp-flame-${i}`,
+            hpFrac < 0.3 ? mdl.group.localToWorld(ex.clone()) : null,
+            upS, rightS, hpFrac < 0.3 ? Math.min(1, 0.5 + (0.3 - hpFrac) * 1.6) : 0,
+            1.7, flameVel);
+        });
     }
 
     // ---- áudio realista (atualizado também quando acompanhando voo ADS-B)
@@ -5384,9 +5392,27 @@ export class FlightEngine {
       this.camera.lookAt(this.pos);
       this.camera.fov = 55;
     }
-    const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.inCloud * (this.inCB ? 0.25 : 0.08)) + this.overspeedSt.warning * 0.22 + this.wakeBuffet * 0.16;
-    if (shake > 0 && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
-      this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
+    // Sacudida da câmera (Chris, 31/12/2026): fora, turbulência forte
+    // sacode mais; na cabine é forte mas razoável e sutil — câmera
+    // firme, sem ficar boba/solta, dá p/ enxergar e ler o painel.
+    // Ruído senoidal filtrado (nada de jitter aleatório por quadro).
+    if (this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
+      const hit = Math.max(0, 1 - (now - this.lastHit) / 450);
+      const level = clamp(
+        hit * 0.55 + this.turbLevel * (this.inCB ? 0.62 : 0.45)
+        + this.inCloud * 0.12 + this.overspeedSt.warning * 0.3 + this.wakeBuffet * 0.45,
+        0, 1.25,
+      );
+      if (level > 0.01) {
+        const amp = this.cameraMode === "cockpit"
+          ? 0.008 + 0.034 * Math.min(1, level) // cabine: teto ~4 cm
+          : 0.05 + 0.45 * level; // externa: sacode junto, bem mais
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+        const upv = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+        this.camera.position
+          .addScaledVector(right, Math.sin(now * 0.019) * amp + Math.sin(now * 0.031 + 1.7) * amp * 0.45)
+          .addScaledVector(upv, Math.sin(now * 0.023 + 0.6) * amp * 0.85 + Math.sin(now * 0.037 + 2.9) * amp * 0.35);
+      }
     }
     // buffet de estol BEM leve (pedido do Chris): ~1 cm, senoidal filtrado
     // — antes era jitter aleatório de ~8 cm por frame. Aviso ESTOL fica.
