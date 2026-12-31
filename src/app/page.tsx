@@ -5,7 +5,7 @@ import Link from "next/link";
 import {
   Plane, Radio, Crosshair, Users, Sun, Sunset, Moon, Gamepad2, Gauge, Shield, Zap, Flame, Rocket, Bomb, LogOut,
   Keyboard, X, TowerControl, Map as MapIcon, Search, PanelBottomClose, PanelBottomOpen, Radar, Tag, Cpu, MapPin, Mountain, Pause, Play, Volume2, VolumeX, Eraser, Eye, EyeOff, RotateCcw, Maximize, Minimize,
-  Clock, Wind, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2,
+  Clock, Wind, Smartphone, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2,
 } from "lucide-react";
 import { AIRCRAFT, byId, registerCustomSpecs, type AircraftSpec } from "@/sim/aircraft";
 import { AIRPORTS, airportByIcao, runwayEnds, runwayOf, windFor, tzOf, type Airport } from "@/sim/airports";
@@ -1923,7 +1923,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   // botões sobre a caixa fumê: ativado = verde-claro cheio c/ texto escuro
   // (legível contra céu claro); desativado = fumê escuro c/ texto claro
-  const topBtn = (active: boolean) => `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1.5 text-[10px] font-bold tracking-widest shadow-sm transition ${active ? "border-emerald-200 bg-emerald-300 text-emerald-950 hover:bg-emerald-200" : "border-slate-500/60 bg-slate-900/70 text-slate-100 hover:border-emerald-300 hover:text-emerald-200"}`;
+  const topBtn = (active: boolean) => `flex min-h-[40px] shrink-0 touch-manipulation items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-[11px] font-bold tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_10px_rgba(0,0,0,0.25)] backdrop-blur-md transition active:scale-[0.97] ${active ? "border-emerald-100/80 bg-emerald-300/90 text-emerald-950 hover:bg-emerald-200" : "border-white/20 bg-white/10 text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.8)] hover:border-emerald-200/70 hover:bg-white/20 hover:text-emerald-100"}`;
 
   return (
     <div className="fixed inset-0 overflow-hidden bg-slate-950">
@@ -2051,7 +2051,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           aria-label={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
           aria-expanded={toolbarOpen}
           data-testid="toolbar-tab-btn"
-          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest shadow-md backdrop-blur-md transition ${toolbarOpen ? "border-emerald-200 bg-emerald-300 text-emerald-950 hover:bg-emerald-200" : "border-slate-500/60 bg-slate-950/75 text-slate-100 hover:border-emerald-300 hover:text-emerald-200"}`}
+          className={`absolute left-1/2 top-0 z-50 flex min-h-[36px] -translate-x-1/2 touch-manipulation items-center gap-1.5 rounded-b-2xl border border-t-0 px-4 py-1.5 text-[11px] font-bold tracking-widest shadow-[0_8px_24px_rgba(0,0,0,0.35)] backdrop-blur-2xl backdrop-saturate-150 transition ${toolbarOpen ? "border-emerald-100/70 bg-emerald-300/85 text-emerald-950 hover:bg-emerald-200" : "border-white/25 bg-slate-950/35 text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.8)] hover:border-emerald-200/70 hover:text-emerald-100"}`}
         >
           MENU {toolbarOpen ? "▴" : "▾"}
         </button>
@@ -2061,15 +2061,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
         onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
         data-testid="toolbar-bar"
-        className={`absolute inset-x-0 top-0 z-40 flex flex-wrap items-center justify-center gap-1.5 border-b border-slate-500/40 bg-slate-950/65 px-3 pb-2 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl backdrop-saturate-150 transition-[transform,opacity] duration-300 ease-out ${
-          options.autoHideToolbar || toolbarAutoRetract ? "pt-7" : "pt-2"
+        className={`absolute inset-x-2 top-2 z-40 mx-auto flex max-w-[1180px] flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/20 bg-slate-950/30 px-2.5 pb-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_18px_44px_rgba(0,0,0,0.38)] ring-1 ring-black/10 backdrop-blur-2xl backdrop-saturate-150 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+          options.autoHideToolbar || toolbarAutoRetract ? "pt-9" : "pt-2.5"
         } ${
-          !toolbarShown ? "pointer-events-none -translate-y-full opacity-0" : "translate-y-0 opacity-100"
+          !toolbarShown ? "pointer-events-none -translate-y-[calc(100%+1.25rem)] opacity-0" : "translate-y-0 opacity-100"
         }`}
         aria-hidden={!toolbarShown || undefined}
       >
         <button onClick={onExit} className={`${topBtn(false)} hover:!border-red-500 hover:!text-red-400`}><LogOut size={12} /> HANGAR</button>
-        <div className="shrink-0 whitespace-nowrap rounded border border-slate-500/60 bg-slate-900/70 px-3 py-1.5 font-display text-[11px] font-bold tracking-widest text-amber-200 shadow-sm">
+        <div className="flex min-h-[40px] shrink-0 items-center whitespace-nowrap rounded-xl border border-amber-200/30 bg-black/25 px-3 py-2 font-display text-[11px] font-bold tracking-widest text-amber-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.15)] backdrop-blur-md [text-shadow:0_1px_3px_rgba(0,0,0,0.8)]">
           {config.callsign} <span className="text-slate-500">·</span> {ap.icao} RWY {config.runway}
         </div>
         <button onClick={() => setPanelHidden((v) => !v)} className={topBtn(!panelHidden)} title="Mostrar/ocultar painel (P)">
@@ -2115,6 +2115,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
         </button>
+        <button
+          onClick={() => setOptions({ ...options, showVirtualControls: !options.showVirtualControls })}
+          className={topBtn(options.showVirtualControls)}
+          title="Mostrar/ocultar os controles de tela do celular (manches virtuais) — fica salvo"
+          aria-pressed={options.showVirtualControls}
+          data-testid="toolbar-virtual-controls-btn"
+        >
+          <Smartphone size={13} /> CONTROLES DE TELA
+        </button>
         <button onClick={() => setShowHelp((v) => !v)} className={topBtn(showHelp)}><Keyboard size={12} /> AJUDA (H)</button>
       </div>
       ) : (
@@ -2122,7 +2131,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onClick={toggleToolbar}
           title="Mostrar barra de botões (tecla \\)"
           aria-label="Mostrar barra de botões"
-          className="absolute left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded border border-slate-500/60 bg-slate-950/75 px-3 py-1.5 text-[10px] font-bold tracking-widest text-slate-100 shadow-md backdrop-blur-md transition hover:border-emerald-300 hover:text-emerald-200"
+          className="absolute left-1/2 top-2 z-40 flex min-h-[40px] -translate-x-1/2 touch-manipulation items-center gap-1.5 rounded-2xl border border-white/25 bg-slate-950/35 px-4 py-2 text-[11px] font-bold tracking-widest text-white shadow-[0_10px_28px_rgba(0,0,0,0.35)] backdrop-blur-2xl backdrop-saturate-150 transition hover:border-emerald-200/70 hover:text-emerald-100 [text-shadow:0_1px_3px_rgba(0,0,0,0.8)]"
         >
           <EyeOff size={12} /> MOSTRAR BARRA (*)
         </button>
