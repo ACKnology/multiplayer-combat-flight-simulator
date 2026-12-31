@@ -37,6 +37,9 @@ export interface Damageable {
   massKg?: number;
   /** última peça atingida (Frente 7: dano localizado onde o tiro pegou) */
   lastHitPart?: VolumePart;
+  /** Frente 7: escala do hp agregado conforme a peça atingida (tiro só
+   *  no leme tira o leme, não derruba a aeronave por hp). Ausente = 1. */
+  hpScaleForHit?: (part: VolumePart | undefined, w: WeaponType) => number;
   lastHit: number;
   onHit?: (dmg: number, at: THREE.Vector3, w: WeaponType, part?: VolumePart) => void;
   onDestroyed?: (w: WeaponType, at: THREE.Vector3) => void;
@@ -113,7 +116,7 @@ export class DamageRegistry {
   readonly recovery = new RecoveryClock();
   explosionListeners: ((c: THREE.Vector3, r: number, dmg: number, w: WeaponType) => void)[] = [];
   destroyListeners: ((d: Damageable, w: WeaponType, byPlayer: boolean) => void)[] = [];
-  remoteHit: ((owner: string, dmg: number, w: WeaponType) => void) | null = null;
+  remoteHit: ((owner: string, dmg: number, w: WeaponType, part?: VolumePart) => void) | null = null;
   /** colisão pela geometria ligada (Opções): projétil testa as cápsulas
    *  por peça e acerta a peça real; desligada volta à esfera clássica */
   geometryCollisionOn = true;
@@ -197,11 +200,11 @@ export class DamageRegistry {
     d.lastHit = now;
     if (part) d.lastHitPart = part;
     if (d.kind === "remote") {
-      if (d.owner && this.remoteHit) this.remoteHit(d.owner, dmg, w);
+      if (d.owner && this.remoteHit) this.remoteHit(d.owner, dmg, w, part);
       d.onHit?.(dmg, at, w, part);
       return false;
     }
-    d.hp -= dmg;
+    d.hp -= dmg * (d.hpScaleForHit ? d.hpScaleForHit(part, w) : 1);
     d.onHit?.(dmg, at, w, part);
     if (d.hp <= 0) {
       d.alive = false;

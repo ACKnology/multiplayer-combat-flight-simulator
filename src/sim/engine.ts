@@ -9,7 +9,7 @@ import { applyLightBrightness, beaconOnAt, buildAircraft, gearGatedLightOn, labe
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
 import { GeoFrame, type MapProvider } from "./geo";
-import { FX } from "./fx";
+import { FX, attachHole, clearHoles, makeHolePool, type HolePool } from "./fx";
 import { Scars } from "./scars";
 import { DamageRegistry, segSphere, type Damageable, type WeaponType } from "./damage";
 import { WeaponSystem, type PlayerState, type Warning } from "./weapons";
@@ -63,6 +63,13 @@ import {
   dimsForSpec, partIdsForVolume, rotateVec, sweptContactVolumes, worldToLocal,
   VOLUME_PART_LABEL, type CapsuleVolume, type Pose, type VolumeContact,
 } from "./collisionVolumes";
+import {
+  createPartDamage, resetPartDamage, applyLocalizedHit, stepPartDamage,
+  aeroFromHealth, thrustFactor, controlFactor, hydraulics, systems,
+  hpScaleForVolume, damageSummary, encodeHitWeapon, parseHitWeapon,
+  HEALTH_LABEL, type PartDamageState, type HealthPartId,
+} from "./partDamage";
+import type { VolumePart } from "./collisionVolumes";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -150,6 +157,9 @@ export interface Snapshot {
   emittersLabel: string;
   /** som de impacto/crack (Frente 5/7) ligado */
   impactSound: boolean;
+  /** dano localizado completo (Frente 7) + resumo da pior peça */
+  localizedDamage: boolean;
+  damageSummary: string;
   /** som híbrido (amostras por regime + procedural) + estado do banco */
   hybridSound: boolean;
   sampleBankStatus: string;
@@ -250,6 +260,7 @@ export interface EngineOpts {
 interface Remote {
   model: AircraftModel; label: THREE.Sprite; st: RemoteState; t: number; dmg: Damageable;
   alive: boolean; lastHitByMe: number; spec: AircraftSpec; fl: number; ch: number;
+  holes: HolePool;
 }
 
 const KTS = 1.94384, FT = 3.28084;
@@ -454,6 +465,10 @@ export class FlightEngine {
   /** som de impacto (Frente 5/7): tiro no casco (cockpit), estalo na
    *  outra aeronave e crack do projétil que passa perto. Nasce LIGADO. */
   impactSoundOn = true;
+  /** dano localizado completo (Frente 7): saúde contínua por peça,
+   *  eficiência interpolada, fogo/vazamento/sistemas, explosão só no
+   *  fim da cadeia. Nasce LIGADO; desligado = estágios clássicos. */
+  localizedDamageOn = true;
   /** som híbrido (Frente 5): amostras reais em loop por regime com
    *  crossfade/pitch + procedural por cima. Sem amostras de licença
    *  livre no repo, o procedural melhorado assume (status nas Opções).
@@ -584,6 +599,12 @@ export class FlightEngine {
   private crashKind: "explosion" | "wreck" | "water" = "explosion";
   private sinkT = 0;
   private weaponShedStage = 0;
+  /** Frente 7: saúde contínua por peça do jogador + furos no modelo */
+  private partDmg: PartDamageState = createPartDamage();
+  private holes: HolePool = makeHolePool();
+  private flapPos = 0;
+  private dmgFxAcc = 0;
+  private leakAnnounced = false;
   /** modelo de voo por pontos aerodinâmicos (flightModel.ts) */
   private flightParams: FlightParams;
   /** física pelo formato: parâmetros da ficha x derivados da malha 3D */
@@ -903,10 +924,17 @@ export class FlightEngine {
       },
     });
     this.weapons.buildTargets(this.layout, this.terrain);
-    this.traffic = new TrafficSystem(this.scene, this.layout, this.registry, this.fx, { atcName: ap.atcName, gnd: ap.freqs.gnd, wind: this.windString }, ap.traffic, (c, t, k) => this.opts.onRadio(c, t, k));
+    this.traffic = new TrafficSystem(this.scene, this.layout, this.registry, this.fx, { atcName: ap.atcName, gnd: ap.freqs.gnd, wind: this.windString }, ap.traffic, (c, t, k) => {
+      // rádio perdido (Frente 7): o jogador não ouve o tráfego — só os
+      // avisos do próprio cockpit (SISTEMA) continuam
+      if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
+      this.opts.onRadio(c, t, k);
+    });
+    this.traffic.localizedDamageOn = this.localizedDamageOn;
     this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout);
-    this.registry.remoteHit = (owner, dmg, w) => {
-      this.opts.onRemoteHit(owner, dmg, w);
+    this.registry.remoteHit = (owner, dmg, w, part) => {
+      // a peça viaja no weapon ("bullet:fin") — sem migração de banco
+      this.opts.onRemoteHit(owner, dmg, this.localizedDamageOn ? encodeHitWeapon(w, part) : w);
       const r = this.remotes.get(owner);
       if (r) r.lastHitByMe = performance.now();
     };
@@ -1649,6 +1677,12 @@ export class FlightEngine {
     this.impactSoundOn = on;
   }
 
+  /** Liga/desliga o dano localizado completo (Frente 7, A/B). */
+  setLocalizedDamage(on: boolean) {
+    this.localizedDamageOn = on;
+    if (this.traffic) this.traffic.localizedDamageOn = on;
+  }
+
   /** Híbrido × procedural puro (Frente 5). */
   setHybridSound(on: boolean) {
     this.hybridSoundOn = on;
@@ -2183,50 +2217,109 @@ export class FlightEngine {
     if (dist < r) this.applyDamage(dmg * 0.6 * (1 - Math.max(0, dist) / r), null, "atingido por estilhaços de explosão");
   }
 
-  applyDamage(dmg: number, by: string | null, cause: string) {
+  /**
+   * Dano ao jogador. No modo localizado (Frente 7) a peça atingida
+   * manda: saúde contínua dela cai, eficiência interpola, furo fica
+   * onde pegou, peça desprende no fim da saúde, fogo/vazamento/
+   * sistemas emergem — e hp zerado por tiros vira queda despedaçando,
+   * explosão só se a cadeia de fogo em tanque completou. Desligado =
+   * estágios clássicos (55%/30% arrancam peça da lista fixa).
+   */
+  applyDamage(dmg: number, by: string | null, cause: string, part?: VolumePart, at?: THREE.Vector3) {
     if (this.crashed || !this.ready || dmg <= 0) return;
-    this.hp -= dmg;
-    // combate com o trem fora do compartimento pode acertar uma perna:
-    // sem localização do tiro ainda (Frente 7), a perna atingida é sorteada
-    // com peso p/ os principais; a saúde dela decide trava/colapso depois.
-    if (this.gearLegsOn && (by !== null || cause.includes("estilhaços")) && this.gearPos > 0.05) {
+    const combat = by !== null || cause.includes("estilhaços") || cause.includes("colisão");
+    const localized = this.localizedDamageOn && combat;
+    this.hp -= dmg * (localized ? hpScaleForVolume(part) : 1);
+    if (localized) {
+      const ev = applyLocalizedHit(this.partDmg, {
+        part, dmg, maxHp: this.hpMax, fuelFrac: this.fuel,
+      });
+      // furo onde pegou (ponto real quando há; senão, posição da peça)
+      const local = at
+        ? this.model.group.worldToLocal(at.clone())
+        : this.partLocalPos(ev.main === "tank" || ev.main === "engine" || ev.main === "fuselage" || ev.main === "gear"
+          ? "fuselage" : ev.main === "canopy" ? "cockpit" : ev.main);
+      const nrm = local.clone(); nrm.z *= 0.3;
+      attachHole(this.holes, this.model.group, local,
+        nrm.lengthSq() > 0.01 ? nrm : new THREE.Vector3(0, 1, 0),
+        Math.min(2.4, 0.5 + dmg / 24));
+      for (const det of ev.detached) this.detachPart(det, cause);
+      for (const crit of ev.becameCritical) {
+        this.opts.onRadio("SISTEMA", `⚠ ${HEALTH_LABEL[crit].toUpperCase()} CRÍTICO (${Math.round(this.partDmg.health[crit] * 100)}%) — ${cause}`, "system");
+      }
+      for (const ig of ev.ignited) {
+        this.opts.onRadio("SISTEMA", `🔥 FOGO NO ${HEALTH_LABEL[ig].toUpperCase()}! Pouse o quanto antes!`, "system");
+      }
+      if (!this.leakAnnounced && this.partDmg.health.tank < 0.82 && this.fuel > 0.02) {
+        this.leakAnnounced = true;
+        this.opts.onRadio("SISTEMA", "⚠ VAZAMENTO DE COMBUSTÍVEL — tanque furado, autonomia caindo!", "system");
+      }
+      const sys = systems(this.partDmg);
+      if (!sys.radio && !this.partDmg.announced.has("radio")) {
+        this.partDmg.announced.add("radio");
+        this.opts.onRadio("SISTEMA", "⚠ RÁDIO PERDIDO — sem comunicação com a torre.", "system");
+      }
+      if (sys.hydraulics < 0.45 && !this.partDmg.announced.has("hyd")) {
+        this.partDmg.announced.add("hyd");
+        this.opts.onRadio("SISTEMA", "⚠ HIDRÁULICA BAIXA — comandos pesados, trem/flap lentos.", "system");
+      }
+      // trem fora: a perna atingida é a do LADO do impacto (sem sorteio)
+      if (this.gearLegsOn && this.gearPos > 0.05) {
+        const leg: GearLegId | null =
+          part === "wingL" || part === "nacelleL" || part === "stabL" ? "left"
+          : part === "wingR" || part === "nacelleR" || part === "stabR" ? "right"
+          : part === "fuselage" || part === undefined ? (local.x < 0 ? "left" : "right")
+          : null;
+        if (leg) this.hurtGearLeg(leg, clamp((dmg / this.hpMax) * 1.2, 0.03, 0.5), "dano de combate");
+      }
+    } else if (this.gearLegsOn && combat && this.gearPos > 0.05) {
+      // clássico: perna sorteada com peso p/ os principais
       const r = Math.random();
       const id: GearLegId = r < 0.25 ? "nose" : r < 0.625 ? "left" : "right";
       this.hurtGearLeg(id, clamp((dmg / this.hpMax) * 1.5, 0.04, 0.55), "dano de combate");
     }
     this.lastHit = performance.now();
-    if (this.impactSoundOn && (by !== null || cause.includes("estilhaços")) && this.audio) {
-      // tiro/míssil batendo na estrutura, ouvido por dentro (o protocolo
-      // multiplayer não traz peça/direção: casco genérico, centro)
+    if (this.impactSoundOn && combat && this.audio) {
+      // tiro batendo na estrutura, ouvido por dentro — material/direção
+      // pela peça quando o acerto é localizado (som da v2.17)
       this.audio.playHullHit({
-        pan: 0, intensity: clamp(dmg / 38, 0.25, 1),
+        part, pan: at ? this.panFor(at) : 0, intensity: clamp(dmg / 38, 0.25, 1),
         cockpit: this.cameraMode === "cockpit",
         distM: this.camera.position.distanceTo(this.pos),
       });
     } else {
       this.noiseBurst(0.12, 0.25, 1200, "bandpass");
     }
-    // acerto de arma/míssil pode arrancar peça em vez de só tirar hp:
-    // estágios de dano (55% e 30% do hp) desprendem superfície de comando
-    const frac = this.hp / this.hpMax;
-    const stage = frac < 0.3 ? 2 : frac < 0.55 ? 1 : 0;
-    if (stage > this.weaponShedStage && this.hp > 0) {
-      this.weaponShedStage = stage;
-      const cand: PartId[] = stage === 1 ? ["flapR", "rudder", "flapL"] : ["elevator", "wingR", "wingL"];
-      const part = cand.find((x) => !this.lostParts.has(x));
-      if (part) this.detachPart(part, cause);
+    if (!localized) {
+      // clássico: estágios de dano desprendem superfície de comando
+      const frac = this.hp / this.hpMax;
+      const stage = frac < 0.3 ? 2 : frac < 0.55 ? 1 : 0;
+      if (stage > this.weaponShedStage && this.hp > 0) {
+        this.weaponShedStage = stage;
+        const cand: PartId[] = stage === 1 ? ["flapR", "rudder", "flapL"] : ["elevator", "wingR", "wingL"];
+        const shed = cand.find((x) => !this.lostParts.has(x));
+        if (shed) this.detachPart(shed, cause);
+      }
     }
     if (this.hp <= 0) {
       // no solo ou na água, dano fatal amassa/afunda — não vira bola de fogo
       if (this.onGroundNow || isWater(this.pos.x, this.pos.z)) {
         this.crashWreck(cause, by, isWater(this.pos.x, this.pos.z), 0.6);
+      } else if (this.localizedDamageOn && !this.partDmg.exploded) {
+        // hp zerado por tiros: estrutura falha e cai despedaçando —
+        // explosão só no fim da cadeia de fogo ou no impacto final
+        this.crash(cause, by, undefined, false);
       } else this.crash(cause, by);
     }
-    else if (this.hp < this.hpMax * 0.3) this.opts.onRadio("SISTEMA", "⚠ DANO CRÍTICO — fogo no motor, perda de potência!", "system");
+    else if (!localized && this.hp < this.hpMax * 0.3) this.opts.onRadio("SISTEMA", "⚠ DANO CRÍTICO — fogo no motor, perda de potência!", "system");
   }
 
   applyExternalDamage(dmg: number, from: string, weapon: string) {
-    this.applyDamage(dmg, from, weapon === "collision" ? `colisão em voo com ${from}` : `abatido por ${from}`);
+    // multiplayer: a peça vem codificada no weapon ("bullet:fin")
+    const { weapon: w, part } = parseHitWeapon(weapon);
+    this.applyDamage(dmg, from,
+      w === "collision" ? `colisão em voo com ${from}` : `atingido por ${from}${part ? ` (${VOLUME_PART_LABEL[part]})` : ""}`,
+      part);
   }
 
   private guide(): { origin: THREE.Vector3; dir: THREE.Vector3 } {
@@ -2362,6 +2455,9 @@ export class FlightEngine {
   private detachPart(part: PartId, cause: string, quiet = false) {
     if (this.lostParts.has(part) || this.crashed) return;
     this.lostParts.add(part);
+    // sincroniza a saúde contínua (overspeed/colisão também zeram a peça)
+    const healthId = (part === "cockpit" ? "canopy" : part) as HealthPartId;
+    if (healthId in this.partDmg.health) this.partDmg.health[healthId] = 0;
     const at = this.model.group.localToWorld(this.partLocalPos(part));
     this.fx.breakBurst(at, this.spec.span, this.vel);
     if (!quiet) {
@@ -2418,6 +2514,9 @@ export class FlightEngine {
     }
     this.detachedNodes = [];
     this.lostParts.clear();
+    resetPartDamage(this.partDmg);
+    clearHoles(this.holes);
+    this.leakAnnounced = false;
     resetGearLegs(this.gearLegs, true);
     this.legLoadFilt = { nose: 0, left: 0, right: 0 };
     this.gearWarned.clear();
@@ -2506,7 +2605,7 @@ export class FlightEngine {
     this.opts.onKilled(by, cause);
   }
 
-  private crash(cause: string, by: string | null = null, impact?: ImpactResult) {
+  private crash(cause: string, by: string | null = null, impact?: ImpactResult, explode = true) {
     if (this.crashed) return;
     // Explosão de verdade DESPEDEÇA por completo: asa, cabine, trem e
     // cauda saem voando e caem independentes (nunca só uma bolinha).
@@ -2531,11 +2630,19 @@ export class FlightEngine {
     // explosãozona; Cessna seco lento = bem menor)
     const blast = impact?.blastSize
       || explosionSize(this.spec.span, this.fuelKgNow(), Math.max(38, this.vel.length()));
-    this.fx.explosion(boomAt, blast, { groundY: gy, water });
-    if (blast > 42) {
-      this.fx.explosion(boomAt.clone().add(new THREE.Vector3(0, this.spec.span * 0.4, 0)), blast * 0.6, { groundY: gy, water });
+    if (explode) {
+      this.fx.explosion(boomAt, blast, { groundY: gy, water });
+      if (blast > 42) {
+        this.fx.explosion(boomAt.clone().add(new THREE.Vector3(0, this.spec.span * 0.4, 0)), blast * 0.6, { groundY: gy, water });
+      }
+      this.boomSound(0, 40);
+    } else {
+      // Frente 7: falha estrutural sem explosão — cai despedaçando com
+      // fogo/fumaça proporcionais; explode no solo só se velocidade ×
+      // combustível forem condizentes (wreckBlastSize no dropWreck)
+      this.audio?.playBreak();
+      this.fx.breakBurst(boomAt, this.spec.span * 1.2, this.vel);
     }
-    this.boomSound(0, 40);
     if (this.pos.y - gy > 25) {
       // destruído no céu: o modelo cai pegando fogo com rastro longo e
       // explode de novo no chão (se renascer antes, o destroço é cancelado)
@@ -2564,7 +2671,9 @@ export class FlightEngine {
       this.model.group.visible = true;
       this.vel.set(0, 0, 0);
     }
-    this.opts.onRadio("SISTEMA", `💥 ${this.opts.callsign}: ${cause}. Renascendo na pista ${this.layout.activeIdent}… (R)`, "system");
+    this.opts.onRadio("SISTEMA", explode
+      ? `💥 ${this.opts.callsign}: ${cause}. Renascendo na pista ${this.layout.activeIdent}… (R)`
+      : `🛩 ${this.opts.callsign}: ${cause} — estrutura falhou, caindo despedaçado sem explodir. Renascendo na pista ${this.layout.activeIdent}… (R)`, "system");
     this.opts.onKilled(by, cause);
   }
 
@@ -2749,7 +2858,21 @@ export class FlightEngine {
           volumes, poseQuat: model.group.quaternion,
           boundingRadius: boundingRadius(volumes), massKg: spec.mass,
         });
-        e = { model, label, st: r, t: now, dmg, alive: r.alive, lastHitByMe: -1e9, spec, fl: r.flares ?? 0, ch: r.chaff ?? 0 };
+        e = { model, label, st: r, t: now, dmg, alive: r.alive, lastHitByMe: -1e9, spec, fl: r.flares ?? 0, ch: r.chaff ?? 0, holes: makeHolePool() };
+        // visual local do acerto no remoto (o dono simula o dano de
+        // verdade): furo onde pegou + fumaça se foi motor/tanque
+        dmg.onHit = (amount, at, _w, part) => {
+          if (!this.localizedDamageOn) return;
+          const local = model.group.worldToLocal(at.clone());
+          const nrm = local.clone(); nrm.z *= 0.3;
+          attachHole(e!.holes, model.group, local,
+            nrm.lengthSq() > 0.01 ? nrm : new THREE.Vector3(0, 1, 0),
+            Math.min(2.4, 0.5 + amount / 24));
+          if (part === "engine" || part === "fuselage" || part?.startsWith("nacelle") || part?.startsWith("wing")) {
+            this.fx.burn(at.clone(), spec.span * 0.06, 5000,
+              () => (e!.alive ? model.group.position.clone() : null), true);
+          }
+        };
         this.remotes.set(r.id, e);
         this.opts.onRadio("SISTEMA", `✈ ${r.callsign} (${spec.short}) entrou no espaço aéreo.`, "system");
       }
@@ -2793,6 +2916,7 @@ export class FlightEngine {
         }
       }
       if (!e.alive && r.alive) {
+        clearHoles(e.holes);
         this.fx.cancelWreck(g);
         g.visible = true;
         g.position.set(r.x, r.y, r.z);
@@ -2975,7 +3099,8 @@ export class FlightEngine {
     // ---- trem de pouso (animação + som de trava mecânica)
     if (this.gearLegsOn) {
       // por perna: comando move as três; saúde decide ritmo/trava/emperro
-      const gev = stepGearLegs(this.gearLegs, this.gear, dt, !!s.fixedGear);
+      const gev = stepGearLegs(this.gearLegs, this.gear,
+        this.localizedDamageOn ? dt * Math.max(0.15, hydraulics(this.partDmg)) : dt, !!s.fixedGear);
       this.gearPos = s.fixedGear ? 1 : gearPosAverage(this.gearLegs);
       if (gev.justLocked.length > 0) this.audio?.playGearLock();
       for (const id of gev.justFailedToLock) {
@@ -3057,7 +3182,12 @@ export class FlightEngine {
 
     // aerodinâmica por pontos (asa E/D, estabilizador, deriva, fuselagem)
     // roda em flightModel.stepFlight, depois do empuxo — ver abaixo.
-    const flaps = this.flaps;
+    // flap obedece à hidráulica no modo localizado (lento/preso se furada)
+    if (this.localizedDamageOn) {
+      const rate = dt / (2.4 / Math.max(0.15, hydraulics(this.partDmg)));
+      this.flapPos += clamp(this.flaps - this.flapPos, -rate, rate);
+    } else this.flapPos = this.flaps;
+    const flaps = this.flapPos;
     const wave = s.supersonic ? 0.012 * smooth01(0.88, 1.15, mach) : 0.02 * smooth01(0.72, 0.88, mach);
 
     // ---- motor ligado/desligado (F2/Ç) + empuxo (spool realista)
@@ -3083,7 +3213,8 @@ export class FlightEngine {
     let T = s.thrust * (0.02 + (0.98 * Math.min(e, 0.9)) / 0.9) + (ab ? ((s.abThrust - s.thrust) * (e - 0.9)) / 0.1 : 0);
     if (s.propeller) T *= Math.max(0.22, 1 - V / (1.35 * s.maxSpeed)) * Math.pow(sigma, 0.9);
     else T *= jetThrustFactor(sigma, mach); // rarefação + ram do Mach (teto de serviço atingível)
-    if (hpFrac < 0.3) T *= 0.55;
+    if (this.localizedDamageOn) T *= thrustFactor(this.partDmg);
+    else if (hpFrac < 0.3) T *= 0.55;
     // sem empuxo com motor desligado/parando (some conforme o RPM cai)
     T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
     if (this.fuel <= 0) T = 0;
@@ -3177,9 +3308,11 @@ export class FlightEngine {
       allAttitudeContact: this.gearLegsOn,
       brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, trimPilot: this.trimPilot, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
-      controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
+      controlEff: this.localizedDamageOn ? controlFactor(this.partDmg)
+        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
       arcade,
-      dmg: aeroDamage(this.lostParts),
+      // eficiência interpolada pela saúde de cada peça (Frente 7)
+      dmg: this.localizedDamageOn ? aeroFromHealth(this.partDmg) : aeroDamage(this.lostParts),
     }, {
       rho, wind: { x: wind.x, y: wind.y, z: wind.z },
       groundHeight: (x, z) => groundHeight(x, z),
@@ -3189,7 +3322,8 @@ export class FlightEngine {
       waveDrag: wave,
       gearDrag: s.fixedGear ? 0 : 0.02 * this.gearPos,
       flapDrag: flaps * 0.018,
-      damageDrag: (hpFrac < 0.5 ? 0.012 : 0) + aeroDamage(this.lostParts).dragAdd,
+      damageDrag: this.localizedDamageOn ? aeroFromHealth(this.partDmg).dragAdd
+        : (hpFrac < 0.5 ? 0.012 : 0) + aeroDamage(this.lostParts).dragAdd,
     }, dt);
     this.pos.set(flight.pos.x, flight.pos.y, flight.pos.z);
     this.vel.set(flight.vel.x, flight.vel.y, flight.vel.z);
@@ -3197,6 +3331,63 @@ export class FlightEngine {
     this.omega = flight.omega;
     this.trimState = flight.trim;
     if (this.vel.length() > s.maxSpeed) this.vel.multiplyScalar(1 - 0.5 * dt);
+
+    // ---- Frente 7: passo contínuo do dano localizado — vazamento
+    // drena o tanque real, fogo espalha/consome, estrutura enfraquecida
+    // cede sob G, explosão só no fim da cadeia do tanque
+    if (this.localizedDamageOn && !this.crashed) {
+      const dev = stepPartDamage(this.partDmg, dt, {
+        fuelFrac: this.fuel, gForce: this.gForce, gLimit: s.gLimit, airspeed: V,
+      });
+      if (dev.fuelLeakFrac > 0) this.fuel = Math.max(0, this.fuel - dev.fuelLeakFrac);
+      if (dev.hpDrainFrac > 0) this.hp -= dev.hpDrainFrac * this.hpMax;
+      for (const det of dev.detached) this.detachPart(det, "fogo/esforço estrutural");
+      for (const sp of dev.spreadTo) {
+        this.opts.onRadio("SISTEMA", `🔥 Fogo se espalhando p/ o ${HEALTH_LABEL[sp]}!`, "system");
+      }
+      if (dev.exploded) { this.crash("tanque em chamas explodiu", null); return; }
+      if (this.hp <= 0 && dev.hpDrainFrac > 0) {
+        if (this.onGroundNow || isWater(this.pos.x, this.pos.z)) {
+          this.crashWreck("consumido pelo fogo", null, isWater(this.pos.x, this.pos.z), 0.7);
+        } else this.crash("consumido pelo fogo", null, undefined, false);
+        return;
+      }
+      // visual conta o estado (~12 Hz): fita de combustível do furo,
+      // óleo/fumaça do motor, fogo localizado na peça
+      this.dmgFxAcc += dt;
+      if (this.dmgFxAcc >= 0.08) {
+        const stepFx = this.dmgFxAcc;
+        this.dmgFxAcc = 0;
+        const back = new THREE.Vector3(0, 0, 1).applyQuaternion(this.quat);
+        const trail = back.multiplyScalar(Math.min(60, V * 0.35)).add(new THREE.Vector3(0, -2, 0));
+        const partWorld = (id: HealthPartId) => {
+          const lp = id === "tank" || id === "fuselage" ? new THREE.Vector3(0, -s.length * 0.02, s.length * 0.08)
+            : id === "engine" ? new THREE.Vector3(0, 0, s.propeller ? -s.length * 0.42 : s.length * 0.3)
+            : id === "gear" ? new THREE.Vector3(0, -s.gearHeight * 0.7, s.length * 0.05)
+            : this.partLocalPos(id === "canopy" ? "cockpit" : id);
+          return lp.applyQuaternion(this.quat).add(this.pos);
+        };
+        if (dev.leakRate > 0) {
+          const at = partWorld("tank");
+          const n = Math.max(1, Math.round(stepFx * 90 * Math.min(1, dev.leakRate / 0.002)));
+          for (let i = 0; i < n; i++) {
+            this.fx.puff(at, [0.75, 0.78, 0.8], 0.34, 0.5, 3.2, 1.6, trail.clone().multiplyScalar(0.55));
+          }
+        }
+        const engH = this.partDmg.health.engine;
+        if (engH < 0.72 && this.fuel > 0 && this.rpm > 0.03) {
+          this.fx.puff(partWorld("engine"), [0.1, 0.1, 0.1],
+            0.25 + (0.72 - engH) * 0.8, 0.7, 4.5, 2.2, trail.clone().multiplyScalar(0.7));
+        }
+        for (const id of Object.keys(this.partDmg.fire) as HealthPartId[]) {
+          const f = this.partDmg.fire[id];
+          if (f <= 0.03) continue;
+          const at = partWorld(id);
+          this.fx.flame(at, s.span * 0.05 * (0.4 + f));
+          this.fx.puff(at, [0.07, 0.07, 0.07], 0.55 * f, 1.2, 7, 3, trail.clone().multiplyScalar(0.8));
+        }
+      }
+    }
 
     // ---- overspeed: esforço estrutural acumula, trepida/avisa e arranca peça
     const touching = ev.contact;
@@ -4262,7 +4453,14 @@ export class FlightEngine {
       const otherSpeed = Math.min(60, kin.closing * 1.4 + kin.tangential * 0.35);
       this.registry.damage(d, collisionDamage(otherSpeed), point, "collision", true, now, c.partB);
       const kmh = Math.round(kin.closing * 3.6);
-      if (r.cls === "leve" || r.cls === "moderado") {
+      if (this.localizedDamageOn && (r.cls === "leve" || r.cls === "moderado")) {
+        // Frente 7: a peça que encostou perde saúde na proporção do
+        // fechamento — avariada voável, desprende só no fim da saúde
+        this.applyDamage(collisionDamage(otherSpeed), d.kind === "remote" ? name : "colisão",
+          `colisão com ${name}`, c.partA, point);
+        this.opts.onRadio("SISTEMA",
+          `💥 Colisão com ${name} — ${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]} a ${kmh} km/h de fechamento; ${VOLUME_PART_LABEL[c.partA]} avariada!`, "system");
+      } else if (r.cls === "leve" || r.cls === "moderado") {
         if (this.applyImpact(r, `colisão com ${name}`, d.kind === "remote" ? name : null)) return true;
         this.opts.onRadio("SISTEMA",
           `💥 Colisão com ${name} — ${VOLUME_PART_LABEL[c.partA]} × ${VOLUME_PART_LABEL[c.partB]} a ${kmh} km/h de fechamento${r.parts.length ? `; ${PART_LABEL[r.parts[0]]} danificada` : ""}!`,
@@ -4281,7 +4479,16 @@ export class FlightEngine {
     // raspão em guerra: dano progressivo dos dois lados enquanto desliza
     if (scrape) {
       const rate = kin.tangential / 10;
-      this.hp -= this.hpMax * 0.006 * rate * dt;
+      if (this.localizedDamageOn) {
+        // raspão come a saúde da peça que está deslizando
+        const ev = applyLocalizedHit(this.partDmg, {
+          part: c.partA, dmg: this.hpMax * 0.006 * rate * dt * 6, maxHp: this.hpMax, fuelFrac: this.fuel,
+        });
+        for (const det of ev.detached) this.detachPart(det, `raspão em ${name}`);
+        this.hp -= this.hpMax * 0.006 * rate * dt * hpScaleForVolume(c.partA);
+      } else {
+        this.hp -= this.hpMax * 0.006 * rate * dt;
+      }
       this.scrapeDmgAcc += 3.2 * rate * dt;
       if (this.scrapeDmgAcc > 1.5) {
         this.registry.damage(d, this.scrapeDmgAcc, point, "collision", true, now, c.partB);
@@ -4900,7 +5107,9 @@ export class FlightEngine {
       hp: Math.max(0, this.hp),
       hpMax: this.hpMax,
       hitFlash: Math.max(0, 1 - (now - this.lastHit) / 700),
-      engineFire: this.hp < this.hpMax * 0.3 && !this.crashed,
+      engineFire: !this.crashed && (this.localizedDamageOn
+        ? this.partDmg.fire.engine > 0.05 || this.partDmg.fire.tank > 0.05
+        : this.hp < this.hpMax * 0.3),
       repair: this.repairT / 4,
       towerAlive: this.world.towerAlive(),
       runway: this.layout.activeIdent,
@@ -4953,6 +5162,8 @@ export class FlightEngine {
       emittersActive: this.audio?.emitterStats.active ?? 0,
       emittersLabel: this.audio?.emitterStats.labels ?? "",
       impactSound: this.impactSoundOn,
+      localizedDamage: this.localizedDamageOn,
+      damageSummary: damageSummary(this.partDmg),
       hybridSound: this.hybridSoundOn,
       sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",
       cloudShadows: this.world.shadowRainState().shadows,

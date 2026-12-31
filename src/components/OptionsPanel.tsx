@@ -112,6 +112,11 @@ export interface SimOptions {
       espacializado na outra aeronave, crack do projétil que passa
       perto. Nasce LIGADO nesta branch. */
   impactSound: boolean;
+  /** dano localizado completo (Frente 7): saúde contínua por peça —
+   *  tiro no leme destrói o leme, eficiência interpola, fogo/vazamento/
+   *  sistemas emergem, explosão só no fim da cadeia. Nasce LIGADO;
+   *  desligado = estágios clássicos de hp. */
+  localizedDamage: boolean;
   /** som híbrido (Frente 5): amostras reais em loop por regime
       (idle/militar/AB/partida/corte) com crossfade/pitch pelo RPM +
       camada procedural física por cima. Sem amostras de licença livre
@@ -150,6 +155,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   otherAircraftSound: true,
   npcPhysics: true,
   impactSound: true,
+  localizedDamage: true,
   hybridSound: true,
 };
 
@@ -314,6 +320,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="NPC com física e inteligência" hint={snap ? `O tráfego do circuito não salta mais de ponto a ponto: cada NPC voa pelo mesmo modelo físico seu, pilotado por piloto automático que comanda pitch/roll/manete/freio — inércia, vento cruzado (ele craba na final), esteira, trem, dano e som do motor emergem das mesmas contas. Ele voa o circuito retangular na velocidade da categoria, mantém separação de quem vai à frente, desvia de conflito, arremete se a pista estiver ocupada ou a aproximação instável (a torre avisa), e taxia com freio e curvas por física, parando atrás de quem está à frente. LOD por distância (${snap.npcPhysicsLabel}): perto física completa a 240 Hz, longe passo maior sem teleporte ao aproximar. Desligado = NPC cinemático clássico, p/ comparar na mesma cena` : "NPC voa pelo mesmo flightModel, com piloto automático, separação, arremetida e LOD. Desligado = cinemático clássico"} />
         <Toggle on={options.impactSound ?? true} onClick={() => set({ impactSound: !(options.impactSound ?? true) })}
           label="Som de impacto (tiro no casco + crack)" hint="Toda aeronave atingida soa: no seu cockpit, tiro batendo na estrutura por condução pelo casco, com timbre da peça (canopy estilhaça agudo, asa ressoa, fuselagem é baque surdo); de fora, estalos espacializados na outra aeronave, chegando atrasados pela distância. Projétil supersônico passando perto sem acertar faz o crack seco. Desligado = impactos mudos, como antes" />
+        <Toggle on={options.localizedDamage ?? true} onClick={() => set({ localizedDamage: !(options.localizedDamage ?? true) })}
+          label="Dano localizado completo (por peça)" hint={snap ? `O tiro pega onde pega: leme, profundor, semiasas/flaps, fuselagem, motor, tanque, trem e canopy têm saúde contínua própria — tiro no leme tira a guinada aos poucos (você compensa com o que restou ou perde o eixo pela física), asa furada rola p/ o lado avariado e vaza combustível em fita do furo até o tanque esvaziar, motor furado perde empuxo e solta óleo, fogo localizado se espalha p/ as peças vizinhas se houver combustível, estrutura enfraquecida cede se você puxar G, e rádio/hidráulica/trem falham conforme a peça. Furo fica marcado onde pegou e a peça só desprende no fim da saúde. Explosão é só o fim da cadeia (tanque em chamas ou velocidade × combustível no impacto) — hp zerado por tiros cai despedaçando. Vale p/ você, NPC (piloto automático compensa e declara Mayday p/ pouso forçado) e multiplayer (a peça vai no evento). Sua aeronave agora: ${snap.damageSummary}. Desligado = estágios clássicos de hp (55%/30% arrancam peça da lista fixa), p/ comparar na mesma cena` : "Saúde contínua por peça, fogo/vazamento/sistemas. Desligado = estágios clássicos"} />
         <Toggle on={options.hybridSound ?? true} onClick={() => set({ hybridSound: !(options.hybridSound ?? true) })}
           label="Som híbrido (amostras + procedural)" hint={snap ? `Corpo da turbina por amostras reais em loop por regime (idle/militar/pós-combustão, partida e corte) com crossfade e pitch pelo RPM, e a camada procedural por cima p/ o que varia com a física (vento, buffet, Doppler, absorção). Estado agora: ${snap.sampleBankStatus}. Ainda não há amostras de licença livre verificável no repositório — nada foi baixado nem pago; o carregamento está pronto (public/audio/engine/manifest.json, ver README lá) e até lá o procedural melhorado assume. Desligado = procedural puro, p/ comparar na mesma cena` : "Amostras por regime + procedural; sem amostras, procedural melhorado. Desligado = procedural puro"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}

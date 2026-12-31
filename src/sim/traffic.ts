@@ -9,7 +9,13 @@ import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
 import type { DamageRegistry, Damageable } from "./damage";
-import type { FX } from "./fx";
+import { attachHole, clearHoles, makeHolePool, type FX, type HolePool } from "./fx";
+import {
+  createPartDamage, resetPartDamage, applyLocalizedHit, stepPartDamage,
+  aeroFromHealth, thrustFactor, controlFactor, systems, hpScaleForVolume,
+  HEALTH_LABEL, type PartDamageState, type HealthPartId,
+} from "./partDamage";
+import { PART_LABEL } from "./damageModel";
 import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
 import { boundingRadius, buildAircraftVolumes, dimsForSpec } from "./collisionVolumes";
 
@@ -65,6 +71,13 @@ export interface TrafficPlane {
   /** arremetida: perna de subida virtual a partir de onde arremeteu */
   goAroundFrom: THREE.Vector3 | null;
   scrapeT: number;
+  // ---- Frente 7: dano localizado (saúde contínua por peça) ----
+  partDmg: PartDamageState;
+  holes: HolePool;
+  fuelFrac: number;
+  gForce: number;
+  fxAcc: number;
+  emergencyAnnounced: boolean;
 }
 
 export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean; vel?: THREE.Vector3 }
@@ -100,6 +113,8 @@ export class TrafficSystem {
   private labels = true;
   /** Frente 6: NPC voa pelo flightModel (ligado) ou cinemático clássico */
   physicsOn = true;
+  /** Frente 7: dano localizado por peça (ligado) ou estágios clássicos */
+  localizedDamageOn = true;
 
   constructor(
     scene: THREE.Scene, L: Layout, registry: DamageRegistry, fx: FX,
@@ -144,6 +159,9 @@ export class TrafficSystem {
         cmdFilt: { pitch: 0, roll: 0, throttle: 0 }, lodAcc: 0, lodTier: "perto",
         prevPos: pos.clone(), prevQuat: new THREE.Quaternion(),
         goAroundFrom: null, scrapeT: 0,
+        partDmg: createPartDamage(), holes: makeHolePool(),
+        fuelFrac: spec.propeller ? 0.5 : 0.85, gForce: 1, fxAcc: 0,
+        emergencyAnnounced: false,
       };
       const volumes = buildAircraftVolumes(dimsForSpec(spec));
       plane.dmg = registry.add({
@@ -151,8 +169,10 @@ export class TrafficSystem {
         hp: spec.hp * 0.8, points: -500, heat: spec.afterburner ? 0.95 : 0.8, respawnMs: 0,
         // colisão pela geometria: cápsulas por peça + pose viva do NPC
         volumes, poseQuat: plane.quat, boundingRadius: boundingRadius(volumes), massKg: spec.mass,
+        hpScaleForHit: (part) => (this.localizedDamageOn ? hpScaleForVolume(part) : 1),
         onDestroyed: () => this.shotDown(plane),
       });
+      plane.dmg.onHit = (amount, at, _w, part) => this.onNpcHit(plane, amount, at, part);
       if (vel.lengthSq() > 1) this.orient(plane, 1, true);
       this.planes.push(plane);
     });
@@ -205,6 +225,62 @@ export class TrafficSystem {
     });
   }
 
+  /** acerto localizado no NPC: saúde da peça certa, furo onde pegou,
+   *  peça desprende no fim da saúde, emergência = pouso forçado */
+  private onNpcHit(p: TrafficPlane, amount: number, at: THREE.Vector3, part?: import("./collisionVolumes").VolumePart) {
+    if (p.state !== "ok") return;
+    if (!this.localizedDamageOn) {
+      if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+      const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
+      if (stage > p.shedStage && p.dmg.hp > 0) {
+        p.shedStage = stage;
+        this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
+        this.fx.dropWreck({ obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9), quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true });
+      }
+      return;
+    }
+    const ev = applyLocalizedHit(p.partDmg, { part, dmg: amount, maxHp: p.dmg.maxHp, fuelFrac: p.fuelFrac });
+    // furo preso ao modelo, no ponto real do impacto
+    const local = p.model.group.worldToLocal(at.clone());
+    const nrm = local.clone(); nrm.z *= 0.3;
+    attachHole(p.holes, p.model.group, local, nrm.lengthSq() > 0.01 ? nrm : new THREE.Vector3(0, 1, 0),
+      Math.min(2.2, 0.45 + amount / 26));
+    for (const det of ev.detached) this.detachNpcPart(p, det);
+    for (const crit of ev.becameCritical) {
+      this.onRadio(p.callsign, `${this.tpl["{TWR}"]}, ${p.callsign}: ${HEALTH_LABEL[crit]} crítico!`, "pilot");
+    }
+    for (const ig of ev.ignited) {
+      this.onRadio(p.callsign, `MAYDAY, MAYDAY — ${p.callsign} com fogo no ${HEALTH_LABEL[ig]}!`, "pilot");
+    }
+    this.maybeEmergency(p);
+  }
+
+  private detachNpcPart(p: TrafficPlane, det: import("./damageModel").PartId) {
+    this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
+    this.fx.dropWreck({
+      obj: null, pos: p.pos.clone(),
+      vel: p.vel.clone().multiplyScalar(0.9).add(new THREE.Vector3(det.endsWith("L") ? -5 : det.endsWith("R") ? 5 : 0, 2, 3).applyQuaternion(p.quat)),
+      quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+    });
+    this.onRadio(p.callsign, `${this.tpl["{TWR}"]}, ${p.callsign}: perdi o ${PART_LABEL[det]}!`, "pilot");
+  }
+
+  /** emergência: piloto automático abandona o circuito e tenta o pouso
+   *  forçado na pista (perna base/final); no solo com motor morto, fica */
+  private maybeEmergency(p: TrafficPlane) {
+    if (!this.localizedDamageOn || p.state !== "ok") return;
+    if (!systems(p.partDmg).emergency) return;
+    const phase = p.wps[p.wpIndex].phase;
+    if (!p.emergencyAnnounced) {
+      p.emergencyAnnounced = true;
+      this.onRadio(p.callsign, `MAYDAY — ${p.callsign} declarando emergência, pouso forçado na pista ${this.L.activeIdent}.`, "pilot");
+      this.onRadio(this.tpl["{TWR}"].toUpperCase(), `${p.callsign}, pista ${this.L.activeIdent} liberada, equipes acionadas. Boa sorte.`, "atc");
+    }
+    if (GROUND.includes(phase) || phase === "final" || phase === "flare") return;
+    const baseIdx = p.wps.findIndex((w) => w.phase === "base");
+    if (baseIdx >= 0 && p.wpIndex !== baseIdx) { p.wpIndex = baseIdx; p.goAround = false; p.goAroundFrom = null; }
+  }
+
   private shotDown(p: TrafficPlane) {
     p.state = "falling";
     p.spin = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random());
@@ -212,8 +288,11 @@ export class TrafficSystem {
     // NPC despedaça igual ao jogador: explosão proporcional ao
     // combustível da aeronave (spec; NPC voa de tanque cheio) e peças
     // independentes caindo (asa, cabine, trem p/ os lados)
-    const fuelKg = p.spec.fuelKg;
-    this.fx.explosion(p.pos.clone(), Math.max(12, explosionSize(p.spec.span, fuelKg, Math.max(38, p.vel.length())) * 0.55));
+    const fuelKg = p.spec.fuelKg * p.fuelFrac;
+    // Frente 7: explosão só no fim da cadeia (fogo em tanque); hp zerado
+    // por tiros numa peça = cai despedaçando, sem bola de fogo
+    const explode = !this.localizedDamageOn || p.partDmg.exploded;
+    if (explode) this.fx.explosion(p.pos.clone(), Math.max(12, explosionSize(p.spec.span, fuelKg, Math.max(38, p.vel.length())) * 0.55));
     this.fx.breakBurst(p.pos.clone(), p.spec.span * 1.2, p.vel);
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(p.quat);
@@ -344,18 +423,75 @@ export class TrafficSystem {
     for (const b of p.model.beacons) b.visible = now % 1000 < 120;
     p.dmg.center.copy(p.pos);
     p.dmg.vel = p.vel;
-    p.dmg.onHit = () => {
-      if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
-      const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
-      if (stage > p.shedStage && p.dmg.hp > 0 && p.state === "ok") {
-        p.shedStage = stage;
-        this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
-        this.fx.dropWreck({
-          obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9),
-          quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
-        });
+    if (this.localizedDamageOn && p.state === "ok") this.stepNpcDamage(p, dt);
+  }
+
+  /** posição mundial aproximada de uma peça de saúde (emissão visual) */
+  private partWorldPos(p: TrafficPlane, id: HealthPartId): THREE.Vector3 {
+    const s = p.spec;
+    const local =
+      id === "wingL" || id === "flapL" ? new THREE.Vector3(-s.span * 0.3, 0, s.length * 0.05)
+      : id === "wingR" || id === "flapR" ? new THREE.Vector3(s.span * 0.3, 0, s.length * 0.05)
+      : id === "elevator" ? new THREE.Vector3(0, 0, s.length * 0.42)
+      : id === "rudder" ? new THREE.Vector3(0, s.length * 0.13, s.length * 0.42)
+      : id === "engine" ? new THREE.Vector3(0, 0, s.propeller ? -s.length * 0.42 : s.length * 0.3)
+      : id === "canopy" ? new THREE.Vector3(0, s.cockpit[0] * 0.8, s.cockpit[1])
+      : id === "gear" ? new THREE.Vector3(0, -s.gearHeight * 0.7, s.length * 0.05)
+      : new THREE.Vector3(0, -s.length * 0.02, s.length * 0.08); // tanque/fuselagem
+    return local.applyQuaternion(p.quat).add(p.pos);
+  }
+
+  /** passo contínuo do dano do NPC: vazamento drena o tanque, fogo
+   *  espalha/consome, estrutura cede sob G; visual conta o estado —
+   *  fita de combustível do furo, óleo do motor, fumaça/fogo na peça */
+  private stepNpcDamage(p: TrafficPlane, dt: number) {
+    const ev = stepPartDamage(p.partDmg, dt, {
+      fuelFrac: p.fuelFrac, gForce: p.gForce, gLimit: p.spec.gLimit,
+      airspeed: p.vel.length(),
+    });
+    p.fuelFrac = Math.max(0, p.fuelFrac - ev.fuelLeakFrac);
+    if (ev.hpDrainFrac > 0) {
+      p.dmg.hp -= ev.hpDrainFrac * p.dmg.maxHp;
+      if (p.dmg.hp <= 0 && p.dmg.alive) { p.dmg.alive = false; this.shotDown(p); return; }
+    }
+    for (const det of ev.detached) this.detachNpcPart(p, det);
+    for (const sp of ev.spreadTo) {
+      this.onRadio(p.callsign, `MAYDAY — ${p.callsign}: fogo se espalhando p/ o ${HEALTH_LABEL[sp]}!`, "pilot");
+    }
+    if (ev.exploded && p.dmg.alive) {
+      p.dmg.hp = 0; p.dmg.alive = false;
+      this.shotDown(p);
+      return;
+    }
+    this.maybeEmergency(p);
+    // emissão visual com acumulador (taxa ~12 Hz, intensidade pelo estado)
+    p.fxAcc += dt;
+    if (p.fxAcc < 0.08) return;
+    const step = p.fxAcc;
+    p.fxAcc = 0;
+    const back = new THREE.Vector3(0, 0, 1).applyQuaternion(p.quat);
+    const trail = back.multiplyScalar(Math.min(60, p.vel.length() * 0.35)).add(new THREE.Vector3(0, -2, 0));
+    if (ev.leakRate > 0) {
+      // fita de combustível: névoa clara contínua do tanque p/ trás
+      const at = this.partWorldPos(p, "tank");
+      const n = Math.max(1, Math.round(step * 90 * Math.min(1, ev.leakRate / 0.002)));
+      for (let i = 0; i < n; i++) {
+        this.fx.puff(at, [0.75, 0.78, 0.8], 0.34, 0.5, 3.2, 1.6, trail.clone().multiplyScalar(0.55));
       }
-    };
+    }
+    const engH = p.partDmg.health.engine;
+    if (engH < 0.72 && p.fuelFrac > 0) {
+      // óleo/fumaça do motor por tipo: escura e fina, piora com o dano
+      const at = this.partWorldPos(p, "engine");
+      this.fx.puff(at, [0.1, 0.1, 0.1], 0.25 + (0.72 - engH) * 0.8, 0.7, 4.5, 2.2, trail.clone().multiplyScalar(0.7));
+    }
+    for (const id of Object.keys(p.partDmg.fire) as HealthPartId[]) {
+      const f = p.partDmg.fire[id];
+      if (f <= 0.03) continue;
+      const at = this.partWorldPos(p, id);
+      this.fx.flame(at, p.spec.span * 0.05 * (0.4 + f));
+      this.fx.puff(at, [0.07, 0.07, 0.07], 0.55 * f, 1.2, 7, 3, trail.clone().multiplyScalar(0.8));
+    }
   }
 
   /**
@@ -523,7 +659,12 @@ export class TrafficSystem {
     const hpFrac = Math.max(0, Math.min(1, p.dmg.hp / Math.max(1, p.dmg.maxHp)));
     let thrustN = p.spec.thrust * (0.02 + (0.98 * Math.min(p.eng, 0.9)) / 0.9);
     if (p.spec.propeller) thrustN *= Math.max(0.22, 1 - airspeed / (1.35 * p.spec.maxSpeed));
-    thrustN *= hpFrac < 0.5 ? 0.55 + hpFrac * 0.9 : 1; // motor danificado empurra menos
+    if (this.localizedDamageOn) {
+      // empuxo pela saúde do motor; tanque vazio (vazamento) = sem motor
+      thrustN *= thrustFactor(p.partDmg) * (p.fuelFrac > 0 ? 1 : 0);
+    } else {
+      thrustN *= hpFrac < 0.5 ? 0.55 + hpFrac * 0.9 : 1; // motor danificado empurra menos
+    }
     let inducedVel: { wingL: { x: number; y: number; z: number }; wingR: { x: number; y: number; z: number }; tail: { x: number; y: number; z: number }; fin: { x: number; y: number; z: number } } | undefined;
     if (lod.sampleWake && env.wakeSample && !p.contact) {
       const off = p.spec.span * 0.3;
@@ -541,9 +682,12 @@ export class TrafficSystem {
       allAttitudeContact: true,
       brake: false, brakeForce: cmd.brakeForce, steer: p.steerAngle, grip: env.grip,
       offroad: false,
-      controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
+      controlEff: this.localizedDamageOn ? controlFactor(p.partDmg)
+        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
       arcade: false,
-      dmg: {
+      // eficiência interpolada pela saúde de cada peça: o piloto
+      // automático compensa com a autoridade restante ou perde o eixo
+      dmg: this.localizedDamageOn ? aeroFromHealth(p.partDmg) : {
         liftL: 1 - 0.06 * p.shedStage, liftR: 1,
         elevEff: 1 - 0.15 * p.shedStage, rudEff: 1 - 0.15 * p.shedStage,
         flapL: 1, flapR: 1,
@@ -555,7 +699,8 @@ export class TrafficSystem {
       inducedVel,
       gearDrag: p.spec.fixedGear ? 0 : 0.02 * p.gearPos,
       flapDrag: p.flapsPos * 0.018,
-      damageDrag: (hpFrac < 0.5 ? 0.012 : 0) + p.shedStage * 0.006,
+      damageDrag: this.localizedDamageOn ? aeroFromHealth(p.partDmg).dragAdd
+        : (hpFrac < 0.5 ? 0.012 : 0) + p.shedStage * 0.006,
       substepHz: lod.substepHz,
     }, stepDt);
 
@@ -564,6 +709,7 @@ export class TrafficSystem {
     p.quat.set(p.phys.quat.x, p.phys.quat.y, p.phys.quat.z, p.phys.quat.w);
     p.bank = Math.atan2(-right.y, Math.hypot(right.x, right.z));
     p.alpha = ev.alpha;
+    p.gForce = ev.gForce;
     p.liftN = ev.liftN;
     p.contact = ev.contact;
 
@@ -611,6 +757,10 @@ export class TrafficSystem {
           p.dmg.alive = true;
           p.dmg.hp = p.dmg.maxHp;
           p.shedStage = 0;
+          resetPartDamage(p.partDmg);
+          clearHoles(p.holes);
+          p.fuelFrac = p.spec.propeller ? 0.5 : 0.85;
+          p.emergencyAnnounced = false;
           p.bank = 0;
           p.goAround = false;
           p.goAroundFrom = null;

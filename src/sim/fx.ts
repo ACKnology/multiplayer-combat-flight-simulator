@@ -836,3 +836,77 @@ export class FX {
     this.smoke.update(dt);
   }
 }
+// ------------------------------------------------- furos na aeronave
+// Frente 7: furo/rasgo ONDE o tiro pegou, preso ao modelo (acompanha
+// a aeronave — decalque de mundo ficaria flutuando atrás). Plano
+// escuro irregular orientado p/ fora da superfície, pool circular por
+// aeronave; some no respawn/reparo. Textura compartilhada.
+let holeTexCache: THREE.CanvasTexture | null = null;
+function holeTexture(): THREE.CanvasTexture {
+  if (!holeTexCache) {
+    holeTexCache = canvasTex(128, (c, s) => {
+      const g = c.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+      g.addColorStop(0, "rgba(4,3,3,0.95)");
+      g.addColorStop(0.45, "rgba(12,9,7,0.88)");
+      g.addColorStop(0.75, "rgba(60,48,36,0.35)");
+      g.addColorStop(1, "rgba(60,48,36,0)");
+      c.fillStyle = g;
+      c.fillRect(0, 0, s, s);
+      // rasgos radiais (chapa rasgada)
+      c.strokeStyle = "rgba(8,6,5,0.8)";
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * 6.283 + Math.random() * 0.5;
+        c.lineWidth = 1.5 + Math.random() * 2.5;
+        c.beginPath();
+        c.moveTo(s / 2, s / 2);
+        c.lineTo(s / 2 + Math.cos(a) * s * (0.28 + Math.random() * 0.2), s / 2 + Math.sin(a) * s * (0.28 + Math.random() * 0.2));
+        c.stroke();
+      }
+    });
+  }
+  return holeTexCache;
+}
+
+export interface HolePool { meshes: THREE.Mesh[]; idx: number }
+
+export function makeHolePool(): HolePool {
+  return { meshes: [], idx: 0 };
+}
+
+/** cola um furo no modelo, no ponto local do impacto, virado p/ a
+ *  normal local (p/ fora). `size` em metros (calibre/energia). */
+export function attachHole(
+  pool: HolePool, parent: THREE.Object3D,
+  localPos: THREE.Vector3, localNormal: THREE.Vector3, size: number, max = 36,
+) {
+  let mesh: THREE.Mesh;
+  if (pool.meshes.length < max) {
+    mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({
+        map: holeTexture(), transparent: true, depthWrite: false,
+        side: THREE.DoubleSide, polygonOffset: true,
+        polygonOffsetFactor: -6, polygonOffsetUnits: -12,
+      }),
+    );
+    mesh.name = "__hole";
+    mesh.renderOrder = 5;
+    pool.meshes.push(mesh);
+  } else {
+    mesh = pool.meshes[pool.idx % max];
+    pool.idx++;
+    mesh.parent?.remove(mesh);
+  }
+  const n = localNormal.lengthSq() > 1e-6 ? localNormal.clone().normalize() : new THREE.Vector3(0, 1, 0);
+  mesh.position.copy(localPos).addScaledVector(n, 0.05);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+  mesh.rotateZ(Math.random() * 6.283);
+  mesh.scale.set(size, size, 1);
+  mesh.visible = true;
+  parent.add(mesh);
+}
+
+export function clearHoles(pool: HolePool) {
+  for (const m of pool.meshes) { m.parent?.remove(m); m.visible = false; }
+  pool.idx = 0;
+}

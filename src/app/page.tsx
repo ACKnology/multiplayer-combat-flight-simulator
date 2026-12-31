@@ -911,6 +911,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setOtherAircraftSound(o.otherAircraftSound ?? true);
     engineRef.current?.setNpcPhysics(o.npcPhysics ?? true);
     engineRef.current?.setImpactSound(o.impactSound ?? true);
+    engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -965,6 +966,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setOtherAircraftSound(next.otherAircraftSound ?? true);
       engineRef.current?.setNpcPhysics(next.npcPhysics ?? true);
       engineRef.current?.setImpactSound(next.impactSound ?? true);
+      engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -1441,6 +1443,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setOtherAircraftSound(optionsRef.current.otherAircraftSound ?? true);
           engineRef.current?.setNpcPhysics(optionsRef.current.npcPhysics ?? true);
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
+          engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
