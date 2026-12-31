@@ -8,7 +8,7 @@
  * geométricas com calibração de escala, inspeção PBR com thumbnails de texturas,
  * laboratório de animações e descarte rigoroso de recursos ao trocar de modelo.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
@@ -53,6 +53,10 @@ import {
   allNodeNames, separationIdOf, sanitizeSeparations, uniqueSeparationName, nextSeparationId,
   type SeparationDef, type MeshRegionDef,
 } from "@/lib/aircraft/separation";
+import {
+  ensureUniqueTreeIds, flattenTree, moveTreeItem, moveTreeItemBy, normalizeTreeOrder,
+  removeTreeItem, subtreeIds, type DropZone,
+} from "@/lib/aircraft/elementTree";
 
 /**
  * Pose de REPOUSO do nó no referencial do modelo (referência do delta que
@@ -379,6 +383,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [dbCatalog, setDbCatalog] = useState<CatalogEntryDto[]>([]);
   const [dbSource, setDbSource] = useState<"procedural" | "imported">(initialSource ?? "imported");
   const [lights, setLights] = useState<ManifestLight[]>([]);
+  // árvore de elementos por tipo (luzes/exaustões): handlezinho reordena,
+  // soltar sobre outro agrupa; ordem+parentId salvam e entram no histórico
+  const [dragPoint, setDragPoint] = useState<{ kind: "light" | "exhaust"; id: string } | null>(null);
+  const [dropPointHint, setDropPointHint] = useState<{ kind: "light" | "exhaust"; id: string; zone: DropZone } | null>(null);
+  const [collapsedPoints, setCollapsedPoints] = useState<Set<string>>(new Set());
   /** ajustes de material por nome (roughness/metalness/alpha) */
   const [matOverrides, setMatOverrides] = useState<Record<string, { roughness?: number; metalness?: number; opacity?: number }>>({});
   const matOriginalsRef = useRef(new Map<string, { roughness?: number; metalness?: number; opacity: number; transparent: boolean; depthWrite: boolean }>());
@@ -1148,11 +1157,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         // GLB salvo no banco (catálogo persistente) — mesma rota do hangar
         visual = await createAircraftVisual({ specId: selectedId, imported: ref });
         setAssetAvailable(true);
-        setLights(ref.manifest.lights ?? []);
+        setLights(normalizeTreeOrder(ensureUniqueTreeIds(ref.manifest.lights ?? [])));
         setCockpit(sanitizeCockpit(ref.manifest.cockpit));
         setEyeEstimate(null);
         setMatOverrides(Object.fromEntries((ref.manifest.materials ?? []).filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
-        setExhausts((ref.manifest.emitters ?? []).filter((e) => e.kind === "afterburner"));
+        setExhausts(normalizeTreeOrder(ensureUniqueTreeIds((ref.manifest.emitters ?? []).filter((e) => e.kind === "afterburner"))));
       } else if (selected) {
         const available = await checkAvailability(selected);
         setAssetAvailable(available);
@@ -1276,10 +1285,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         setReport(rep);
         setChannels(rep.components.map((c): ChannelRow => ({ channel: c.channel, node: c.node, confidence: c.confidence, status: c.status, source: c.source })));
         setupLab(e, `imported:${res.name}`, res.root);
-        { const det = detectManifestPoints(res.root, []); setLights(det.lights);
+        { const det = detectManifestPoints(res.root, []); setLights(normalizeTreeOrder(ensureUniqueTreeIds(det.lights)));
           setCockpit(det.cockpit);
           setEyeEstimate(null);
-          setExhausts(det.engines.map((e, i) => ({ id: `exaustao${i}`, kind: "afterburner" as const, position: e.position, node: e.node ?? null }))); }
+          setExhausts(normalizeTreeOrder(ensureUniqueTreeIds(det.engines.map((e, i) => ({ id: `exaustao${i}`, kind: "afterburner" as const, position: e.position, node: e.node ?? null }))))); }
         reindex(e);
         applyDisplay(display);
       } catch (err) {
@@ -1728,6 +1737,93 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     );
   };
 
+  // ---------- árvore de luzes/exaustões (handlezinho: reordenar/agrupar) ----------
+  const pointZoneOf = (e: ReactDragEvent<HTMLDivElement>): DropZone => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const y = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+    return y < 0.25 ? "before" : y > 0.75 ? "after" : "inside";
+  };
+  const dropPoint = (kind: "light" | "exhaust", targetId: string, zone: DropZone) => {
+    const drag = dragPoint;
+    setDragPoint(null);
+    setDropPointHint(null);
+    if (!drag || drag.kind !== kind || drag.id === targetId) return;
+    if (kind === "light") setLights((ls) => moveTreeItem(ls, drag.id, targetId, zone));
+    else setExhausts((xs) => moveTreeItem(xs, drag.id, targetId, zone));
+    setLabMsg(zone === "inside"
+      ? `${kind === "light" ? "Luz" : "Exaustão"} agrupada em árvore. Ordem e agrupamento salvam na config/catálogo e entram no histórico.`
+      : `${kind === "light" ? "Luz" : "Exaustão"} reordenada — semelhantes juntas. A ordem salva na config/catálogo e entra no histórico.`);
+  };
+  const pointRows = <T extends { id: string; parentId?: string | null }>(kind: "light" | "exhaust", list: T[]) => {
+    const rows: ReturnType<typeof flattenTree<T>> = [];
+    let hideBelow = Infinity;
+    for (const f of flattenTree(list)) {
+      if (f.depth > hideBelow) continue;
+      hideBelow = Infinity;
+      rows.push(f);
+      if (collapsedPoints.has(`${kind}:${f.item.id}`)) hideBelow = f.depth;
+    }
+    return rows;
+  };
+  /** handlezinho + árvore/desagrupar de um cartão de luz/exaustão */
+  const pointTreeHead = (kind: "light" | "exhaust", id: string, depth: number, hasChildren: boolean, parentId: string | null | undefined, label: string) => (
+    <>
+      <span
+        draggable
+        role="button" tabIndex={0}
+        aria-label={`Arrastar ${label} para reordenar ou agrupar em árvore`}
+        title="Arraste para cima/baixo para reordenar (semelhantes juntas) · solte SOBRE outra para agrupar em árvore · Alt+↑/↓ reordena pelo teclado"
+        onDragStart={(e) => { setDragPoint({ kind, id }); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", id); }}
+        onDragEnd={() => { setDragPoint(null); setDropPointHint(null); }}
+        onKeyDown={(e) => {
+          if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+            e.preventDefault();
+            const dir = e.key === "ArrowUp" ? -1 : 1;
+            if (kind === "light") setLights((ls) => moveTreeItemBy(ls, id, dir));
+            else setExhausts((xs) => moveTreeItemBy(xs, id, dir));
+          }
+        }}
+        className="shrink-0 cursor-grab touch-none rounded px-0.5 py-1 text-slate-500 hover:bg-slate-800 hover:text-amber-300 active:cursor-grabbing"
+      ><GripVertical size={12} /></span>
+      {hasChildren && (
+        <button
+          onClick={() => setCollapsedPoints((st) => { const n = new Set(st); const k = `${kind}:${id}`; if (n.has(k)) n.delete(k); else n.add(k); return n; })}
+          className="shrink-0 rounded bg-emerald-900/50 px-1 font-mono text-[8px] font-bold text-emerald-300 hover:bg-emerald-800/60"
+          title={collapsedPoints.has(`${kind}:${id}`) ? "Mostrar os elementos da árvore" : "Esconder os elementos da árvore"}
+        >{collapsedPoints.has(`${kind}:${id}`) ? "▸" : "▾"} árvore · {subtreeIds(kind === "light" ? lights : exhausts, id).length}</button>
+      )}
+      {depth > 0 && parentId && (
+        <button
+          onClick={() => dropPointUngroup(kind, id, parentId)}
+          className="shrink-0 rounded border border-slate-700 px-1 py-0.5 font-mono text-[8px] font-bold text-slate-400 hover:border-amber-400 hover:text-amber-300"
+          title="Tirar do grupo (vira elemento solto)"
+        >⤴ desagrupar</button>
+      )}
+    </>
+  );
+  const dropPointUngroup = (kind: "light" | "exhaust", id: string, parentId: string) => {
+    if (kind === "light") setLights((ls) => moveTreeItem(ls, id, parentId, "after"));
+    else setExhausts((xs) => moveTreeItem(xs, id, parentId, "after"));
+    setLabMsg(`${kind === "light" ? "Luz" : "Exaustão"} saiu do grupo.`);
+  };
+  const pointCardProps = (kind: "light" | "exhaust", id: string) => ({
+    onDragOver: (e: ReactDragEvent<HTMLDivElement>) => {
+      if (dragPoint?.kind === kind && dragPoint.id !== id) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        setDropPointHint({ kind, id, zone: pointZoneOf(e) });
+      }
+    },
+    onDragLeave: () => setDropPointHint((h) => (h?.kind === kind && h.id === id ? null : h)),
+    onDrop: (e: ReactDragEvent<HTMLDivElement>) => { e.preventDefault(); dropPoint(kind, id, pointZoneOf(e)); },
+  });
+  const pointHintCls = (kind: "light" | "exhaust", id: string) => {
+    const hint = dropPointHint?.kind === kind && dropPointHint.id === id && dragPoint?.id !== id ? dropPointHint.zone : null;
+    return hint === "inside" ? "border-emerald-300 bg-emerald-500/15 ring-2 ring-emerald-400/60"
+      : hint === "before" ? "border-t-2 border-t-amber-300"
+      : hint === "after" ? "border-b-2 border-b-amber-300" : "";
+  };
+
   // ---------- vínculo luz/exaustão ↔ nó com offset local ----------
   type BoundUiPoint = { position: Vec3; node?: string | null; nodeOffset?: Vec3 };
   const nodeObjOf = (point: BoundUiPoint, uuid?: string | null): THREE.Object3D | null => {
@@ -1794,12 +1890,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   /** Aplica os campos de uma configuração (histórico/importação) no estado atual. */
   function applyConfigFields(cfg: ImportedConfig) {
     if (cfg.lab?.articulations) {
-      setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
+      setLab(normalizeTreeOrder(cfg.lab.articulations.map((a) => ({ ...a, manual: null }))));
       if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
       setVehicleType(cfg.lab.vehicleType ?? "aircraft");
     }
-    if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })));
-    if (cfg.exhausts) setExhausts(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })));
+    if (cfg.lights) setLights(normalizeTreeOrder(ensureUniqueTreeIds(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })))));
+    if (cfg.exhausts) setExhausts(normalizeTreeOrder(ensureUniqueTreeIds(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })))));
     if (cfg.cockpit) { setCockpit(sanitizeCockpit(cfg.cockpit)); setEyeEstimate(null); }
     if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
     if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
@@ -1982,14 +2078,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         setSeparations(seps);
       }
       if (cfg.lab?.articulations) {
-        setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
+        setLab(normalizeTreeOrder(cfg.lab.articulations.map((a) => ({ ...a, manual: null }))));
         if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
         setVehicleType(cfg.lab.vehicleType ?? "aircraft");
       }
       // offset/cabine de arquivo antigo ou editado à mão: saneados de forma
       // tolerante (clamp, inválido = padrão) — nunca quebram a leitura
-      if (cfg.lights) setLights(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })));
-      if (cfg.exhausts) setExhausts(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })));
+      if (cfg.lights) setLights(normalizeTreeOrder(ensureUniqueTreeIds(cfg.lights.map((l) => ({ ...l, nodeOffset: sanitizeNodeOffset(l.nodeOffset), ...sanitizeLightFields(l) })))));
+      if (cfg.exhausts) setExhausts(normalizeTreeOrder(ensureUniqueTreeIds(cfg.exhausts.map((x) => ({ ...x, nodeOffset: sanitizeNodeOffset(x.nodeOffset) })))));
       if (cfg.cockpit) { setCockpit(sanitizeCockpit(cfg.cockpit)); setEyeEstimate(null); }
       if (cfg.materials) setMatOverrides(Object.fromEntries(cfg.materials.filter((x) => x.roughness !== undefined || x.metalness !== undefined || x.opacity !== undefined).map((x) => [x.name, { roughness: x.roughness, metalness: x.metalness, opacity: x.opacity }])));
       if (typeof cfg.scale === "number" && cfg.scale > 0) setCalib(cfg.scale / Math.max(1e-6, baseScale));
@@ -4789,7 +4885,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-amber-300">
                     <span>PONTOS DE LUZ ({lights.length})</span>
                     <button
-                      onClick={() => setLights((ls) => [...ls, { id: `luz${ls.length}`, kind: "nav" as LightKind, position: [0, 0, 0], color: "#ffffff", node: null }])}
+                      onClick={() => setLights((ls) => [...ls, { id: `luz-${Date.now().toString(36)}`, kind: "nav" as LightKind, position: [0, 0, 0], color: "#ffffff", node: null }])}
                       className="rounded border border-amber-700 bg-amber-950/40 px-1.5 py-0.5 text-[8px] text-amber-300 hover:border-amber-400"
                     >+ LUZ</button>
                   </div>
@@ -4798,10 +4894,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     onClick={() => setTestLights((v) => !v)}
                     className={`mb-1.5 w-full rounded border px-2 py-1.5 text-[10px] font-bold ${testLights ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-slate-700 text-slate-300 hover:border-amber-400"}`}
                   >{testLights ? "■ DESLIGAR TESTE DE LUZES" : "💡 TESTAR LUZES (como no voo)"}</button>
+                  {lights.length > 1 && <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Arraste pelo <b className="text-slate-300">handlezinho ⠿</b> para reordenar (duas luzes semelhantes juntas); solte <b className="text-emerald-300">sobre</b> outra para agrupar em árvore. Ordem e agrupamento salvam e entram no histórico.</p>}
                   <div className="space-y-1.5">
-                    {lights.map((l, i) => (
-                      <div key={l.id + i} id={`insp-light-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "light" && picked.index === i ? "border-amber-300 ring-2 ring-amber-400/60" : "border-slate-800"}`}>
+                    {pointRows("light", lights).map(({ item: l, index: i, depth, hasChildren }) => (
+                      <div key={l.id} id={`insp-light-${i}`} style={{ marginLeft: depth * 16 }} {...pointCardProps("light", l.id)}
+                        className={`rounded border bg-slate-950/60 p-1.5 transition ${depth > 0 ? "border-l-2 border-l-emerald-700/70" : ""} ${pointHintCls("light", l.id)} ${dragPoint?.kind === "light" && dragPoint.id === l.id ? "opacity-50" : ""} ${picked?.kind === "light" && picked.index === i ? "border-amber-300 ring-2 ring-amber-400/60" : "border-slate-800"}`}>
                         <div className="flex items-center gap-1">
+                          {pointTreeHead("light", l.id, depth, hasChildren, l.parentId, `luz ${l.kind}`)}
                           <input type="color" value={l.color ?? "#ffffff"} onChange={(e) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="h-5 w-6 shrink-0 cursor-pointer rounded bg-transparent" />
                           <FilterableSelect value={l.kind} onChange={(v) => setLights((ls) => ls.map((x, j) => (j === i ? { ...x, kind: v as LightKind } : x)))} className="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[9px] text-slate-200" ariaLabel="Tipo da luz"
                             options={[
@@ -4820,7 +4919,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               title="Desfazer o vínculo com o nó (única forma de desvincular; ajustar X/Y/Z mantém o vínculo)"
                             >SOLTAR DO NÓ</button>
                           )}
-                          <button onClick={() => setLights((ls) => ls.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                          <button onClick={() => setLights((ls) => removeTreeItem(ls, l.id))} title="Remover esta luz (filhos da árvore são promovidos, não somem junto)" className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
                         </div>
                         {nodePicker(l.node, (name, pos, uuid) => { setLights((ls) => ls.map((x, j) => (j === i ? pickNode(x, name, pos, uuid) : x))); setLabMsg(name ? `Luz presa ao nó “${name}” mantendo a posição atual (offset guardado) — ajuste X/Y/Z à vontade: continua presa e acompanha o nó.` : "Luz solta do nó (posição livre, exatamente onde estava)."); })}
                         <div className="mt-1 grid grid-cols-3 gap-1">
@@ -4959,7 +5058,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   <div className="mb-1.5 flex items-center justify-between text-[9px] font-bold tracking-widest text-orange-300">
                     <span>PONTOS DE EXAUSTÃO / HEAT HAZE ({exhausts.length})</span>
                     <button
-                      onClick={() => setExhausts((xs) => [...xs, { id: `exaustao${xs.length}`, kind: "afterburner" as const, position: [0, 0, 0], node: null }])}
+                      onClick={() => setExhausts((xs) => [...xs, { id: `exaustao-${Date.now().toString(36)}`, kind: "afterburner" as const, position: [0, 0, 0], node: null }])}
                       className="rounded border border-orange-700 bg-orange-950/40 px-1.5 py-0.5 text-[8px] text-orange-300 hover:border-orange-400"
                     >+ EXAUSTÃO</button>
                   </div>
@@ -4975,10 +5074,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       <span className="shrink-0 font-bold text-orange-200">{exhaustPower > 1.02 ? "PÓS-COMBUSTÃO" : exhaustPower < 0.35 ? "marcha lenta" : `${Math.round(exhaustPower * 100)}%`}</span>
                     </label>
                   )}
+                  {exhausts.length > 1 && <p className="mb-1.5 text-[8px] leading-3 text-slate-500">Arraste pelo <b className="text-slate-300">handlezinho ⠿</b> para reordenar; solte <b className="text-emerald-300">sobre</b> outra para agrupar em árvore. Ordem e agrupamento salvam e entram no histórico.</p>}
                   <div className="space-y-1.5">
-                    {exhausts.map((x, i) => (
-                      <div key={x.id + i} id={`insp-exhaust-${i}`} className={`rounded border bg-slate-950/60 p-1.5 transition ${picked?.kind === "exhaust" && picked.index === i ? "border-orange-300 ring-2 ring-orange-400/60" : "border-slate-800"}`}>
+                    {pointRows("exhaust", exhausts).map(({ item: x, index: i, depth, hasChildren }) => (
+                      <div key={x.id} id={`insp-exhaust-${i}`} style={{ marginLeft: depth * 16 }} {...pointCardProps("exhaust", x.id)}
+                        className={`rounded border bg-slate-950/60 p-1.5 transition ${depth > 0 ? "border-l-2 border-l-emerald-700/70" : ""} ${pointHintCls("exhaust", x.id)} ${dragPoint?.kind === "exhaust" && dragPoint.id === x.id ? "opacity-50" : ""} ${picked?.kind === "exhaust" && picked.index === i ? "border-orange-300 ring-2 ring-orange-400/60" : "border-slate-800"}`}>
                         <div className="flex items-center gap-1">
+                          {pointTreeHead("exhaust", x.id, depth, hasChildren, x.parentId, "exaustão")}
                           <span className="h-3 w-3 shrink-0 rounded-full bg-orange-500" />
                           <span className={`min-w-0 flex-1 truncate font-mono text-[8px] ${x.node ? "font-bold text-sky-300" : "text-slate-500"}`}>{offsetLabel(x)}</span>
                           {x.node && (
@@ -4988,7 +5090,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               title="Desfazer o vínculo com o nó (única forma de desvincular; ajustar X/Y/Z mantém o vínculo)"
                             >SOLTAR DO NÓ</button>
                           )}
-                          <button onClick={() => setExhausts((xs) => xs.filter((_, j) => j !== i))} className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
+                          <button onClick={() => setExhausts((xs) => removeTreeItem(xs, x.id))} title="Remover esta exaustão (filhos da árvore são promovidos, não somem junto)" className="rounded border border-red-800/70 px-1 py-0.5 text-[8px] font-bold text-red-300">×</button>
                         </div>
                         {nodePicker(x.node, (name, pos, uuid) => { setExhausts((xs) => xs.map((y, j) => (j === i ? pickNode(y, name, pos, uuid) : y))); setLabMsg(name ? `Exaustão presa ao nó “${name}” mantendo a posição atual (offset guardado) — ajuste X/Y/Z à vontade: continua presa e acompanha o nó.` : "Exaustão solta do nó (posição livre, exatamente onde estava)."); })}
                         <div className="mt-1 grid grid-cols-3 gap-1">

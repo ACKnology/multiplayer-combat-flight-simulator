@@ -17,6 +17,7 @@
  *    a posição viva do nó prevalece (ex.: hardpoint preso a um pilone articulado).
  */
 import { sanitizeKeyframes, type ArticulationDef, type LabChannel, type LabConfig } from "../articulation";
+import { ensureUniqueTreeIds, normalizeTreeOrder } from "../elementTree";
 import { sanitizeSeparations } from "../separationDef";
 import type { CustomAircraftParams } from "@/sim/aircraft";
 export type { CustomAircraftParams };
@@ -82,6 +83,8 @@ export interface ManifestEmitter {
   nodeOffset?: Vec3;
   /** escala relativa do efeito (1 = padrão do simulador) */
   scale?: number;
+  /** agrupamento em árvore no Inspector (id do pai na mesma lista); ordem = ordem do array */
+  parentId?: string | null;
 }
 
 export interface ManifestEngine {
@@ -121,6 +124,8 @@ export interface ManifestLight {
   mode?: LightMode;
   /** Foco do feixe direcional: semiângulo do cone em graus (3..75). Ausente = 18° (feixe atual de pouso/táxi). */
   coneAngle?: number;
+  /** agrupamento em árvore no Inspector (id da luz-pai); ordem = ordem do array (semelhantes juntas) */
+  parentId?: string | null;
   /**
    * Fonte invisível: esconde lente/halo/marcador e deixa só o efeito
    * (feixe direcional ou iluminação omni). Ausente/false = fonte visível.
@@ -506,6 +511,9 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
   const keyframes = o.keyframes === undefined || o.keyframes === null ? undefined : sanitizeKeyframes(o.keyframes);
   if (o.keyframes !== undefined && o.keyframes !== null && !keyframes) v.warn(`${path}.keyframes`, "trilha de keyframes inválida — ignorada, vale o cálculo linear");
   const source = o.source === undefined ? undefined : v.oneOf(o.source, `${path}.source`, ["alias", "manual", "preset"] as const);
+  // agrupamento em árvore (arrastar sobre outra no Laboratório); inválido = raiz
+  const parentId = o.parentId === undefined || o.parentId === null ? undefined
+    : (v.str(o.parentId, `${path}.parentId`, { re: ID_RE }) as string | undefined);
   return {
     id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
     ...(translate ? { translate } : {}),
@@ -515,6 +523,7 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
     ...(keyframes ? { keyframes } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
     ...(source ? { source } : {}),
+    ...(parentId ? { parentId } : {}),
   };
 }
 
@@ -649,6 +658,10 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     if (ids.has(a.id)) v.err(`lab.articulations[${i}].id`, "id duplicado");
     ids.add(a.id);
   });
+  // árvore das articulações: ordem de árvore + pai válido (ciclo/órfão = raiz)
+  const artsTree = normalizeTreeOrder(arts);
+  arts.length = 0;
+  arts.push(...artsTree);
   // elementos separados (nós novos nomeados no Inspector): saneamento
   // tolerante — manifesto antigo sem o campo = nenhuma separação
   const separations = sanitizeSeparations(labRaw?.separations);
@@ -710,6 +723,10 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
     if (r.direction !== undefined) em.direction = v.vec3(r.direction, `emitters[${i}].direction`) ?? undefined;
     const sc = v.num(r.scale, `emitters[${i}].scale`, { min: 0.01, max: 100, optional: true });
     if (typeof sc === "number") em.scale = sc;
+    if (r.parentId !== undefined && r.parentId !== null) {
+      const pid = v.str(r.parentId, `emitters[${i}].parentId`, { re: ID_RE }) as string | undefined;
+      if (pid) em.parentId = pid;
+    }
     return em;
   });
   const engines = v.arr(o.engines ?? [], "engines", MANIFEST_LIMITS.maxPoints).map((e, i) => {
@@ -802,6 +819,10 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
         v.warn(`lights[${i}].lensSize`, "tamanho da lente inválido — ignorado, vale 100%");
       }
     }
+    if (r.parentId !== undefined && r.parentId !== null) {
+      const pid = v.str(r.parentId, `lights[${i}].parentId`, { re: ID_RE }) as string | undefined;
+      if (pid) li.parentId = pid;
+    }
     return li;
   });
 
@@ -863,6 +884,14 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   const thumbnail = o.thumbnail === undefined || o.thumbnail === null ? null : (v.str(o.thumbnail, "thumbnail", { re: /^thumbnail\.(webp|png)$/ }) as string | undefined) ?? null;
   const createdAt = typeof o.createdAt === "string" && o.createdAt.length < 40 ? o.createdAt : new Date(0).toISOString();
   const notes = o.notes === undefined ? undefined : (v.str(o.notes, "notes", { max: 2000 }) as string | undefined);
+
+  // árvores de luzes/exaustões: ordem de árvore + pai válido
+  const emittersTree = normalizeTreeOrder(ensureUniqueTreeIds(emitters));
+  emitters.length = 0;
+  emitters.push(...emittersTree);
+  const lightsTree = normalizeTreeOrder(ensureUniqueTreeIds(lights));
+  lights.length = 0;
+  lights.push(...lightsTree);
 
   // --------- consistência cruzada
   for (const m of materials) if (m.texture && !textures.includes(m.texture)) v.err("materials", `textura "${m.texture}" não listada em textures`);
@@ -961,7 +990,7 @@ export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
     name: m.name,
     preset: m.lab.preset,
     vehicleType: m.lab.vehicleType ?? "aircraft",
-    articulations: m.lab.articulations.map((a) => ({ ...a, manual: null })),
+    articulations: normalizeTreeOrder(m.lab.articulations.map((a) => ({ ...a, manual: null }))),
     separations: sanitizeSeparations(m.lab.separations),
     clip: { ...m.lab.clip },
     updatedAt: Date.parse(m.createdAt) || 0,
@@ -983,7 +1012,7 @@ export interface ManifestDraftInput {
 
 /** Monta um manifesto a partir do estado do Inspector/Laboratório (sem formato paralelo). */
 export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifest {
-  const arts = input.lab.articulations.map((a) => ({ ...a, manual: null }));
+  const arts = normalizeTreeOrder(input.lab.articulations.map((a) => ({ ...a, manual: null })));
   const p = input.points ?? {};
   return {
     schema: MANIFEST_SCHEMA,
@@ -1003,9 +1032,9 @@ export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifes
     lab: { preset: input.lab.preset, vehicleType: input.lab.vehicleType ?? "aircraft", articulations: arts, separations: sanitizeSeparations(input.lab.separations), clip: { ...input.lab.clip } },
     animations: (input.clips ?? []).filter(Boolean).map((c) => ({ name: c, clip: c, loop: true, speed: 1, channel: null })),
     hardpoints: p.hardpoints ?? [],
-    emitters: p.emitters ?? [],
+    emitters: normalizeTreeOrder(ensureUniqueTreeIds(p.emitters ?? [])),
     engines: p.engines ?? [],
-    lights: p.lights ?? [],
+    lights: normalizeTreeOrder(ensureUniqueTreeIds(p.lights ?? [])),
     landingGear: p.landingGear ?? { retractable: true, nodes: [] },
     materials: p.materials ?? [],
     lods: p.lods ?? [],

@@ -89,17 +89,44 @@ export function describeSnapshotDiff(
   const nextLab = (next.lab ?? {}) as Record<string, unknown>;
   const sepChanged = JSON.stringify(prevLab.separations ?? []) !== JSON.stringify(nextLab.separations ?? []);
   const artChanged = JSON.stringify(prevLab.articulations ?? []) !== JSON.stringify(nextLab.articulations ?? []);
+  // ordem/agrupamento em árvore (handlezinho): ids na ordem + pai de cada um
+  const treeKey = (list: unknown) => Array.isArray(list)
+    ? list.map((x) => `${(x as { id?: string }).id ?? "?"}<${(x as { parentId?: string | null }).parentId ?? ""}`).join("|")
+    : "";
+  const treeChanged = (key: string, prevList: unknown, nextList: unknown) =>
+    treeKey(prevList) !== treeKey(nextList) ? key : null;
+  const treeParts = [
+    treeChanged("articulações", prevLab.articulations, nextLab.articulations),
+    treeChanged("luzes", prev.lights, next.lights),
+    treeChanged("exaustões", prev.exhausts, next.exhausts),
+  ].filter(Boolean) as string[];
+  if (treeParts.length) parts.push(`Ordem/agrupamento em árvore: ${treeParts.join(", ")}`);
   if (sepChanged) {
     const before = new Set(((prevLab.separations ?? []) as { name?: string }[]).map((d) => d.name));
     const after = ((nextLab.separations ?? []) as { name?: string }[]).map((d) => d.name).filter(Boolean) as string[];
     const added = after.filter((n) => !before.has(n));
     parts.push(added.length ? `Separação/corte/renomeação: ${added.join(", ")}` : "Separações/cortes/renomeações alterados");
   }
-  if (artChanged) parts.push("Poses/articulações ajustadas");
+  if (artChanged && !treeParts.includes("articulações")) parts.push("Poses/articulações ajustadas");
+  else if (artChanged && treeParts.includes("articulações")) {
+    // agrupar também redistribui canal/faixas: registra o efeito no curso
+    const stripTree = (list: unknown) => JSON.stringify((Array.isArray(list) ? list : []).map((x) => {
+      const { parentId: _p, ...rest } = x as Record<string, unknown>;
+      return rest;
+    }).sort((a, b) => String(a.id).localeCompare(String(b.id))));
+    if (stripTree(prevLab.articulations) !== stripTree(nextLab.articulations)) {
+      parts.push("curso 0–100% redistribuído pela árvore");
+    }
+  }
   if (!sepChanged && !artChanged && JSON.stringify(prevLab) !== JSON.stringify(nextLab)) parts.push("Laboratório ajustado");
   for (const [key, label] of SECTION_LABELS) {
     if (key === "lab") continue;
-    if (JSON.stringify(prev[key] ?? null) !== JSON.stringify(next[key] ?? null)) parts.push(`${label[0].toUpperCase()}${label.slice(1)} ajustado(a)`);
+    if (JSON.stringify(prev[key] ?? null) !== JSON.stringify(next[key] ?? null)) {
+      // luzes/exaustões só reordenadas/agrupadas já foram descritas acima
+      const onlyTree = (key === "lights" && treeParts.includes("luzes"))
+        || (key === "exhausts" && treeParts.includes("exaustões"));
+      if (!onlyTree) parts.push(`${label[0].toUpperCase()}${label.slice(1)} ajustado(a)`);
+    }
   }
   return parts.length ? parts.join(" · ") : "Configuração alterada";
 }

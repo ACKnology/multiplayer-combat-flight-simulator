@@ -432,3 +432,28 @@ test("porta do trem: única animação fechada→aberta→fechada→aberta→fec
   assert.ok(Math.abs(e.valueOf("porta") - 90) < 0.01);
   e.dispose();
 });
+
+test("árvore do laboratório: agrupar distribui 100% do curso pelos elementos", async () => {
+  const { moveArticulation } = await import("../articulation");
+  const g = model();
+  const mk = (name: string, id: string, channel: ArticulationDef["channel"]) =>
+    def(g.getObjectByName(name)!, { id, channel, gain: 90, min: 0, max: 90 });
+  let defs = [mk("Gear_Nose", "porta", "gear"), mk("Flap_L", "trem", "flaps"), mk("Rudder", "trava", "rudder")];
+  defs = moveArticulation(defs, "trem", "porta", "inside");
+  defs = moveArticulation(defs, "trava", "trem", "inside");
+  assert.deepEqual(defs.map((d) => d.id), ["porta", "trem", "trava"]);
+  assert.ok(defs.every((d) => d.channel === "gear"), "mesmo movimento = mesmo canal da raiz");
+  const ranges = defs.map((d) => [d.rangeStart, d.rangeEnd]);
+  assert.ok(Math.abs((ranges[0][1] ?? 0) - 1 / 3) < 1e-9);
+  assert.ok(Math.abs((ranges[1][0] ?? 0) - 1 / 3) < 1e-9 && Math.abs((ranges[1][1] ?? 0) - 2 / 3) < 1e-9);
+  assert.deepEqual(ranges[2], [2 / 3, 1]);
+  // sair da árvore: curso inteiro de volta e o resto redistribui
+  defs = moveArticulation(defs, "trava", "porta", "after");
+  const trava = defs.find((d) => d.id === "trava")!;
+  assert.equal(trava.parentId ?? null, null);
+  assert.deepEqual([trava.rangeStart, trava.rangeEnd], [0, 1]);
+  const porta = defs.find((d) => d.id === "porta")!;
+  const trem = defs.find((d) => d.id === "trem")!;
+  assert.deepEqual([porta.rangeStart, porta.rangeEnd], [0, 0.5]);
+  assert.deepEqual([trem.rangeStart, trem.rangeEnd], [0.5, 1]);
+});

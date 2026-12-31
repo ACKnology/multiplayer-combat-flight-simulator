@@ -14,22 +14,25 @@
  * Nenhuma física nova: apenas calibração visual, usando o MESMO
  * `ArticulationEngine` consumido pela camada visual da simulação.
  */
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import FilterableSelect from "./FilterableSelect";
 import type * as THREE from "three";
 import {
   Play, Square, Pause, RotateCcw, Repeat, Plus, Trash2, SlidersHorizontal,
-  Save, CirclePlay, LocateFixed, ChevronDown, ChevronRight, Wand2, Cpu, Layers3, Gauge,
+  Save, CirclePlay, LocateFixed, ChevronDown, ChevronRight, Wand2, Cpu, Layers3, Gauge, GripVertical,
 } from "lucide-react";
 import {
   LAB_GROUPS, STATE_CHANNELS, TEST_COMMANDS, presetArticulations, suggestArticulations,
-  articulationRange, travelToCmd,
+  articulationRange, travelToCmd, moveArticulation, applyTreeCourse,
   type ArticulationDef, type ArticulationEngine, type LabChannel, type LabConfig, type VehicleType,
 } from "@/lib/aircraft/articulation";
 import {
   REST_LABEL, ACTION_LABEL, calibrationFromPoses, calibrationFromRest,
   posesFromDef, cmdStart, cmdEnd, isBipolar,
 } from "@/lib/aircraft/poseCalibration";
+import {
+  flattenTree, moveTreeItemBy, removeTreeItem, subtreeIds, treeRootId, type DropZone,
+} from "@/lib/aircraft/elementTree";
 
 interface Props {
   lab: ArticulationDef[];
@@ -126,10 +129,61 @@ export default function AnimationLab(p: Props) {
   }, [p.focusArt?.id, p.focusArt?.nonce]);
 
   const flatNodes = useMemo(() => p.nodes, [p.nodes]);
+  // árvore de elementos: arrastar pelo handlezinho reordena; soltar SOBRE
+  // outro agrupa (mesmo movimento, curso 0–100% dividido pela árvore)
+  const [dragArtId, setDragArtId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<{ id: string; zone: DropZone } | null>(null);
+  const [collapsedTree, setCollapsedTree] = useState<Set<string>>(new Set());
   const patch = (id: string, o: Partial<ArticulationDef>) => {
+    // trocar o canal de um elemento da árvore troca o movimento inteiro
+    if (o.channel) {
+      const root = treeRootId(p.lab, id);
+      const members = new Set(subtreeIds(p.lab, root));
+      if (members.size > 1) {
+        p.onChange(applyTreeCourse(
+          p.lab.map((d) => (d.id === root ? { ...d, channel: o.channel } : d)), root));
+        return;
+      }
+    }
     p.onChange(p.lab.map((d) => (d.id === id ? { ...d, ...o } : d)));
   };
-  const remove = (id: string) => p.onChange(p.lab.filter((d) => d.id !== id));
+  const remove = (id: string) => {
+    // filhos são promovidos ao pai; a árvore que ficou redistribui o curso
+    const root = treeRootId(p.lab, id);
+    let next = removeTreeItem(p.lab, id);
+    if (root !== id && next.some((d) => d.id === root)) next = applyTreeCourse(next, root);
+    p.onChange(next);
+  };
+  const dropZoneOf = (e: ReactDragEvent<HTMLDivElement>): DropZone => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const y = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+    return y < 0.25 ? "before" : y > 0.75 ? "after" : "inside";
+  };
+  const dropArt = (targetId: string, zone: DropZone) => {
+    const dragId = dragArtId;
+    setDragArtId(null);
+    setDropHint(null);
+    if (!dragId || dragId === targetId) return;
+    const drag = p.lab.find((d) => d.id === dragId);
+    const target = p.lab.find((d) => d.id === targetId);
+    p.onChange(moveArticulation(p.lab, dragId, targetId, zone));
+    if (drag && target) {
+      p.onMessage(zone === "inside"
+        ? `${drag.label} agrupado na árvore de ${target.label}: mesmo movimento (${CH_LABEL[target.channel]}), curso 0–100% dividido entre os elementos da árvore na ordem dela. Salve a sessão/catálogo para valer no voo; entrou no histórico.`
+        : `${drag.label} reordenado ${zone === "before" ? "antes de" : "depois de"} ${target.label}. A ordem fica salva na sessão/catálogo e no histórico.`);
+    }
+  };
+  const dropArtUngroup = (d: ArticulationDef) => {
+    if (!d.parentId) return;
+    p.onChange(moveArticulation(p.lab, d.id, d.parentId, "after"));
+    p.onMessage(`${d.label} saiu do grupo. A árvore que ficou redistribuiu o curso 0–100%; ${d.label} voltou ao curso inteiro.`);
+  };
+  const moveArtByKey = (id: string, dir: -1 | 1) => {
+    const root = treeRootId(p.lab, id);
+    let next = moveTreeItemBy(p.lab, id, dir);
+    if (subtreeIds(next, root).length > 1) next = applyTreeCourse(next, root);
+    p.onChange(next);
+  };
   const addCustom = () => {
     const d: ArticulationDef = {
       id: `art-manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, label: "Nova articulação", channel: "custom",
@@ -518,14 +572,69 @@ export default function AnimationLab(p: Props) {
         </div>
       )}
 
+      {p.lab.length > 1 && (
+        <p className="mb-1.5 text-[8px] leading-3 text-slate-500">
+          Arraste pelo <b className="text-slate-300">handlezinho ⠿</b> para cima/baixo para reordenar (semelhantes juntos).
+          Solte <b className="text-emerald-300">sobre</b> outro elemento para agrupar em <b className="text-emerald-300">árvore</b>:
+          mesmo movimento, e o curso 0–100% do keyframe é dividido entre os elementos da árvore, na ordem dela.
+          Alt+↑/↓ no handle também reordena. Ordem e agrupamento salvam na sessão/catálogo e entram no histórico.
+        </p>
+      )}
       <div className="space-y-1.5">
-        {p.lab.map((d) => {
+        {(() => {
+          const flat = flattenTree(p.lab);
+          const rows: typeof flat = [];
+          let hideBelow = Infinity;
+          for (const f of flat) {
+            if (f.depth > hideBelow) continue;
+            hideBelow = Infinity;
+            rows.push(f);
+            if (collapsedTree.has(f.item.id)) hideBelow = f.depth;
+          }
+          return rows;
+        })().map(({ item: d, depth, hasChildren }) => {
           const open = openIds.has(d.id);
           const manual = manualVals[d.id];
           const node = flatNodes.find((n) => n.uuid === d.object);
+          const treeSize = subtreeIds(p.lab, d.id).length;
+          const hint = dropHint?.id === d.id && dragArtId && dragArtId !== d.id ? dropHint.zone : null;
           return (
-            <div key={d.id} id={`insp-art-${d.id}`} className={`rounded-md border transition ${p.focusArt?.id === d.id ? "border-amber-300 ring-2 ring-amber-400/60" : open ? "border-emerald-500/50 bg-emerald-500/5" : "border-slate-800 bg-slate-950/50"}`}>
+            <div key={d.id} id={`insp-art-${d.id}`}
+              style={{ marginLeft: depth * 16 }}
+              onDragOver={(e) => { if (dragArtId && dragArtId !== d.id) { e.preventDefault(); e.dataTransfer.dropEffect = "move"; setDropHint({ id: d.id, zone: dropZoneOf(e) }); } }}
+              onDragLeave={() => setDropHint((h) => (h?.id === d.id ? null : h))}
+              onDrop={(e) => { e.preventDefault(); dropArt(d.id, dropZoneOf(e)); }}
+              className={`rounded-md border transition ${depth > 0 ? "border-l-2 border-l-emerald-700/70" : ""} ${hint === "inside" ? "border-emerald-300 bg-emerald-500/15 ring-2 ring-emerald-400/60" : hint === "before" ? "border-t-2 border-t-amber-300 border-slate-800 bg-slate-950/50" : hint === "after" ? "border-b-2 border-b-amber-300 border-slate-800 bg-slate-950/50" : p.focusArt?.id === d.id ? "border-amber-300 ring-2 ring-amber-400/60" : open ? "border-emerald-500/50 bg-emerald-500/5" : "border-slate-800 bg-slate-950/50"} ${dragArtId === d.id ? "opacity-50" : ""}`}>
               <div className="flex items-center gap-1 px-2 py-1.5">
+                <span
+                  draggable
+                  role="button" tabIndex={0}
+                  aria-label={`Arrastar ${d.label} para reordenar ou agrupar em árvore`}
+                  title="Arraste para cima/baixo para reordenar · solte SOBRE outro elemento para agrupar em árvore (mesmo movimento) · Alt+↑/↓ reordena pelo teclado"
+                  onDragStart={(e) => { setDragArtId(d.id); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", d.id); }}
+                  onDragEnd={() => { setDragArtId(null); setDropHint(null); }}
+                  onKeyDown={(e) => {
+                    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                      e.preventDefault();
+                      moveArtByKey(d.id, e.key === "ArrowUp" ? -1 : 1);
+                    }
+                  }}
+                  className="shrink-0 cursor-grab touch-none rounded px-0.5 py-1 text-slate-500 hover:bg-slate-800 hover:text-amber-300 active:cursor-grabbing"
+                ><GripVertical size={12} /></span>
+                {hasChildren && (
+                  <button
+                    onClick={() => setCollapsedTree((s) => { const n = new Set(s); if (n.has(d.id)) n.delete(d.id); else n.add(d.id); return n; })}
+                    className="shrink-0 rounded bg-emerald-900/50 px-1 font-mono text-[8px] font-bold text-emerald-300 hover:bg-emerald-800/60"
+                    title={collapsedTree.has(d.id) ? "Mostrar os elementos da árvore" : "Esconder os elementos da árvore"}
+                  >{collapsedTree.has(d.id) ? "▸" : "▾"} árvore · {treeSize}</button>
+                )}
+                {depth > 0 && (
+                  <button
+                    onClick={() => { if (d.parentId) dropArtUngroup(d); }}
+                    className="shrink-0 rounded border border-slate-700 px-1 py-0.5 font-mono text-[8px] font-bold text-slate-400 hover:border-amber-400 hover:text-amber-300"
+                    title="Tirar do grupo (vira elemento solto; a árvore que ficou redistribui o curso 0–100%)"
+                  >⤴ desagrupar</button>
+                )}
                 <button onClick={() => togg(d.id)} className="text-slate-500 hover:text-slate-200">{open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}</button>
                 <button onClick={() => patch(d.id, { enabled: !d.enabled })} title={d.enabled ? "Desativar" : "Ativar"}
                   className={`h-2.5 w-2.5 shrink-0 rounded-full ${d.enabled ? "bg-emerald-400" : "bg-slate-600"}`} />
@@ -711,6 +820,24 @@ export default function AnimationLab(p: Props) {
                       </div>
                       <p className="mt-1 text-[8px] leading-3 text-slate-600">Vários intervalos no mesmo nó, numa animação só: cada ponto é curso do comando (%) → ângulo (°), interpolando entre eles. Ex.: porta do trem fechada–aberta–fechada–aberta–fechada no curso do trem. Vale no SIMPLES e no CLÁSSICO e entra no histórico/salvamento.</p>
                     </div>
+                    {(() => {
+                      const root = treeRootId(p.lab, d.id);
+                      const members = subtreeIds(p.lab, root);
+                      if (members.length <= 1) return null;
+                      const pos = members.indexOf(d.id) + 1;
+                      return (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded border border-emerald-800/60 bg-emerald-950/30 px-1.5 py-1">
+                          <span className="font-mono text-[8px] text-emerald-300">
+                            🌳 elemento {pos} de {members.length} da árvore · fatia {fmt(articulationRange(d).start * 100)}–{fmt(articulationRange(d).end * 100)}% do curso
+                          </span>
+                          <button
+                            onClick={() => { p.onChange(applyTreeCourse(p.lab, root)); p.onMessage(`Curso 0–100% redistribuído entre os ${members.length} elementos da árvore, na ordem dela.`); }}
+                            className="rounded border border-emerald-700 px-1.5 py-0.5 text-[8px] font-bold text-emerald-300 hover:border-emerald-400"
+                            title="Dividir o curso inteiro (0–100%) em fatias iguais e sequenciais entre os elementos da árvore, na ordem dela"
+                          >REDISTRIBUIR 100% PELA ÁRVORE</button>
+                        </div>
+                      );
+                    })()}
                     <p className="mt-1 text-[8px] leading-3 text-slate-600">Este elemento só se move entre início e fim do curso do comando (ex.: portas 0–40%, trem 40–75%, trava 75–100%). 0–100% = curso inteiro, como antes. O MESMO objeto pode ter duas articulações (ADICIONAR, mesmo nó e canal): uma na faixa inicial e outra na final, cada uma com sua pose — os movimentos compõem e interpolam dentro de cada faixa.{calibs[d.id] ? " Durante a calibração por poses a faixa fica em 0–100% e volta à anterior ao aplicar/cancelar — ajuste a faixa fora da calibração." : ""}</p>
                   </div>
 

@@ -16,6 +16,10 @@
  */
 import * as THREE from "three";
 import { sanitizeSeparations, type SeparationDef } from "./separationDef";
+import {
+  distributeCourseRanges, moveTreeItem, normalizeTreeOrder, sanitizeTree,
+  subtreeIds, treeRootId, type DropZone,
+} from "./elementTree";
 
 export type { SeparationDef };
 
@@ -96,6 +100,14 @@ export interface ArticulationDef {
    * Presente (≥2 pontos), manda no ângulo (neutro/ganho viram referência).
    */
   keyframes?: { at: number; value: number }[];
+  /**
+   * Agrupamento em árvore no Laboratório: id da articulação-pai na mesma
+   * lista (arrastar sobre outra agrupa). A ORDEM é a ordem do array.
+   * Elementos da mesma árvore fazem parte do mesmo movimento: mesmo canal
+   * e o curso 0–100% distribuído em fatias sequenciais entre eles
+   * (ver applyTreeCourse). Ausente/null = raiz (configs antigas).
+   */
+  parentId?: string | null;
   confidence?: number;
   source?: "alias" | "manual" | "preset";
 }
@@ -323,6 +335,53 @@ export function keyframeValue(d: Pick<ArticulationDef, "keyframes">, t: number):
     }
   }
   return pts[pts.length - 1].value;
+}
+
+
+/**
+ * Movimento agrupado em árvore: todos os elementos da árvore do `rootId`
+ * passam ao canal da raiz e o curso inteiro (0–100%) é distribuído em
+ * fatias sequenciais na ordem da árvore — 100% do keyframe/curso é a soma
+ * dos elementos dela (ex.: porta 0–33%, trem 33–66%, trava 66–100%).
+ * A trilha de keyframes de cada um continua valendo dentro da sua fatia.
+ */
+export function applyTreeCourse(defs: ArticulationDef[], rootId: string): ArticulationDef[] {
+  const flat = normalizeTreeOrder(defs);
+  const root = flat.find((d) => d.id === rootId);
+  if (!root) return flat;
+  const members = subtreeIds(flat, rootId);
+  if (members.length <= 1) {
+    return flat.map((d) => (d.id === rootId ? { ...d, rangeStart: 0, rangeEnd: 1 } : d));
+  }
+  const ranges = distributeCourseRanges(members);
+  const memberSet = new Set(members);
+  return flat.map((d) => (memberSet.has(d.id)
+    ? { ...d, channel: root.channel, ...ranges.get(d.id) }
+    : d));
+}
+
+/**
+ * Arrastar uma articulação: antes/depois reordena entre irmãos; DENTRO de
+ * outra agrupa em árvore (mesmo movimento) e redistribui o curso 0–100%
+ * pelos elementos da árvore resultante. Sair de uma árvore redistribui a
+ * que ficou e devolve o curso inteiro ao elemento que saiu (se virar raiz
+ * sozinho).
+ */
+export function moveArticulation(
+  defs: ArticulationDef[], dragId: string, targetId: string, zone: DropZone,
+): ArticulationDef[] {
+  const before = normalizeTreeOrder(defs);
+  const oldRoot = treeRootId(before, dragId);
+  let next = moveTreeItem(before, dragId, targetId, zone);
+  const newRoot = treeRootId(next, dragId);
+  if (oldRoot !== newRoot && before.some((d) => d.id === oldRoot)) {
+    next = applyTreeCourse(next, oldRoot);
+  }
+  if (subtreeIds(next, newRoot).length > 1) next = applyTreeCourse(next, newRoot);
+  else if (newRoot === dragId && oldRoot !== dragId) {
+    next = next.map((d) => (d.id === dragId ? { ...d, rangeStart: 0, rangeEnd: 1 } : d));
+  }
+  return next;
 }
 
 /** comando do canal → curso 0..1 do acionamento */
@@ -738,7 +797,9 @@ function parseLabConfig(raw: string | null): LabConfig | null {
   if (!raw) return null;
   try {
     const c = JSON.parse(raw) as LabConfig;
-    return c.version === 1 && Array.isArray(c.articulations) ? { ...c, separations: sanitizeSeparations(c.separations) } : null;
+    return c.version === 1 && Array.isArray(c.articulations)
+      ? { ...c, articulations: normalizeTreeOrder(sanitizeTree(c.articulations)), separations: sanitizeSeparations(c.separations) }
+      : null;
   } catch { return null; }
 }
 const sameLabConfig = (a: LabConfig, b: LabConfig) =>

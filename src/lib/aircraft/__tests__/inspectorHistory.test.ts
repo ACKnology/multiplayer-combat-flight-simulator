@@ -46,3 +46,18 @@ test("fallback local guarda e relê por modelo", () => {
   assert.equal(list[0].description, "cortou mesh");
   assert.equal(loadLocalHistory(`${key}-outro`).length, 0);
 });
+
+test("describeSnapshotDiff nomeia ordem/agrupamento em árvore", () => {
+  const prev = {
+    lab: { articulations: [{ id: "porta" }, { id: "trem" }], separations: [] },
+    lights: [{ id: "nav-esq" }, { id: "beacon" }, { id: "nav-dir" }],
+  };
+  const grouped = {
+    lab: { articulations: [{ id: "porta" }, { id: "trem", parentId: "porta", rangeStart: 0.5, rangeEnd: 1 }], separations: [] },
+    lights: [{ id: "nav-esq" }, { id: "nav-dir" }, { id: "beacon" }],
+  };
+  const desc = describeSnapshotDiff(prev, grouped)!;
+  assert.match(desc, /Ordem\/agrupamento em árvore: articulações, luzes/);
+  assert.match(desc, /curso 0–100% redistribuído pela árvore/);
+  assert.doesNotMatch(desc, /Luzes ajustado/);
+});
