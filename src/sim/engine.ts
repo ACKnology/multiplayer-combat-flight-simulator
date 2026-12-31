@@ -5296,6 +5296,7 @@ export class FlightEngine {
         flowDir: dropFlowDir(spd), flowSpeed01: dropFlowSpeed01(spd),
         aspect: this.camera.aspect,
         visible: this.cameraMode === "cockpit" && !this.followHex,
+        headYaw: this.head.yaw, headPitch: this.head.pitch,
       });
     }
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
