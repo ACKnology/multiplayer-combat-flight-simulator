@@ -6,8 +6,9 @@
  * B. Articulações procedurais: objeto, pai, pivô (auto/manual + centro visível),
  *    eixo, sentido, neutro, mín/máx, atuação, ganho, escala, slider, posições
  *    predefinidas, testes individuais/combinados, presets e persistência.
- * C. Modo SIMPLES (calibração por poses): girar a peça e marcar as poses
- *    extremas com nomes do canal (BAIXADO/RECOLHIDO…); neutro/mín/máx/
+ * C. Modo SIMPLES (calibração por poses): a pose em que o modelo abre é o
+ *    REPOUSO; girar a peça e marcar o ACIONADO (vocabulário genérico,
+ *    qualquer veículo); neutro/mín/máx/
  *    ganho/invertido são calculados por poseCalibration.ts. O modo
  *    CLÁSSICO mantém os campos numéricos de sempre, intactos.
  * Nenhuma física nova: apenas calibração visual, usando o MESMO
@@ -23,10 +24,11 @@ import {
 import {
   LAB_GROUPS, STATE_CHANNELS, TEST_COMMANDS, presetArticulations, suggestArticulations,
   articulationRange, travelToCmd,
-  type ArticulationDef, type ArticulationEngine, type LabChannel, type LabConfig,
+  type ArticulationDef, type ArticulationEngine, type LabChannel, type LabConfig, type VehicleType,
 } from "@/lib/aircraft/articulation";
 import {
-  POSE_LABELS, calibrationFromPoses, posesFromDef, cmdStart, cmdEnd,
+  REST_LABEL, ACTION_LABEL, calibrationFromPoses, calibrationFromRest,
+  posesFromDef, cmdStart, cmdEnd, isBipolar,
 } from "@/lib/aircraft/poseCalibration";
 
 interface Props {
@@ -48,6 +50,9 @@ interface Props {
   setShowPivots: (v: boolean) => void;
   preset: LabConfig["preset"];
   setPreset: (p: LabConfig["preset"]) => void;
+  /** tipo de veículo (generalismo); ausente = aeronave */
+  vehicleType?: VehicleType;
+  setVehicleType?: (v: VehicleType) => void;
   getModel: () => THREE.Object3D | null;
   onSave: (useInSim: boolean) => void;
   onMessage: (s: string) => void;
@@ -60,6 +65,7 @@ const CH_LABEL: Record<LabChannel, string> = {
   aileron: "Aileron", elevator: "Profundor", rudder: "Leme", flaps: "Flaps", spoiler: "Spoiler",
   gear: "Trem (geral/portas)", gearNose: "Trem bequilha", gearLeft: "Trem principal esq.", gearRight: "Trem principal dir.", throttle: "Potência", afterburner: "Pós-combustão", propeller: "Motor/Hélice",
   reverser: "Reverso", canopy: "Canopy", doors: "Portas", brake: "Freio", custom: "Independente",
+  steering: "Direção", wheel: "Roda (giro)", hood: "Capô",
 };
 
 const inputCls = "w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-emerald-500";
@@ -84,7 +90,7 @@ interface CalibState {
   angleDeg: number;
   startDeg: number | null;
   endDeg: number | null;
-  /** qual pose é a pose de repouso do modelo (marcada em 0°) */
+  /** REPOUSO (0°) corresponde ao comando inicial ou ao final */
   restPose: "start" | "end" | null;
 }
 
@@ -135,12 +141,14 @@ export default function AnimationLab(p: Props) {
     setOpenIds((s) => new Set(s).add(d.id));
   };
 
-  const applyPreset = (key: "fighter" | "airliner" | "propeller") => {
+  const vehicleType: VehicleType = p.vehicleType ?? "aircraft";
+  const applyPreset = (key: "fighter" | "airliner" | "propeller" | "car" | "generic") => {
     const model = p.getModel();
     if (!model) return p.onMessage("Carregue um modelo antes de aplicar o preset.");
     p.onChange(presetArticulations(model, key));
     p.setPreset(key);
-    p.onMessage(`Preset ${key === "fighter" ? "jato militar" : key === "airliner" ? "jato civil" : "hélice"} aplicado — revise cada articulação.`);
+    const names = { fighter: "jato militar", airliner: "jato civil", propeller: "hélice", car: "carro", generic: "genérico" } as const;
+    p.onMessage(`Preset ${names[key]} aplicado — revise cada articulação.`);
   };
   const autoDetect = () => {
     const model = p.getModel();
@@ -210,11 +218,14 @@ export default function AnimationLab(p: Props) {
     if (!c) return;
     if (apply && c.startDeg !== null && c.endDeg !== null) {
       patch(d.id, {
-        ...calibrationFromPoses(d.channel, c.startDeg, c.endDeg),
+        ...(isBipolar(d.channel) || !c.restPose
+          ? calibrationFromPoses(d.channel, c.startDeg, c.endDeg)
+          : calibrationFromRest(d.channel, c.restPose, c.restPose === "start" ? c.endDeg : c.startDeg)),
         slew: c.backup.slew, rangeStart: c.backup.rangeStart, rangeEnd: c.backup.rangeEnd,
       });
-      const [a, b] = POSE_LABELS[d.channel];
-      p.onMessage(`${d.label}: calibrado por poses (${a} ${fmt(c.startDeg)}° · ${b} ${fmt(c.endDeg)}°). Confira com as prévias e salve a sessão.`);
+      p.onMessage(isBipolar(d.channel)
+        ? `${d.label}: calibrado por poses (${REST_LABEL} no centro · ${ACTION_LABEL} − ${fmt(c.startDeg)}° · ${ACTION_LABEL} + ${fmt(c.endDeg)}°). Confira com as prévias e salve a sessão.`
+        : `${d.label}: calibrado por poses (${REST_LABEL} 0° · ${ACTION_LABEL} ${fmt(c.restPose === "start" ? c.endDeg : c.startDeg)}°). Confira com as prévias e salve a sessão.`);
     } else {
       patch(d.id, {
         neutral: c.backup.neutral, min: c.backup.min, max: c.backup.max,
@@ -268,30 +279,37 @@ export default function AnimationLab(p: Props) {
     });
 
   // ---------------- painel do modo simples (calibração por poses) ----------------
+  // Vocabulário genérico (generalismo): REPOUSO = pose padrão do modelo, a
+  // que aparece quando abre (0°); ACIONADO = posição até onde a peça se move.
   const renderSimple = (d: ArticulationDef) => {
-    const [startLabel, endLabel] = POSE_LABELS[d.channel];
     const c = calibs[d.id];
     const manual = manualVals[d.id];
-    if (d.translate || d.channel === "propeller") {
+    const bipolar = isBipolar(d.channel);
+    if (d.translate || d.channel === "propeller" || d.channel === "wheel") {
       return (
         <div className="rounded border border-slate-800 bg-slate-950/60 p-2 text-[9px] leading-4 text-slate-500">
           {d.translate
             ? "Esta articulação usa translação linear — calibre no modo CLÁSSICO."
-            : "Hélice gira continuamente — não tem poses extremas; use o modo CLÁSSICO."}
+            : "Gira continuamente — não tem pose de repouso/acionado; use o modo CLÁSSICO."}
         </div>
       );
     }
     if (!c) {
       const [a, b] = posesFromDef(d);
+      // qual extremo é o repouso (0°), se algum for
+      const restAt = a === 0 ? "start" : b === 0 ? "end" : null;
+      const labelFor = (which: "start" | "end") =>
+        bipolar ? `${ACTION_LABEL} ${which === "start" ? "−" : "+"}`
+        : restAt === which ? REST_LABEL : restAt ? ACTION_LABEL : which === "start" ? "COMANDO INICIAL" : "COMANDO FINAL";
       return (
         <div className="space-y-1.5 rounded border border-emerald-800/50 bg-slate-950/60 p-2">
           <div className="flex items-center justify-between font-mono text-[9px]">
             <span className="text-emerald-300">POSES ATUAIS</span>
-            <span className="text-slate-400">{startLabel} {fmt(a)}° · {endLabel} {fmt(b)}°</span>
+            <span className="text-slate-400">{labelFor("start")} {fmt(a)}° · {labelFor("end")} {fmt(b)}°</span>
           </div>
           <div className="grid grid-cols-2 gap-1">
-            <button onClick={() => setManual(d, cmdStart(d.channel))} className={btn}>PRÉVIA: {startLabel}</button>
-            <button onClick={() => setManual(d, cmdEnd(d.channel))} className={btn}>PRÉVIA: {endLabel}</button>
+            <button onClick={() => setManual(d, cmdStart(d.channel))} className={btn}>PRÉVIA: {labelFor("start")}</button>
+            <button onClick={() => setManual(d, cmdEnd(d.channel))} className={btn}>PRÉVIA: {labelFor("end")}</button>
           </div>
           {manual !== undefined && (
             <button onClick={() => clearManual(d)} className={`${btn} w-full`}>VOLTAR AO COMANDO</button>
@@ -300,45 +318,63 @@ export default function AnimationLab(p: Props) {
             CALIBRAR POR POSES
           </button>
           <p className="text-[8px] leading-3 text-slate-600">
-            Graus relativos à pose em que o modelo foi autorado no GLB (repouso = 0°).
+            {REST_LABEL} é a pose em que o modelo abre ({REST_LABEL} = 0°); {ACTION_LABEL} é até onde a peça se move.
           </p>
         </div>
       );
     }
     const bothMarked = c.startDeg !== null && c.endDeg !== null;
     const samePose = bothMarked && c.startDeg === c.endDeg;
+    const actionDeg = c.restPose === "start" ? c.endDeg : c.restPose === "end" ? c.startDeg : null;
     return (
       <div className="space-y-2 rounded border border-amber-500/50 bg-amber-500/5 p-2">
-        <div>
-          <div className="mb-1 text-[9px] font-bold tracking-wide text-amber-200">
-            1 · A POSE ATUAL DO MODELO (sem girar) É:
+        {bipolar ? (
+          <p className="text-[9px] leading-4 text-amber-200">
+            1 · A POSE ATUAL DO MODELO É O {REST_LABEL} (centro, sem girar). Gire para cada lado e marque os dois {ACTION_LABEL}S.
+          </p>
+        ) : (
+          <div>
+            <div className="mb-1 text-[9px] font-bold tracking-wide text-amber-200">
+              1 · A POSE ATUAL DO MODELO É O {REST_LABEL}. ELA CORRESPONDE AO COMANDO:
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              <button onClick={() => markRestPose(d, "start")} className={`${btn} ${c.restPose === "start" ? activeBtn : ""}`}>{REST_LABEL} = INICIAL</button>
+              <button onClick={() => markRestPose(d, "end")} className={`${btn} ${c.restPose === "end" ? activeBtn : ""}`}>{REST_LABEL} = FINAL</button>
+            </div>
+            <p className="mt-1 text-[8px] leading-3 text-slate-500">
+              Ex.: trem que nasce baixado e abre baixado no simulador → {REST_LABEL} = FINAL. Porta que abre fechada → {REST_LABEL} = INICIAL.
+            </p>
           </div>
-          <div className="grid grid-cols-2 gap-1">
-            <button onClick={() => markRestPose(d, "start")} className={`${btn} ${c.restPose === "start" ? activeBtn : ""}`}>{startLabel}</button>
-            <button onClick={() => markRestPose(d, "end")} className={`${btn} ${c.restPose === "end" ? activeBtn : ""}`}>{endLabel}</button>
-          </div>
-        </div>
+        )}
         <div>
           <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
-            <span className="font-bold tracking-wide text-amber-200">2 · GIRE A PEÇA ATÉ A OUTRA POSE</span>
+            <span className="font-bold tracking-wide text-amber-200">2 · GIRE A PEÇA ATÉ O {ACTION_LABEL}</span>
             <span className="text-amber-300">{fmt(c.angleDeg)}°</span>
           </div>
           <input type="range" min={-180} max={180} step={1} value={c.angleDeg}
             onChange={(e) => moveCalib(d, Number(e.target.value))}
             className="w-full accent-amber-400" aria-label={`Girar ${d.label} em graus`} />
-          <div className="grid grid-cols-2 gap-1">
-            <button onClick={() => markPose(d, "start")} className={`${btn} ${c.startDeg !== null ? activeBtn : ""}`}>
-              MARCAR COMO {startLabel}{c.startDeg !== null ? ` (${fmt(c.startDeg)}°)` : ""}
+          {bipolar ? (
+            <div className="grid grid-cols-2 gap-1">
+              <button onClick={() => markPose(d, "start")} className={`${btn} ${c.startDeg !== null ? activeBtn : ""}`}>
+                MARCAR COMO {ACTION_LABEL} −{c.startDeg !== null ? ` (${fmt(c.startDeg)}°)` : ""}
+              </button>
+              <button onClick={() => markPose(d, "end")} className={`${btn} ${c.endDeg !== null ? activeBtn : ""}`}>
+                MARCAR COMO {ACTION_LABEL} +{c.endDeg !== null ? ` (${fmt(c.endDeg)}°)` : ""}
+              </button>
+            </div>
+          ) : (
+            <button disabled={!c.restPose}
+              onClick={() => c.restPose && markPose(d, c.restPose === "start" ? "end" : "start")}
+              className={`${btn} w-full ${actionDeg !== null ? activeBtn : ""} ${!c.restPose ? "opacity-40" : ""}`}>
+              MARCAR COMO {ACTION_LABEL}{actionDeg !== null ? ` (${fmt(actionDeg)}°)` : ""}
             </button>
-            <button onClick={() => markPose(d, "end")} className={`${btn} ${c.endDeg !== null ? activeBtn : ""}`}>
-              MARCAR COMO {endLabel}{c.endDeg !== null ? ` (${fmt(c.endDeg)}°)` : ""}
-            </button>
-          </div>
+          )}
         </div>
         {bothMarked && (
           <div className="grid grid-cols-2 gap-1">
-            <button onClick={() => moveCalib(d, c.startDeg ?? 0)} className={btn}>PRÉVIA: {startLabel}</button>
-            <button onClick={() => moveCalib(d, c.endDeg ?? 0)} className={btn}>PRÉVIA: {endLabel}</button>
+            <button onClick={() => moveCalib(d, bipolar ? (c.startDeg ?? 0) : 0)} className={btn}>PRÉVIA: {bipolar ? `${ACTION_LABEL} −` : REST_LABEL}</button>
+            <button onClick={() => moveCalib(d, bipolar ? (c.endDeg ?? 0) : (actionDeg ?? 0))} className={btn}>PRÉVIA: {bipolar ? `${ACTION_LABEL} +` : ACTION_LABEL}</button>
           </div>
         )}
         {samePose && (
@@ -419,11 +455,28 @@ export default function AnimationLab(p: Props) {
           className={`${btn} ${labMode === "classico" ? activeBtn : ""}`}>CLÁSSICO · NÚMEROS</button>
       </div>
 
-      {/* presets */}
+      {/* tipo de veículo (generalismo): o Inspector não presume só aeronave */}
+      <div className="mb-2 grid grid-cols-3 gap-1" role="tablist" aria-label="Tipo de veículo">
+        {([["aircraft", "✈ AERONAVE"], ["car", "🚗 CARRO"], ["generic", "◆ GENÉRICO"]] as [VehicleType, string][]).map(([v, label]) => (
+          <button key={v} role="tab" aria-selected={vehicleType === v}
+            onClick={() => { p.setVehicleType?.(v); if (v === "car") setCourseChannel("steering"); }}
+            className={`${btn} ${vehicleType === v ? activeBtn : ""}`}>{label}</button>
+        ))}
+      </div>
+
+      {/* presets do tipo de veículo */}
       <div className="mb-2 grid grid-cols-2 gap-1">
-        <button onClick={() => applyPreset("fighter")} className={`${btn} ${p.preset === "fighter" ? activeBtn : ""}`}>✈ JATO MILITAR</button>
-        <button onClick={() => applyPreset("airliner")} className={`${btn} ${p.preset === "airliner" ? activeBtn : ""}`}>🛫 JATO CIVIL</button>
-        <button onClick={() => applyPreset("propeller")} className={`${btn} ${p.preset === "propeller" ? activeBtn : ""}`}>🌀 A HÉLICE</button>
+        {vehicleType === "aircraft" && (<>
+          <button onClick={() => applyPreset("fighter")} className={`${btn} ${p.preset === "fighter" ? activeBtn : ""}`}>✈ JATO MILITAR</button>
+          <button onClick={() => applyPreset("airliner")} className={`${btn} ${p.preset === "airliner" ? activeBtn : ""}`}>🛫 JATO CIVIL</button>
+          <button onClick={() => applyPreset("propeller")} className={`${btn} ${p.preset === "propeller" ? activeBtn : ""}`}>🌀 A HÉLICE</button>
+        </>)}
+        {vehicleType === "car" && (
+          <button onClick={() => applyPreset("car")} className={`${btn} ${p.preset === "car" ? activeBtn : ""}`}>🚗 CARRO (rodas/direção/portas/capô)</button>
+        )}
+        {vehicleType === "generic" && (
+          <button onClick={() => applyPreset("generic")} className={`${btn} ${p.preset === "generic" ? activeBtn : ""}`}>◆ GENÉRICO (portas/rodas)</button>
+        )}
         <button onClick={autoDetect} className={btn}><Wand2 size={11} /> AUTO-DETECTAR</button>
       </div>
       <div className="mb-2 flex flex-wrap gap-1">

@@ -20,7 +20,12 @@ export type LabChannel =
   | "aileron" | "elevator" | "rudder" | "flaps" | "spoiler" | "gear"
   | "gearNose" | "gearLeft" | "gearRight"
   | "throttle" | "afterburner" | "propeller" | "reverser"
-  | "canopy" | "doors" | "brake" | "custom";
+  | "canopy" | "doors" | "brake" | "custom"
+  // veículos em geral (generalismo do Inspector, 31/12/2026): carro e outros
+  | "steering" | "wheel" | "hood";
+
+/** Tipo de veículo do modelo no Inspector/catálogo. Ausente = "aircraft" (registros antigos). */
+export type VehicleType = "aircraft" | "car" | "generic";
 
 /** Estado normalizado que o motor de voo / laboratório envia. Todos 0..1 salvo aileron/elevator/rudder (-1..1). */
 export interface ArticulationState {
@@ -41,6 +46,12 @@ export interface ArticulationState {
   canopy?: number;
   doors?: number;
   brake?: number;
+  /** direção/esterçamento -1..1 (carro) */
+  steering?: number;
+  /** giro das rodas, rotação acumulada em radianos (carro) */
+  wheel?: number;
+  /** capô 0..1 (carro) */
+  hood?: number;
 }
 
 export interface ArticulationDef {
@@ -115,7 +126,9 @@ export interface LabConfig {
   version: 1;
   aircraftId: string;
   name: string;
-  preset: "none" | "fighter" | "airliner" | "propeller";
+  preset: "none" | "fighter" | "airliner" | "propeller" | "car" | "generic";
+  /** tipo de veículo; ausente em configs antigas = "aircraft" */
+  vehicleType?: VehicleType;
   articulations: ArticulationDef[];
   clip: { idx: number; speed: number; loop: boolean };
   updatedAt: number;
@@ -143,6 +156,15 @@ export const LAB_GROUPS: {
   { key: "gearRight", label: "Trem principal direito", channel: "gearRight", aliases: /^(main[_\-.]?gear[_\-.]?r(ight)?|gear[_\-.]?r|r(ight)[_\-.]?gear)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
   { key: "gear", label: "Trem de pouso", channel: "gear", aliases: /^(gear|landing[_\-.]?gear|trem)$/i, axis: [1, 0, 0], min: 0, max: 90, gain: 90, group: "Trem de pouso" },
   { key: "gearDoor", label: "Portas do trem", channel: "gear", aliases: /^(gear[_\-.]?doors?|doors?[_\-.]?gear|gear[_\-.]?bay)$/i, axis: [1, 0, 0], min: 0, max: 75, gain: 75, group: "Trem de pouso" },
+  { key: "steeringWheel", label: "Volante / direção", channel: "steering", aliases: /^(steering[_\-.]?wheel|steering|volante|direcao)$/i, axis: [0, 0, 1], min: -35, max: 35, gain: 35, group: "Carro" },
+  { key: "wheelFL", label: "Roda dianteira esquerda", channel: "wheel", aliases: /^(wheel[_\-.]?(fl|front[_\-.]?left)|roda[_\-.]?(de|dianteira[_\-.]?esq))$/i, axis: [1, 0, 0], min: 0, max: 360, gain: 1, group: "Carro" },
+  { key: "wheelFR", label: "Roda dianteira direita", channel: "wheel", aliases: /^(wheel[_\-.]?(fr|front[_\-.]?right)|roda[_\-.]?(dd|dianteira[_\-.]?dir))$/i, axis: [1, 0, 0], min: 0, max: 360, gain: 1, group: "Carro" },
+  { key: "wheelRL", label: "Roda traseira esquerda", channel: "wheel", aliases: /^(wheel[_\-.]?(rl|rear[_\-.]?left)|roda[_\-.]?(te|traseira[_\-.]?esq))$/i, axis: [1, 0, 0], min: 0, max: 360, gain: 1, group: "Carro" },
+  { key: "wheelRR", label: "Roda traseira direita", channel: "wheel", aliases: /^(wheel[_\-.]?(rr|rear[_\-.]?right)|roda[_\-.]?(td|traseira[_\-.]?dir))$/i, axis: [1, 0, 0], min: 0, max: 360, gain: 1, group: "Carro" },
+  { key: "carDoorLeft", label: "Porta esquerda (carro)", channel: "doors", aliases: /^(door[_\-.]?(l|left|driver)|porta[_\-.]?(esq|motorista))$/i, axis: [0, 1, 0], min: 0, max: 70, gain: 70, group: "Carro" },
+  { key: "carDoorRight", label: "Porta direita (carro)", channel: "doors", aliases: /^(door[_\-.]?(r|right|passenger)|porta[_\-.]?(dir|passageiro))$/i, axis: [0, 1, 0], min: 0, max: 70, gain: 70, group: "Carro" },
+  { key: "hood", label: "Capô", channel: "hood", aliases: /^(hood|bonnet|capo)$/i, axis: [1, 0, 0], min: 0, max: 55, gain: 55, group: "Carro" },
+  { key: "trunk", label: "Porta-malas", channel: "doors", aliases: /^(trunk|boot|porta[_\-.]?malas|tampa[_\-.]?traseira)$/i, axis: [1, 0, 0], min: 0, max: 70, gain: 70, group: "Carro" },
   { key: "wheel", label: "Rodas", channel: "custom", aliases: /^(wheels?|rodas?|tire|tyre)$/i, axis: [0, 0, 1], min: 0, max: 360, gain: 360, group: "Trem de pouso" },
   { key: "strut", label: "Amortecedores", channel: "custom", aliases: /^(struts?|amort[_\-.]?ecedores?|oleo|shock)$/i, axis: [0, 1, 0], min: 0, max: 10, gain: 10, group: "Trem de pouso" },
   { key: "propeller", label: "Hélice", channel: "propeller", aliases: /^(prop(eller)?|helice|prop[_\-.]?blade|helix)$/i, axis: [0, 0, 1], min: 0, max: 360, gain: 1, group: "Motor" },
@@ -157,7 +179,7 @@ export const LAB_GROUPS: {
 ];
 
 export const STATE_CHANNELS: LabChannel[] = [
-  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft", "gearRight", "throttle", "afterburner", "propeller", "reverser", "canopy", "doors", "brake", "custom",
+  "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft", "gearRight", "throttle", "afterburner", "propeller", "reverser", "canopy", "doors", "brake", "custom", "steering", "wheel", "hood",
 ];
 
 const clamp = THREE.MathUtils.clamp;
@@ -213,13 +235,15 @@ export function suggestArticulations(root: THREE.Object3D): ArticulationDef[] {
 }
 
 /** Presets iniciais — nunca impositivos: geram defs só para os nós encontrados. */
-export const PRESETS: Record<"fighter" | "airliner" | "propeller", string[]> = {
+export const PRESETS: Record<"fighter" | "airliner" | "propeller" | "car" | "generic", string[]> = {
+  car: ["steeringWheel", "wheelFL", "wheelFR", "wheelRL", "wheelRR", "carDoorLeft", "carDoorRight", "hood", "trunk"],
+  generic: ["door", "wheel"],
   fighter: ["aileronLeft", "aileronRight", "elevatorLeft", "elevatorRight", "rudder", "flapLeft", "flapRight", "spoiler", "gearNose", "gearLeft", "gearRight", "gearDoor", "afterburner", "canopy"],
   airliner: ["aileronLeft", "aileronRight", "elevatorLeft", "elevatorRight", "rudder", "flapLeft", "flapRight", "spoiler", "gearNose", "gearLeft", "gearRight", "gearDoor", "reverser", "fan"],
   propeller: ["aileronLeft", "aileronRight", "elevator", "rudder", "flapLeft", "flapRight", "gear", "gearNose", "propeller", "door", "canopy"],
 };
 
-export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "airliner" | "propeller"): ArticulationDef[] {
+export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "airliner" | "propeller" | "car" | "generic"): ArticulationDef[] {
   const keys = PRESETS[preset];
   const out: ArticulationDef[] = [];
   const byKey = new Map(LAB_GROUPS.map((g) => [g.key, g]));
@@ -243,7 +267,7 @@ export function presetArticulations(root: THREE.Object3D, preset: "fighter" | "a
 }
 
 /** canais bipolares (-1..1); os demais são curso 0..1 */
-const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder"];
+const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder", "steering"];
 
 /** faixa de atuação saneada (0..1, fim > início); ausente = curso inteiro */
 export function articulationRange(d: Pick<ArticulationDef, "rangeStart" | "rangeEnd">): { start: number; end: number } {
@@ -616,9 +640,9 @@ export class ArticulationEngine {
     return this.bounds.get(id)?.value ?? 0;
   }
 
-  serialize(aircraftId: string, name: string, clip: LabConfig["clip"], preset: LabConfig["preset"]): LabConfig {
+  serialize(aircraftId: string, name: string, clip: LabConfig["clip"], preset: LabConfig["preset"], vehicleType: VehicleType = "aircraft"): LabConfig {
     return {
-      version: 1, aircraftId, name, preset,
+      version: 1, aircraftId, name, preset, vehicleType,
       articulations: this.defs.map((d) => ({ ...d, manual: null })),
       clip, updatedAt: Date.now(),
     };

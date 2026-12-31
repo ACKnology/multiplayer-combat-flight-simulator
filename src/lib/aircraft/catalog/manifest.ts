@@ -304,7 +304,7 @@ export interface ManifestCockpit {
 }
 
 /** Recorte do LabConfig (PRD 02) embutido no manifesto — mesmo formato, sem paralelo. */
-export type ManifestLab = Pick<LabConfig, "preset" | "articulations" | "clip">;
+export type ManifestLab = Pick<LabConfig, "preset" | "vehicleType" | "articulations" | "clip">;
 
 export interface AircraftAssetManifest {
   schema: typeof MANIFEST_SCHEMA;
@@ -372,7 +372,7 @@ export const MANIFEST_LIMITS = {
 const LAB_CHANNELS: LabChannel[] = [
   "aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft", "gearRight",
   "throttle", "afterburner",
-  "propeller", "reverser", "canopy", "doors", "brake", "custom",
+  "propeller", "reverser", "canopy", "doors", "brake", "custom", "steering", "wheel", "hood",
 ];
 
 // ---------------------------------------------------------------- validador
@@ -634,7 +634,9 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
 
   // lab (LabConfig embutido)
   const labRaw = v.obj(o.lab ?? { preset: "none", articulations: [], clip: { idx: -1, speed: 1, loop: true } }, "lab");
-  const preset = v.oneOf(labRaw?.preset ?? "none", "lab.preset", ["none", "fighter", "airliner", "propeller"] as const) ?? "none";
+  const preset = v.oneOf(labRaw?.preset ?? "none", "lab.preset", ["none", "fighter", "airliner", "propeller", "car", "generic"] as const) ?? "none";
+  // manifesto antigo sem tipo de veículo = aeronave (compatibilidade)
+  const vehicleType = v.oneOf(labRaw?.vehicleType ?? "aircraft", "lab.vehicleType", ["aircraft", "car", "generic"] as const) ?? "aircraft";
   const arts = v.arr(labRaw?.articulations ?? [], "lab.articulations", MANIFEST_LIMITS.maxArticulations)
     .map((a, i) => validateArticulation(v, a, `lab.articulations[${i}]`))
     .filter((a): a is ArticulationDef => a !== null);
@@ -897,7 +899,7 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   const manifest: AircraftAssetManifest = {
     schema: MANIFEST_SCHEMA, schemaVersion: MANIFEST_SCHEMA_VERSION, id, name, model: "model.glb", format: "glb",
     version, scale, orientation, alignment, offset, dimensions, units: { length: "meters", angles: "degrees" },
-    components, lab: { preset, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
+    components, lab: { preset, vehicleType, articulations: arts, clip }, animations, hardpoints, emitters, engines, lights,
     landingGear, materials, lods, cockpit, textures, thumbnail, createdAt,
     ...(customSpec ? { customSpec } : {}),
     ...(notes ? { notes } : {}),
@@ -938,6 +940,7 @@ export function labConfigFromManifest(m: AircraftAssetManifest): LabConfig {
     aircraftId: m.id,
     name: m.name,
     preset: m.lab.preset,
+    vehicleType: m.lab.vehicleType ?? "aircraft",
     articulations: m.lab.articulations.map((a) => ({ ...a, manual: null })),
     clip: { ...m.lab.clip },
     updatedAt: Date.parse(m.createdAt) || 0,
@@ -976,7 +979,7 @@ export function manifestFromLab(input: ManifestDraftInput): AircraftAssetManifes
     dimensions: { ...input.dimensions },
     units: { length: "meters", angles: "degrees" },
     components: componentsFromArticulations(arts),
-    lab: { preset: input.lab.preset, articulations: arts, clip: { ...input.lab.clip } },
+    lab: { preset: input.lab.preset, vehicleType: input.lab.vehicleType ?? "aircraft", articulations: arts, clip: { ...input.lab.clip } },
     animations: (input.clips ?? []).filter(Boolean).map((c) => ({ name: c, clip: c, loop: true, speed: 1, channel: null })),
     hardpoints: p.hardpoints ?? [],
     emitters: p.emitters ?? [],

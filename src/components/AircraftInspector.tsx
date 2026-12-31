@@ -27,7 +27,7 @@ import {
 } from "lucide-react";
 import {
   ArticulationEngine, suggestArticulations, loadLabSession, saveLabSession, toArticulationState,
-  type ArticulationDef, type LabConfig,
+  type ArticulationDef, type LabConfig, type VehicleType,
 } from "@/lib/aircraft/articulation";
 import AnimationLab from "./AnimationLab";
 import FilterableSelect from "./FilterableSelect";
@@ -314,6 +314,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [picked, setPicked] = useState<InspectorPick | null>(null);
   /** articulação a expandir/rolar no AnimationLab (nonce p/ repetir o clique) */
   const [focusArt, setFocusArt] = useState<{ id: string; nonce: number } | null>(null);
+  /** modo identificação: hover destaca o mesh e mostra o nome do nó */
+  const [identifyOn, setIdentifyOn] = useState(false);
+  const [identifyInfo, setIdentifyInfo] = useState<{ name: string; path: string } | null>(null);
+  const identifyRef = useRef<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[]; box: THREE.BoxHelper } | null>(null);
   /** handler de clique no canvas (atualizado a cada render; o engine monta 1×) */
   const pickAtRef = useRef<((clientX: number, clientY: number) => void) | null>(null);
   const [testLights, setTestLights] = useState(false);
@@ -400,6 +404,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   // ---------------- laboratório de animações / articulações (PRD 02) ----------------
   const [lab, setLab] = useState<ArticulationDef[]>([]);
   const [labPreset, setLabPreset] = useState<LabConfig["preset"]>("none");
+  const [vehicleType, setVehicleType] = useState<VehicleType>("aircraft");
   const [labSessionId, setLabSessionId] = useState("");
   const [clipPaused, setClipPaused] = useState(false);
   const [clipLoop, setClipLoop] = useState(true);
@@ -1037,6 +1042,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     e.art = art;
     setLab(defs);
     setLabPreset(saved?.preset ?? "none");
+    setVehicleType(saved?.vehicleType ?? "aircraft"); // config antiga sem tipo = aeronave
     setLabSessionId(id);
     if (saved?.clip) {
       setSpeed(saved.clip.speed);
@@ -1176,7 +1182,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       return;
     }
     const id = labSessionId || labSessionIdFromMode();
-    const cfg = e.art.serialize(id, mode === "local" ? localName ?? "Importado" : selected?.name ?? id, { idx: clipIdx, speed, loop: clipLoop }, labPreset);
+    const cfg = e.art.serialize(id, mode === "local" ? localName ?? "Importado" : selected?.name ?? id, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType);
     saveLabSession({ ...cfg, aircraftId: id });
     if (useInSim && mode !== "local" && selected?.origin === "glb") {
       // chave que buildGlbVisual lê na simulação
@@ -1472,13 +1478,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const currentConfig = useCallback((): ImportedConfig & { schema: string } => {
     const e = engineRef.current;
     const labCfg = e?.art
-      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
+      ? e.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType)
       : null;
     return {
       schema: "sbvs.aircraft-config",
       aircraftId: mode === "local" ? importedConfig?.aircraftId ?? selectedId : selectedId,
       name: mode === "local" ? localName ?? "Importado" : selected?.name ?? dbEntry?.name ?? selectedId,
-      lab: labCfg ? { preset: labCfg.preset, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
+      lab: labCfg ? { preset: labCfg.preset, vehicleType: labCfg.vehicleType, articulations: labCfg.articulations, clip: labCfg.clip } : undefined,
       lights,
       exhausts,
       cockpit,
@@ -1487,7 +1493,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       orientation,
       customSpec: importedConfig?.customSpec ?? dbEntry?.customSpec,
     };
-  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, lights, exhausts, cockpit, matOverrides, calib, baseScale, importedConfig, orientation]);
+  }, [labSessionId, selectedId, mode, localName, selected, dbEntry, clipIdx, speed, clipLoop, labPreset, vehicleType, lights, exhausts, cockpit, matOverrides, calib, baseScale, importedConfig, orientation]);
 
   const exportConfig = useCallback(() => {
     const cfg = currentConfig();
@@ -1526,13 +1532,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         const m = v.manifest;
         cfg = { aircraftId: m.id, name: m.name, lab: m.lab, lights: m.lights, exhausts: m.emitters.filter((e) => e.kind === "afterburner"), cockpit: m.cockpit, materials: m.materials, scale: m.scale, orientation: m.orientation, customSpec: m.customSpec };
       } else if (Array.isArray(raw.articulations)) {
-        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
+        cfg = { lab: { preset: (raw.preset as LabConfig["preset"]) ?? "none", vehicleType: (raw.vehicleType as VehicleType) ?? "aircraft", articulations: raw.articulations as ArticulationDef[], clip: (raw.clip as LabConfig["clip"]) ?? { idx: -1, speed: 1, loop: true } } };
       } else {
         cfg = raw as ImportedConfig;
       }
       if (cfg.lab?.articulations) {
         setLab(cfg.lab.articulations.map((a) => ({ ...a, manual: null })));
         if (cfg.lab.preset) setLabPreset(cfg.lab.preset);
+        setVehicleType(cfg.lab.vehicleType ?? "aircraft");
       }
       // offset/cabine de arquivo antigo ou editado à mão: saneados de forma
       // tolerante (clamp, inválido = padrão) — nunca quebram a leitura
@@ -1942,7 +1949,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
 
   const exportJson = useCallback(() => {
     const labCfg = engineRef.current?.art
-      ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset)
+      ? engineRef.current.art.serialize(labSessionId || selectedId, mode === "local" ? localName ?? "Importado" : selected?.name ?? selectedId, { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType)
       : null;
     const payload = {
       id: mode === "local" ? "imported-aircraft" : selectedId,
@@ -1966,7 +1973,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     a.download = `aircraft-config-${payload.id}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [mode, selectedId, localName, selected, stats, calib, unitNote, channels, matInfo, clips, warnings, labSessionId, clipIdx, speed, clipLoop, labPreset]);
+  }, [mode, selectedId, localName, selected, stats, calib, unitNote, channels, matInfo, clips, warnings, labSessionId, clipIdx, speed, clipLoop, labPreset, vehicleType]);
 
   // seleção na árvore ↔ highlight
   const selectNode = (id: string, name: string, kind: string) => {
@@ -2088,6 +2095,80 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     scrollPanelTo(pick);
   };
   pickAtRef.current = pickAt;
+
+  // ---------------- modo identificação (hover) ----------------
+  // Ligado: passar o mouse sobre o modelo destaca o mesh sob o cursor
+  // (emissivo temporário num clone + caixa) e mostra legenda com o nome do
+  // nó e o caminho na hierarquia. O material original é restaurado ao sair
+  // do mesh, desligar o modo ou trocar de modelo — nada salvo é alterado.
+  // Desligado: nenhum listener, comportamento atual intacto.
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!identifyOn || !e) return;
+    const el = e.renderer.domElement;
+    let raf = 0;
+    let last: { x: number; y: number } | null = null;
+    const restore = () => {
+      const cur = identifyRef.current;
+      if (!cur) return;
+      cur.mesh.material = cur.material;
+      cur.box.removeFromParent();
+      cur.box.geometry.dispose();
+      (cur.box.material as THREE.Material).dispose();
+      identifyRef.current = null;
+    };
+    const clear = () => { restore(); setIdentifyInfo(null); };
+    const apply = (mesh: THREE.Mesh) => {
+      if (identifyRef.current?.mesh === mesh) return;
+      restore();
+      const original = mesh.material;
+      const tint = (m: THREE.Material) => {
+        const c = m.clone() as THREE.MeshStandardMaterial;
+        if ("emissive" in c) { c.emissive = new THREE.Color(0x0e7490); c.emissiveIntensity = 0.85; }
+        return c;
+      };
+      mesh.material = Array.isArray(original) ? original.map(tint) : tint(original);
+      const box = new THREE.BoxHelper(mesh, 0x22d3ee);
+      e.scene.add(box);
+      identifyRef.current = { mesh, material: original, box };
+      const names: string[] = [];
+      for (let o: THREE.Object3D | null = mesh; o && o !== e.scene; o = o.parent) {
+        if (o.name && !o.name.startsWith("__")) names.unshift(o.name);
+      }
+      setIdentifyInfo({ name: mesh.name || "(sem nome)", path: names.join(" / ") });
+    };
+    const onMove = (ev: PointerEvent) => {
+      last = { x: ev.clientX, y: ev.clientY };
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!last || !e.model || e.cockpitCam) return clear();
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const ndc = new THREE.Vector2(
+          ((last.x - rect.left) / rect.width) * 2 - 1,
+          -((last.y - rect.top) / rect.height) * 2 + 1,
+        );
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(ndc, e.active === "persp" ? e.persp : e.ortho);
+        const hits = ray.intersectObject(e.model, true).filter((h) => {
+          if (!(h.object as THREE.Mesh).isMesh) return false;
+          for (let o: THREE.Object3D | null = h.object; o; o = o.parent) if (!o.visible) return false;
+          return true;
+        });
+        if (hits.length) apply(hits[0].object as THREE.Mesh);
+        else clear();
+      });
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerleave", clear);
+    return () => {
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerleave", clear);
+      if (raf) cancelAnimationFrame(raf);
+      clear();
+    };
+  }, [identifyOn]);
 
   const toggleVisible = (id: string) => {
     const e = engineRef.current;
@@ -2268,6 +2349,18 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           <div className="pointer-events-none absolute bottom-2 left-2 z-10 rounded border border-slate-800 bg-slate-950/80 px-2 py-1 font-mono text-[8px] text-slate-400 backdrop-blur">
             clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
           </div>
+          {identifyOn && (
+            <div className="pointer-events-none absolute bottom-8 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-cyan-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
+              {identifyInfo ? (<>
+                <div className="font-mono text-[11px] font-bold text-cyan-200">{identifyInfo.name}</div>
+                {identifyInfo.path && identifyInfo.path !== identifyInfo.name && (
+                  <div className="truncate font-mono text-[8px] text-slate-400">{identifyInfo.path}</div>
+                )}
+              </>) : (
+                <div className="font-mono text-[9px] text-slate-400">MODO RAIO X ligado — passe o mouse sobre o modelo</div>
+              )}
+            </div>
+          )}
           {/* toolbar de visualização (topo do viewport) */}
           <div className="absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px]">
             {(
@@ -2299,6 +2392,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               </button>
             ))}
             <div className="mx-1 h-4 w-px bg-slate-700" />
+            <label className={`flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-bold backdrop-blur ${identifyOn ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-cyan-400"}`}
+              title="Modo raio X: com a caixinha marcada, passar o mouse sobre o modelo destaca o mesh e mostra o nome do nó embaixo. Desmarcada, nenhum destaque nem legenda.">
+              <input type="checkbox" checked={identifyOn} onChange={(e) => setIdentifyOn(e.target.checked)} className="accent-cyan-400" />
+              MODO RAIO X
+            </label>
             <button onClick={() => setBg(bg === "dark" ? "light" : bg === "light" ? "grid" : "dark")} className="rounded border border-slate-700 bg-slate-950/85 px-2 py-1 font-bold text-slate-300 backdrop-blur hover:border-amber-400" title="Fundo">
               <Grid3x3 size={9} className="mr-1 inline" />
               {bg.toUpperCase()}
@@ -2662,7 +2760,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 getLab={() => {
                   const e = engineRef.current;
                   if (!e?.art) return null;
-                  return e.art.serialize(labSessionId || labSessionIdFromMode(), localName ?? "Importado", { idx: clipIdx, speed, loop: clipLoop }, labPreset);
+                  return e.art.serialize(labSessionId || labSessionIdFromMode(), localName ?? "Importado", { idx: clipIdx, speed, loop: clipLoop }, labPreset, vehicleType);
                 }}
                 getSourceFiles={() => (mode === "local" ? sourceFilesRef.current : null)}
                 packGltf={packGltf}
@@ -2992,6 +3090,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   setShowPivots={setShowPivots}
                   preset={labPreset}
                   setPreset={setLabPreset}
+                  vehicleType={vehicleType}
+                  setVehicleType={setVehicleType}
                   onSave={saveLab}
                   onMessage={setLabMsg}
                   focusArt={focusArt}

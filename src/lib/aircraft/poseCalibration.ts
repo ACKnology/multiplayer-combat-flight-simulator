@@ -1,8 +1,10 @@
 /**
  * Calibração por POSES (interface simplificada do Inspector).
  *
- * O usuário não digita neutro/mín/máx/ganho/invertido: ele gira a peça até
- * cada pose extrema e marca "aqui é BAIXADO", "aqui é RECOLHIDO" (etc.).
+ * O usuário não digita neutro/mín/máx/ganho/invertido: a pose em que o
+ * modelo abre é o REPOUSO (0°); ele gira a peça e marca "aqui é ACIONADO".
+ * Vocabulário genérico (generalismo, 31/12/2026): vale para qualquer
+ * veículo/peça, sem nomes de aeronave.
  * Este módulo converte os dois ângulos marcados — sempre RELATIVOS à pose
  * em que o modelo foi autorado no GLB (repouso = 0°) — nos campos que o
  * `ArticulationEngine` já consome, sem mudar o motor.
@@ -26,7 +28,7 @@
 import type { ArticulationDef, LabChannel } from "./articulation";
 
 /** canais bipolares (-1..1); os demais são curso 0..1 (mesma regra do motor) */
-export const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder"];
+export const BIPOLAR_CHANNELS: LabChannel[] = ["aileron", "elevator", "rudder", "steering"];
 
 export const isBipolar = (channel: LabChannel): boolean =>
   BIPOLAR_CHANNELS.includes(channel);
@@ -36,26 +38,40 @@ export const cmdStart = (channel: LabChannel): number => (isBipolar(channel) ? -
 export const cmdEnd = (_channel: LabChannel): number => 1;
 
 /**
- * Nomes semânticos das poses extremas por canal: [pose do comando inicial,
- * pose do comando final]. É o vocabulário que o usuário vê no modo simples;
- * nenhum número da fórmula aparece.
+ * Vocabulário genérico das poses (generalismo): REPOUSO é a pose padrão do
+ * modelo, a que aparece quando abre no simulador (0° no GLB); ACIONADO é a
+ * posição até onde a peça se move na calibração. O REPOUSO pode corresponder
+ * ao comando inicial OU ao final (ex.: trem que nasce baixado: repouso =
+ * comando final) — quem calibra diz qual, e a conversão preserva o sentido.
+ * Canais bipolares têm repouso no centro e dois acionados (extremos −/+).
  */
-export const POSE_LABELS: Record<LabChannel, [string, string]> = {
-  gear: ["RECOLHIDO", "BAIXADO"],
-  flaps: ["RECOLHIDO", "BAIXADO"],
-  aileron: ["ESQUERDA", "DIREITA"],
-  elevator: ["BAIXO", "CIMA"],
-  rudder: ["ESQUERDA", "DIREITA"],
-  spoiler: ["FECHADO", "ABERTO"],
-  brake: ["FECHADO", "ABERTO"],
-  canopy: ["FECHADA", "ABERTA"],
-  doors: ["FECHADA", "ABERTA"],
-  reverser: ["FECHADO", "ABERTO"],
-  throttle: ["MÍNIMA", "MÁXIMA"],
-  afterburner: ["DESLIGADA", "LIGADA"],
-  propeller: ["INÍCIO", "FIM"],
-  custom: ["INÍCIO", "FIM"],
-};
+export const REST_LABEL = "REPOUSO";
+export const ACTION_LABEL = "ACIONADO";
+
+/** Rótulos [comando inicial, comando final] no vocabulário genérico. */
+export const POSE_LABELS: Record<LabChannel, [string, string]> = Object.fromEntries(
+  (["aileron", "elevator", "rudder", "flaps", "spoiler", "gear", "gearNose", "gearLeft",
+    "gearRight", "throttle", "afterburner", "propeller", "reverser", "canopy", "doors",
+    "brake", "custom", "steering", "wheel", "hood"] as LabChannel[]).map((ch) => [
+    ch,
+    isBipolar(ch) ? [`${ACTION_LABEL} −`, `${ACTION_LABEL} +`] : [REST_LABEL, ACTION_LABEL],
+  ]),
+) as Record<LabChannel, [string, string]>;
+
+/**
+ * Calibração genérica REPOUSO/ACIONADO (canais 0..1): o repouso é 0° e fica
+ * no comando indicado (`restCmd`); `actionDeg` é o ângulo marcado no
+ * acionado. Equivale a calibrationFromPoses com o extremo de repouso em 0°.
+ */
+export function calibrationFromRest(
+  channel: LabChannel,
+  restCmd: "start" | "end",
+  actionDeg: number,
+): PoseCalibration {
+  return restCmd === "start"
+    ? calibrationFromPoses(channel, 0, actionDeg)
+    : calibrationFromPoses(channel, actionDeg, 0);
+}
 
 export interface PoseCalibration {
   neutral: number;

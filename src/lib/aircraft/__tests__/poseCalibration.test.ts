@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  calibrationFromPoses, angleForCmd, posesFromDef, cmdStart, cmdEnd,
+  calibrationFromPoses, calibrationFromRest, POSE_LABELS, angleForCmd, posesFromDef, cmdStart, cmdEnd,
 } from "../poseCalibration";
 import type { LabChannel } from "../articulation";
 
@@ -61,4 +61,24 @@ test("poses iguais geram ganho zero sem quebrar (peça parada)", () => {
 test("ângulos não finitos são rejeitados", () => {
   assert.throws(() => calibrationFromPoses("gear", Number.NaN, 0));
   assert.throws(() => calibrationFromPoses("gear", 0, Number.POSITIVE_INFINITY));
+});
+
+test("generalismo REPOUSO/ACIONADO: trem que nasce baixado (repouso = comando final)", () => {
+  // repouso 0° no comando final; acionado (recolhido) marcado em +90°
+  const cal = calibrationFromRest("gear", "end", 90);
+  assert.deepEqual(cal, { neutral: 90, min: -90, max: 0, gain: 90, reverse: true });
+  assert.equal(angleForCmd({ channel: "gear", ...cal }, 1), 0);
+  assert.equal(angleForCmd({ channel: "gear", ...cal }, 0), 90);
+});
+
+test("generalismo REPOUSO/ACIONADO: porta de carro que abre fechada (repouso = inicial)", () => {
+  const cal = calibrationFromRest("doors", "start", 70);
+  assert.deepEqual(cal, { neutral: 0, min: 0, max: 70, gain: 70, reverse: false });
+});
+
+test("rótulos genéricos em todos os canais, incl. trem por perna e carro", () => {
+  for (const ch of ["gear", "gearNose", "gearLeft", "gearRight", "doors", "hood", "custom"] as LabChannel[]) {
+    assert.deepEqual(POSE_LABELS[ch], ["REPOUSO", "ACIONADO"], ch);
+  }
+  assert.deepEqual(POSE_LABELS.steering, ["ACIONADO −", "ACIONADO +"]);
 });
