@@ -474,6 +474,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   /** meshes marcados p/ separar juntos num mesmo nó novo */
   const [isoChecked, setIsoChecked] = useState<Set<string>>(new Set());
   const [isoMsg, setIsoMsg] = useState<string | null>(null);
+  /** função ativa na vista isolada: só a dela aparece (sem caixa que não se aplica) */
+  const [isoMode, setIsoMode] = useState<"separar" | "cortar">("separar");
+  /** posição da janelinha de isolamento (arrastável pela alça/título; lembrada na sessão) */
+  const [isoPanelPos, setIsoPanelPos] = useState<{ x: number; y: number } | null>(() => {
+    try { const raw = sessionStorage.getItem("sbvs-iso-panel-pos"); return raw ? JSON.parse(raw) as { x: number; y: number } : null; } catch { return null; }
+  });
+  const isoPanelDragRef = useRef<{ dx: number; dy: number } | null>(null);
   /** corte de mesh: eixo do plano, posição % na caixa do mesh, nome da 2ª parte */
   const [cutAxis, setCutAxis] = useState<"x" | "y" | "z">("x");
   const [cutPos, setCutPos] = useState(50);
@@ -2678,6 +2685,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     setCutNameA("");
     setCutNameB("");
     setIsoMsg(null);
+    setIsoMode("separar");
     frameObject(obj);
     bumpIso();
   };
@@ -3469,7 +3477,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           {/* ajuda + coordenadas EMPILHADAS no canto inferior esquerdo:
               antes as duas caixas eram absolute bottom-2 left-2 e uma
               ficava por cima da outra, ilegível (relato do Chris) */}
-          <div className="pointer-events-none absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-1rem)] flex-col items-start gap-1.5">
+          {!isolation && (<div className="pointer-events-none absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-1rem)] flex-col items-start gap-1.5">
             <div className="rounded border border-slate-800 bg-slate-950/85 px-2 py-1 font-mono text-[8px] leading-3 text-slate-300 backdrop-blur">
               clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
             </div>
@@ -3480,8 +3488,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 <div className="text-slate-400">centro {fmt(stats.center[0] * calib, 2)}, {fmt(stats.center[1] * calib, 2)}, {fmt(stats.center[2] * calib, 2)} · {unitNote}</div>
               </div>
             )}
-          </div>
-          {identifyOn && (
+          </div>)}
+          {identifyOn && !isolation && (
             <div className="pointer-events-none absolute bottom-28 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-yellow-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
               {identifyInfo ? (<>
                 <div className="font-mono text-[11px] font-bold text-yellow-200">{identifyInfo.name}</div>
@@ -3495,21 +3503,56 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           )}
           {/* vista isolada: separar elemento/mesh do objeto (fluxo do Chris) */}
           {isolation && isoRootObj && (
-            <div className="absolute right-2 top-14 z-20 flex max-h-[calc(100%-4.5rem)] w-[330px] max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-lg border border-amber-500/60 bg-slate-950/95 shadow-2xl backdrop-blur" data-testid="isolation-panel">
-              <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-3 py-2">
-                <div className="text-[10px] font-black tracking-widest text-amber-300">VISTA ISOLADA — SEPARAR ELEMENTO</div>
-                <div className="truncate font-mono text-[11px] font-bold text-slate-100" title={isolation.name}>{isolation.name}</div>
-                <div className="text-[9px] leading-4 text-slate-400">
-                  Só este objeto está visível. Clique num mesh (ou use o MODO RAIO X / a lista), nomeie as DUAS partes — a que sai e a que fica — e separe. Os dois nomes são salvos e persistem ao recarregar.
+            <div
+              className={`absolute z-20 flex max-h-[calc(100%-4.5rem)] w-[330px] max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-lg border border-amber-500/60 bg-slate-950/95 shadow-2xl backdrop-blur ${isoPanelPos ? "" : "right-2 top-14"}`}
+              style={isoPanelPos ? { left: isoPanelPos.x, top: isoPanelPos.y } : undefined}
+              data-testid="isolation-panel"
+            >
+              <div
+                className="shrink-0 cursor-grab touch-none select-none border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 active:cursor-grabbing"
+                title="Arraste pelo título/alça para mover a janelinha (posição lembrada nesta sessão)"
+                data-testid="isolation-panel-handle"
+                onPointerDown={(ev) => {
+                  if ((ev.target as HTMLElement).closest("button,input,select,textarea,a")) return;
+                  const panel = (ev.currentTarget as HTMLElement).parentElement;
+                  const host = panel?.parentElement;
+                  if (!panel || !host) return;
+                  const pr = panel.getBoundingClientRect(); const hr = host.getBoundingClientRect();
+                  isoPanelDragRef.current = { dx: ev.clientX - pr.left, dy: ev.clientY - pr.top };
+                  setIsoPanelPos({ x: pr.left - hr.left, y: pr.top - hr.top });
+                  (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+                }}
+                onPointerMove={(ev) => {
+                  const drag = isoPanelDragRef.current;
+                  const panel = (ev.currentTarget as HTMLElement).parentElement;
+                  const host = panel?.parentElement;
+                  if (!drag || !panel || !host) return;
+                  const hr = host.getBoundingClientRect();
+                  const x = Math.max(0, Math.min(hr.width - 80, ev.clientX - hr.left - drag.dx));
+                  const y = Math.max(0, Math.min(hr.height - 48, ev.clientY - hr.top - drag.dy));
+                  setIsoPanelPos({ x, y });
+                }}
+                onPointerUp={(ev) => {
+                  if (!isoPanelDragRef.current) return;
+                  isoPanelDragRef.current = null;
+                  try { if (isoPanelPos) sessionStorage.setItem("sbvs-iso-panel-pos", JSON.stringify(isoPanelPos)); } catch { /* sessão sem storage */ }
+                  void ev;
+                }}
+              >
+                <div className="flex items-center gap-1.5 text-[10px] font-black tracking-widest text-amber-300">
+                  <span aria-hidden className="text-amber-500">⠿</span> OBJETO ISOLADO
+                  <span className="ml-auto rounded bg-amber-500/20 px-1.5 py-0.5 text-[8px] text-amber-200">só ele visível</span>
                 </div>
+                <div className="truncate font-mono text-[11px] font-bold text-slate-100" title={isolation.name}>{isolation.name}</div>
+                <div className="text-[9px] leading-4 text-slate-400">O resto está oculto, não apagado. Voltar mostra tudo de novo.</div>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
                 {isoMsg && <div className="mb-2 rounded border border-sky-800/60 bg-sky-950/40 px-2 py-1.5 text-[9px] leading-4 text-sky-200">{isoMsg}</div>}
-                <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">SELECIONADO</div>
+                <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">1 · ELEMENTO SELECIONADO</div>
                 <div className="mb-2 rounded border border-slate-800 bg-slate-900/60 px-2 py-1.5 font-mono text-[10px] text-slate-200">
                   {selNode ? <><b className="text-amber-300">{selNode.name}</b> <span className="text-slate-500">({selNode.kind})</span>{selPath && <div className="truncate text-[9px] text-slate-500" title={selPath}>{selPath}</div>}</> : "nenhum — clique num mesh"}
                 </div>
-                <div className="mb-2 flex gap-1.5">
+                {selNode && (<div className="mb-2 flex gap-1.5">
                   <input
                     value={renameSelName}
                     onChange={(e) => setRenameSelName(e.target.value)}
@@ -3519,9 +3562,16 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     data-testid="iso-rename-selected-name"
                   />
                   <button onClick={stageRenameSelected} className="shrink-0 rounded border border-sky-700 bg-sky-950/40 px-2 py-1.5 text-[9px] font-bold text-sky-300 hover:border-sky-400" title="Renomear o nó selecionado (qualquer nó: parte A, parte B, restante ou nó original). Pendente até SALVAR; o nome novo persiste ao recarregar." data-testid="iso-rename-selected-btn">
-                    RENOMEAR SELECIONADO
+                    RENOMEAR
                   </button>
+                </div>)}
+                <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">2 · O QUE FAZER</div>
+                <div className="mb-2 grid grid-cols-2 gap-1.5" role="tablist" aria-label="Separar ou cortar">
+                  <button onClick={() => setIsoMode("separar")} className={`rounded px-2 py-1.5 text-[10px] font-black tracking-widest ${isoMode === "separar" ? "bg-amber-500 text-slate-950" : "border border-slate-700 text-slate-300 hover:border-amber-400"}`} data-testid="iso-mode-separar">SEPARAR</button>
+                  <button onClick={() => setIsoMode("cortar")} className={`rounded px-2 py-1.5 text-[10px] font-black tracking-widest ${isoMode === "cortar" ? "bg-red-600 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`} data-testid="iso-mode-cortar">✂ CORTAR</button>
                 </div>
+                {isoMode === "separar" && (<>
+                <div className="mb-1.5 text-[9px] leading-4 text-slate-400">O elemento selecionado vira um nó próprio. Nomeie a parte que sai e, se quiser, o que fica.</div>
                 <label className="mb-1 block text-[9px] font-bold tracking-widest text-amber-300" htmlFor="iso-new-name">NOME DA PARTE QUE SAI (nó novo separado)</label>
                 <input
                   id="iso-new-name"
@@ -3548,10 +3598,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     DESAGRUPAR FILHOS
                   </button>
                 </div>
+                </>)}
+                {isoMode === "cortar" && (
                 <div className="mb-2 rounded border border-red-900/60 bg-red-950/20 px-2 py-2">
                   <div className="mb-1 text-[9px] font-black tracking-widest text-red-300">CORTAR O MESH EM DUAS PARTES</div>
                   <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
-                    Escolha o plano (YZ, XZ ou XY), posicione o plano VERMELHO no 3D e corte a partir dele. O pedaço destacado em vermelho é a parte B. Nomeie as duas partes abaixo — os dois nomes são salvos. Sem mesh clicado, corta o maior mesh do objeto isolado.
+                    Posicione o plano VERMELHO no 3D. O pedaço em vermelho é a parte B. Nomeie as duas partes.
                   </div>
                   <div className="mb-1.5 flex items-center gap-1.5">
                     {([["x", "YZ"], ["y", "XZ"], ["z", "XY"]] as const).map(([ax, label]) => (
@@ -3601,10 +3653,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   <button onClick={stageCut} className="w-full rounded bg-red-600 px-2 py-2 text-[10px] font-black tracking-widest text-white transition hover:bg-red-500" data-testid="iso-cut-btn" title="Corta a malha do mesh selecionado em duas partes nomeadas (pendente até SALVAR; desfazível)">
                     ✂ CORTAR MESH
                   </button>
-                </div>
+                </div>)}
                 <div className="mb-1 flex items-center justify-between">
-                  <span className="text-[9px] font-bold tracking-widest text-slate-400">ELEMENTOS DO OBJETO ({isoRows.length})</span>
-                  <span className="text-[8px] text-slate-600">☑ = separar juntos</span>
+                  <span className="text-[9px] font-bold tracking-widest text-slate-400">ESCOLHER ELEMENTO ({isoRows.length})</span>
+                  <span className="text-[8px] text-slate-600">{isoMode === "separar" ? "☑ = separar juntos" : "clique p/ cortar"}</span>
                 </div>
                 <input
                   value={isoSearch}
@@ -3616,13 +3668,13 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   {isoRowsShown.length === 0 && <div className="p-1.5 text-[9px] text-slate-500">Nenhum elemento{isoSearch ? " com esse nome" : " dentro do objeto"}.</div>}
                   {isoRowsShown.slice(0, 300).map(({ obj, depth, path }) => (
                     <div key={obj.uuid} className={`flex items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] ${selNode?.uuid === obj.uuid ? "bg-amber-400/15 ring-1 ring-amber-400/50" : "hover:bg-slate-800"}`} style={{ paddingLeft: 4 + depth * 10 }}>
-                      <input
+                      {isoMode === "separar" && (<input
                         type="checkbox"
                         checked={isoChecked.has(obj.uuid)}
                         onChange={(e) => setIsoChecked((prev) => { const n = new Set(prev); if (e.target.checked) n.add(obj.uuid); else n.delete(obj.uuid); return n; })}
                         className="shrink-0 accent-amber-400"
                         title="Marcar para separar junto com outros meshes num mesmo nó novo"
-                      />
+                      />)}
                       {inlineRename?.uuid === obj.uuid ? renderInlineRename(obj.uuid) : (
                         <button
                           className="min-w-0 flex-1 truncate text-left"
@@ -3645,7 +3697,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 </div>
                 {isoOps.length > 0 && (
                   <>
-                    <div className="mb-1 text-[9px] font-bold tracking-widest text-amber-300">PENDENTE (ainda não salvo) — edite os dois nomes aqui</div>
+                    <div className="mb-1 text-[9px] font-bold tracking-widest text-amber-300">3 · PENDENTE — ainda não salvo (nomes editáveis)</div>
                     <div className="mb-2 space-y-1">
                       {isoOps.map((op, i) => (
                         <div key={`${op.def.id}-${i}`} className="rounded border border-amber-800/50 bg-amber-950/30 px-2 py-1 text-[10px]">
@@ -3693,7 +3745,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
                 {separations.length > 0 && (
                   <>
-                    <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">SEPARAÇÕES SALVAS — renomeie A, B ou o que fica</div>
+                    <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">JÁ SALVO — renomear partes</div>
                     <div className="space-y-1">
                       {separations.map((d) => (
                         <div key={`${d.id}-${d.name}-${d.cut?.nameB ?? ""}-${d.restName ?? ""}`} className="rounded border border-slate-800 bg-slate-900/60 px-2 py-1 text-[10px]">
@@ -3741,26 +3793,23 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
               </div>
               <div className="shrink-0 border-t border-slate-800 px-3 py-2">
-                <div className="mb-1.5 flex gap-1.5">
-                  <button onClick={undoIso} disabled={!isoOps.length} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40">↩ DESFAZER</button>
-                  <button onClick={redoIso} disabled={!isoRedo.length} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 transition enabled:hover:border-amber-400 disabled:opacity-40">↪ REFAZER</button>
-                  <button
-                    onClick={() => { commitIsolation(); setIsoMsg("Separação salva na sessão. Para valer no catálogo/voo, salve também na aba CATÁLOGO (ou SALVAR CONFIG)."); bumpIso(); }}
-                    disabled={!isoOps.length}
-                    className="flex-1 rounded bg-emerald-600 px-2 py-1.5 text-[9px] font-black tracking-wide text-white transition enabled:hover:bg-emerald-500 disabled:opacity-40"
-                    data-testid="iso-save-btn"
-                  >
-                    SALVAR SEPARAÇÃO
-                  </button>
-                </div>
-                <div className="flex gap-1.5">
-                  <button onClick={() => exitIsolation(true)} className="flex-1 rounded bg-amber-500 px-2 py-2 text-[10px] font-black tracking-widest text-slate-950 transition hover:bg-amber-400" data-testid="iso-save-back-btn">
-                    SALVAR E VOLTAR
-                  </button>
-                  <button onClick={() => exitIsolation(false)} className="flex-1 rounded border border-slate-600 px-2 py-2 text-[9px] font-bold text-slate-300 transition hover:border-red-400 hover:text-red-300" title="Cancela tudo que está pendente e volta ao objeto total como estava">
-                    VOLTAR SEM SALVAR
-                  </button>
-                </div>
+                {isoOps.length > 0 ? (<>
+                  <div className="mb-1.5 flex gap-1.5">
+                    <button onClick={undoIso} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 hover:border-amber-400">↩ DESFAZER</button>
+                    <button onClick={redoIso} disabled={!isoRedo.length} className="flex-1 rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 enabled:hover:border-amber-400 disabled:opacity-40">↪ REFAZER</button>
+                    <button
+                      onClick={() => { commitIsolation(); setIsoMsg("Salvo. Continue editando ou volte para mostrar tudo."); bumpIso(); }}
+                      className="flex-1 rounded border border-emerald-700 bg-emerald-950/40 px-2 py-1.5 text-[9px] font-black text-emerald-300 hover:border-emerald-400"
+                      data-testid="iso-save-btn"
+                    >SALVAR E CONTINUAR</button>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <button onClick={() => exitIsolation(true)} className="flex-1 rounded bg-emerald-600 px-2 py-2 text-[10px] font-black tracking-widest text-white hover:bg-emerald-500" data-testid="iso-save-back-btn">✓ SALVAR E MOSTRAR TUDO</button>
+                    <button onClick={() => exitIsolation(false)} className="rounded border border-slate-600 px-2 py-2 text-[9px] font-bold text-slate-300 hover:border-red-400 hover:text-red-300" title="Descarta o pendente e mostra tudo como estava">DESCARTAR</button>
+                  </div>
+                </>) : (
+                  <button onClick={() => exitIsolation(false)} className="w-full rounded bg-amber-500 px-2 py-2 text-[10px] font-black tracking-widest text-slate-950 hover:bg-amber-400" data-testid="iso-back-btn">← VOLTAR · MOSTRAR TUDO</button>
+                )}
               </div>
             </div>
           )}
@@ -3844,7 +3893,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           </div>
 
           {/* avisos */}
-          {warnings.length > 0 && (
+          {warnings.length > 0 && !isolation && (
             <div className="pointer-events-none absolute bottom-2 right-2 z-10 max-w-[300px] rounded border border-amber-600/60 bg-amber-950/80 px-3 py-2 text-[9px] leading-4 text-amber-200 backdrop-blur">
               {warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
             </div>
