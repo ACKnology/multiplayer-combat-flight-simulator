@@ -204,3 +204,82 @@ export const inspectorHistory = pgTable(
     index("inspector_history_model_idx").on(t.modelKey, t.id),
   ],
 );
+
+// ============================================================================
+// Display auxiliar (celular/tablet/outro computador) da mesma sessão.
+// Pareamento sem login: código temporário de uso único + aprovação no
+// principal. Só hashes de segredos/código são gravados. Permissões por
+// dispositivo (ver / selecionar armamento / piloto automático); revogar
+// a qualquer momento. aux_events é o registro de quem conectou/fez o quê.
+// ============================================================================
+
+export const auxSessions = pgTable("aux_sessions", {
+  id: text("id").primaryKey(),
+  hostSecretHash: text("host_secret_hash").notNull(),
+  /** hash do código de pareamento vigente (null = nenhum / já usado) */
+  codeHash: text("code_hash"),
+  codeExpiresAt: timestamp("code_expires_at"),
+  callsign: text("callsign").notNull().default(""),
+  /** último estado publicado pelo principal (telemetria/radar/mapa) */
+  state: jsonb("state"),
+  stateAt: timestamp("state_at"),
+  hostSeenAt: timestamp("host_seen_at"),
+  expiresAt: timestamp("expires_at").notNull(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const auxDevices = pgTable(
+  "aux_devices",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    secretHash: text("secret_hash").notNull(),
+    name: text("name").notNull(),
+    kind: text("kind").notNull().default("outro"),
+    /** pending | approved | denied | revoked */
+    status: text("status").notNull().default("pending"),
+    permissions: jsonb("permissions").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    approvedAt: timestamp("approved_at"),
+    lastSeenAt: timestamp("last_seen_at"),
+  },
+  (t) => [index("aux_devices_session_idx").on(t.sessionId, t.status)],
+);
+
+export const auxCommands = pgTable(
+  "aux_commands",
+  {
+    id: text("id").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    deviceId: text("device_id").notNull(),
+    action: text("action").notNull(),
+    args: jsonb("args").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("aux_commands_session_idx").on(t.sessionId, t.createdAt)],
+);
+
+export const auxEvents = pgTable(
+  "aux_events",
+  {
+    id: serial("id").primaryKey(),
+    sessionId: text("session_id").notNull(),
+    deviceId: text("device_id"),
+    deviceName: text("device_name").notNull().default(""),
+    kind: text("kind").notNull(),
+    detail: text("detail").notNull().default(""),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("aux_events_session_idx").on(t.sessionId, t.id)],
+);
+
+/** Tentativas de reivindicar código (rate-limit por IP hasheado). */
+export const auxPairAttempts = pgTable(
+  "aux_pair_attempts",
+  {
+    id: serial("id").primaryKey(),
+    ipHash: text("ip_hash").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("aux_pair_attempts_ip_idx").on(t.ipHash, t.createdAt)],
+);

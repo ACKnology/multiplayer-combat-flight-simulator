@@ -24,6 +24,8 @@ import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
 import { BUILD_INFO } from "@/lib/buildInfo";
+import AuxHostPanel from "@/components/AuxHostPanel";
+import { startAuxHost } from "@/lib/auxHost";
 import { startMcpBridge, loadMcpConfig, saveMcpConfig, generateMcpToken, normalizeMcpUrl, probeMcpBridge, MCP_DEFAULT_URL, type McpConfig, type McpProbe } from "@/lib/mcpBridge";
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
@@ -239,6 +241,7 @@ function McpHangarPanel() {
 
 // ============================= HANGAR =============================
 function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
+  useEffect(() => startAuxHost(null, { callsign: "", aircraft: "", airport: "" }), []);
   const [sel, setSel] = useState("f16");
   const [callsign, setCallsign] = useState("");
   const [timeMode, setTimeMode] = useState<"real" | "custom">("real");
@@ -931,6 +934,8 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
 
             <McpHangarPanel />
 
+            <AuxHostPanel />
+
             <button onClick={start} className="mt-4 w-full rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 py-3.5 font-display text-base font-black tracking-[0.25em] text-slate-950 shadow-[0_8px_30px_rgba(245,158,11,0.35)] transition hover:brightness-110 active:scale-[0.98]">
               ▶ DECOLAR DE {ap.icao}
             </button>
@@ -996,6 +1001,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<FlightEngine | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [auxOpen, setAuxOpen] = useState(false);
   const [loading, setLoading] = useState({ text: "Iniciando sistemas…", pct: 0 });
   const [ready, setReady] = useState(false);
   const [msgs, setMsgs] = useState<RadioMsg[]>([]);
@@ -1619,6 +1625,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   useEffect(() => {
     let engine: FlightEngine | null = null;
     let stopMcp: (() => void) | null = null;
+    let stopAux: (() => void) | null = null;
     let cancelled = false;
     (async () => {
       const { FlightEngine } = await import("@/sim/engine");
@@ -1676,10 +1683,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current = engine;
       (window as unknown as { __sim?: FlightEngine }).__sim = engine; // gancho de depuração/testes
       stopMcp = startMcpBridge(engine); // MCP: configuração do hangar (ligar/token/endereço; ?mcp=TOKEN legado)
+      stopAux = startAuxHost(engine, { callsign: config.callsign, aircraft: spec.name, airport: ap.icao }); // display auxiliar: mesma sessão, sem outro jogador
     })();
     return () => {
       cancelled = true;
       stopMcp?.();
+      stopAux?.();
       engine?.dispose();
       engineRef.current = null;
       mixerRef.current?.dispose();
@@ -2150,6 +2159,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         >
           <Smartphone size={13} /> CONTROLES DE TELA
         </button>
+        <button
+          onClick={() => setAuxOpen((v) => !v)}
+          className={topBtn(auxOpen)}
+          title="Display auxiliar: celular/tablet/outro PC na mesma sessão (radar, mapa, telemetria) — código temporário + sua aprovação"
+          aria-pressed={auxOpen}
+          data-testid="toolbar-aux-display-btn"
+        >
+          <Smartphone size={13} /> DISPLAY AUXILIAR
+        </button>
         {snap?.mcpControl && snap.mcpControl.mode !== "off" && (
           <>
             <div
@@ -2194,6 +2212,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         </button>
       )}
 
+
+      {auxOpen && (
+        <div className="absolute right-2 top-14 z-40 max-h-[calc(100vh-80px)] w-[520px] max-w-[94vw] overflow-y-auto rounded-xl bg-slate-950/95 p-2 shadow-2xl backdrop-blur">
+          <AuxHostPanel compact />
+        </div>
+      )}
 
       {windowsVisible && showHelp && (
         <div className="absolute left-1/2 top-14 z-30 flex max-h-[calc(100vh-96px)] w-[600px] max-w-[94vw] -translate-x-1/2 flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-950/95 shadow-2xl backdrop-blur">
