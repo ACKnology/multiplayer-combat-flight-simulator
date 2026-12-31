@@ -127,8 +127,8 @@ export default function DrawerPanel({
   // clique sem arrastar continua abrindo/fechando
   const tabDrag = useRef<{ sy: number; oy: number; moved: boolean } | null>(null);
   const tabNames = useDrawerTabNames();
-  // nome escrito só na aba FECHADA e com a opção ligada; aberta é só
-  // puxador + setinha p/ recolher (o nome já está no cabeçalho)
+  // nome escrito só na aba FECHADA e com a opção ligada; aberta não tem
+  // abinha (recolhe pelo botãozinho no cantinho da própria janela)
   const showTabName = tabNames && !state.drawerOpen;
 
   const docked = state.dock !== null;
@@ -224,8 +224,9 @@ export default function DrawerPanel({
         }}
         className="absolute select-none"
       >
-        {/* linguetinha: fica para fora da gaveta, aberta ou recolhida */}
-        {docked && !dragPos && (
+        {/* linguetinha: só com a gaveta recolhida; aberta, recolhe pelo
+            botãozinho no cantinho da janela, sem abinha duplicada */}
+        {closed && (
           <button
             onClick={() => { if (!tabDrag.current?.moved) toggle(); tabDrag.current = null; }}
             onPointerDown={(e) => {
@@ -241,7 +242,7 @@ export default function DrawerPanel({
             }}
             onPointerUp={() => { /* clique tratado no onClick; arrasto já moveu */ }}
             onPointerCancel={() => { tabDrag.current = null; }}
-            aria-label={state.drawerOpen ? `Recolher ${title} para a lateral` : `Abrir ${title}`}
+            aria-label={`Abrir ${title}`}
             style={{
               width: TAB_WIDTH,
               ...(state.dock === "left" ? { right: -TAB_WIDTH } : { left: -TAB_WIDTH }),
@@ -250,9 +251,7 @@ export default function DrawerPanel({
               state.dock === "left" ? "rounded-r-lg border-l-0" : "rounded-l-lg border-r-0"
             }`}
           >
-            {state.dock === "left"
-              ? (state.drawerOpen ? <ChevronLeft size={14} /> : <ChevronRight size={14} />)
-              : (state.drawerOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />)}
+            {state.dock === "left" ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
             {showTabName && (
               <span
                 className="font-display text-[9px] font-bold tracking-[0.18em]"
