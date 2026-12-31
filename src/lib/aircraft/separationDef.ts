@@ -24,6 +24,44 @@ export interface MeshCutDef {
   nameB: string;
 }
 
+/**
+ * Seleção por REGIÃO desenhada na tela (mão livre/laço ou janela
+ * retangular, pedido do Chris): um prisma no espaço LOCAL da geometria —
+ * origem + eixos u/v da vista no momento do desenho + polígono 2D nesses
+ * eixos. Triângulo cujo centro cai dentro do polígono vira a parte B
+ * (atravessa a profundidade, como o contorno desenhado sobre o objeto).
+ * Persistido assim, recarregar refaz exatamente a mesma separação.
+ */
+export interface MeshRegionDef {
+  kind: "lasso" | "rect";
+  /** origem no espaço local da geometria (centro da caixa do mesh) */
+  origin: [number, number, number];
+  /** eixo "direita da tela" no espaço local, unitário */
+  u: [number, number, number];
+  /** eixo "cima da tela" no espaço local, unitário e ⟂ a u */
+  v: [number, number, number];
+  /** contorno em coordenadas (u, v) relativas à origem */
+  polygon: [number, number][];
+  /** nome do nó da parte B, a de dentro do contorno (a de fora usa `name`) */
+  nameB: string;
+}
+
+/** Ponto dentro do polígono 2D (ray casting; borda conta como dentro). */
+export function pointInPolygon2D(x: number, y: number, polygon: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [xi, yi] = polygon[i];
+    const [xj, yj] = polygon[j];
+    // sobre a aresta = dentro (contorno desenhado não deixa buraco)
+    const cross = (x - xi) * (yj - yi) - (y - yi) * (xj - xi);
+    if (Math.abs(cross) < 1e-12
+      && x >= Math.min(xi, xj) - 1e-12 && x <= Math.max(xi, xj) + 1e-12
+      && y >= Math.min(yi, yj) - 1e-12 && y <= Math.max(yi, yj) + 1e-12) return true;
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
 export interface SeparationDef {
   id: string;
   /** nome do nó novo / parte A, dado pelo usuário (aparece na hierarquia) */
@@ -34,6 +72,8 @@ export interface SeparationDef {
   parent: NodeRef | null;
   /** presente = cortar a malha do único mesh de origem em duas partes nomeadas */
   cut?: MeshCutDef;
+  /** presente (sem `cut`) = separar pelo contorno desenhado (laço/janela) */
+  region?: MeshRegionDef;
   /**
    * Nome do OUTRO objeto, o que FICA (restante/objeto isolado), quando o
    * usuário nomeia as duas partes ao separar. Ausente = mantém o nome do GLB.
@@ -94,6 +134,47 @@ function sanitizeCut(raw: unknown): MeshCutDef | undefined {
   return { normal: [normal[0] / len, normal[1] / len, normal[2] / len], constant: o.constant / len, nameB };
 }
 
+function sanitizeVec3(raw: unknown): [number, number, number] | null {
+  if (!Array.isArray(raw)) return null;
+  const v = [0, 1, 2].map((i) => (typeof raw[i] === "number" && Number.isFinite(raw[i]) ? raw[i] : NaN)) as [number, number, number];
+  return v.every(Number.isFinite) ? v : null;
+}
+
+function sanitizeRegion(raw: unknown): MeshRegionDef | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const o = raw as Record<string, unknown>;
+  const origin = sanitizeVec3(o.origin);
+  const uRaw = sanitizeVec3(o.u);
+  const vRaw = sanitizeVec3(o.v);
+  const nameB = typeof o.nameB === "string" ? o.nameB.trim().slice(0, MAX_NAME) : "";
+  if (!origin || !uRaw || !vRaw || !nameB) return undefined;
+  const ul = Math.hypot(...uRaw);
+  if (ul < 1e-9) return undefined;
+  const u = uRaw.map((c) => c / ul) as [number, number, number];
+  // ortonormaliza v contra u (config editada à mão não quebra a projeção)
+  const dot = vRaw[0] * u[0] + vRaw[1] * u[1] + vRaw[2] * u[2];
+  const vOrtho = vRaw.map((c, i) => c - dot * u[i]) as [number, number, number];
+  const vl = Math.hypot(...vOrtho);
+  if (vl < 1e-9) return undefined;
+  const v = vOrtho.map((c) => c / vl) as [number, number, number];
+  const polygon: [number, number][] = [];
+  if (Array.isArray(o.polygon)) {
+    for (const pt of o.polygon.slice(0, 512)) {
+      if (Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+        polygon.push([pt[0] as number, pt[1] as number]);
+      }
+    }
+  }
+  if (polygon.length < 3) return undefined;
+  // área ~zero (linha) não separa nada
+  let area2 = 0;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    area2 += polygon[j][0] * polygon[i][1] - polygon[i][0] * polygon[j][1];
+  }
+  if (Math.abs(area2) < 1e-12) return undefined;
+  return { kind: o.kind === "rect" ? "rect" : "lasso", origin, u, v, polygon, nameB };
+}
+
 /** Registros antigos (sem `separations`) e entradas inválidas viram lista vazia/parcial. */
 export function sanitizeSeparations(raw: unknown): SeparationDef[] {
   if (!Array.isArray(raw)) return [];
@@ -111,8 +192,10 @@ export function sanitizeSeparations(raw: unknown): SeparationDef[] {
     if (ids.has(id)) id = nextSeparationId();
     ids.add(id);
     const restName = typeof o.restName === "string" ? o.restName.trim().slice(0, MAX_NAME) : "";
+    const cut = sanitizeCut(o.cut);
     out.push({
-      id, name, sources, parent: sanitizeRef(o.parent), cut: sanitizeCut(o.cut),
+      id, name, sources, parent: sanitizeRef(o.parent), cut,
+      ...(cut ? {} : { region: sanitizeRegion(o.region) }),
       ...(restName ? { restName, restTarget: sanitizeRef(o.restTarget) } : {}),
       ...(o.renameOnly === true ? { renameOnly: true } : {}),
     });

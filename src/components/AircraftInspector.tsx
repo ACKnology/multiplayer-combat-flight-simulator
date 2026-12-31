@@ -49,8 +49,9 @@ import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
 import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
 import {
   applySeparations, separateObjects, regroupSeparation, findSeparatedNode, findSeparationNodeById, renameSeparationNode, nodeRefOf, cutMeshByPlane, clipGeometryByPlane,
+  cutMeshByRegion, splitGeometryByRegion,
   allNodeNames, separationIdOf, sanitizeSeparations, uniqueSeparationName, nextSeparationId,
-  type SeparationDef,
+  type SeparationDef, type MeshRegionDef,
 } from "@/lib/aircraft/separation";
 
 /**
@@ -490,6 +491,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [cutTilt, setCutTilt] = useState(0);
   const [cutFlip, setCutFlip] = useState(false);
   const [cutPreviewOn, setCutPreviewOn] = useState(true);
+  /** ferramenta de corte: plano vermelho, mão livre (laço) ou janela retangular */
+  const [cutTool, setCutTool] = useState<"plano" | "mao-livre" | "janela">("plano");
+  /** contorno sendo desenhado / desenhado na tela (px relativos ao viewport) */
+  const [regionDraw, setRegionDraw] = useState<{ kind: "lasso" | "rect"; points: { x: number; y: number }[]; done: boolean } | null>(null);
+  /** região 3D pronta p/ prévia/confirmação (prisma no espaço local do mesh) */
+  const [regionReady, setRegionReady] = useState<{ meshUuid: string; region: MeshRegionDef } | null>(null);
 
 
   // ---------------- engine persistente (monta 1×) ----------------
@@ -1295,6 +1302,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   function setupLab(e: Engine, id: string, root: THREE.Object3D, seedSeparations?: SeparationDef[]) {
     // troca de modelo encerra qualquer vista isolada do modelo anterior
     isoRef.current = null;
+    setRegionDraw(null);
+    setRegionReady(null);
     setIsolation(null);
     setIsoChecked(new Set());
     e.art?.dispose();
@@ -2686,6 +2695,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     setCutNameB("");
     setIsoMsg(null);
     setIsoMode("separar");
+    setCutTool("plano");
+    setRegionDraw(null);
+    setRegionReady(null);
     frameObject(obj);
     bumpIso();
   };
@@ -2709,7 +2721,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       }
     }
     const opsDesc = iso.ops.map((op) =>
-      op.kind === "cut" ? `Cortou mesh → "${op.def.name}" + "${op.def.cut?.nameB ?? "parte B"}"`
+      op.kind === "cut" ? `Cortou mesh → "${op.def.name}" + "${op.def.cut?.nameB ?? op.def.region?.nameB ?? "parte B"}"`
       : op.kind === "separate" ? `Separou "${op.def.name}"${op.def.restName ? ` (restante: "${op.def.restName}")` : ""}`
       : op.kind === "regroup" ? `Reagrupou "${op.def.name}"`
       : `Renomeou "${op.oldName ?? ""}" → "${op.renamedTo ?? op.def.name}"`).join(" · ");
@@ -2900,7 +2912,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   /** Prévia: plano VERMELHO visível no 3D + pedaço B destacado em vermelho. */
   useEffect(() => {
     const e = engineRef.current;
-    if (!e || !isolation || !cutPreviewOn) return;
+    if (!e || !isolation || isoMode !== "cortar" || cutTool !== "plano" || !cutPreviewOn) return;
     const mesh = resolveCutMesh();
     if (!mesh) return;
     const plane = cutPlaneFor(mesh);
@@ -2955,7 +2967,139 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isolation, selNode, cutAxis, cutPos, cutTilt, cutFlip, cutPreviewOn, isoTick]);
+  }, [isolation, isoMode, cutTool, selNode, cutAxis, cutPos, cutTilt, cutFlip, cutPreviewOn, isoTick]);
+
+
+  // ---------------- corte por contorno desenhado (mão livre / janela) ----------------
+  // O Chris desenha o laço (ou arrasta a janela retangular) sobre o objeto
+  // isolado; o contorno vira um prisma no espaço local do mesh (eixos da
+  // vista no momento do desenho) e os triângulos de dentro viram a parte B,
+  // destacada em vermelho na prévia antes de confirmar. A definição é
+  // persistida (sessão/catálogo/histórico) e refeita igual ao recarregar.
+
+  const clearRegionDraw = () => { setRegionDraw(null); setRegionReady(null); };
+
+  /** Esc cancela o contorno desenhado (sem confirmar nada). */
+  useEffect(() => {
+    if (!regionDraw) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") { clearRegionDraw(); setIsoMsg("Contorno cancelado. Desenhe de novo ou volte ao PLANO para girar a vista."); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [regionDraw !== null]);
+
+  /** Converte o contorno da tela (px do viewport) p/ a região local do mesh. */
+  const regionFromScreen = (kind: "lasso" | "rect", pts: { x: number; y: number }[]): MeshRegionDef | null => {
+    const e = engineRef.current;
+    const host = hostRef.current;
+    const mesh = resolveCutMesh();
+    if (!e || !host || !mesh) return null;
+    const rect = host.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return null;
+    const cam = e.active === "persp" ? e.persp : e.ortho;
+    cam.updateMatrixWorld();
+    mesh.updateWorldMatrix(true, false);
+    mesh.geometry.computeBoundingBox();
+    const bb = mesh.geometry.boundingBox;
+    if (!bb || bb.isEmpty()) return null;
+    const originLocal = bb.getCenter(new THREE.Vector3());
+    const centerWorld = mesh.localToWorld(originLocal.clone());
+    const forward = cam.getWorldDirection(new THREE.Vector3());
+    const drawPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(forward, centerWorld);
+    const raycaster = new THREE.Raycaster();
+    const toLocal = (pt: { x: number; y: number }): THREE.Vector3 | null => {
+      const ndc = new THREE.Vector2((pt.x / rect.width) * 2 - 1, -(pt.y / rect.height) * 2 + 1);
+      raycaster.setFromCamera(ndc, cam);
+      const hit = new THREE.Vector3();
+      if (!raycaster.ray.intersectPlane(drawPlane, hit)) return null;
+      return mesh.worldToLocal(hit);
+    };
+    const corners = kind === "rect" && pts.length >= 2
+      ? [
+          { x: pts[0].x, y: pts[0].y }, { x: pts[1].x, y: pts[0].y },
+          { x: pts[1].x, y: pts[1].y }, { x: pts[0].x, y: pts[1].y },
+        ]
+      : pts;
+    // laço com pontos demais: amostra mantendo a forma (teto da definição)
+    let sampled = corners;
+    if (sampled.length > 256) {
+      const stride = Math.ceil(sampled.length / 256);
+      sampled = sampled.filter((_, i) => i % stride === 0);
+    }
+    const inv3 = new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld).invert();
+    const u = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).applyMatrix3(inv3).normalize();
+    const v = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion).applyMatrix3(inv3);
+    v.addScaledVector(u, -v.dot(u)).normalize();
+    if (u.lengthSq() < 0.5 || v.lengthSq() < 0.5) return null;
+    const polygon: [number, number][] = [];
+    for (const pt of sampled) {
+      const local = toLocal(pt);
+      if (!local) return null;
+      const d = local.sub(originLocal);
+      polygon.push([d.dot(u), d.dot(v)]);
+    }
+    if (polygon.length < 3) return null;
+    return {
+      kind,
+      origin: originLocal.toArray() as [number, number, number],
+      u: u.toArray() as [number, number, number],
+      v: v.toArray() as [number, number, number],
+      polygon,
+      nameB: "", // preenchido ao confirmar, com o nome digitado
+    };
+  };
+
+  /** Termina o desenho: valida, destaca a parte B na prévia e aguarda confirmar. */
+  const finishRegionDraw = (kind: "lasso" | "rect", pts: { x: number; y: number }[]) => {
+    const mesh = resolveCutMesh();
+    const label = kind === "lasso" ? "laço" : "janela";
+    const xs = pts.map((q) => q.x); const ys = pts.map((q) => q.y);
+    const w = Math.max(...xs) - Math.min(...xs);
+    const h = Math.max(...ys) - Math.min(...ys);
+    if (!mesh || pts.length < (kind === "lasso" ? 8 : 2) || w < 10 || h < 10) {
+      clearRegionDraw();
+      setIsoMsg(`Contorno muito pequeno. Desenhe o ${label} em volta da parte que quer separar.`);
+      return;
+    }
+    const region = regionFromScreen(kind, pts);
+    const halves = region ? splitGeometryByRegion(mesh.geometry, region) : null;
+    if (!region || !halves) {
+      clearRegionDraw();
+      setIsoMsg(`O ${label} não pegou parte do mesh (ou pegou ele inteiro). Desenhe em volta de só um pedaço do objeto.`);
+      return;
+    }
+    halves[0].dispose(); halves[1].dispose();
+    selectNodeForce(mesh);
+    setRegionReady({ meshUuid: mesh.uuid, region });
+    setRegionDraw({ kind, points: pts, done: true });
+    setIsoMsg(`Parte dentro do ${label} destacada em vermelho. Nomeie as duas partes e confirme em SEPARAR; Esc ou CANCELAR CONTORNO desfaz o desenho.`);
+  };
+
+  /** Prévia da região: pedaço de dentro do contorno em vermelho no 3D. */
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e || !isolation || isoMode !== "cortar" || cutTool === "plano" || !regionReady) return;
+    const mesh = e.scene.getObjectByProperty("uuid", regionReady.meshUuid) as THREE.Mesh | null;
+    if (!mesh?.isMesh) return;
+    const halves = splitGeometryByRegion(mesh.geometry, regionReady.region);
+    if (!halves) return;
+    const overlay = new THREE.Mesh(
+      halves[1],
+      new THREE.MeshBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.5, depthTest: false, depthWrite: false }),
+    );
+    overlay.name = "__region_preview";
+    overlay.renderOrder = 998;
+    overlay.raycast = () => undefined;
+    mesh.add(overlay);
+    halves[0].dispose();
+    return () => {
+      overlay.removeFromParent();
+      overlay.geometry.dispose();
+      (overlay.material as THREE.Material).dispose();
+    };
+  }, [isolation, isoMode, cutTool, regionReady, isoTick]);
 
   /**
    * Corta o mesh DE VERDADE em duas partes a partir do plano vermelho
@@ -2969,6 +3113,45 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const mesh = resolveCutMesh();
     if (!mesh) {
       setIsoMsg("Nenhum mesh dentro do objeto isolado para cortar. Clique num mesh na lista ou no 3D.");
+      return;
+    }
+    if (cutTool !== "plano") {
+      const label = cutTool === "mao-livre" ? "laço" : "janela";
+      if (!regionReady || regionReady.meshUuid !== mesh.uuid) {
+        setIsoMsg(`Desenhe o ${label} em volta da parte que quer separar (arrastando sobre o objeto) e confira o pedaço em vermelho.`);
+        return;
+      }
+      selectNodeForce(mesh);
+      const takenR = allNodeNames(e.model);
+      const nameAR = uniqueSeparationName(cutNameA || isoName || `${mesh.name || "mesh"} parte A`, takenR);
+      const nameBR = uniqueSeparationName(cutNameB || `${mesh.name || "mesh"} parte B`, [...takenR, nameAR]);
+      const defR: SeparationDef = {
+        id: nextSeparationId(),
+        name: nameAR,
+        sources: [nodeRefOf(glbRootOf(e.model), mesh)],
+        parent: null,
+        region: { ...regionReady.region, nameB: nameBR },
+      };
+      const opR: IsoOp = { kind: "cut", def: defR, undo: () => undefined, redo: () => undefined };
+      const applyR = () => {
+        const r = cutMeshByRegion(mesh, defR.region!, defR.name, nameBR, defR.id);
+        if (r) { opR.undo = r.undo; selectNodeForce(r.groupA); }
+        return r;
+      };
+      if (!applyR()) {
+        setIsoMsg(`O ${label} não dividiu o mesh em duas partes. Desenhe de novo em volta de só um pedaço.`);
+        return;
+      }
+      opR.redo = () => { applyR(); };
+      iso.ops.push(opR);
+      iso.redoStack = [];
+      clearRegionDraw();
+      setIsoName("");
+      setCutNameA("");
+      setCutNameB("");
+      setIsoMsg(`Pedaço do ${label} separado: A "${nameAR}" (fora) + B "${nameBR}" (dentro) — pendente. SALVAR grava os dois nomes e o contorno; VOLTAR SEM SALVAR restaura o mesh original.`);
+      refreshTree();
+      bumpIso();
       return;
     }
     const plane = cutPlaneFor(mesh);
@@ -3074,7 +3257,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const iso = isoRef.current;
     if (!e?.model || !iso) return;
     const clean = desired.trim();
-    const current = part === "b" ? def.cut?.nameB : part === "rest" ? def.restName : def.name;
+    const current = part === "b" ? def.cut?.nameB ?? def.region?.nameB : part === "rest" ? def.restName : def.name;
     if (!clean || !current || clean === current) return;
     const node = part === "b"
       ? findSeparationNodeById(e.model, `${def.id}:b`)
@@ -3086,6 +3269,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const name = uniqueSeparationName(clean, taken);
     const newDef: SeparationDef = part === "b" && def.cut
       ? { ...def, cut: { ...def.cut, nameB: name } }
+      : part === "b" && def.region
+        ? { ...def, region: { ...def.region, nameB: name } }
       : part === "rest" ? { ...def, restName: name } : { ...def, name };
     const op: IsoOp = {
       kind: "rename", def: newDef, oldName: current, renamedTo: name,
@@ -3167,11 +3352,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const renamePendingOp = (op: IsoOp, part: "a" | "b" | "rest", desired: string) => {
     const e = engineRef.current;
     const clean = desired.trim();
-    const current = part === "b" ? op.def.cut?.nameB : part === "rest" ? op.def.restName : op.def.name;
+    const current = part === "b" ? op.def.cut?.nameB ?? op.def.region?.nameB : part === "rest" ? op.def.restName : op.def.name;
     if (!e?.model || !clean || !current || clean === current) return current ?? "";
     const name = uniqueSeparationName(clean, allNodeNames(e.model).filter((n) => n !== current));
     // muta a definição no lugar: undo/redo da operação leem dela
     if (part === "b" && op.def.cut) op.def.cut = { ...op.def.cut, nameB: name };
+    else if (part === "b" && op.def.region) op.def.region = { ...op.def.region, nameB: name };
     else if (part === "rest") op.def.restName = name;
     else op.def.name = name;
     const node = part === "b"
@@ -3501,6 +3687,76 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               )}
             </div>
           )}
+          {/* desenho do contorno (mão livre/janela): captura o arrasto sobre
+              o 3D; o painel (z-20) continua clicável p/ trocar de ferramenta */}
+          {isolation && isoMode === "cortar" && cutTool !== "plano" && (
+            <div
+              className="absolute inset-0 z-[15] cursor-crosshair touch-none select-none"
+              data-testid="iso-region-overlay"
+              onContextMenu={(ev) => ev.preventDefault()}
+              onPointerDown={(ev) => {
+                if (ev.button !== 0 && ev.pointerType === "mouse") return;
+                const host = hostRef.current;
+                if (!host) return;
+                const r = host.getBoundingClientRect();
+                const pt = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+                (ev.currentTarget as HTMLElement).setPointerCapture(ev.pointerId);
+                setRegionReady(null);
+                setRegionDraw({ kind: cutTool === "mao-livre" ? "lasso" : "rect", points: [pt], done: false });
+              }}
+              onPointerMove={(ev) => {
+                if (!regionDraw || regionDraw.done) return;
+                const host = hostRef.current;
+                if (!host) return;
+                const r = host.getBoundingClientRect();
+                const pt = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+                if (regionDraw.kind === "rect") {
+                  setRegionDraw({ ...regionDraw, points: [regionDraw.points[0], pt] });
+                } else {
+                  const last = regionDraw.points[regionDraw.points.length - 1];
+                  if (Math.hypot(pt.x - last.x, pt.y - last.y) >= 4) {
+                    setRegionDraw({ ...regionDraw, points: [...regionDraw.points, pt] });
+                  }
+                }
+              }}
+              onPointerUp={(ev) => {
+                if (!regionDraw || regionDraw.done) return;
+                const host = hostRef.current;
+                const r = host?.getBoundingClientRect();
+                const pt = r ? { x: ev.clientX - r.left, y: ev.clientY - r.top } : regionDraw.points[regionDraw.points.length - 1];
+                const pts = regionDraw.kind === "rect"
+                  ? [regionDraw.points[0], pt]
+                  : [...regionDraw.points, pt];
+                finishRegionDraw(regionDraw.kind, pts);
+              }}
+              onPointerCancel={() => clearRegionDraw()}
+            >
+              <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
+                {regionDraw && regionDraw.kind === "lasso" && regionDraw.points.length > 1 && (
+                  <polygon
+                    points={regionDraw.points.map((q) => `${q.x},${q.y}`).join(" ")}
+                    fill="rgba(255,34,34,0.16)" stroke="#ff3333" strokeWidth={2} strokeDasharray="6 4" strokeLinejoin="round"
+                  />
+                )}
+                {regionDraw && regionDraw.kind === "rect" && regionDraw.points.length > 1 && (
+                  <rect
+                    x={Math.min(regionDraw.points[0].x, regionDraw.points[1].x)}
+                    y={Math.min(regionDraw.points[0].y, regionDraw.points[1].y)}
+                    width={Math.abs(regionDraw.points[1].x - regionDraw.points[0].x)}
+                    height={Math.abs(regionDraw.points[1].y - regionDraw.points[0].y)}
+                    fill="rgba(255,34,34,0.16)" stroke="#ff3333" strokeWidth={2} strokeDasharray="6 4"
+                  />
+                )}
+              </svg>
+              <div className="pointer-events-none absolute left-1/2 top-14 -translate-x-1/2 rounded border border-red-500/60 bg-slate-950/90 px-3 py-1.5 text-center text-[10px] font-bold text-red-200 backdrop-blur">
+                {regionReady
+                  ? "Contorno pronto: o pedaço em vermelho é a parte B. Nomeie e confirme no painel, ou desenhe de novo."
+                  : cutTool === "mao-livre"
+                    ? "MÃO LIVRE: arraste desenhando o contorno em volta da parte que quer separar"
+                    : "JANELA: arraste a caixa retangular em volta da parte que quer separar"}
+              </div>
+            </div>
+          )}
           {/* vista isolada: separar elemento/mesh do objeto (fluxo do Chris) */}
           {isolation && isoRootObj && (
             <div
@@ -3602,9 +3858,28 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 {isoMode === "cortar" && (
                 <div className="mb-2 rounded border border-red-900/60 bg-red-950/20 px-2 py-2">
                   <div className="mb-1 text-[9px] font-black tracking-widest text-red-300">CORTAR O MESH EM DUAS PARTES</div>
+                  <div className="mb-1.5 grid grid-cols-3 gap-1.5" role="tablist" aria-label="Ferramenta de corte">
+                    {([["plano", "PLANO"], ["mao-livre", "MÃO LIVRE"], ["janela", "JANELA"]] as const).map(([tool, label]) => (
+                      <button
+                        key={tool}
+                        onClick={() => { setCutTool(tool); clearRegionDraw(); setIsoMsg(null); }}
+                        className={`rounded px-2 py-1.5 text-[9px] font-black tracking-widest ${cutTool === tool ? "bg-red-600 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`}
+                        title={tool === "plano" ? "Cortar pelo plano vermelho posicionado no 3D" : tool === "mao-livre" ? "Desenhar um contorno (laço) em volta da parte que quer separar" : "Arrastar uma janela retangular em volta da parte que quer separar"}
+                        data-testid={`iso-cut-tool-${tool}`}
+                      >{label}</button>
+                    ))}
+                  </div>
+                  {cutTool === "plano" ? (
                   <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
                     Posicione o plano VERMELHO no 3D. O pedaço em vermelho é a parte B. Nomeie as duas partes.
-                  </div>
+                  </div>) : (
+                  <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
+                    {cutTool === "mao-livre"
+                      ? "Arraste sobre o objeto desenhando o contorno (laço) em volta da parte que quer separar."
+                      : "Arraste sobre o objeto a janela retangular em volta da parte que quer separar."}
+                    {" "}O pedaço de dentro fica em vermelho na prévia. Para girar a vista, volte ao PLANO.
+                  </div>)}
+                  {cutTool === "plano" && (<>
                   <div className="mb-1.5 flex items-center gap-1.5">
                     {([["x", "YZ"], ["y", "XZ"], ["z", "XY"]] as const).map(([ax, label]) => (
                       <button key={ax} onClick={() => setCutAxis(ax)} className={`rounded px-2 py-1 text-[9px] font-black ${cutAxis === ax ? "bg-red-500 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`} title={`Plano de corte ${label} (vermelho no 3D)`}>
@@ -3626,9 +3901,15 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       PLANO
                     </label>
                   </div>
+                  </>)}
+                  {cutTool !== "plano" && regionDraw && (
+                    <button onClick={() => { clearRegionDraw(); setIsoMsg("Contorno cancelado. Desenhe de novo ou volte ao PLANO para girar a vista."); }} className="mb-1.5 w-full rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 hover:border-red-400 hover:text-red-300" data-testid="iso-region-cancel">
+                      ✕ CANCELAR CONTORNO
+                    </button>
+                  )}
                   <div className="mb-1.5 grid grid-cols-2 gap-1.5">
                     <div>
-                      <label className="mb-0.5 block text-[8px] font-black tracking-widest text-slate-300" htmlFor="iso-cut-name-a">PARTE A — QUE FICA</label>
+                      <label className="mb-0.5 block text-[8px] font-black tracking-widest text-slate-300" htmlFor="iso-cut-name-a">{cutTool === "plano" ? "PARTE A — QUE FICA" : "PARTE A — FORA DO CONTORNO"}</label>
                       <input
                         id="iso-cut-name-a"
                         value={cutNameA}
@@ -3639,7 +3920,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       />
                     </div>
                     <div>
-                      <label className="mb-0.5 block text-[8px] font-black tracking-widest text-red-300" htmlFor="iso-cut-name-b">PARTE B — VERMELHA, QUE SAI</label>
+                      <label className="mb-0.5 block text-[8px] font-black tracking-widest text-red-300" htmlFor="iso-cut-name-b">{cutTool === "plano" ? "PARTE B — VERMELHA, QUE SAI" : cutTool === "mao-livre" ? "PARTE B — DENTRO DO LAÇO, QUE SAI" : "PARTE B — DENTRO DA JANELA, QUE SAI"}</label>
                       <input
                         id="iso-cut-name-b"
                         value={cutNameB}
@@ -3650,8 +3931,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       />
                     </div>
                   </div>
-                  <button onClick={stageCut} className="w-full rounded bg-red-600 px-2 py-2 text-[10px] font-black tracking-widest text-white transition hover:bg-red-500" data-testid="iso-cut-btn" title="Corta a malha do mesh selecionado em duas partes nomeadas (pendente até SALVAR; desfazível)">
-                    ✂ CORTAR MESH
+                  <button
+                    onClick={stageCut}
+                    disabled={cutTool !== "plano" && !regionReady}
+                    className="w-full rounded bg-red-600 px-2 py-2 text-[10px] font-black tracking-widest text-white transition enabled:hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+                    data-testid="iso-cut-btn"
+                    title={cutTool === "plano" ? "Corta a malha do mesh selecionado em duas partes nomeadas (pendente até SALVAR; desfazível)" : "Separa o pedaço de dentro do contorno desenhado (pendente até SALVAR; desfazível)"}
+                  >
+                    {cutTool === "plano" ? "✂ CORTAR MESH" : cutTool === "mao-livre" ? "✂ SEPARAR O QUE ESTÁ NO LAÇO" : "✂ SEPARAR O QUE ESTÁ NA JANELA"}
                   </button>
                 </div>)}
                 <div className="mb-1 flex items-center justify-between">
@@ -3714,14 +4001,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                                 data-testid="iso-pending-name-a"
                                 onBlur={(e) => { e.target.value = renamePendingOp(op, "a", e.target.value) || op.def.name; }}
                               />
-                              {op.def.cut && (<>
+                              {(op.def.cut || op.def.region) && (<>
                                 <label className="text-[8px] font-black text-red-300">B (sai)</label>
                                 <input
-                                  defaultValue={op.def.cut.nameB}
+                                  defaultValue={(op.def.cut ?? op.def.region)!.nameB}
                                   className="min-w-0 flex-1 rounded border border-red-900/70 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-100 outline-none focus:border-red-400"
                                   title="Nome da parte B, o pedaço apartado (Enter ou sair do campo aplica)"
                                   data-testid="iso-pending-name-b"
-                                  onBlur={(e) => { e.target.value = renamePendingOp(op, "b", e.target.value) || op.def.cut!.nameB; }}
+                                  onBlur={(e) => { e.target.value = renamePendingOp(op, "b", e.target.value) || (op.def.cut ?? op.def.region)!.nameB; }}
                                 />
                               </>)}
                               {op.def.restName && (<>
@@ -3748,9 +4035,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     <div className="mb-1 text-[9px] font-bold tracking-widest text-slate-400">JÁ SALVO — renomear partes</div>
                     <div className="space-y-1">
                       {separations.map((d) => (
-                        <div key={`${d.id}-${d.name}-${d.cut?.nameB ?? ""}-${d.restName ?? ""}`} className="rounded border border-slate-800 bg-slate-900/60 px-2 py-1 text-[10px]">
+                        <div key={`${d.id}-${d.name}-${d.cut?.nameB ?? d.region?.nameB ?? ""}-${d.restName ?? ""}`} className="rounded border border-slate-800 bg-slate-900/60 px-2 py-1 text-[10px]">
                           <span className="flex flex-wrap items-center gap-1">
-                            <label className="text-[8px] font-black text-slate-300">{d.cut ? "A" : d.renameOnly ? "NÓ" : "QUE SAI"}</label>
+                            <label className="text-[8px] font-black text-slate-300">{d.cut || d.region ? "A" : d.renameOnly ? "NÓ" : "QUE SAI"}</label>
                             <input
                               defaultValue={d.name}
                               className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-amber-400"
@@ -3758,14 +4045,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                               data-testid="iso-saved-name-a"
                               onBlur={(e) => { stageRename(d, e.target.value, "a"); e.target.value = d.name; }}
                             />
-                            {d.cut && (<>
+                            {(d.cut || d.region) && (<>
                               <label className="text-[8px] font-black text-red-300">B</label>
                               <input
-                                defaultValue={d.cut.nameB}
+                                defaultValue={(d.cut ?? d.region)!.nameB}
                                 className="min-w-0 flex-1 rounded border border-red-900/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-red-400"
                                 title="Renomear a parte B, o pedaço apartado (pendente até SALVAR, persiste ao recarregar)"
                                 data-testid="iso-saved-name-b"
-                                onBlur={(e) => { stageRename(d, e.target.value, "b"); e.target.value = d.cut!.nameB; }}
+                                onBlur={(e) => { stageRename(d, e.target.value, "b"); e.target.value = (d.cut ?? d.region)!.nameB; }}
                               />
                             </>)}
                             {d.restName && (<>
@@ -4109,7 +4396,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
                 {separations.length > 0 && !isolation && (
                   <div className="mb-2 rounded border border-emerald-800/60 bg-emerald-950/30 px-2 py-1.5 text-[9px] leading-4 text-emerald-200">
-                    Elementos separados neste modelo: {separations.map((d) => [d.name, d.cut?.nameB, d.restName].filter(Boolean).join(" + ")).join(" · ")}
+                    Elementos separados neste modelo: {separations.map((d) => [d.name, d.cut?.nameB ?? d.region?.nameB, d.restName].filter(Boolean).join(" + ")).join(" · ")}
                   </div>
                 )}
                 <div className="rounded border border-slate-800 bg-slate-900/40 p-1">

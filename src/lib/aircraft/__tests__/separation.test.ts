@@ -240,3 +240,52 @@ test("renomear qualquer nó (renameOnly) persiste ao recarregar, sem separar", (
   // reaplicar é idempotente
   assert.deepEqual(applySeparations(fresh, [saved]).applied, ["ren-1"]);
 });
+
+test("contorno desenhado: laço/janela separam dentro × fora e persistem ao recarregar", async () => {
+  const { splitGeometryByRegion, pointInPolygon2D } = await import("../separation");
+  // polígono côncavo (L): dentro dos braços, fora do entalhe
+  const lShape: [number, number][] = [[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]];
+  assert.equal(pointInPolygon2D(0.5, 0.5, lShape), true);
+  assert.equal(pointInPolygon2D(1.5, 1.5, lShape), false);
+  assert.equal(pointInPolygon2D(3, 0.5, lShape), false);
+
+  const mk = () => {
+    const root = new THREE.Group(); root.name = "Aviao";
+    const asa = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2, 4, 4, 4), new THREE.MeshStandardMaterial());
+    asa.name = "Asa"; root.add(asa); root.updateMatrixWorld(true);
+    return { root, asa };
+  };
+  // janela sobre a metade direita (x > 0, vista de frente: u=X, v=Y)
+  const region = {
+    kind: "rect" as const,
+    origin: [0, 0, 0] as [number, number, number],
+    u: [1, 0, 0] as [number, number, number],
+    v: [0, 1, 0] as [number, number, number],
+    polygon: [[0.1, -2], [2, -2], [2, 2], [0.1, 2]] as [number, number][],
+    nameB: "Ponta da asa",
+  };
+  const halves = splitGeometryByRegion(mk().asa.geometry, region)!;
+  assert.ok(halves, "janela divide a malha");
+  const triCount = (g: THREE.BufferGeometry) => g.getAttribute("position").count / 3;
+  assert.ok(triCount(halves[0]) > 0 && triCount(halves[1]) > 0, "fora e dentro têm triângulos");
+  // contorno que pega tudo ou nada não separa
+  assert.equal(splitGeometryByRegion(mk().asa.geometry, { ...region, polygon: [[-9, -9], [9, -9], [9, 9], [-9, 9]] }), null);
+  assert.equal(splitGeometryByRegion(mk().asa.geometry, { ...region, polygon: [[9, 9], [10, 9], [10, 10], [9, 10]] }), null);
+
+  const { root, asa } = mk();
+  const def: SeparationDef = {
+    id: "reg-1", name: "Asa esquerda",
+    sources: [nodeRefOf(root, asa)], parent: null, region,
+  };
+  const fresh = mk().root;
+  const [saved] = sanitizeSeparations(JSON.parse(JSON.stringify([def])));
+  assert.equal(saved.region?.kind, "rect");
+  assert.equal(saved.region?.nameB, "Ponta da asa");
+  assert.deepEqual(applySeparations(fresh, [saved]).applied, ["reg-1"]);
+  assert.ok(fresh.getObjectByName("Asa esquerda"), "parte A (fora da janela)");
+  assert.ok(fresh.getObjectByName("Ponta da asa"), "parte B (dentro da janela)");
+  assert.equal(fresh.getObjectByName("Asa"), undefined);
+  // região inválida (polígono degenerado) é descartada no saneamento
+  const [bad] = sanitizeSeparations([{ ...def, region: { ...region, polygon: [[0, 0], [1, 0]] } }]);
+  assert.equal(bad.region, undefined);
+});

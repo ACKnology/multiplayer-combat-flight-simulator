@@ -694,6 +694,7 @@ export class ArticulationEngine {
         sources: d.sources.map((x) => ({ ...x, ancestors: [...x.ancestors] })),
         parent: d.parent ? { ...d.parent, ancestors: [...d.parent.ancestors] } : null,
         cut: d.cut ? { ...d.cut, normal: [...d.cut.normal] as [number, number, number] } : undefined,
+        region: d.region ? { ...d.region, origin: [...d.region.origin] as [number, number, number], u: [...d.region.u] as [number, number, number], v: [...d.region.v] as [number, number, number], polygon: d.region.polygon.map((pt) => [...pt] as [number, number]) } : undefined,
         restTarget: d.restTarget ? { ...d.restTarget, ancestors: [...d.restTarget.ancestors] } : d.restTarget,
       })),
       clip, updatedAt: Date.now(),

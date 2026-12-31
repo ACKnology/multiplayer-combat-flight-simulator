@@ -15,9 +15,10 @@
  * meshes dentro, nada acontece (Inspector abrindo um visual que já aplicou).
  */
 import * as THREE from "three";
-import type { NodeRef, SeparationDef, MeshCutDef } from "./separationDef";
+import { pointInPolygon2D, type NodeRef, type SeparationDef, type MeshCutDef, type MeshRegionDef } from "./separationDef";
 
-export type { NodeRef, SeparationDef, MeshCutDef };
+export type { NodeRef, SeparationDef, MeshCutDef, MeshRegionDef };
+export { pointInPolygon2D } from "./separationDef";
 export { sanitizeSeparations, uniqueSeparationName, nextSeparationId, MAX_SEPARATIONS } from "./separationDef";
 
 const isSynthetic = (name: string) => name.startsWith("__");
@@ -253,9 +254,10 @@ export function applySeparations(
     if (existing) {
       // já aplicado (visual do catálogo/Inspector): sincroniza os nomes A/B
       if (existing.name !== def.name) renameSeparationNode(existing, def.name);
-      if (def.cut) {
+      const nameB = def.cut?.nameB ?? def.region?.nameB;
+      if (nameB) {
         const partB = findSeparationNodeById(root, `${def.id}:b`);
-        if (partB && partB.name !== def.cut.nameB) renameSeparationNode(partB, def.cut.nameB);
+        if (partB && partB.name !== nameB) renameSeparationNode(partB, nameB);
       }
       applied.push(def.id);
       continue;
@@ -264,13 +266,18 @@ export function applySeparations(
       .map((s) => resolveNodeRefFlexible(root, s))
       .filter((o): o is THREE.Object3D => o !== null);
     if (!sources.length) { skipped.push(def.id); continue; }
-    if (def.cut) {
+    if (def.cut || def.region) {
       const mesh = sources[0] as THREE.Mesh;
-      const plane = new THREE.Plane(
-        new THREE.Vector3(def.cut.normal[0], def.cut.normal[1], def.cut.normal[2]),
-        def.cut.constant,
-      );
-      const cut = mesh.isMesh ? cutMeshByPlane(mesh, plane, def.name, def.cut.nameB, def.id) : null;
+      let cut: MeshCutOp | null = null;
+      if (mesh.isMesh && def.cut) {
+        const plane = new THREE.Plane(
+          new THREE.Vector3(def.cut.normal[0], def.cut.normal[1], def.cut.normal[2]),
+          def.cut.constant,
+        );
+        cut = cutMeshByPlane(mesh, plane, def.name, def.cut.nameB, def.id);
+      } else if (mesh.isMesh && def.region) {
+        cut = cutMeshByRegion(mesh, def.region, def.name, def.region.nameB, def.id);
+      }
       if (cut) applied.push(def.id); else skipped.push(def.id);
       continue;
     }
@@ -402,21 +409,18 @@ export interface MeshCutOp {
 }
 
 /**
- * Corta o mesh de verdade em duas partes: o mesh original sai de cena e
- * nascem dois nós nomeados (mesmo pai/pivô do original), cada um com a sua
- * metade da malha e o mesmo material. `undo` restaura o mesh original.
+ * Troca o mesh original por dois nós nomeados (mesmo pai/pivô/material),
+ * cada um com a sua metade da malha. `undo` restaura o mesh original.
  */
-export function cutMeshByPlane(
+function spawnTwoParts(
   mesh: THREE.Mesh,
-  plane: THREE.Plane,
+  halves: [THREE.BufferGeometry, THREE.BufferGeometry],
   nameA: string,
   nameB: string,
   separationId: string,
 ): MeshCutOp | null {
   const parent = mesh.parent;
-  if (!parent || !mesh.geometry) return null;
-  const halves = clipGeometryByPlane(mesh.geometry, plane);
-  if (!halves) return null;
+  if (!parent) { halves[0].dispose(); halves[1].dispose(); return null; }
   const index = parent.children.indexOf(mesh);
   const mk = (geo: THREE.BufferGeometry, name: string, id: string) => {
     const g = new THREE.Group();
@@ -452,4 +456,97 @@ export function cutMeshByPlane(
       parent.updateMatrixWorld(true);
     },
   };
+}
+
+/**
+ * Corta o mesh DE VERDADE em duas partes a partir do plano vermelho
+ * (recorte geométrico dos triângulos; superfície cortada aberta).
+ */
+export function cutMeshByPlane(
+  mesh: THREE.Mesh,
+  plane: THREE.Plane,
+  nameA: string,
+  nameB: string,
+  separationId: string,
+): MeshCutOp | null {
+  if (!mesh.parent || !mesh.geometry) return null;
+  const halves = clipGeometryByPlane(mesh.geometry, plane);
+  if (!halves) return null;
+  return spawnTwoParts(mesh, halves, nameA, nameB, separationId);
+}
+
+// ---------------- separação por região desenhada (laço / janela) ----------------
+// O contorno desenhado na tela vira um prisma no espaço local da geometria
+// (ver MeshRegionDef): triângulo inteiro cujo CENTRO cai dentro do
+// polígono vai para a parte B; o resto fica na A. Seleção por triângulo
+// (como laço de editor de malha) — a prévia mostra exatamente o que sai,
+// sem recorte parcial na borda do contorno.
+
+/** As duas metades da geometria pelo contorno (null se um lado fica vazio). */
+export function splitGeometryByRegion(
+  geo: THREE.BufferGeometry,
+  region: MeshRegionDef,
+): [THREE.BufferGeometry, THREE.BufferGeometry] | null {
+  const pos = geo.getAttribute("position");
+  if (!pos) return null;
+  const attrNames = Object.keys(geo.attributes);
+  const index = geo.getIndex();
+  const triCount = Math.floor((index ? index.count : pos.count) / 3);
+  const groups = geo.groups.length ? geo.groups : [{ start: 0, count: triCount * 3, materialIndex: 0 }];
+  const matOfTri = (t: number) => {
+    for (const g of groups) if (t * 3 >= g.start && t * 3 < g.start + g.count) return g.materialIndex ?? 0;
+    return 0;
+  };
+  const [ox, oy, oz] = region.origin;
+  const [ux, uy, uz] = region.u;
+  const [vx, vy, vz] = region.v;
+  const inside: { mat: number; idx: [number, number, number] }[] = [];
+  const outside: { mat: number; idx: [number, number, number] }[] = [];
+  for (let t = 0; t < triCount; t++) {
+    const idx = [0, 1, 2].map((k) => (index ? index.getX(t * 3 + k) : t * 3 + k)) as [number, number, number];
+    let cx = 0, cy = 0, cz = 0;
+    for (const vi of idx) { cx += pos.getX(vi); cy += pos.getY(vi); cz += pos.getZ(vi); }
+    cx = cx / 3 - ox; cy = cy / 3 - oy; cz = cz / 3 - oz;
+    const du = cx * ux + cy * uy + cz * uz;
+    const dv = cx * vx + cy * vy + cz * vz;
+    (pointInPolygon2D(du, dv, region.polygon) ? inside : outside).push({ mat: matOfTri(t), idx });
+  }
+  if (!inside.length || !outside.length) return null;
+  const build = (tris: { mat: number; idx: [number, number, number] }[]) => {
+    const sorted = [...tris].sort((a, b) => a.mat - b.mat);
+    const result = new THREE.BufferGeometry();
+    for (const name of attrNames) {
+      const src = geo.getAttribute(name);
+      const arr = new Float32Array(sorted.length * 3 * src.itemSize);
+      sorted.forEach((tri, ti) => tri.idx.forEach((vi, k) => {
+        for (let c = 0; c < src.itemSize; c++) arr[(ti * 3 + k) * src.itemSize + c] = src.getComponent(vi, c);
+      }));
+      result.setAttribute(name, new THREE.BufferAttribute(arr, src.itemSize, src.normalized));
+    }
+    let start = 0;
+    for (let i = 1; i <= sorted.length; i++) {
+      if (i === sorted.length || sorted[i].mat !== sorted[start].mat) {
+        result.addGroup(start * 3, (i - start) * 3, sorted[start].mat);
+        start = i;
+      }
+    }
+    result.computeBoundingBox();
+    result.computeBoundingSphere();
+    return result;
+  };
+  return [build(outside), build(inside)];
+}
+
+/** Separa o mesh pelo contorno desenhado: A = fora, B = dentro do laço/janela. */
+export function cutMeshByRegion(
+  mesh: THREE.Mesh,
+  region: MeshRegionDef,
+  nameA: string,
+  nameB: string,
+  separationId: string,
+): MeshCutOp | null {
+  if (!mesh.parent || !mesh.geometry) return null;
+  const halves = splitGeometryByRegion(mesh.geometry, region);
+  if (!halves) return null;
+  return spawnTwoParts(mesh, halves, nameA, nameB, separationId);
 }

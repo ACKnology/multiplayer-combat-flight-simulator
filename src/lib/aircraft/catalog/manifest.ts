@@ -870,7 +870,7 @@ export function validateManifest(input: unknown, opts: { nodeNames?: Set<string>
   if (opts.nodeNames) {
     // nó novo de uma separação não existe no GLB, mas nasce na carga do
     // modelo (reparenting) — articulação/luz presa a ele é válida
-    const separatedNames = new Set(separations.flatMap((d) => [d.name, d.cut?.nameB, d.restName].filter((n): n is string => Boolean(n))));
+    const separatedNames = new Set(separations.flatMap((d) => [d.name, d.cut?.nameB ?? d.region?.nameB, d.restName].filter((n): n is string => Boolean(n))));
     const has = (n: string) => opts.nodeNames!.has(n) || separatedNames.has(n);
     for (const d of separations) {
       for (const src of d.sources) {
