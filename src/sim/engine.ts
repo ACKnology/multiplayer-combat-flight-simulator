@@ -22,6 +22,7 @@ import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
+import { IceVisual } from "./iceVisual";
 import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
@@ -625,6 +626,8 @@ export class FlightEngine {
   private cockpitPointLights: THREE.PointLight[] = [];
   /** cone de vapor Prandtl–Glauert (asas/fuselagem + bico), procedural */
   private vaporCones: THREE.Mesh[] = [];
+  /** gelo visual nos bordos (cresce com envState.ice01) */
+  private iceVisual: IceVisual | null = null;
   /** rastreio de passagem supersônica p/ o boom (por fonte) */
   private boomTrack = new Map<string, { ahead: boolean; aheadSince: number; lastBoomAt: number; seenAt: number }>();
   private lastBoomGlobalAt = -1e9;
@@ -735,6 +738,11 @@ export class FlightEngine {
     this.model.group.add(this.abLight);
     this.aimLandLights(this.model);
     this.buildVaporCones();
+    this.iceVisual = new IceVisual(
+      this.spec.span, this.spec.length, 0, this.spec.length * 0.02,
+      Math.max(0.6, this.spec.wingArea / Math.max(1, this.spec.span)),
+    );
+    this.model.group.add(this.iceVisual.group);
     this.aimCockpitLights(this.model);
     this.baseParams = this.flightParams;
     this.refreshShapeGeometry("procedural");
@@ -878,6 +886,7 @@ export class FlightEngine {
     old.group.remove(this.abLight);
     nm.group.add(this.abLight);
     for (const vc of this.vaporCones) { vc.removeFromParent(); nm.group.add(vc); }
+    if (this.iceVisual) { this.iceVisual.group.removeFromParent(); nm.group.add(this.iceVisual.group); }
     this.aimLandLights(nm);
     this.aimCockpitLights(nm);
     this.abLight.position.copy(nm.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
@@ -3989,6 +3998,8 @@ export class FlightEngine {
         }
       }
     }
+    // gelo visual: cresce/derrete junto com o gelo físico acumulado
+    this.iceVisual?.update(this.envState.ice01);
     mdl.stores.bomb.forEach((o, j) => (o.visible = j < this.ammo.bomb));
     mdl.stores.missileIR.forEach((o, j) => (o.visible = j < this.ammo.missileIR));
     mdl.stores.missileRAD.forEach((o, j) => (o.visible = j < this.ammo.missileRAD));
@@ -5537,6 +5548,7 @@ export class FlightEngine {
     cvs.removeEventListener("dblclick", this.onDblClick);
     cvs.removeEventListener("wheel", this.onWheel);
     cvs.removeEventListener("contextmenu", this.onContext);
+    this.iceVisual?.dispose();
     this.audio?.dispose();
     this.imported?.dispose();
     this.imported = null;
