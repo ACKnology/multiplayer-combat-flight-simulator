@@ -201,7 +201,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   };
 
   if (!open) return null;
-  const btn = "flex h-6 items-center justify-center gap-1 rounded px-1.5 text-[9px] font-bold transition";
+  const btn = "flex h-6 shrink-0 items-center justify-center gap-1 rounded px-1.5 text-[9px] font-bold transition";
 
   return (
     <DrawerPanel
@@ -214,7 +214,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       {(api) => (
       <>
       {/* cabeçalho — arraste restrito aos 6 pontinhos */}
-      <div className="flex items-center gap-1 border-b border-sky-900/70 bg-sky-950/50 px-1.5 py-1">
+      <div className="flex flex-wrap items-center gap-1 border-b border-sky-900/70 bg-sky-950/50 px-1.5 py-1">
         <span
           {...api.dragProps}
           title="Arraste para mover a janela · solte perto da borda p/ virar gavetinha lateral"
@@ -223,8 +223,8 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
           <GripVertical size={13} />
         </span>
         <MapIcon size={13} className="shrink-0 text-sky-400" />
-        <span className="mr-auto truncate font-display text-[11px] font-bold tracking-[0.18em] text-sky-300">MAPA</span>
-        <div className="flex shrink-0 items-center gap-1">
+        <span className="mr-auto min-w-0 truncate font-display text-[11px] font-bold tracking-[0.18em] text-sky-300">MAPA</span>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
           <button
             onClick={() => setStyle(style === "esri" ? "osm" : "esri")}
             title={style === "esri" ? "Alternar para Mapa de Ruas (OSM)" : "Alternar para Satélite"}

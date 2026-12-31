@@ -53,7 +53,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
     >
       {(api) => (
       <div data-adsb-card>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span {...api.dragProps}
             title="Arraste para mover o quadro · solte perto da borda p/ virar gavetinha"

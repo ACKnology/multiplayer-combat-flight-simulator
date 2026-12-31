@@ -100,7 +100,7 @@ export default function PanelShell({
     >
       {(api) => (
         <>
-          <div className={`flex items-center gap-1 border-b px-1.5 py-1.5 ${ACCENT[accent]}`}>
+          <div className={`flex flex-wrap items-center gap-1 border-b px-1.5 py-1.5 ${ACCENT[accent]}`}>
             {/* handler de arraste — os 6 pontos */}
             <span
               {...api.dragProps}
@@ -113,12 +113,12 @@ export default function PanelShell({
             <span
               {...api.dragProps}
               title="Arraste o título para mover · solte perto da borda p/ virar gavetinha lateral"
-              className="-my-0.5 cursor-grab touch-none truncate px-0.5 font-display text-[11px] font-bold tracking-[0.2em] active:cursor-grabbing"
+              className="-my-0.5 min-w-0 cursor-grab touch-none truncate px-0.5 font-display text-[11px] font-bold tracking-[0.2em] active:cursor-grabbing"
             >
               {title}
             </span>
             {badge}
-            <span className="ml-auto flex shrink-0 items-center gap-0.5">
+            <span className="ml-auto flex flex-wrap items-center justify-end gap-0.5">
               {headerRight}
               {!shown && collapsedHint}
               <button

@@ -114,7 +114,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   };
 
   if (!open) return null;
-  const btn = "flex h-6 items-center justify-center rounded px-1.5 text-[10px] font-bold transition";
+  const btn = "flex h-6 shrink-0 items-center justify-center rounded px-1.5 text-[10px] font-bold transition";
   return (
     <DrawerPanel
       title="RADAR"
@@ -125,7 +125,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
     >
       {(api) => (
       <>
-      <div className="flex select-none items-center gap-1 border-b border-emerald-900/80 bg-emerald-950/60 px-1.5 py-1">
+      <div className="flex select-none flex-wrap items-center gap-1 border-b border-emerald-900/80 bg-emerald-950/60 px-1.5 py-1">
         <span
           {...api.dragProps}
           title="Arraste para mover o radar · solte perto da borda p/ virar gavetinha lateral"
@@ -134,8 +134,8 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
           <GripVertical size={13} />
         </span>
         <Radar size={13} className="shrink-0 text-emerald-400" />
-        <span className="mr-auto whitespace-nowrap font-display text-[10px] font-bold tracking-[0.12em] text-emerald-300">JANELA DO RADAR</span>
-        <div className="flex items-center gap-1">
+        <span className="mr-auto min-w-0 truncate font-display text-[10px] font-bold tracking-[0.12em] text-emerald-300">JANELA DO RADAR</span>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
           <button title="Diminuir alcance ( [ )" onClick={() => setRangeIdx((i) => Math.max(0, i - 1))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Minus size={11} /></button>
           <span className="w-11 text-center font-mono text-[10px] text-emerald-200">{RANGES[rangeIdx]} NM</span>
           <button title="Aumentar alcance ( ] )" onClick={() => setRangeIdx((i) => Math.min(RANGES.length - 1, i + 1))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Plus size={11} /></button>
@@ -153,7 +153,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       </div>
       <RollUp rolled={rolled}>
       {wxOn && (
-        <div className="flex select-none items-center gap-1 border-b border-emerald-900/60 bg-emerald-950/40 px-1.5 py-0.5">
+        <div className="flex select-none flex-wrap items-center gap-1 border-b border-emerald-900/60 bg-emerald-950/40 px-1.5 py-0.5">
           <span className="text-[9px] font-bold tracking-wider text-sky-300/80">WX</span>
           <button title="Baixar o tilt do feixe (vê chuva baixa, traz eco de solo)" onClick={() => setTiltDeg((v) => Math.max(-6, v - 1))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Minus size={10} /></button>
           <span className="w-14 text-center font-mono text-[9px] text-emerald-200">TILT {tiltDeg > 0 ? "+" : ""}{tiltDeg.toFixed(0)}°</span>
