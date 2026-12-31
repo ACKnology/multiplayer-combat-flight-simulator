@@ -6,6 +6,9 @@ import {
   type NpcPhase, type NpcTrafficInfo,
 } from "./npcPilot";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
+import { loadCatalog, refFromEntry, trafficGlbOnly, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
+import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
+import { matchGlb, type GlbCandidate } from "@/lib/aircraft/glbMatch";
 import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
 import type { DamageRegistry, Damageable } from "./damage";
@@ -38,6 +41,9 @@ export interface TrafficPlane {
   callsign: string;
   spec: AircraftSpec;
   model: AircraftModel;
+  /** visual GLB do catálogo quando trocado (procedural é placeholder) */
+  imported?: ImportedVisual;
+  glbApprox?: boolean;
   label: THREE.Sprite;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
@@ -196,6 +202,52 @@ export class TrafficSystem {
       if (vel.lengthSq() > 1) this.orient(plane, 1, true);
       this.planes.push(plane);
     });
+    // NPC com GLB do catálogo (mesmo casamento do ADS-B): nasce procedural
+    // (placeholder) e troca quando o GLB chega; sem GLB compatível ou com
+    // falha de carga, segue procedural. Catálogo novo entra sem código.
+    void loadCatalog().then((cat) => {
+      const cands: (GlbCandidate & { ref: ImportedModelRef })[] = [];
+      for (const entry of cat.aircraft) {
+        const ref = refFromEntry(entry);
+        if (!ref || visualSourceFor(entry.aircraftId, true) !== "imported") continue;
+        cands.push({
+          aircraftId: entry.aircraftId, ref,
+          name: `${entry.name} ${ref.manifest.name} ${ref.manifest.notes ?? ""}`,
+          wingspan: ref.manifest.dimensions?.wingspan || undefined,
+          length: ref.manifest.dimensions?.length || undefined,
+        });
+      }
+      for (const plane of this.planes) this.upgradeGlb(plane, cands);
+    }).catch(() => { /* sem catálogo: NPC segue procedural */ });
+  }
+
+  private upgradeGlb(plane: TrafficPlane, cands: (GlbCandidate & { ref: ImportedModelRef })[]) {
+    if (plane.imported) return;
+    const icao = { b737: "B738", c172: "C172", f16: "F16", a10: "A10", su35: "SU35", fa18: "FA18" }[plane.spec.id] ?? "";
+    const m = matchGlb(cands, { icaoType: icao, proceduralSpec: plane.spec.id });
+    if (!m) return;
+    const cand = cands.find((c) => c.aircraftId === m.candidate.aircraftId);
+    if (!cand) return;
+    void buildImportedVisual({ spec: plane.spec, modelUrl: cand.ref.modelUrl, manifest: cand.ref.manifest, maxTextureSize: 1024 })
+      .then((iv) => {
+        if (plane.imported || !this.planes.includes(plane)) { iv.dispose(); return; }
+        const old = plane.model;
+        iv.model.group.scale.multiplyScalar(m.scale);
+        iv.model.group.position.copy(old.group.position);
+        iv.model.group.quaternion.copy(old.group.quaternion);
+        iv.model.group.visible = old.group.visible;
+        old.group.remove(plane.label);
+        if (m.approximation) {
+          plane.label = makeLabel(plane.callsign, "#86efac", `≈ ${plane.spec.short}`);
+        }
+        iv.model.group.add(plane.label);
+        this.scene.add(iv.model.group);
+        this.scene.remove(old.group);
+        plane.model = iv.model;
+        plane.imported = iv;
+        plane.glbApprox = m.approximation;
+      })
+      .catch(() => { /* GLB falhou: NPC segue procedural */ });
   }
 
   setLabels(on: boolean) {
@@ -498,6 +550,16 @@ export class TrafficSystem {
     if (p.model.propDisc) (p.model.propDisc.material as THREE.MeshBasicMaterial).opacity = speed > 5 ? 0.14 : 0;
     for (const st of p.model.strobes) st.visible = !onGroundPhase && now % 1200 < 70;
     for (const b of p.model.beacons) b.visible = now % 1000 < 120;
+    if (p.imported) {
+      p.imported.update(dt, {
+        rollIn: p.cmdFilt.roll, pitchIn: p.cmdFilt.pitch, yawIn: 0,
+        flaps: p.flapsPos, spoilerPos: 0,
+        gearPos: p.gearPos, gearDown: p.gearPos > 0.5,
+        eng: p.eng,
+      });
+    } else if (trafficGlbOnly() && p.state === "ok") {
+      p.model.group.visible = false; // só-GLB: placeholder invisível
+    }
     p.dmg.center.copy(p.pos);
     p.dmg.vel = p.vel;
     if (this.localizedDamageOn && p.state === "ok") this.stepNpcDamage(p, dt);
@@ -996,6 +1058,9 @@ export class TrafficSystem {
   }
 
   dispose() {
-    for (const p of this.planes) this.scene.remove(p.model.group);
+    for (const p of this.planes) {
+      this.scene.remove(p.model.group);
+      p.imported?.dispose();
+    }
   }
 }

@@ -159,6 +159,11 @@ export interface SimOptions {
       DESLIGADO (Chris, 31/12/2026): só o puxadorzinho, nome aparece
       no hover; gaveta aberta nunca mostra nome na aba. */
   drawerTabNames?: boolean;
+  /** tráfego (NPC + ADS-B) só com GLB do catálogo: procedural vira
+      placeholder invisível enquanto carrega. Desligado (padrão), o
+      procedural aparece e troca pelo GLB quando ele chega. Ligar
+      quando o catálogo de GLBs estiver completo. */
+  trafficGlbOnly?: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -199,6 +204,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   longFlight: true,
   hybridSound: true,
   drawerTabNames: false,
+  trafficGlbOnly: false,
 };
 
 interface Props {
@@ -460,6 +466,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Som de impacto (tiro no casco + crack)" hint="Toda aeronave atingida soa: no seu cockpit, tiro batendo na estrutura por condução pelo casco, com timbre da peça (canopy estilhaça agudo, asa ressoa, fuselagem é baque surdo); de fora, estalos espacializados na outra aeronave, chegando atrasados pela distância. Projétil supersônico passando perto sem acertar faz o crack seco. Desligado = impactos mudos, como antes" />
         <Toggle on={options.localizedDamage ?? true} onClick={() => set({ localizedDamage: !(options.localizedDamage ?? true) })}
           label="Dano localizado completo (por peça)" hint={snap ? `O tiro pega onde pega: leme, profundor, semiasas/flaps, fuselagem, motor, tanque, trem e canopy têm saúde contínua própria — tiro no leme tira a guinada aos poucos (você compensa com o que restou ou perde o eixo pela física), asa furada rola p/ o lado avariado e vaza combustível em fita do furo até o tanque esvaziar, motor furado perde empuxo e solta óleo, fogo localizado se espalha p/ as peças vizinhas se houver combustível, estrutura enfraquecida cede se você puxar G, e rádio/hidráulica/trem falham conforme a peça. Furo fica marcado onde pegou e a peça só desprende no fim da saúde. Explosão é só o fim da cadeia (tanque em chamas ou velocidade × combustível no impacto) — hp zerado por tiros cai despedaçando. Vale p/ você, NPC (piloto automático compensa e declara Mayday p/ pouso forçado) e multiplayer (a peça vai no evento). Sua aeronave agora: ${snap.damageSummary}. Desligado = estágios clássicos de hp (55%/30% arrancam peça da lista fixa), p/ comparar na mesma cena` : "Saúde contínua por peça, fogo/vazamento/sistemas. Desligado = estágios clássicos"} />
+        <Toggle on={options.trafficGlbOnly ?? false} onClick={() => set({ trafficGlbOnly: !(options.trafficGlbOnly ?? false) })}
+          label="Tráfego só com GLB (NPC + ADS-B)" hint="Desligado (padrão): NPC e tráfego real nascem no modelo procedural e trocam pelo GLB do catálogo assim que ele carrega — exato do tipo quando houver (A319 não vira B737 havendo Airbus; B38M/E195 casam pelo código ICAO e pela pintura do operador), família próxima como aproximação indicada com ≈. Ligado: o procedural vira placeholder invisível e só GLB aparece — para quando o catálogo estiver completo. Modelo novo carregado no catálogo entra automaticamente, sem código novo" />
         <Toggle on={options.adsbRupture ?? true} onClick={() => set({ adsbRupture: !(options.adsbRupture ?? true) })}
           label="Ruptura ADS-B (Mayday + fantasma)" hint={snap ? `Tráfego real intacto segue o dado ADS-B suavizado. Se for atingido EM GUERRA (em paz é protegido: a torre cobra quem atirou), a cópia local assume a física pelo mesmo modelo seu + piloto automático, com o dano localizado da peça que pegou, e DIVERGE do voo real — que continua como fantasma translúcido onde o avião de verdade está. O piloto declara Mayday (Pan-Pan se leve e estabilizado) pedindo direção, a torre libera a pista do aeroporto adequado mais próximo (sem motor, o alcançável no planeio), o tráfego do circuito abre caminho e quem atirou é cobrado na frequência. Dano leve estabiliza e pousa sem pressa; tanque/motor/fogo seguem o dano, explosão só no fim da cadeia. Se o sinal real sumir/voltar, só o fantasma some/reacende — a cópia nunca teleporta. Ao acompanhar um voo rompido, o checkbox no cartão alterna entre simulado avariado e fantasma real. Agora: ${snap.adsbRuptureLabel}. Desligado = tráfego real clássico (hp agregado, some ao zerar), p/ comparar na mesma cena` : "Atingido em guerra vira cópia com física + Mayday; voo real vira fantasma. Em paz, protegido. Desligado = clássico"} />
         <div className="rounded border border-slate-800 bg-slate-900/50 px-2.5 py-2">

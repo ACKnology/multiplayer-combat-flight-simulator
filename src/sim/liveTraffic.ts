@@ -6,7 +6,8 @@ import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 import { resolveAdsbIdentity, type ResolvedIdentity } from "@/lib/aircraft/identity";
-import { loadCatalog, refFromEntry, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
+import { loadCatalog, refFromEntry, trafficGlbOnly, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
+import { matchGlb, type GlbCandidate } from "@/lib/aircraft/glbMatch";
 import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { DamageRegistry, Damageable } from "./damage";
 import { attachHole, clearHoles, makeHolePool, type FX, type HolePool } from "./fx";
@@ -46,6 +47,9 @@ export interface LiveFlightInfo {
   lat: number; lon: number; trackDeg: number;
   /** identidade resolvida pelo Aircraft Registry (geometria/livery/confiança) */
   identity?: ResolvedIdentity | null;
+  /** GLB em uso (nome do modelo) e se é aproximação de família (≠ exato) */
+  glbModel?: string;
+  glbApprox?: boolean;
   /** Frente 8: cópia local rompida (avariada, física própria) */
   ruptured?: boolean;
   /** modo de acompanhamento vigente (simulado avariado × fantasma real) */
@@ -239,6 +243,9 @@ interface Entry {
   specId: string;
   specScale: number;
   glbTried: boolean;
+  glbRetryAt: number;
+  glbModel: string;
+  glbApprox: boolean;
   /** Frente 8: cópia rompida (null = intacta, segue só o dado real) */
   rupture: RuptureCopy | null;
   /** fantasma sem sinal (feed sumiu depois da ruptura): cópia continua */
@@ -375,8 +382,9 @@ export class LiveTraffic {
    *  destino também ganha contexto ao se aproximar) */
   private groundCtxLat = 0;
   private groundCtxLon = 0;
-  /** GLBs ativos do catálogo por spec (b737/c172/caças), p/ tráfego próximo */
-  private glbRefs = new Map<string, ImportedModelRef>();
+  /** GLBs ativos do catálogo inteiro (specs + custom-* Embraer/Airbus/
+      Boeing que o Chris carregar), casados por ICAO/nome/operador */
+  private glbCands: (GlbCandidate & { ref: ImportedModelRef })[] = [];
   private glbCount = 0;
   /** Frente 8: ruptura ADS-B ligada (Opções, A/B). Desligar não
       "des-rompe" quem já rompeu: só impede novas rupturas. */
@@ -410,13 +418,20 @@ export class LiveTraffic {
     );
     this.activeIcao = active?.icao ?? "";
     this.buildGroundCtxs(lat, lon);
-    // GLBs do catálogo (os mesmos do jogador: b737, c172, f16, a10, su35,
-    // fa18 quando enviados/ativos) para o tráfego ADS-B próximo
+    // Catálogo inteiro: cada GLB ativo vira candidato; o casamento por
+    // tipo ICAO/descrição/operador (glbMatch) escolhe exato > família >
+    // genérico — modelo novo carregado entra sem código novo.
     void loadCatalog().then((cat) => {
       if (this.disposed) return;
       for (const entry of cat.aircraft) {
         const ref = refFromEntry(entry);
-        if (ref && visualSourceFor(entry.aircraftId, true) === "imported") this.glbRefs.set(entry.aircraftId, ref);
+        if (!ref || visualSourceFor(entry.aircraftId, true) !== "imported") continue;
+        this.glbCands.push({
+          aircraftId: entry.aircraftId, ref,
+          name: `${entry.name} ${ref.manifest.name} ${ref.manifest.notes ?? ""}`,
+          wingspan: ref.manifest.dimensions?.wingspan || undefined,
+          length: ref.manifest.dimensions?.length || undefined,
+        });
       }
       for (const e of this.entries.values()) this.maybeUpgradeGlb(e);
     }).catch(() => { /* sem catálogo: tráfego segue procedural */ });
@@ -502,22 +517,35 @@ export class LiveTraffic {
    */
   private maybeUpgradeGlb(e: Entry) {
     if (e.glbTried || e.model.imported || this.disposed || e.rupture) return; // fantasma não troca de visual
-    if (HELI_TYPES.test(e.data.type || "")) return; // sem GLB de helicóptero no catálogo
-    const ref = this.glbRefs.get(e.specId);
-    if (!ref || this.glbCount >= 8) return;
-    if (e.pos.distanceTo(this.playerPos) > 18000) return;
+    if (performance.now() < e.glbRetryAt) return;
+    // teto de instâncias GLB simultâneas (geometria/materiais compartilhados
+    // pelo cache; textura limitada) — os mais próximos entram primeiro
+    // porque o update chama daqui a cada quadro e quem está perto já trocou.
+    if (this.glbCount >= 14) return;
+    const dist = e.pos.distanceTo(this.playerPos);
+    if (dist > 30000) return;
+    const m = matchGlb(this.glbCands, {
+      icaoType: e.data.type, description: e.data.desc, category: e.data.category,
+      operator: e.identity?.operator, liveryId: e.identity?.liveryId,
+      proceduralSpec: e.specId,
+    });
+    if (!m) return; // sem GLB compatível: procedural (placeholder)
+    const cand = this.glbCands.find((c) => c.aircraftId === m.candidate.aircraftId);
+    if (!cand) return;
     e.glbTried = true;
     const spec = byId(e.specId);
-    void buildImportedVisual({ spec, modelUrl: ref.modelUrl, manifest: ref.manifest, maxTextureSize: 1024 })
+    const scale = m.scale;
+    void buildImportedVisual({ spec, modelUrl: cand.ref.modelUrl, manifest: cand.ref.manifest, maxTextureSize: dist < 9000 ? 1024 : 512 })
       .then((iv) => {
-        if (this.disposed || this.entries.get(e.hex) !== e || e.model.imported || this.glbCount >= 8) { iv.dispose(); return; }
+        e.glbTried = false;
+        if (this.disposed || this.entries.get(e.hex) !== e || e.model.imported || this.glbCount >= 14) { iv.dispose(); return; }
         const old = e.model;
-        iv.model.group.scale.multiplyScalar(e.specScale);
+        iv.model.group.scale.multiplyScalar(scale);
         iv.model.group.position.copy(old.group.position);
         iv.model.group.quaternion.copy(old.group.quaternion);
-        iv.model.group.visible = old.group.visible;
+        iv.model.group.visible = this.enabled && !e.ghostLost;
         old.group.remove(e.label);
-        e.label.position.y = spec.span * e.specScale * 0.28 + 5;
+        e.label.position.y = spec.span * scale * 0.28 + 5;
         iv.model.group.add(e.label);
         this.scene.add(iv.model.group);
         this.scene.remove(old.group);
@@ -525,14 +553,25 @@ export class LiveTraffic {
         if (arr.length < 10) arr.push(old);
         this.pool.set(e.poolKey, arr);
         e.dmg.poseQuat = iv.model.group.quaternion; // colisão segue o visual novo
+        e.glbModel = cand.name.trim();
+        e.glbApprox = m.approximation;
+        if (m.approximation) {
+          // aproximação indicada no rótulo: ≈ antes do tipo
+          const cs = e.data.flight || e.data.reg || e.hex.toUpperCase();
+          const nl = makeLabel(cs, "#fcd34d", `≈ ${e.data.type || e.data.category || "ADS-B"}${e.data.reg ? " · " + e.data.reg : ""}`);
+          nl.position.y = e.label.position.y;
+          iv.model.group.remove(e.label);
+          e.label = nl;
+          iv.model.group.add(nl);
+        }
         e.model = {
           group: iv.model.group, gear: iv.model.gear, prop: null,
           strobes: iv.model.strobes, beacons: iv.model.beacons,
-          span: spec.span * e.specScale, gearH: spec.gearHeight * e.specScale, imported: iv,
+          span: spec.span * scale, gearH: spec.gearHeight * scale, imported: iv,
         };
         this.glbCount++;
       })
-      .catch(() => { /* GLB indisponível: segue procedural */ });
+      .catch(() => { e.glbTried = false; e.glbRetryAt = performance.now() + 60000; /* GLB falhou: placeholder e tenta de novo depois */ });
   }
 
   toggle(): boolean {
@@ -1154,7 +1193,7 @@ export class LiveTraffic {
           vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
           wasAirborne: !a.onGround, gndCtx: null, gndRwy: null, landDirX: 0, landDirZ: 0,
-          specId: identity.proceduralSpec, specScale: scale, glbTried: false,
+          specId: identity.proceduralSpec, specScale: scale, glbTried: false, glbRetryAt: 0, glbModel: "", glbApprox: false,
           rupture: null, ghostLost: false, keepUntil: 0,
         };
         dmg.onHit = (amount, at, w, part) => { const ent = this.entries.get(a.hex); if (ent) this.onAdsbHit(ent, amount, at, w, part); };
@@ -2171,7 +2210,10 @@ export class LiveTraffic {
       for (const s of e.model.strobes) s.visible = !parked && now % 1300 < 70;
       for (const b of e.model.beacons) b.visible = !parked && now % 1000 < 120;
       e.label.visible = labelsOn && dist < LABEL_DIST;
-      if (!e.model.imported && dist < 18000 && !e.rupture) this.maybeUpgradeGlb(e);
+      // modo só-GLB (Opções): procedural é só placeholder invisível até o
+      // GLB chegar; desligado, ele aparece enquanto carrega (padrão)
+      if (!e.model.imported && trafficGlbOnly()) e.model.group.visible = false;
+      if (!e.model.imported && dist < 30000 && !e.rupture) this.maybeUpgradeGlb(e);
       if (e.model.imported) {
         const gearPos = ground || e.pos.y - gy < 300 ? 1 : 0;
         e.model.imported.update(dt, {
@@ -2283,6 +2325,8 @@ export class LiveTraffic {
         ? ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360
         : ((e.trackRad * 180) / Math.PI + 360) % 360,
       identity: e.identity ?? null,
+      glbModel: e.glbModel || undefined,
+      glbApprox: e.glbModel ? e.glbApprox : undefined,
       ruptured: Boolean(r),
       followMode: mode,
       divergenceKm: r && !e.ghostLost ? divergenceM(r.pos, e.pos) / 1000 : undefined,

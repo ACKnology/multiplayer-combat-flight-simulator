@@ -124,6 +124,17 @@ export function visualSourceFor(aircraftId: string, hasImported: boolean): Visua
   if (!hasImported) return "procedural";
   return p === "procedural" ? "procedural" : "imported";
 }
+/** Modo só-GLB do tráfego (NPC + ADS-B), Opções → "Tráfego só com GLB".
+ *  Desligado (padrão): procedural aparece enquanto o GLB carrega e troca
+ *  quando chega. Ligado: procedural é placeholder invisível — só GLB
+ *  aparece (usar quando o catálogo estiver completo). Não remove o
+ *  procedural: ele continua sendo o fallback de carga/falha. */
+export function trafficGlbOnly(): boolean {
+  try {
+    const o = JSON.parse(localStorage.getItem("sbvs-options") ?? "{}");
+    return o?.trafficGlbOnly === true;
+  } catch { return false; }
+}
 export function setVisualSource(aircraftId: string, src: VisualSource) {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({ ...getVisualPrefs(), [aircraftId]: src }));

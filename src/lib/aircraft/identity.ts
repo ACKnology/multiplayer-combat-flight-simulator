@@ -10,6 +10,7 @@
  * O callsign NUNCA define a geometria sozinho.
  */
 import type { AircraftConfiguration } from "./types";
+import { proceduralForType } from "./glbMatch";
 
 /** Base configurável de operadores por prefixo de callsign (3 primeiros caracteres). */
 export interface OperatorEntry {
@@ -218,22 +219,25 @@ export function resolveAdsbIdentity(input: AdsbIdentityInput): ResolvedIdentity 
       reason: `tipo ICAO ${t || "ausente"}${operator ? ` · operador ${operator.name} por callsign` : ""}`,
     };
   } else {
-    // tipo desconhecido → heurística leve por categoria/velocidade, confiança baixa
-    let spec = "b737";
-    let scale = 1;
+    // tipo fora da tabela clássica mas conhecido do glbMatch (E75L, B748,
+    // A35K…): spec/escala certos; o GLB exato/família é casado no tráfego
+    // pelo catálogo (nome/ICAO), sem código novo por modelo carregado.
+    const known = proceduralForType(t);
+    let spec = known?.spec ?? "b737";
+    let scale = known?.scale ?? 1;
     if (input.category === "A7") {
       spec = "c172"; // proxy de helicóptero
       scale = 1;
-    } else if (typeof input.groundSpeedKts === "number" && input.groundSpeedKts < 170) {
+    } else if (!known && typeof input.groundSpeedKts === "number" && input.groundSpeedKts < 170) {
       spec = "c172";
     }
     result = {
       aircraftId: null,
       proceduralSpec: spec,
       scale,
-      liveryId: null,
+      liveryId: operator?.liveryId ?? null,
       operator: operator?.name ?? null,
-      confidence: "low",
+      confidence: known ? "medium" : "low",
       reason: `tipo ICAO "${t || "ausente"}" não mapeado${operator ? ` · operador ${operator.name} identificado` : ""} — usando aproximação`,
     };
   }
