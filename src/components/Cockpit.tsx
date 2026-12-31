@@ -5,6 +5,7 @@ import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
 import { Crosshair, Flame, Radar, TriangleAlert, Bomb, Rocket, RadioTower, Lightbulb, GripVertical, ChevronUp, ChevronDown } from "lucide-react";
 import PanelShell from "./PanelShell";
+import DrawerPanel, { useDrawer } from "./DrawerPanel";
 
 const fmt = (n: number, d = 0) => n.toLocaleString("pt-BR", { maximumFractionDigits: d, minimumFractionDigits: d });
 
@@ -494,39 +495,14 @@ export default function Cockpit({
     const t = window.setTimeout(() => setCrashSplash(true), 3000);
     return () => window.clearTimeout(t);
   }, [snap.crashed]);
-  // quadro de placar/dano arrastável pela alça (posição salva no navegador)
-  const [statusPos, setStatusPos] = useState<{ x: number; y: number } | null>(null);
+  // quadro de placar/dano: gavetinha lateral como os outros painéis
+  const statusDrawer = useDrawer("status", { x: 12, y: 12 }, "sbvs-hud-status-pos");
   const [statusOpen, setStatusOpen] = useState(true);
-  const statusDrag = useRef<{ dx: number; dy: number } | null>(null);
   useEffect(() => {
     try {
-      const v = JSON.parse(localStorage.getItem("sbvs-hud-status-pos") ?? "null") as { x: number; y: number } | null;
-      if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) setStatusPos(v);
       if (localStorage.getItem("sbvs-hud-status-open") === "0") setStatusOpen(false);
     } catch { /* storage bloqueado */ }
   }, []);
-  const onStatusPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
-    const box = ev.currentTarget.parentElement?.getBoundingClientRect();
-    if (!box) return;
-    statusDrag.current = { dx: ev.clientX - box.left, dy: ev.clientY - box.top };
-    ev.currentTarget.setPointerCapture(ev.pointerId);
-    ev.preventDefault();
-  };
-  const onStatusPointerMove = (ev: React.PointerEvent<HTMLDivElement>) => {
-    const d = statusDrag.current;
-    if (!d) return;
-    const x = Math.min(Math.max(0, ev.clientX - d.dx), window.innerWidth - 80);
-    const y = Math.min(Math.max(0, ev.clientY - d.dy), window.innerHeight - 60);
-    setStatusPos({ x, y });
-  };
-  const onStatusPointerUp = () => {
-    if (!statusDrag.current) return;
-    statusDrag.current = null;
-    setStatusPos((pos) => {
-      try { if (pos) localStorage.setItem("sbvs-hud-status-pos", JSON.stringify(pos)); } catch { /* storage bloqueado */ }
-      return pos;
-    });
-  };
 
   return (
     <>
@@ -692,10 +668,18 @@ export default function Cockpit({
 
       )}
 
-      {/* status topo-esquerda */}
-      <div className="pointer-events-none absolute z-10 rounded-md border border-slate-700/60 bg-slate-950/70 py-2 pl-5 pr-3 backdrop-blur-sm"
-        style={statusPos ? { left: statusPos.x, top: statusPos.y } : { left: 12, top: 12 }}>
-        <div title="Arrastar quadro" onPointerDown={onStatusPointerDown} onPointerMove={onStatusPointerMove} onPointerUp={onStatusPointerUp} onPointerCancel={onStatusPointerUp}
+      {/* status/pontuação: gavetinha lateral (arrastar p/ borda encaixa) */}
+      <DrawerPanel
+        title="PONTUAÇÃO"
+        width={258}
+        drawer={statusDrawer}
+        zIndex={10}
+        className="relative rounded-md border border-slate-700/60 bg-slate-950/70 backdrop-blur-sm"
+        onOpenDrawer={() => setStatusOpen(true)}
+      >
+        {(api) => (
+        <div className="pointer-events-none py-2 pl-5 pr-3">
+        <div title="Arrastar quadro · solte perto da borda p/ virar gavetinha" {...api.dragProps}
           className="pointer-events-auto absolute left-0 top-0 flex h-full w-4 cursor-grab touch-none items-start justify-center rounded-l-md pt-1 text-slate-500 hover:bg-slate-800/70 hover:text-slate-300 active:cursor-grabbing">
           <GripVertical size={12} />
         </div>
@@ -710,8 +694,8 @@ export default function Cockpit({
             className={`pointer-events-auto rounded px-1.5 py-0.5 font-mono text-[9px] font-black tracking-wider transition hover:brightness-125 active:scale-95 ${snap.warDeclared ? "animate-pulse bg-red-600/85 text-white" : "bg-emerald-800/70 text-emerald-200"}`}>
             {snap.warDeclared ? "⚔ GUERRA" : "🕊 PAZ"} <span className="opacity-70">W</span>
           </button>
-          <button title={statusOpen ? "Recolher" : "Expandir"}
-            onClick={() => { const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
+          <button title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : statusOpen ? "Recolher" : "Expandir"}
+            onClick={() => { if (api.docked) { api.toggle(); return; } const o = !statusOpen; setStatusOpen(o); try { localStorage.setItem("sbvs-hud-status-open", o ? "1" : "0"); } catch { /* storage bloqueado */ } }}
             className="pointer-events-auto ml-auto rounded p-0.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-200">
             {statusOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </button>
@@ -733,7 +717,9 @@ export default function Cockpit({
           <div className="mt-1 font-mono text-[10px] text-amber-300">🏆 {fmt(snap.score)} pts · {snap.kills} abates</div>
         )}
         </>)}
-      </div>
+        </div>
+        )}
+      </DrawerPanel>
 
       {/* crash */}
       {snap.crashed && crashSplash && (

@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
-import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb } from "lucide-react";
+import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
+import DrawerPanel, { useDrawer } from "./DrawerPanel";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -126,12 +127,6 @@ export interface SimOptions {
       wind shear localizados na célula, cobrando por peça. Nasce
       LIGADO; desligado = clima só visual/clássico p/ A/B. */
   envDamage: boolean;
-  /** voo longo (Frente 10): antimeridiano sem quebra, reancoragem
-   *  geográfica por latitude, origem flutuante de render e destino do
-   *  catálogo (ex.: Haneda RJTT) com platô+pista ao se aproximar. Nasce
-   *  LIGADO nesta branch; desligado = escala fixa da partida e render
-   *  clássico p/ A/B (o wrap do Pacífico fica sempre). */
-  longFlight: boolean;
   /** som híbrido (Frente 5): amostras reais em loop por regime
       (idle/militar/AB/partida/corte) com crossfade/pitch pelo RPM +
       camada procedural física por cima. Sem amostras de licença livre
@@ -173,7 +168,6 @@ export const DEFAULT_OPTIONS: SimOptions = {
   localizedDamage: true,
   adsbRupture: true,
   envDamage: true,
-  longFlight: true,
   hybridSound: true,
 };
 
@@ -206,6 +200,11 @@ function Toggle({ on, onClick, label, hint }: { on: boolean; onClick: () => void
 
 export default function OptionsPanel({ open, onClose, snap, glare, setGlare, options, setOptions, onShift, onSync, onScale }: Props) {
   const [hour, setHour] = useState(12);
+  // opções também são gavetinha: arrastar p/ borda encaixa, lingueta reabre
+  const drawer = useDrawer("options", {
+    x: typeof window !== "undefined" ? Math.max(8, window.innerWidth / 2 - 165) : 400,
+    y: 56,
+  });
   useEffect(() => {
     if (!open || !snap) return;
     const d = new Date(snap.simMs);
@@ -217,12 +216,30 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
   const fmtHour = `${String(Math.floor(hour)).padStart(2, "0")}:${String(Math.round((hour % 1) * 60)).padStart(2, "0")}`;
 
   return (
-    <div className="pointer-events-auto absolute left-1/2 top-14 z-50 w-[330px] max-w-[94vw] -translate-x-1/2 overflow-hidden rounded-xl border border-slate-700 bg-slate-950/96 shadow-2xl backdrop-blur-md">
+    <DrawerPanel
+      title="OPÇÕES"
+      width={330}
+      drawer={drawer}
+      zIndex={50}
+      className="pointer-events-auto relative rounded-xl border border-slate-700 bg-slate-950/96 shadow-2xl backdrop-blur-md"
+    >
+      {(api) => (
+      <>
       <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-3 py-2">
-        <span className="flex items-center gap-2 font-display text-[11px] font-bold tracking-[0.2em] text-amber-300">
+        <span className="flex items-center gap-1.5 font-display text-[11px] font-bold tracking-[0.2em] text-amber-300">
+          <span {...api.dragProps} title="Arraste para mover · solte perto da borda p/ virar gavetinha lateral"
+            className="flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-slate-500 transition hover:bg-white/10 hover:text-slate-200 active:cursor-grabbing">
+            <GripVertical size={13} />
+          </span>
           <Settings size={14} /> OPÇÕES
         </span>
-        <button onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100" aria-label="Fechar opções"><X size={15} /></button>
+        <span className="flex items-center gap-0.5">
+          <button onClick={api.toggleDock} title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"}
+            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100">
+            {api.docked ? <PictureInPicture2 size={14} /> : <PanelLeft size={14} />}
+          </button>
+          <button onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100" aria-label="Fechar opções"><X size={15} /></button>
+        </span>
       </div>
 
       <div className="max-h-[70vh] space-y-2.5 overflow-y-auto p-3">
@@ -344,8 +361,6 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Ruptura ADS-B (Mayday + fantasma)" hint={snap ? `Tráfego real intacto segue o dado ADS-B suavizado. Se for atingido EM GUERRA (em paz é protegido: a torre cobra quem atirou), a cópia local assume a física pelo mesmo modelo seu + piloto automático, com o dano localizado da peça que pegou, e DIVERGE do voo real — que continua como fantasma translúcido onde o avião de verdade está. O piloto declara Mayday (Pan-Pan se leve e estabilizado) pedindo direção, a torre libera a pista do aeroporto adequado mais próximo (sem motor, o alcançável no planeio), o tráfego do circuito abre caminho e quem atirou é cobrado na frequência. Dano leve estabiliza e pousa sem pressa; tanque/motor/fogo seguem o dano, explosão só no fim da cadeia. Se o sinal real sumir/voltar, só o fantasma some/reacende — a cópia nunca teleporta. Ao acompanhar um voo rompido, o checkbox no cartão alterna entre simulado avariado e fantasma real. Agora: ${snap.adsbRuptureLabel}. Desligado = tráfego real clássico (hp agregado, some ao zerar), p/ comparar na mesma cena` : "Atingido em guerra vira cópia com física + Mayday; voo real vira fantasma. Em paz, protegido. Desligado = clássico"} />
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}
           label="Danos ambientais (granizo · CB · gelo · raio · wind shear)" hint={snap ? `O perigo mora onde a célula está (a mesma do radar WX/cortina): dentro do núcleo de granizo, bordos de ataque, canopy e superfícies apanham por peça — intensidade × velocidade² × exposição, desacelerar e sair salva. Turbulência de CB cobra estresse estrutural crescente com a velocidade (reduza p/ penetração). Em nuvem úmida perto do nível de congelamento o gelo acumula nos bordos: sustentação cai, arrasto e velocidade de estol sobem até sair da nuvem, descer p/ ar quente ou ligar o anti-gelo (F6). Raio derruba rádio/sistemas por um tempo, sem explodir ninguém. Célula convectiva perto do solo gera outflow + downdraft: wind shear/microburst na final como vento de verdade — arremeta. Vale p/ você, NPC do circuito e cópia ADS-B rompida. Clima real usa o perfil Open-Meteo (freezing level, CAPE/LI/CIN, níveis de pressão); sem perfil, estimativa por lapse rate declarada. Agora em você: ${snap.envSummary}. Desligado = clima só visual, p/ comparar na mesma cena` : "Granizo/CB/gelo/raio/wind shear localizados na célula, por peça. Desligado = clima só visual"} />
-        <Toggle on={options.longFlight ?? true} onClick={() => set({ longFlight: !(options.longFlight ?? true) })}
-          label="Voo longo (antimeridiano · escala · destino)" hint={snap ? `O mundo não acaba no aeroporto de partida: cruzar o Pacífico (Rio→Tóquio) não quebra mais tiles/relevo/meteorologia/ADS-B no antimeridiano, a escala geográfica é corrigida por reancoragem ao mudar de latitude (sem teleporte e sem quebrar multiplayer), a origem de render flutua com você p/ a imagem não tremer a milhões de metros, e aeroporto do catálogo vira destino de verdade ao se aproximar — Haneda (RJTT) entrou no catálogo p/ isso, com platô achatado e pista desenhada. Agora: ${snap.longFlightSummary}. Desligado = escala fixa da partida (~12% de erro Rio→Tóquio) e render clássico, p/ comparar na mesma cena; o wrap do antimeridiano fica sempre, é correção` : "Pacífico sem quebra, escala corrigida por latitude, render sem tremor longe da origem e destino do catálogo utilizável (Haneda RJTT). Desligado = clássico"} />
         <Toggle on={options.hybridSound ?? true} onClick={() => set({ hybridSound: !(options.hybridSound ?? true) })}
           label="Som híbrido (amostras + procedural)" hint={snap ? `Corpo da turbina por amostras reais em loop por regime (idle/militar/pós-combustão, partida e corte) com crossfade e pitch pelo RPM, e a camada procedural por cima p/ o que varia com a física (vento, buffet, Doppler, absorção). Estado agora: ${snap.sampleBankStatus}. Ainda não há amostras de licença livre verificável no repositório — nada foi baixado nem pago; o carregamento está pronto (public/audio/engine/manifest.json, ver README lá) e até lá o procedural melhorado assume. Desligado = procedural puro, p/ comparar na mesma cena` : "Amostras por regime + procedural; sem amostras, procedural melhorado. Desligado = procedural puro"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
@@ -401,6 +416,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           No desktop, tudo continua funcionando pelas teclas.
         </div>
       </div>
-    </div>
+      </>
+      )}
+    </DrawerPanel>
   );
 }

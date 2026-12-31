@@ -41,14 +41,14 @@ export default function ClockWeather({ snap, tz, onShift, onSync, onScale }: Pro
           <span className="text-[10px] font-bold tracking-wider text-sky-300/90">{phaseOfDay(el).toUpperCase()}</span>
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={() => onShift(-1)} className={btn} title="−1 hora ( - )"><Rewind size={10} /> 1h</button>
-          <button onClick={() => onShift(1)} className={btn} title="+1 hora ( = )">1h <FastForward size={10} /></button>
-          <button onClick={onSync} className={`${btn} ml-auto text-emerald-300`} title="Sincronizar com o relógio real ( 0 )">AGORA</button>
+          <button onClick={() => onShift(-1)} className={btn} title="−1 hora"><Rewind size={10} /> 1h</button>
+          <button onClick={() => onShift(1)} className={btn} title="+1 hora">1h <FastForward size={10} /></button>
+          <button onClick={onSync} className={`${btn} ml-auto text-emerald-300`} title="Sincronizar com o relógio real">AGORA</button>
         </div>
         <div className="flex items-center gap-1">
           <span className="text-[9px] text-slate-500">RELÓGIO</span>
           {[1, 60, 600].map((n) => (
-            <button key={n} onClick={() => onScale(n)} className={`${btn} ${snap.timeScale === n ? "!border-amber-400 !text-amber-300" : ""}`} title="Velocidade (K alterna)">{n}×</button>
+            <button key={n} onClick={() => onScale(n)} className={`${btn} ${snap.timeScale === n ? "!border-amber-400 !text-amber-300" : ""}`} title="Velocidade do relógio">{n}×</button>
           ))}
         </div>
         <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-slate-800 pt-2 font-mono text-[10px] text-slate-300">

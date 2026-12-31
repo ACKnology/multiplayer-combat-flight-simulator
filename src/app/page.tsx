@@ -878,7 +878,14 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const speakingRef = useRef(false);
   const pttOpenRef = useRef(false);
   const adsbDirectorRef = useRef(new AdsbTowerDirector());
-  const getMixer = () => (mixerRef.current ??= new AtcAudioMixer());
+  const getMixer = () => {
+    if (!mixerRef.current) {
+      mixerRef.current = new AtcAudioMixer();
+      // nasce já respeitando mute global / só-rádio persistido
+      mixerRef.current.setMuted(mutedRef.current || radioMutedRef.current);
+    }
+    return mixerRef.current;
+  };
   const selectedHexRef = useRef<string | null>(null);
   const dismissedAtcRef = useRef(new Set<string>());
   const lastAutoIcaoRef = useRef("");
@@ -914,7 +921,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
-    engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -972,7 +978,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
-      engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -990,6 +995,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [showHelp, setShowHelp] = useState(false);
   const [paused, setPaused] = useState(false);
   const [muted, setMuted] = useState(false);
+  /** só o canal de rádio/voz ATC silenciado (F7); motor/ambiente seguem */
+  const [radioMuted, setRadioMuted] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return localStorage.getItem("sbvs-radio-muted") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [adsbPanelOpen, setAdsbPanelOpen] = useState(true);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [options, setOptionsState] = useState<SimOptions>(DEFAULT_OPTIONS);
@@ -1029,6 +1043,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   voiceRef.current = voice;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const radioMutedRef = useRef(radioMuted);
+  radioMutedRef.current = radioMuted;
   const labelsRef = useRef({ labels3d, labelsRadar, labelsMap });
   labelsRef.current = { labels3d, labelsRadar, labelsMap };
   const snapRef = useRef<Snapshot | null>(null);
@@ -1039,6 +1055,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const getRadioManager = useCallback(() => {
     if (!radioMgrRef.current) {
       const proc = new RadioAudioProcessor();
+      proc.setMuted(mutedRef.current || radioMutedRef.current);
       radioProcRef.current = proc;
       const mgr = new RadioCommunicationManager({ processor: proc });
       mgr.onStatus = (st) => setRadioStatus((prev) => (prev === st ? prev : st));
@@ -1124,11 +1141,40 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     mutedRef2.current = next;
     setMuted(next);
     engineRef.current?.setMuted(next);
-    mixerRef.current?.setMuted(next);
-    radioProcRef.current?.setMuted(next);
+    // mixer/processador são só do canal de rádio/ATC: mudo se qualquer
+    // um dos dois mutes (global ou só-rádio) estiver ligado
+    mixerRef.current?.setMuted(next || radioMutedRef.current);
+    radioProcRef.current?.setMuted(next || radioMutedRef.current);
     if (next) {
       radioQueueRef.current.clear({ priority: "adsb" });
       stopPilotAudio();
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        /* noop */
+      }
+    }
+  }, []);
+
+  /**
+   * F7 — silencia SÓ o rádio/voz ATC (torre, pilotos, Live ATC), sem
+   * tocar no som do motor/ambiente/armas. Persistido entre voos.
+   */
+  const toggleRadioMute = useCallback(() => {
+    const next = !radioMutedRef.current;
+    radioMutedRef.current = next;
+    setRadioMuted(next);
+    try {
+      localStorage.setItem("sbvs-radio-muted", next ? "1" : "0");
+    } catch {
+      /* storage bloqueado */
+    }
+    mixerRef.current?.setMuted(next || mutedRef2.current);
+    radioProcRef.current?.setMuted(next || mutedRef2.current);
+    if (next) {
+      radioQueueRef.current.clear();
+      stopPilotAudio();
+      radioProcRef.current?.stopAll();
       try {
         window.speechSynthesis?.cancel();
       } catch {
@@ -1161,6 +1207,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     for (const key of ["radio", "adsb", "liveatc", "clock", "lights", "radar", "map"]) {
       try {
         localStorage.removeItem(`sbvs-panel:${key}`);
+        localStorage.removeItem(`sbvs-drawer:panel:${key}`);
       } catch {
         /* storage bloqueado */
       }
@@ -1168,6 +1215,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     try {
       localStorage.removeItem("sbvs-radar");
       localStorage.removeItem("sbvs-map");
+      // gavetinhas voltam a flutuar nas posições de fábrica
+      for (const key of ["radar", "map", "status", "adsb-follow", "options"]) {
+        localStorage.removeItem(`sbvs-drawer:${key}`);
+      }
+      localStorage.removeItem("sbvs-hud-status-pos");
+      localStorage.removeItem("sbvs-hud-adsb-follow");
     } catch {
       /* noop */
     }
@@ -1201,7 +1254,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       const u = new SpeechSynthesisUtterance(text);
       u.lang = "pt-BR";
       u.rate = Math.max(RADIO_RATE, v.rate ?? RADIO_RATE);
-      const muteK = mutedRef.current ? 0 : 1;
+      const muteK = mutedRef.current || radioMutedRef.current ? 0 : 1;
       u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
       u.pitch = pilot ? pilot.pitch : isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
       const voices = window.speechSynthesis.getVoices();
@@ -1223,7 +1276,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   /** Fala UMA mensagem (a fila garante exclusividade). */
   const speakOne = useCallback(async (m: RadioMsg) => {
-    if (typeof window === "undefined" || mutedRef.current) return;
+    if (typeof window === "undefined" || mutedRef.current || radioMutedRef.current) return;
     const v = voiceRef.current;
     const fx = v.radioFx ?? DEFAULT_RADIO_FX;
     if (!fx.enabled && !ttsRef.current) return;
@@ -1452,7 +1505,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
-          engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
@@ -1691,13 +1743,14 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       }
       if (e.code === "Pause" || e.code === "ScrollLock") { e.preventDefault(); togglePause(); }
       if (e.code === "Backquote") { e.preventDefault(); toggleMute(); }
+      if (e.code === "F7") { e.preventDefault(); toggleRadioMute(); }
       if (e.code === "Delete") { e.preventDefault(); toggleViews(); }
       if (e.key === "\\" || e.key === "|" || e.code === "Backslash" || e.code === "IntlBackslash") { e.preventDefault(); toggleToolbar(); }
       if (e.code === "End") { e.preventDefault(); resetWindows(); }
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [setLabels3d, togglePause, toggleMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen]);
+  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen]);
 
   const testVoice = () => {
     window.speechSynthesis?.cancel();
@@ -1735,6 +1788,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
       {snap && (
         <Cockpit
+          key={`cockpit-${windowGen}`}
           snap={snap}
           spec={spec}
           panelHidden={panelHidden}
@@ -1748,6 +1802,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
       {snap?.followed && (
         <AdsbFollowOverlay
+          key={`follow-${windowGen}`}
           flight={snap.followed}
           route={routeInfo}
           followMode={snap.followMode}
@@ -1763,6 +1818,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         messages={msgs} onSend={(c, t) => void sendChat(c, t)} ttsOn={ttsOn} setTtsOn={setTtsOn}
         voice={voice} setVoice={setVoice} onTestVoice={testVoice} online={online} myId={config.playerId} freqs={ap.freqs}
         open={radioOpen} setOpen={setRadioOpen}
+        radioMuted={radioMuted} onToggleRadioMute={toggleRadioMute}
         radioStatus={radioStatus}
         onPtt={(o) => { pttOpenRef.current = o; engineRef.current?.pttClick(o); if (!o) drainRadio(); }}
         crashed={snap?.crashed ?? false}
@@ -1857,6 +1913,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </button>
         )}
         <button onClick={() => setRadioOpen((v) => !v)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
+        <button onClick={toggleRadioMute} className={topBtn(radioMuted)} title="Silenciar só o rádio/voz ATC (F7) — motor e ambiente continuam">
+          {radioMuted ? <VolumeX size={12} /> : <Volume2 size={12} />} {radioMuted ? "RÁDIO MUDO (F7)" : "RÁDIO SOM (F7)"}
+        </button>
         <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Tags/indicativos na tela, radar e mapa (T alterna)"><Tag size={12} /> TAGS (T)</button>
         <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
@@ -1905,11 +1964,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["[ / ]", "Alcance do radar"], ["V (segurar) / Enter", "Falar no rádio (voz pt-BR) / Chat (Enter envia e fecha; vazio fecha)"],
               ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
-              ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
               ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
+              ["F7", "Silenciar SÓ o rádio/voz ATC (motor e ambiente continuam)"],
+              ["Gavetinhas", "Arraste qualquer painel até a borda esquerda/direita: encaixa como gaveta com linguetinha; aperte a lingueta p/ deslizar, arraste p/ longe da borda p/ destacar/flutuar"],
               ["Alt+Enter", "Alternar TELA CHEIA (F11 do navegador também funciona)"],
               ["Delete", "VIEWS — comuta a visibilidade das janelas"],
               ["\\ / | (contrabarra)", "Comuta a barra de botões superior"],

@@ -5,7 +5,8 @@ import { altColor } from "@/sim/altColor";
 import {
   dbzColor, groundEchoDbz, specificAttenuationDbPerKm, tiltFactor,
 } from "@/sim/wxField";
-import { Radar, Tag, X, Plus, Minus, Navigation, Compass, GripHorizontal, GripVertical, CloudRain } from "lucide-react";
+import { Radar, Tag, X, Plus, Minus, Navigation, Compass, GripHorizontal, GripVertical, CloudRain, PanelLeft, PictureInPicture2 } from "lucide-react";
+import DrawerPanel, { useDrawer } from "./DrawerPanel";
 
 const RANGES = [2, 5, 10, 20, 40, 80]; // milhas náuticas
 const NM = 1852;
@@ -31,6 +32,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const opts = useRef({ rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb });
   opts.current = { rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb };
+  const drawer = useDrawer("radar", { x: 14, y: 215 }, "sbvs-radar");
   const trails = useRef(new Map<string, { x: number; z: number; altFt: number }[]>());
   const lastTrail = useRef(0);
   const loaded = useRef(false);
@@ -95,16 +97,12 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
     return () => cancelAnimationFrame(raf);
   }, [open, engineRef]);
 
-  const drag = (e: React.PointerEvent, mode: "move" | "size") => {
+  const dragSize = (e: React.PointerEvent) => {
     e.preventDefault();
     const sx = e.clientX, sy = e.clientY, g0 = { ...geo };
     const move = (ev: PointerEvent) => {
       const dx = ev.clientX - sx, dy = ev.clientY - sy;
-      if (mode === "move") {
-        setGeo({ ...g0, x: Math.max(0, Math.min(window.innerWidth - 120, g0.x + dx)), y: Math.max(0, Math.min(window.innerHeight - 60, g0.y + dy)) });
-      } else {
-        setGeo({ ...g0, size: Math.round(Math.max(220, Math.min(Math.min(window.innerHeight - 50, 980), g0.size + Math.max(dx, dy)))) });
-      }
+      setGeo({ ...g0, size: Math.round(Math.max(220, Math.min(Math.min(window.innerHeight - 50, 980), g0.size + Math.max(dx, dy)))) });
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -117,14 +115,18 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   if (!open) return null;
   const btn = "flex h-6 items-center justify-center rounded px-1.5 text-[10px] font-bold transition";
   return (
-    <div
-      className="absolute z-30 overflow-hidden rounded-lg border border-emerald-800/80 bg-[#020a05]/95 shadow-[0_10px_40px_rgba(0,0,0,0.6)]"
-      style={{ left: geo.x, top: geo.y, width: geo.size }}
+    <DrawerPanel
+      title="RADAR"
+      width={geo.size}
+      drawer={drawer}
+      className="relative rounded-lg border border-emerald-800/80 bg-[#020a05]/95 shadow-[0_10px_40px_rgba(0,0,0,0.6)]"
     >
+      {(api) => (
+      <>
       <div className="flex select-none items-center gap-1 border-b border-emerald-900/80 bg-emerald-950/60 px-1.5 py-1">
         <span
-          onPointerDown={(e) => drag(e, "move")}
-          title="Arraste aqui para mover o radar"
+          {...api.dragProps}
+          title="Arraste para mover o radar · solte perto da borda p/ virar gavetinha lateral"
           className="flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-emerald-600 transition hover:bg-white/10 hover:text-emerald-300 active:cursor-grabbing"
         >
           <GripVertical size={13} />
@@ -142,6 +144,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
             {northUp ? <Compass size={11} /> : <Navigation size={11} />} {northUp ? "N↑" : "HDG"}
           </button>
           <button title="Mostrar/ocultar indicativos (L)" onClick={() => setLabels(!labels)} className={`${btn} ${labels ? "bg-emerald-500/30 text-emerald-200 ring-1 ring-emerald-500" : "bg-emerald-900/40 text-emerald-700"}`}><Tag size={11} /></button>
+          <button title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"} onClick={api.toggleDock} className={`${btn} text-emerald-600 hover:text-emerald-300`}>{api.docked ? <PictureInPicture2 size={12} /> : <PanelLeft size={12} />}</button>
           <button title="Fechar (R)" onClick={onClose} className={`${btn} text-emerald-600 hover:text-red-400`}><X size={12} /></button>
         </div>
       </div>
@@ -162,13 +165,15 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       )}
       <canvas
         ref={canvasRef}
-        style={{ width: geo.size, height: geo.size, display: "block" }}
+        style={{ width: "100%", height: geo.size, display: "block" }}
         onWheel={(e) => setRangeIdx((i) => Math.max(0, Math.min(RANGES.length - 1, i + (e.deltaY > 0 ? 1 : -1))))}
       />
-      <div onPointerDown={(e) => drag(e, "size")} title="Arraste para redimensionar" className="absolute bottom-0 right-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-0.5 text-emerald-600 hover:text-emerald-300">
+      <div onPointerDown={dragSize} title="Arraste para redimensionar" className="absolute bottom-0 right-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-0.5 text-emerald-600 hover:text-emerald-300">
         <GripHorizontal size={12} className="rotate-[-45deg]" />
       </div>
-    </div>
+      </>
+      )}
+    </DrawerPanel>
   );
 }
 

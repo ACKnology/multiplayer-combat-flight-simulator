@@ -1,12 +1,14 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, MapData } from "@/sim/engine";
-import { loadImage, merc, mercDeltaX, normalizeLon, tileUrls } from "@/sim/geo";
+import { loadImage, merc, tileUrls } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
   Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X,
-  GripVertical, GripHorizontal, ChevronDown, ChevronUp,
+  GripVertical, GripHorizontal, ChevronDown, ChevronUp, PanelLeft, PictureInPicture2,
 } from "lucide-react";
+import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import { initialMapCenter, panCenter, type LatLon } from "@/lib/mapPan";
 
 type MapStyle = "esri" | "osm";
 
@@ -56,11 +58,18 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const [zoom, setZoom] = useState(12);
   const [follow, setFollow] = useState(true);
   const [showAdsb, setShowAdsb] = useState(true);
-  const [center, setCenter] = useState<{ lat: number; lon: number }>({ lat: -23.43, lon: -46.47 });
+  // centro nasce na aeronave ao abrir (nunca numa cidade fixa — era o bug
+  // do salto para São Paulo ao arrastar); null até o motor responder
+  const [center, setCenter] = useState<LatLon | null>(null);
+  const drawer = useDrawer("map", { x: 420, y: 215 }, "sbvs-map");
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const panRef = useRef<{ active: boolean; moved: boolean; lx: number; ly: number }>({ active: false, moved: false, lx: 0, ly: 0 });
-  const centerRef = useRef(center);
-  centerRef.current = center;
+  const panRef = useRef<{ active: boolean; moved: boolean; sx: number; sy: number; start: LatLon | null }>(
+    { active: false, moved: false, sx: 0, sy: 0, start: null },
+  );
+  // centro vivo do desenho/pan. NÃO sincronizar do estado a cada render:
+  // era isso que resetava o centro p/ a cidade inicial e fazia o arrasto
+  // saltar para São Paulo (o estado só guardava o centro velho).
+  const centerRef = useRef<LatLon | null>(null);
   const optsRef = useRef({ style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h });
   optsRef.current = { style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h };
   const lastHits = useRef<{ hex: string; px: number; py: number }[]>([]);
@@ -90,6 +99,23 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
     if (loaded.current) localStorage.setItem("sbvs-map", JSON.stringify({ geo, style, zoom, showAdsb }));
   }, [geo, style, zoom, showAdsb]);
 
+  // abrir o mapa = partir de onde a aeronave (ou o voo acompanhado) está
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (open && !wasOpen.current) {
+      const d = engineRef.current?.getMapData();
+      const f = d?.followHex ? d.adsb.find((a) => a.hex === d.followHex) : null;
+      const c = initialMapCenter(d?.self, f);
+      if (c) {
+        centerRef.current = c;
+        setCenter(c);
+      }
+      setFollow(true);
+      setCollapsed(false);
+    }
+    wasOpen.current = open;
+  }, [open, engineRef]);
+
   useEffect(() => {
     if (!open || collapsed) return;
     let raf = 0;
@@ -105,37 +131,31 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       if (!cv || !eng) return;
       const d = eng.getMapData();
       if (!d) return;
-      if (optsRef.current.follow) {
+      if (optsRef.current.follow || !centerRef.current) {
         // se acompanhando um voo ADS-B em 3D, o mapa segue esse voo; senão segue o jogador
         const f = d.followHex ? d.adsb.find((a) => a.hex === d.followHex) : null;
-        centerRef.current = f ? { lat: f.lat, lon: f.lon } : { lat: d.self.lat, lon: d.self.lon };
+        const c = initialMapCenter(d.self, f);
+        if (c) centerRef.current = c;
       }
+      if (!centerRef.current) return;
       lastHits.current = drawMap(cv, d, centerRef.current, optsRef.current, t, redraw);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
   }, [open, collapsed, engineRef]);
 
-  // arraste da janela (APENAS no handler de 6 pontos) e redimensionamento pelo canto
-  const dragWin = (e: React.PointerEvent, mode: "move" | "size") => {
+  // mover a janela é da gaveta (alça de 6 pontos); aqui só redimensiona
+  const dragSize = (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const sx = e.clientX, sy = e.clientY, g0 = { ...geo };
     const move = (ev: PointerEvent) => {
       const dx = ev.clientX - sx, dy = ev.clientY - sy;
-      if (mode === "move") {
-        setGeo({
-          ...g0,
-          x: Math.max(2, Math.min(window.innerWidth - 200, g0.x + dx)),
-          y: Math.max(2, Math.min(window.innerHeight - 60, g0.y + dy)),
-        });
-      } else {
-        setGeo({
-          ...g0,
-          w: Math.round(Math.max(280, Math.min(window.innerWidth - 40, g0.w + dx))),
-          h: Math.round(Math.max(220, Math.min(window.innerHeight - 60, g0.h + dy))),
-        });
-      }
+      setGeo({
+        ...g0,
+        w: Math.round(Math.max(280, Math.min(window.innerWidth - 40, g0.w + dx))),
+        h: Math.round(Math.max(220, Math.min(window.innerHeight - 60, g0.h + dy))),
+      });
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -145,28 +165,23 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
     window.addEventListener("pointerup", up);
   };
 
-  // pan e seleção de voo ADS-B no canvas do mapa
+  // pan relativo: parte do centro capturado no pointerdown e anda com o
+  // deslocamento total do mouse — sem salto, onde quer que o mapa esteja
   const onCanvasDown = (e: React.PointerEvent) => {
-    panRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
+    panRef.current = {
+      active: true, moved: false, sx: e.clientX, sy: e.clientY,
+      start: centerRef.current ? { ...centerRef.current } : null,
+    };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   };
   const onCanvasMove = (e: React.PointerEvent) => {
     const p = panRef.current;
-    if (!p.active) return;
-    const dx = e.clientX - p.lx, dy = e.clientY - p.ly;
+    if (!p.active || !p.start) return;
+    const dx = e.clientX - p.sx, dy = e.clientY - p.sy;
     if (Math.hypot(dx, dy) > 3) p.moved = true;
-    p.lx = e.clientX;
-    p.ly = e.clientY;
     if (!p.moved) return;
     if (follow) setFollow(false);
-    const scale = 256 * 2 ** zoom;
-    const [mx, my] = merc(centerRef.current.lat, centerRef.current.lon);
-    const nmx = mx - dx / scale;
-    const nmy = Math.min(0.99, Math.max(0.01, my - dy / scale));
-    const n = Math.PI - 2 * Math.PI * nmy;
-    const lat = (Math.atan(Math.sinh(n)) * 180) / Math.PI;
-    const lon = normalizeLon(nmx * 360 - 180);
-    const c = { lat, lon };
+    const c = panCenter(p.start, dx, dy, zoom);
     centerRef.current = c;
     setCenter(c);
   };
@@ -189,15 +204,20 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const btn = "flex h-6 items-center justify-center gap-1 rounded px-1.5 text-[9px] font-bold transition";
 
   return (
-    <div
-      className="absolute z-30 select-none overflow-hidden rounded-lg border border-sky-800/80 bg-slate-950/95 shadow-[0_10px_40px_rgba(0,0,0,0.65)] backdrop-blur-md"
-      style={{ left: geo.x, top: geo.y, width: geo.w }}
+    <DrawerPanel
+      title="MAPA"
+      width={geo.w}
+      drawer={drawer}
+      className="relative rounded-lg border border-sky-800/80 bg-slate-950/95 shadow-[0_10px_40px_rgba(0,0,0,0.65)] backdrop-blur-md"
+      onOpenDrawer={() => setCollapsed(false)}
     >
+      {(api) => (
+      <>
       {/* cabeçalho — arraste restrito aos 6 pontinhos */}
       <div className="flex items-center gap-1 border-b border-sky-900/70 bg-sky-950/50 px-1.5 py-1">
         <span
-          onPointerDown={(e) => dragWin(e, "move")}
-          title="Arraste aqui para mover a janela"
+          {...api.dragProps}
+          title="Arraste para mover a janela · solte perto da borda p/ virar gavetinha lateral"
           className="flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-sky-600 transition hover:bg-white/10 hover:text-sky-300 active:cursor-grabbing"
         >
           <GripVertical size={13} />
@@ -237,7 +257,10 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
           >
             <Tag size={11} />
           </button>
-          <button onClick={() => setCollapsed(!collapsed)} title={collapsed ? "Expandir" : "Recolher"} className={`${btn} text-sky-500 hover:text-sky-200`}>
+          <button onClick={api.toggleDock} title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"} className={`${btn} text-sky-500 hover:text-sky-200`}>
+            {api.docked ? <PictureInPicture2 size={12} /> : <PanelLeft size={12} />}
+          </button>
+          <button onClick={() => (api.docked ? api.toggle() : setCollapsed(!collapsed))} title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : collapsed ? "Expandir" : "Recolher"} className={`${btn} text-sky-500 hover:text-sky-200`}>
             {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
           </button>
           <button onClick={onClose} title="Fechar (M)" className={`${btn} text-sky-600 hover:text-red-400`}>
@@ -250,7 +273,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
         <div className="relative">
           <canvas
             ref={canvasRef}
-            style={{ width: geo.w, height: geo.h, display: "block", cursor: panRef.current.active ? "grabbing" : "grab" }}
+            style={{ width: "100%", height: geo.h, display: "block", cursor: panRef.current.active ? "grabbing" : "grab", touchAction: "none" }}
             onPointerDown={onCanvasDown}
             onPointerMove={onCanvasMove}
             onPointerUp={onCanvasUp}
@@ -265,7 +288,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
             <div className="mt-0.5 font-mono text-[7px] leading-none text-slate-400">ALT {ALT_LEGEND}</div>
           </div>
           <div
-            onPointerDown={(e) => dragWin(e, "size")}
+            onPointerDown={dragSize}
             title="Arraste para redimensionar"
             className="absolute bottom-0 right-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-0.5 text-sky-400/80 hover:text-sky-200"
           >
@@ -273,7 +296,9 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
           </div>
         </div>
       )}
-    </div>
+      </>
+      )}
+    </DrawerPanel>
   );
 }
 
@@ -306,9 +331,7 @@ function drawMap(
 
   const toScreen = (lat: number, lon: number): [number, number] => {
     const [mx, my] = merc(lat, lon);
-    // delta pelo caminho curto: do outro lado do antimeridiano o ponto
-    // continua ao lado do centro, não pula p/ a borda oposta do mapa
-    return [W / 2 + mercDeltaX(mx, cmx) * n * tilePx, H / 2 + (my * n * tilePx - cPxY)];
+    return [W / 2 + (mx * n * tilePx - cPxX), H / 2 + (my * n * tilePx - cPxY)];
   };
 
   // tiles de mapa reais (Satélite Esri ou Ruas OSM)

@@ -63,8 +63,12 @@ interface Props {
   online: { id: string; callsign: string; aircraft: string }[];
   myId: string;
   freqs: { twr: string; gnd: string; app: string };
+  /** janela visível na tela (J/botão RÁDIO) — recolher é outra coisa */
   open: boolean;
   setOpen: (v: boolean) => void;
+  /** só o canal de rádio/voz ATC silenciado (F7), resto do som normal */
+  radioMuted?: boolean;
+  onToggleRadioMute?: () => void;
   /** status do processador de rádio, exibido nas configurações */
   radioStatus?: string;
   /** sons de PTT (abertura/fechamento do canal) */
@@ -80,7 +84,20 @@ type SpeechRecognitionLike = {
   start: () => void; stop: () => void;
 };
 
-export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioStatus = "idle", onPtt, crashed = false }: Props) {
+export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioMuted = false, onToggleRadioMute, radioStatus = "idle", onPtt, crashed = false }: Props) {
+  // recolhido/expandido é estado próprio: recolher deixa cabeçalho ou
+  // linguetinha da gaveta p/ reabrir; sumir só com J/botão RÁDIO
+  const [expanded, setExpanded] = useState(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      const raw = localStorage.getItem("sbvs-panel:radio");
+      return raw ? (JSON.parse(raw) as { open?: boolean }).open ?? true : true;
+    } catch {
+      return true;
+    }
+  });
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const [advanced, setAdvanced] = useState(false);
   const [channel, setChannel] = useState<string>("ground");
   const [text, setText] = useState("");
@@ -168,6 +185,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
       if (e.code === "Enter" && !e.repeat && !crashedRef.current) {
         e.preventDefault();
         setOpen(true);
+        setExpanded(true);
         setTimeout(() => inputRef.current?.focus(), 30);
       }
     };
@@ -201,11 +219,12 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     onSend(channel, t);
     setText("");
   };
-  /** Enter no campo: com mensagem envia e fecha; vazio só fecha. Nos dois
+  /** Enter no campo: com mensagem envia e recolhe; vazio só recolhe.
+      Recolher deixa cabeçalho/linguetinha p/ reabrir (não some). Nos dois
       casos tira o foco (blur) p/ o teclado voltar a controlar o simulador. */
   const enterInChat = () => {
     if (text.trim()) send();
-    setOpen(false);
+    setExpanded(false);
     inputRef.current?.blur();
   };
 
@@ -239,12 +258,24 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
       storageKey="radio"
       zIndex={settings ? 45 : 30}
       defaultPos={{ x: Math.max(8, window.innerWidth - 354), y: 56 }}
-      open={open}
-      onToggle={setOpen}
-      badge={<span className={`ml-1 inline-block h-2 w-2 rounded-full ${listening ? "animate-ping bg-red-500" : "bg-emerald-500"}`} />}
+      open={expanded}
+      onToggle={setExpanded}
+      badge={(
+        <span className="ml-1 flex items-center gap-1">
+          <span className={`inline-block h-2 w-2 rounded-full ${listening ? "animate-ping bg-red-500" : "bg-emerald-500"}`} />
+          {radioMuted && (
+            <span className="rounded bg-red-500/20 px-1 font-mono text-[9px] font-bold text-red-300" title="Só o rádio/voz ATC está silenciado (F7 reativa); o resto do som segue normal">
+              RÁDIO MUDO
+            </span>
+          )}
+        </span>
+      )}
       collapsedHint={<span className="font-mono text-[9px] text-emerald-300">{unreadCount > 0 ? `${unreadCount} nova(s)` : channelName}</span>}
       headerRight={
         <>
+          <button onClick={onToggleRadioMute} title={radioMuted ? "Reativar só o rádio/voz ATC (F7)" : "Silenciar só o rádio/voz ATC (F7) — o resto do som continua"} className={`rounded p-1 transition hover:bg-white/10 ${radioMuted ? "bg-red-500/20 text-red-300" : "text-emerald-500/70"}`}>
+            {radioMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+          </button>
           <button onClick={() => setSettings(!settings)} title="Configurações de voz" className={`rounded p-1 transition hover:bg-white/10 ${settings ? "text-emerald-300" : "text-emerald-500/70"}`}><Settings2 size={14} /></button>
           <button onClick={() => setTtsOn(!ttsOn)} title={ttsOn ? "TTS ligado (voz nativa) — clique para desligar" : "Ligar TTS (voz nativa; desliga a sintetização)"} className={`rounded p-1 transition hover:bg-white/10 ${ttsOn ? "text-emerald-300" : "text-emerald-500/60"}`}>
             {ttsOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
@@ -371,11 +402,11 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
         </button>
         <input
           ref={inputRef} value={text} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") enterInChat(); if (e.key === "Escape") { setOpen(false); (e.target as HTMLInputElement).blur(); } e.stopPropagation(); }}
-          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (Enter envia e fecha)`}
+          onKeyDown={(e) => { if (e.key === "Enter") enterInChat(); if (e.key === "Escape") { setExpanded(false); (e.target as HTMLInputElement).blur(); } e.stopPropagation(); }}
+          placeholder={listening ? "🔴 Transmitindo voz…" : `Mensagem em ${channels.find((c) => c.id === channel)?.name}… (Enter envia e recolhe)`}
           className="h-8 flex-1 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-emerald-500"
         />
-        <button onClick={() => { send(); inputRef.current?.blur(); }} title="Enviar (Enter envia e fecha)" className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
+        <button onClick={() => { send(); inputRef.current?.blur(); }} title="Enviar (Enter envia e recolhe)" className="flex h-8 w-8 items-center justify-center rounded bg-emerald-600 text-white transition hover:bg-emerald-500"><Send size={13} /></button>
       </div>
 
       <div className="flex items-center gap-2 border-t border-slate-800 bg-slate-900/50 px-3 py-1.5">

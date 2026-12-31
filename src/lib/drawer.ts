@@ -1,0 +1,155 @@
+// Gavetinhas laterais dos painéis do HUD (pedido do Chris, 31/12/2026).
+//
+// Todo painel pode viver de três jeitos:
+//   - flutuante: janela livre no meio da tela (comportamento clássico);
+//   - encaixado (dock) na borda esquerda/direita, aberto: desliza para
+//     dentro da tela, encostado na lateral;
+//   - encaixado e recolhido: some para fora da tela e sobra só a
+//     linguetinha (aba) para puxar de volta.
+//
+// O encaixe é magnético: arrastar o painel para perto de uma borda
+// esquerda/direita e soltar encaixa como gavetinha ali. Arrastar uma
+// gaveta aberta para longe da borda destaca (volta a flutuar) e soltar
+// perto da outra borda vira gavetinha do outro lado.
+//
+// Este módulo é puro (sem React/DOM) para ser testável em node; o
+// componente visual é src/components/DrawerPanel.tsx.
+
+export type DrawerSide = "left" | "right";
+
+export interface DrawerState {
+  /** borda onde está encaixado, ou null = flutuante */
+  dock: DrawerSide | null;
+  /** gaveta encaixada está deslizada para dentro (true) ou recolhida (false) */
+  drawerOpen: boolean;
+  /** posição do canto superior esquerdo quando flutuante (ou y da gaveta) */
+  x: number;
+  y: number;
+}
+
+/** distância (px) da borda em que o ímã pega ao soltar o arrasto */
+export const SNAP_THRESHOLD = 64;
+/** largura da linguetinha que fica para fora com a gaveta recolhida */
+export const TAB_WIDTH = 30;
+/** arrastar uma gaveta aberta isto (px) para longe da borda destaca ela */
+export const UNDOCK_DISTANCE = 56;
+
+export function floatState(x: number, y: number): DrawerState {
+  return { dock: null, drawerOpen: true, x, y };
+}
+
+/**
+ * Ímã das bordas: se o painel (x..x+width) foi solto perto da borda
+ * esquerda ou direita da tela, devolve o lado do encaixe; senão null.
+ * Em tela estreita, onde os dois ímãs alcançam, vale a borda mais perto.
+ */
+export function snapSide(
+  x: number,
+  width: number,
+  viewportWidth: number,
+  threshold: number = SNAP_THRESHOLD,
+): DrawerSide | null {
+  const distLeft = x;
+  const distRight = viewportWidth - (x + width);
+  const nearLeft = distLeft <= threshold;
+  const nearRight = distRight <= threshold;
+  if (nearLeft && nearRight) return distLeft <= distRight ? "left" : "right";
+  if (nearLeft) return "left";
+  if (nearRight) return "right";
+  return null;
+}
+
+/** mantém o painel flutuante alcançável dentro da tela */
+export function clampFloatPos(
+  x: number,
+  y: number,
+  width: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  return {
+    x: Math.min(Math.max(2, x), Math.max(2, viewportWidth - width - 2)),
+    y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 44)),
+  };
+}
+
+/** posição de repouso da gaveta aberta encostada na borda */
+export function dockPos(
+  side: DrawerSide,
+  y: number,
+  width: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  return {
+    x: side === "left" ? 0 : Math.max(0, viewportWidth - width),
+    y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 44)),
+  };
+}
+
+/**
+ * Deslocamento horizontal (px) da animação de deslizar: gaveta recolhida
+ * sai inteira para fora (a linguetinha é desenhada fora do painel, então
+ * continua visível); aberta ou flutuante fica em 0.
+ */
+export function drawerOffsetPx(state: DrawerState, width: number): number {
+  if (!state.dock || state.drawerOpen) return 0;
+  return state.dock === "left" ? -width : width;
+}
+
+/** apertar a linguetinha: desliza para fora / para dentro */
+export function toggleDrawer(state: DrawerState): DrawerState {
+  if (!state.dock) return state;
+  return { ...state, drawerOpen: !state.drawerOpen };
+}
+
+/** encaixa numa borda (aberta), guardando a altura atual */
+export function dockTo(state: DrawerState, side: DrawerSide, y: number): DrawerState {
+  return { dock: side, drawerOpen: true, x: state.x, y };
+}
+
+/** destaca da borda e volta a flutuar na posição dada */
+export function undock(state: DrawerState, x: number, y: number): DrawerState {
+  return { dock: null, drawerOpen: true, x, y };
+}
+
+/**
+ * Fim do arrasto: perto de uma borda encaixa como gavetinha aberta ali;
+ * longe das bordas fica flutuante onde foi solto (preso à tela).
+ */
+export function releaseDrag(
+  state: DrawerState,
+  x: number,
+  y: number,
+  width: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): DrawerState {
+  const side = snapSide(x, width, viewportWidth);
+  if (side) {
+    const p = dockPos(side, y, width, viewportWidth, viewportHeight);
+    return { dock: side, drawerOpen: true, x: p.x, y: p.y };
+  }
+  const p = clampFloatPos(x, y, width, viewportWidth, viewportHeight);
+  return { dock: null, drawerOpen: true, x: p.x, y: p.y };
+}
+
+/**
+ * Durante o arrasto de uma gaveta aberta: puxar para longe da borda além
+ * da distância de destaque solta o ímã e ela passa a seguir o mouse.
+ * dx é o deslocamento horizontal desde o início do arrasto.
+ */
+export function shouldUndock(side: DrawerSide, dx: number): boolean {
+  return side === "left" ? dx > UNDOCK_DISTANCE : dx < -UNDOCK_DISTANCE;
+}
+
+/** saneamento do estado persistido (localStorage pode vir de versão antiga) */
+export function sanitizeDrawer(raw: unknown, fallback: DrawerState): DrawerState {
+  if (!raw || typeof raw !== "object") return fallback;
+  const r = raw as Record<string, unknown>;
+  const x = typeof r.x === "number" && Number.isFinite(r.x) ? r.x : fallback.x;
+  const y = typeof r.y === "number" && Number.isFinite(r.y) ? r.y : fallback.y;
+  const dock = r.dock === "left" || r.dock === "right" ? r.dock : null;
+  const drawerOpen = typeof r.drawerOpen === "boolean" ? r.drawerOpen : true;
+  return { dock, drawerOpen, x, y };
+}

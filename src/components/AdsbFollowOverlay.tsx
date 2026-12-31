@@ -1,8 +1,9 @@
 "use client";
 import type { LiveFollowState } from "@/sim/liveTraffic";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
-import { useEffect, useRef, useState } from "react";
-import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain, GripVertical, ChevronDown, ChevronUp } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ArrowRight, Plane, VideoOff, Compass, Gauge, Mountain, GripVertical, ChevronDown, ChevronUp, PanelLeft, PictureInPicture2 } from "lucide-react";
+import DrawerPanel, { useDrawer } from "./DrawerPanel";
 
 const fmt = (n: number) => n.toLocaleString("pt-BR", { maximumFractionDigits: 0 });
 
@@ -24,39 +25,38 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
   const dest = route?.destination;
   const reg = route?.registration || flight.reg;
   const model = route?.aircraftName || flight.desc || flight.type;
-  // quadro arrastável pela alça e recolhível (posição/estado salvos)
-  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  // cartão como gavetinha lateral, igual aos outros painéis
+  const drawer = useDrawer(
+    "adsb-follow",
+    { x: typeof window !== "undefined" ? Math.max(8, window.innerWidth / 2 - 220) : 400, y: 56 },
+    "sbvs-hud-adsb-follow",
+  );
   const [open, setOpen] = useState(true);
-  const drag = useRef<{ dx: number; dy: number } | null>(null);
   useEffect(() => {
     try {
-      const v = JSON.parse(localStorage.getItem("sbvs-hud-adsb-follow") ?? "null") as { x: number; y: number; open: boolean } | null;
-      if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) { setPos({ x: v.x, y: v.y }); setOpen(v.open !== false); }
+      if (localStorage.getItem("sbvs-hud-adsb-follow-open") === "0") setOpen(false);
     } catch { /* storage bloqueado */ }
   }, []);
-  const save = (p: { x: number; y: number } | null, o: boolean) => {
-    try { if (p) localStorage.setItem("sbvs-hud-adsb-follow", JSON.stringify({ ...p, open: o })); } catch { /* idem */ }
+  const toggleOpen = () => {
+    const o = !open;
+    setOpen(o);
+    try { localStorage.setItem("sbvs-hud-adsb-follow-open", o ? "1" : "0"); } catch { /* idem */ }
   };
-  const onDown = (ev: React.PointerEvent<HTMLSpanElement>) => {
-    const box = ev.currentTarget.closest("[data-adsb-card]")?.getBoundingClientRect();
-    if (!box) return;
-    drag.current = { dx: ev.clientX - box.left, dy: ev.clientY - box.top };
-    ev.currentTarget.setPointerCapture(ev.pointerId);
-    ev.preventDefault(); ev.stopPropagation();
-  };
-  const onMove = (ev: React.PointerEvent<HTMLSpanElement>) => {
-    const d = drag.current; if (!d) return;
-    setPos({ x: Math.min(Math.max(0, ev.clientX - d.dx), window.innerWidth - 120), y: Math.min(Math.max(0, ev.clientY - d.dy), window.innerHeight - 60) });
-  };
-  const onUp = () => { if (drag.current) { drag.current = null; setPos((p) => { save(p, open); return p; }); } };
 
   return (
-    <div data-adsb-card style={pos ? { left: pos.x, top: pos.y } : undefined}
-      className={`pointer-events-auto absolute z-30 w-[440px] max-w-[94vw] rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md ${pos ? "" : "left-1/2 top-14 -translate-x-1/2"}`}>
+    <DrawerPanel
+      title="ACOMPANHANDO"
+      width={440}
+      drawer={drawer}
+      className="pointer-events-auto relative rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md"
+      onOpenDrawer={() => setOpen(true)}
+    >
+      {(api) => (
+      <div data-adsb-card>
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
-            title="Arraste aqui para mover o quadro"
+          <span {...api.dragProps}
+            title="Arraste para mover o quadro · solte perto da borda p/ virar gavetinha"
             className="flex h-6 w-5 shrink-0 cursor-grab touch-none items-center justify-center rounded text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200 active:cursor-grabbing">
             <GripVertical size={15} />
           </span>
@@ -72,7 +72,11 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
             </div>
           </div>
         </div>
-        <button onClick={() => { const o = !open; setOpen(o); save(pos, o); }} title={open ? "Recolher" : "Expandir"}
+        <button onClick={api.toggleDock} title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"}
+          className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200">
+          {api.docked ? <PictureInPicture2 size={14} /> : <PanelLeft size={14} />}
+        </button>
+        <button onClick={() => (api.docked ? api.toggle() : toggleOpen())} title={api.docked ? "Recolher para a lateral (a linguetinha fica p/ reabrir)" : open ? "Recolher" : "Expandir"}
           className="shrink-0 rounded p-1 text-sky-300/70 transition hover:bg-white/10 hover:text-sky-200">
           {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>
@@ -157,6 +161,8 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
         <span className="font-mono">{flight.distKm.toFixed(1)} km{flight.squawk ? ` · SQK ${flight.squawk}` : ""}</span>
       </div>
       </>)}
-    </div>
+      </div>
+      )}
+    </DrawerPanel>
   );
 }
