@@ -43,7 +43,12 @@ import {
 } from "./climate";
 import { aboveCloudK } from "./cloudModel";
 import { ambientAtAltitude, condensationStrengths } from "./condensation";
-import { exhaustPlume } from "./exhaust";
+import { exhaustClassFor, exhaustPlume } from "./exhaust";
+import {
+  circulation, contrailPersistence, engineEfficiency, estimateUpperAir,
+  schmidtAppleman, vortexDecayTauS, wakeVisibility,
+} from "./wake";
+import { WakeSystem } from "./wakeFx";
 import {
   blendWeather, segmentExtinction, shouldRefetchObserverWeather, weatherCellKey,
   OBSERVER_WX_CHECK_MS, type ObserverFix,
@@ -124,6 +129,17 @@ export interface Snapshot {
   wxRadarOrganic: boolean;
   /** sombra de nuvem + chuva localizada (etapa 9) + estado atual */
   cloudShadowRain: boolean;
+  /** esteira de turbulência (etapa 10) + segmentos vivos e força atual em você */
+  wakeTurbulence: boolean;
+  wakeSegments: number;
+  wakeInducedMs: number;
+  /** esteira de condensação (etapa 10) + critério/persistência no seu nível */
+  contrail: boolean;
+  contrailSegments: number;
+  contrailForms: boolean;
+  contrailMarginC: number;
+  contrailRhIcePct: number;
+  contrailPersistent: boolean;
   cloudShadows: number;
   precipCurtains: number;
   localPrecip01: number;
@@ -400,6 +416,33 @@ export class FlightEngine {
    *  em partículas liga forte, fora é zero mesmo com tempo regional
    *  chuvoso. Nasce LIGADO; desligado = chuva regional clássica. */
   cloudShadowRainOn = true;
+  /** esteira de turbulência (Frente 3 item 3 — etapa 10): vórtices de
+   *  ponta pela sustentação real de cada aeronave (jogador/NPC/
+   *  multiplayer/ADS-B), descendo/derivando/decaindo; quem cruza
+   *  amostra a velocidade induzida nos pontos da asa e recebe o
+   *  tranco. Cordas brancas só quando o núcleo condensa (orvalho).
+   *  Nasce LIGADA nesta branch; desligada = sem segmentos nem tranco. */
+  wakeTurbulenceOn = true;
+  /** esteira de condensação (Frente 8 — etapa 10): Schmidt–Appleman
+   *  decide a formação, supersaturação de gelo da camada decide
+   *  persistência/espalhamento (perfil vertical estimado da
+   *  meteorologia do observador — ver wake.ts). Nasce LIGADA. */
+  contrailOn = true;
+  private wakeSys!: WakeSystem;
+  /** sustentação do último passo (p/ circulação da própria esteira) */
+  private liftNNow = 0;
+  /** velocidade induzida da esteira alheia nos pontos aerodinâmicos
+   *  (filtrada; entra no flightModel como vento local por ponto) */
+  private wakeInduced = {
+    wingL: { x: 0, y: 0, z: 0 }, wingR: { x: 0, y: 0, z: 0 },
+    tail: { x: 0, y: 0, z: 0 }, fin: { x: 0, y: 0, z: 0 },
+  };
+  private wakeInducedMs = 0;
+  private wakeBuffet = 0;
+  private contrailPlayer = { forms: false, marginC: 0, rhIce01: 0, persistent: false };
+  private contrailStateT = 0;
+  /** tranco visual do NPC (banco extra amortecido por aeronave) */
+  private npcWakeOff = new Map<string, number>();
   private localPrecipT = 0;
   private localPrecip: LocalPrecip = { intensity01: 0, rateMmH: 0, kind: "rain", hail01: 0, turb01: 0, inCurtain: false };
   private cityBuildings: CityBuildings | null = null;
@@ -566,6 +609,7 @@ export class FlightEngine {
     setActiveTerrain(this.terrain);
     this.scene.add(this.terrain.group);
     this.fx = new FX(this.scene, q);
+    this.wakeSys = new WakeSystem(this.scene, q);
     this.scars = new Scars(this.scene, q);
     // crateras sobre pista se recompõem no prazo dos prédios (150 s);
     // fora da pista ficam no cenário (pedido do Chris, 28/12/2026)
@@ -1516,6 +1560,276 @@ export class FlightEngine {
     this.cloudShadowRainOn = on;
     if (this.ready && this.world) this.world.setCloudShadowRain(on);
     this.precipK = -1; // reaplica partículas já no modo novo
+  }
+
+  /** Liga/desliga a esteira de turbulência (etapa 10). Desligada:
+   *  sem segmentos, sem cordas e sem tranco (A/B na mesma cena). */
+  setWakeTurbulence(on: boolean) {
+    this.wakeTurbulenceOn = on;
+    this.wakeSys?.setWakeEnabled(on);
+    if (!on) {
+      this.wakeInduced = {
+        wingL: { x: 0, y: 0, z: 0 }, wingR: { x: 0, y: 0, z: 0 },
+        tail: { x: 0, y: 0, z: 0 }, fin: { x: 0, y: 0, z: 0 },
+      };
+      this.wakeInducedMs = 0;
+      this.wakeBuffet = 0;
+      this.npcWakeOff.clear();
+    }
+  }
+
+  /** Liga/desliga a esteira de condensação (etapa 10). Desligada:
+   *  sem emissão nem fitas (A/B na mesma cena/altitude). */
+  setContrail(on: boolean) {
+    this.contrailOn = on;
+    this.wakeSys?.setContrailEnabled(on);
+  }
+
+  /**
+   * Esteira + contrail de TODAS as aeronaves (etapa 10): jogador, NPC
+   * do circuito, multiplayer e ADS-B emitem segmentos pela própria
+   * sustentação/velocidade/configuração; os segmentos descem, derivam
+   * e decaem no WakeSystem. LOD: esteira só de quem está perto do
+   * jogador (é onde o tranco importa), contrail até longe (é o risco
+   * no céu que se vê de longe), emissão espaçada pela velocidade.
+   */
+  private updateWakeContrail(dt: number) {
+    if (!this.wakeSys || (!this.wakeTurbulenceOn && !this.contrailOn)) return;
+    const elev = this.opts.airport.elevM;
+    const wx = this.wx;
+
+    // ---- jogador: sustentação e flap reais do modelo de voo
+    {
+      const agl = this.pos.y - groundHeight(this.pos.x, this.pos.z);
+      const tas = this.vel.clone().sub(this.windVec).length();
+      this.emitWakeFor({
+        src: "player", pos: this.pos, quat: this.quat, speedMs: tas,
+        spanM: this.spec.span, lengthM: this.spec.length,
+        liftN: this.liftNNow, flaps01: this.flaps,
+        airborne: !this.crashed && !this.onGroundNow && agl > this.spec.gearHeight + 0.8,
+      });
+      this.emitContrailFor({
+        src: "player", pos: this.pos, speedMs: tas, spanM: this.spec.span,
+        massKg: this.currentMassKg, spec: this.spec, scale: 1,
+        engineOn: this.engineOn && this.rpm > 0.3,
+        afterburnerActive: this.spec.afterburner && this.eng > 0.9,
+      });
+      // estado do critério no nível do jogador p/ Opções (2 Hz)
+      this.contrailStateT -= dt;
+      if (this.contrailStateT <= 0) {
+        this.contrailStateT = 0.5;
+        const upper = estimateUpperAir({
+          altMslM: this.pos.y + elev, surfaceTempC: wx.tempC,
+          surfaceRh01: wx.humidity / 100, cloud01: wx.cloud,
+          cloudHigh01: wx.cloudHigh,
+          cirrus01: wx.cloudKind === "cirrus" ? 1 : wx.cloudKind === "mixed" ? 0.6 : undefined,
+          qnhHpa: wx.pressureHpa,
+        });
+        const cls = exhaustClassFor({
+          propeller: this.spec.propeller, afterburner: this.spec.afterburner,
+          spanM: this.spec.span, thrustN: this.spec.thrust,
+        });
+        const sa = schmidtAppleman({
+          tempC: upper.tempC, pressureHpa: upper.pressureHpa,
+          rhWater01: upper.rhWater01,
+          efficiency: engineEfficiency(cls, this.spec.afterburner && this.eng > 0.9),
+        });
+        this.contrailPlayer = {
+          forms: sa.forms && tas > 95, marginC: sa.marginC,
+          rhIce01: upper.rhIce01, persistent: upper.rhIce01 >= 1,
+        };
+      }
+    }
+
+    // ---- NPC do circuito: sustentação = peso/cos(banco), flap pela fase
+    if (this.traffic) {
+      for (const p of this.traffic.planes) {
+        if (p.state !== "ok") continue;
+        const phase = p.wps[p.wpIndex].phase;
+        const flaps01 = phase === "final" || phase === "flare" ? 1
+          : phase === "base" || phase === "downwind" ? 0.5 : 0;
+        const agl = p.pos.y - groundHeight(p.pos.x, p.pos.z);
+        this.emitWakeFor({
+          src: p.id, pos: p.pos, quat: p.quat, speedMs: p.vel.length(),
+          spanM: p.spec.span, lengthM: p.spec.length,
+          liftN: (p.spec.mass * 9.81) / Math.max(0.55, Math.cos(p.bank)),
+          flaps01, airborne: agl > p.spec.gearHeight + 2,
+        });
+        this.emitContrailFor({
+          src: p.id, pos: p.pos, speedMs: p.vel.length(), spanM: p.spec.span,
+          massKg: p.spec.mass, spec: p.spec, scale: 1,
+          engineOn: true, afterburnerActive: false,
+        });
+      }
+    }
+
+    // ---- multiplayer: pose/velocidade do estado remoto
+    for (const r of this.remotes.values()) {
+      if (!r.alive) continue;
+      const pos = r.model.group.position;
+      const quat = r.model.group.quaternion;
+      const upY = new THREE.Vector3(0, 1, 0).applyQuaternion(quat).y;
+      this.emitWakeFor({
+        src: `mp-${r.st.id}`, pos, quat, speedMs: r.st.speed,
+        spanM: r.spec.span, lengthM: r.spec.length,
+        liftN: (r.spec.mass * 9.81) / clamp(upY, 0.45, 1),
+        flaps01: r.st.gear && r.st.speed < 115 ? 0.7 : 0,
+        airborne: pos.y - groundHeight(pos.x, pos.z) > 3,
+      });
+      this.emitContrailFor({
+        src: `mp-${r.st.id}`, pos, speedMs: r.st.speed, spanM: r.spec.span,
+        massKg: r.spec.mass, spec: r.spec, scale: 1,
+        engineOn: true, afterburnerActive: r.spec.afterburner && r.st.speed > 320,
+      });
+    }
+
+    // ---- ADS-B: massa/envergadura da identidade resolvida (spec × escala)
+    if (this.live) {
+      for (const c of this.live.contacts()) {
+        if (c.onGround) continue;
+        const spec = byId(c.specId);
+        const massKg = spec.mass * Math.pow(c.specScale, 3);
+        const distPlayer = c.pos.distanceTo(this.pos);
+        if (distPlayer < 7500) {
+          this.emitWakeFor({
+            src: `adsb-${c.hex}`, pos: c.pos, quat: c.quat,
+            speedMs: c.vel.length(), spanM: c.span,
+            lengthM: spec.length * c.specScale,
+            liftN: massKg * 9.81,
+            flaps01: c.altFt < 6000 && c.gsKt < 190 ? 0.8 : 0,
+            airborne: true,
+          });
+        }
+        if (c.pos.distanceTo(this.camera.position) < 80000) {
+          this.emitContrailFor({
+            src: `adsb-${c.hex}`, pos: c.pos, speedMs: c.vel.length(),
+            spanM: c.span, massKg, spec, scale: c.specScale,
+            engineOn: true, afterburnerActive: false,
+          });
+        }
+      }
+    }
+
+    // ---- evolui segmentos (descida/deriva/decaimento/cordas/fitas)
+    const windDirRad = (wx.windDir * Math.PI) / 180;
+    this.wakeSys.update(
+      dt,
+      { x: -Math.sin(windDirRad) * wx.windMs, z: Math.cos(windDirRad) * wx.windMs },
+      Math.sign(this.opts.airport.lat) || -1,
+      this.camera.position,
+      (x, z) => groundHeight(x, z),
+    );
+
+    // ---- NPC sente a esteira alheia: banco extra + afundamento
+    // (cinemático por ora — Frente 6 troca pelo flightModel; o tranco
+    // visual e o sink já emergem da mesma velocidade induzida)
+    if (this.wakeTurbulenceOn && this.traffic) {
+      for (const p of this.traffic.planes) {
+        if (p.state !== "ok") continue;
+        const agl = p.pos.y - groundHeight(p.pos.x, p.pos.z);
+        if (agl < p.spec.gearHeight + 2 || p.vel.length() < 18) continue;
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
+        const off = p.spec.span * 0.3;
+        const vL = this.wakeSys.sampleInduced(p.pos.clone().addScaledVector(right, -off), p.id);
+        const vR = this.wakeSys.sampleInduced(p.pos.clone().addScaledVector(right, off), p.id);
+        // upwash maior na asa direita levanta ela → banco p/ esquerda
+        const target = clamp(-((vR.y - vL.y) / Math.max(20, p.vel.length())) * 2.4, -0.65, 0.65);
+        const cur = this.npcWakeOff.get(p.id) ?? 0;
+        const next = cur + (target - cur) * (1 - Math.exp(-dt / 0.35));
+        this.npcWakeOff.set(p.id, next);
+        if (Math.abs(next) > 0.002) {
+          p.model.group.quaternion.multiply(
+            new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -next),
+          );
+        }
+        const meanUp = (vL.y + vR.y) / 2;
+        p.vel.y += clamp(meanUp * 0.4, -3.2, 3.2) * dt;
+      }
+    }
+  }
+
+  /** Emite trecho de esteira de uma aeronave (conta só na emissão). */
+  private emitWakeFor(o: {
+    src: string; pos: THREE.Vector3; quat: THREE.Quaternion;
+    speedMs: number; spanM: number; lengthM: number;
+    liftN: number; flaps01: number; airborne: boolean;
+  }) {
+    if (!this.wakeTurbulenceOn) return;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(o.quat);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(o.quat);
+    // nasce no bordo de fuga, não no CG
+    const emitPos = o.pos.clone().addScaledVector(fwd, -o.lengthM * 0.25);
+    const spacing = clamp(o.speedMs * 0.42, 10, 55);
+    this.wakeSys.emitWake(o.src, emitPos, right, fwd, spacing, () => {
+      if (!o.airborne || o.speedMs < 16 || o.liftN < 2000) return null;
+      const elev = this.opts.airport.elevM;
+      const atm = airDensity(o.pos.y + elev, elev, this.wx);
+      const circ = circulation({
+        liftN: o.liftN, rhoKgM3: atm.rho, speedMs: o.speedMs,
+        spanM: o.spanM, flaps01: o.flaps01,
+      });
+      const groundY = groundHeight(o.pos.x, o.pos.z);
+      // corda só se o núcleo condensar no ar real do nível (orvalho)
+      const ambient = ambientAtAltitude({
+        surfaceTempC: this.wx.tempC, surfaceRh01: this.wx.humidity / 100,
+        heightAboveSurfaceM: Math.max(0, o.pos.y - groundY),
+        ambientTempC: atm.tK - 273.15,
+        ambientPressureHpa: (atm.rho * 287.05 * atm.tK) / 100,
+      });
+      const vis = wakeVisibility({
+        gamma: circ.gamma, coreRadiusM: circ.coreRadius0, spreadC: ambient.spreadC,
+      });
+      const turb01 = clamp(this.wx.gustMs / 25 + (this.wx.turbulence ?? 0), 0, 1);
+      return {
+        gamma: circ.gamma, b0: circ.b0, coreRadius0: circ.coreRadius0,
+        tauS: vortexDecayTauS(circ.gamma, turb01),
+        vis01: vis.visibility01, sinkMs: circ.sinkMs, groundY,
+      };
+    });
+  }
+
+  /** Emite trecho de contrail se Schmidt–Appleman permitir (conta só na emissão). */
+  private emitContrailFor(o: {
+    src: string; pos: THREE.Vector3; speedMs: number; spanM: number;
+    massKg: number; spec: AircraftSpec; scale: number;
+    engineOn: boolean; afterburnerActive: boolean;
+  }) {
+    if (!this.contrailOn) return;
+    const spacing = clamp(o.speedMs * 1.7, 140, 460);
+    this.wakeSys.emitContrail(o.src, o.pos, spacing, () => {
+      if (!o.engineOn || o.speedMs < 95) return null;
+      const elev = this.opts.airport.elevM;
+      const upper = estimateUpperAir({
+        altMslM: o.pos.y + elev, surfaceTempC: this.wx.tempC,
+        surfaceRh01: this.wx.humidity / 100, cloud01: this.wx.cloud,
+        cloudHigh01: this.wx.cloudHigh,
+        cirrus01: this.wx.cloudKind === "cirrus" ? 1 : this.wx.cloudKind === "mixed" ? 0.6 : undefined,
+        qnhHpa: this.wx.pressureHpa,
+      });
+      const cls = exhaustClassFor({
+        propeller: o.spec.propeller, afterburner: o.spec.afterburner,
+        spanM: o.spanM, thrustN: o.spec.thrust,
+      });
+      const sa = schmidtAppleman({
+        tempC: upper.tempC, pressureHpa: upper.pressureHpa,
+        rhWater01: upper.rhWater01,
+        efficiency: engineEfficiency(cls, o.afterburnerActive),
+      });
+      if (!sa.forms) return null;
+      const pers = contrailPersistence(upper.rhIce01);
+      const atm = airDensity(o.pos.y + elev, elev, this.wx);
+      const circ = circulation({
+        liftN: o.massKg * 9.81, rhoKgM3: atm.rho,
+        speedMs: o.speedMs, spanM: o.spanM, flaps01: 0,
+      });
+      return {
+        lifeS: pers.lifeS,
+        width0M: o.spanM * 0.62,
+        growthMs: pers.widthGrowthMs,
+        strength01: clamp(0.35 + sa.marginC / 9, 0.25, 1) * (cls === "piston" ? 0.4 : 1),
+        sinkMs: circ.sinkMs,
+      };
+    });
   }
 
   /** Dano a prédio do OSM causado por outro jogador (evento do sync):
@@ -2731,6 +3045,42 @@ export class FlightEngine {
       omega: this.omega, trim: this.trimState,
     };
     this.prevPos.copy(this.pos);
+    // ---- esteira de turbulência alheia (etapa 10): velocidade induzida
+    // amostrada nos pontos aerodinâmicos (semiasas/empenagem/deriva) e
+    // filtrada; entra no flightModel como vento local por ponto — o
+    // Δα diferencial é o tranco de rolagem/arfagem, e o FBW compensa
+    // com a autoridade que tem (atrás de pesado em Cessna, não basta).
+    if (this.wakeTurbulenceOn && !contactNow && V > 12) {
+      const fp = this.flightParams;
+      const sample = (bx: number, by: number, bz: number) => {
+        const wp = new THREE.Vector3(bx, by, bz).applyQuaternion(this.quat).add(this.pos);
+        return this.wakeSys.sampleInduced(wp, "player");
+      };
+      const raw = {
+        wingL: sample(-fp.wingX, fp.wingY, fp.wingZ),
+        wingR: sample(fp.wingX, fp.wingY, fp.wingZ),
+        tail: sample(0, fp.tailY, fp.tailZ),
+        fin: sample(0, fp.finY, fp.finZ),
+      };
+      const k = 1 - Math.exp(-dt / 0.09);
+      for (const key of ["wingL", "wingR", "tail", "fin"] as const) {
+        const cur = this.wakeInduced[key], tgt = raw[key];
+        cur.x += (tgt.x - cur.x) * k;
+        cur.y += (tgt.y - cur.y) * k;
+        cur.z += (tgt.z - cur.z) * k;
+      }
+      this.wakeInducedMs = Math.max(raw.wingL.strengthMs, raw.wingR.strengthMs);
+      const grad = Math.abs(raw.wingR.y - raw.wingL.y);
+      this.wakeBuffet += (clamp(grad / 7, 0, 1) - this.wakeBuffet) * Math.min(1, 6 * dt);
+    } else {
+      const decay = Math.exp(-dt / 0.2);
+      for (const key of ["wingL", "wingR", "tail", "fin"] as const) {
+        const cur = this.wakeInduced[key];
+        cur.x *= decay; cur.y *= decay; cur.z *= decay;
+      }
+      this.wakeInducedMs *= decay;
+      this.wakeBuffet *= Math.exp(-dt / 0.25);
+    }
     const ev = stepFlight(flight, s, this.flightParams, m, {
       pitch: this.ctl.pitch, roll: this.ctl.roll, yaw: this.ctl.yaw,
       thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
@@ -2745,6 +3095,7 @@ export class FlightEngine {
       rho, wind: { x: wind.x, y: wind.y, z: wind.z },
       groundHeight: (x, z) => groundHeight(x, z),
       extraAccel,
+      inducedVel: this.wakeTurbulenceOn && !contactNow ? this.wakeInduced : undefined,
       liftFactor: cloudSample.isCB && cloudSample.density > 0.4 ? 1 - 0.12 * cloudSample.density : 1,
       waveDrag: wave,
       gearDrag: s.fixedGear ? 0 : 0.02 * this.gearPos,
@@ -2761,6 +3112,7 @@ export class FlightEngine {
     // ---- overspeed: esforço estrutural acumula, trepida/avisa e arranca peça
     const touching = ev.contact;
     const Ln = ev.liftN;
+    this.liftNNow = Ln;
     this.onGroundNow = ev.gearContact || ev.bellyContact || ev.topContact;
     this.gearCompression += (ev.compression - this.gearCompression) * Math.min(1, 14 * dt);
     // colapso sob peso: carga filtrada (o pico do toque não derruba;
@@ -3998,7 +4350,7 @@ export class FlightEngine {
       this.camera.lookAt(this.pos);
       this.camera.fov = 55;
     }
-    const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.inCloud * (this.inCB ? 0.25 : 0.08)) + this.overspeedSt.warning * 0.22;
+    const shake = Math.max(0, 1 - (now - this.lastHit) / 450) + (this.inCloud * (this.inCB ? 0.25 : 0.08)) + this.overspeedSt.warning * 0.22 + this.wakeBuffet * 0.16;
     if (shake > 0 && this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
       this.camera.position.add(new THREE.Vector3().randomDirection().multiplyScalar(shake * 0.55));
     }
@@ -4095,6 +4447,7 @@ export class FlightEngine {
       if (r.st.hp < 50 && Math.random() < 0.3) this.fx.puff(g.position, [0.12, 0.11, 0.1], 0.7, 2, 9, 3);
     }
 
+    this.updateWakeContrail(dt);
     this.registry.update(t);
     this.scars.update(t);
     // prédios do OSM: LOD por proximidade/altitude + janelas da noite
@@ -4336,6 +4689,15 @@ export class FlightEngine {
       precipOptics: this.precipOpticsOn,
       wxRadarOrganic: this.wxRadarOrganicOn,
       cloudShadowRain: this.cloudShadowRainOn,
+      wakeTurbulence: this.wakeTurbulenceOn,
+      wakeSegments: this.wakeSys?.wakeCount ?? 0,
+      wakeInducedMs: Math.round(this.wakeInducedMs * 10) / 10,
+      contrail: this.contrailOn,
+      contrailSegments: this.wakeSys?.contrailCount ?? 0,
+      contrailForms: this.contrailPlayer.forms,
+      contrailMarginC: Math.round(this.contrailPlayer.marginC * 10) / 10,
+      contrailRhIcePct: Math.round(this.contrailPlayer.rhIce01 * 100),
+      contrailPersistent: this.contrailPlayer.persistent,
       cloudShadows: this.world.shadowRainState().shadows,
       precipCurtains: this.world.shadowRainState().curtains,
       localPrecip01: this.localPrecip.intensity01,
@@ -4366,6 +4728,7 @@ export class FlightEngine {
 
   dispose() {
     this.disposed = true;
+    this.wakeSys?.dispose();
     this.cityBuildings?.dispose();
     this.cityBuildings = null;
     cancelAnimationFrame(this.raf);

@@ -927,7 +927,7 @@ export class LiveTraffic {
     return [...this.entries.values()].filter((e) => e.model.group.visible).map((e) => ({ label: e.label, pos: e.pos }));
   }
 
-  contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean }[] {
+  contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; specId: string; specScale: number; span: number; quat: THREE.Quaternion }[] {
     if (!this.enabled) return [];
     return [...this.entries.values()]
       .filter((e) => e.model.group.visible)
@@ -943,6 +943,12 @@ export class LiveTraffic {
         gsKt: e.data.gsKt,
         trackDeg: e.data.trackDeg,
         onGround: e.data.onGround,
+        // etapa 10: identidade/envergadura/pose p/ esteira e contrail
+        // nascerem da aeronave real (massa da spec × escala³, como na colisão)
+        specId: e.specId,
+        specScale: e.specScale,
+        span: e.model.span,
+        quat: e.model.group.quaternion,
       }));
   }
 

@@ -906,6 +906,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setPrecipOptics(o.precipOptics ?? true);
     engineRef.current?.setWxRadarOrganic(o.wxRadarOrganic ?? true);
     engineRef.current?.setCloudShadowRain(o.cloudShadowRain ?? true);
+    engineRef.current?.setWakeTurbulence(o.wakeTurbulence ?? true);
+    engineRef.current?.setContrail(o.contrail ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -954,6 +956,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setPrecipOptics(next.precipOptics ?? true);
       engineRef.current?.setWxRadarOrganic(next.wxRadarOrganic ?? true);
       engineRef.current?.setCloudShadowRain(next.cloudShadowRain ?? true);
+      engineRef.current?.setWakeTurbulence(next.wakeTurbulence ?? true);
+      engineRef.current?.setContrail(next.contrail ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1424,6 +1428,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setPrecipOptics(optionsRef.current.precipOptics ?? true);
           engineRef.current?.setWxRadarOrganic(optionsRef.current.wxRadarOrganic ?? true);
           engineRef.current?.setCloudShadowRain(optionsRef.current.cloudShadowRain ?? true);
+          engineRef.current?.setWakeTurbulence(optionsRef.current.wakeTurbulence ?? true);
+          engineRef.current?.setContrail(optionsRef.current.contrail ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

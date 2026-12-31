@@ -86,6 +86,17 @@ export interface SimOptions {
       partículas liga forte, fora é zero. Nasce LIGADO nesta branch;
       desligado = sem sombra/cortina e chuva regional clássica. */
   cloudShadowRain: boolean;
+  /** esteira de turbulência (etapa 10): vórtices de ponta pela
+      sustentação real de cada aeronave, descendo/derivando/decaindo;
+      quem cruza atrás recebe o tranco de rolagem/arfagem, cordas
+      brancas só quando o núcleo condensa (dia úmido). Nasce LIGADA
+      nesta branch; desligada = sem segmentos nem tranco (A/B). */
+  wakeTurbulence: boolean;
+  /** esteira de condensação (etapa 10): Schmidt–Appleman decide a
+      formação no nível de voo, supersaturação de gelo da camada
+      decide persistência/espalhamento até virar cirrus. Nasce
+      LIGADA nesta branch; desligada = sem fitas (A/B). */
+  contrail: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -112,6 +123,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   precipOptics: true,
   wxRadarOrganic: true,
   cloudShadowRain: true,
+  wakeTurbulence: true,
+  contrail: true,
 };
 
 interface Props {
@@ -265,6 +278,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Radar WX orgânico (mancha em dBZ)" hint="Fim das bolotinhas: o radar amostra o mesmo campo de células que gera as nuvens e a chuva da cena e desenha mancha contínua com degradê por refletividade — verde nas bordas, amarelo no meio, vermelho/magenta no núcleo do CB. Varredura em leque à frente da proa, alcance nos botões do radar, tilt e ganho ajustáveis na própria janela (tilt alto passa por cima da chuva baixa; tilt baixo traz eco de solo perto do relevo). Atrás de célula muito forte forma área cega por atenuação, e nuvem sem precipitação quase não aparece — radar vê chuva, não nuvem. Célula vermelha no radar é a célula de chuva que você vê na cena. Desligado = bolotinhas clássicas, p/ comparar FPS na mesma cena" />
         <Toggle on={options.cloudShadowRain ?? true} onClick={() => set({ cloudShadowRain: !(options.cloudShadowRain ?? true) })}
           label="Sombra de nuvem + chuva localizada" hint={snap ? `Cada nuvem projeta a sombra no solo ao longo do Sol (Sol baixo = sombra longa e difusa, à noite some; cirrus quase nada, CB escurece forte — ${snap.cloudShadows} sombras agora) e cada célula que precipita ganha cortina da base ao solo, inclinada pelo cisalhamento, com estrias descendentes: prateada com o Sol atrás (é onde o arco-íris nasce), escura contra o Sol. Ar seco abaixo = virga, a chuva evapora antes do solo. Vale p/ chuva, neve, granizo e chuva congelante conforme a célula. Dentro da cortina a precipitação em partículas liga forte e sacode (${snap.precipCurtains} cortinas agora; em você: ${Math.round(snap.localPrecip01 * 100)}%); fora dela não chove, mesmo com tempo regional chuvoso — atravesse a borda e veja ligar/desligar. Desligado = sem sombra/cortina e chuva regional em todo lugar, p/ comparar FPS na mesma cena` : "Sombra projetada no solo + cortina de precipitação por célula (virga/cisalhamento). Desligado = chuva regional clássica"} />
+        <Toggle on={options.wakeTurbulence ?? true} onClick={() => set({ wakeTurbulence: !(options.wakeTurbulence ?? true) })}
+          label="Esteira de turbulência (vórtices)" hint={snap ? `Cada aeronave deixa o par de vórtices de ponta com força da sustentação do momento: pesado, lento e com flap (aproximação do 737, Γ≈320 m²/s) é o perigo; leve e rápido quase nada — as categorias emergem da conta. Os vórtices descem ~2 m/s, derivam com o vento (vento cruzado limpa a pista), afastam-se perto do solo e decaem em 1–3 min. Pouse de Cessna logo atrás do 737 do circuito e sinta o tranco de rolagem; em dia úmido as cordas brancas dos núcleos aparecem e dá p/ desviar, em dia seco a esteira é invisível. Vale p/ NPC, multiplayer e ADS-B próximo (${snap.wakeSegments} trechos vivos; induzido em você agora: ${snap.wakeInducedMs.toFixed(1)} m/s). Desligado = sem esteira nem tranco, p/ comparar FPS/sensação na mesma cena` : "Vórtices de ponta pela sustentação real; cruzar atrás dá tranco de rolagem. Desligado = sem esteira"} />
+        <Toggle on={options.contrail ?? true} onClick={() => set({ contrail: !(options.contrail ?? true) })}
+          label="Esteira de condensação (contrail)" hint={snap ? `Risco no céu só quando a física manda: o critério de Schmidt–Appleman (temperatura/pressão/umidade no nível de voo + eficiência do motor) decide se forma — no FL350 forma abaixo de ≈−48 °C, no FL300 normalmente não, com pós-combustão precisa de ar mais frio. Se a camada estiver supersaturada de gelo, o risco persiste, alarga com o cisalhamento e vira cirrus; ar seco = risco curto ou nenhum. Vale p/ você, NPC e ADS-B em cruzeiro (${snap.contrailSegments} trechos vivos). No seu nível agora: ${snap.contrailForms ? `formando (margem ${snap.contrailMarginC.toFixed(1)} °C)` : `sem formar (margem ${snap.contrailMarginC.toFixed(1)} °C)`}, umidade de gelo estimada ${snap.contrailRhIcePct}%${snap.contrailPersistent ? " — camada supersaturada, risco persistente" : ""}. Perfil vertical estimado da meteorologia de superfície (sem sondagem real). Desligado = sem fitas, p/ comparar FPS na mesma cena` : "Contrail por Schmidt–Appleman + supersaturação de gelo. Desligado = sem fitas"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

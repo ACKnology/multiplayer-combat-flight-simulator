@@ -209,6 +209,13 @@ export interface FlightEnv {
   wind: Vec3; // vento, mundo (m/s)
   groundHeight: (x: number, z: number) => number;
   extraAccel?: Vec3; // turbulência etc. (m/s², mundo)
+  /** velocidade induzida pela esteira de turbulência de outra aeronave
+   *  (etapa 10, wake.ts) amostrada nos pontos aerodinâmicos, mundo
+   *  (m/s): entra como vento local em cada ponto — o Δα diferencial
+   *  entre as semiasas vira o tranco de rolagem, o da empenagem o de
+   *  arfagem, o da deriva a guinada; o FBW/piloto compensa com a
+   *  autoridade que tem. Ausente = sem esteira (clássico exato). */
+  inducedVel?: { wingL: Vec3; wingR: Vec3; tail: Vec3; fin: Vec3 };
   liftFactor?: number; // gelo em CB etc. (multiplica CL da asa)
   waveDrag?: number; // CD adicional (onda de choque)
   gearDrag?: number; // CD adicional do trem
@@ -451,13 +458,15 @@ export function stepFlight(
       cross(r, fBody, tmp2);
       Tq.x += tmp2.x; Tq.y += tmp2.y; Tq.z += tmp2.z;
     };
-    /** velocidade do ar relativa ao ponto, em eixos do corpo */
-    const localAir = (r: Vec3): Vec3 => {
+    /** velocidade do ar relativa ao ponto, em eixos do corpo;
+     *  `induced` = ar em movimento pela esteira de outra aeronave
+     *  naquele ponto (soma ao vento: upwash aumenta o α local) */
+    const localAir = (r: Vec3, induced?: Vec3): Vec3 => {
       cross(st.omega, r, tmp); // ω×r (corpo)
       rotQ(st.quat, tmp, rW);
-      vPt.x = st.vel.x + rW.x - env.wind.x;
-      vPt.y = st.vel.y + rW.y - env.wind.y;
-      vPt.z = st.vel.z + rW.z - env.wind.z;
+      vPt.x = st.vel.x + rW.x - env.wind.x - (induced?.x ?? 0);
+      vPt.y = st.vel.y + rW.y - env.wind.y - (induced?.y ?? 0);
+      vPt.z = st.vel.z + rW.z - env.wind.z - (induced?.z ?? 0);
       return rotQInv(st.quat, vPt, vB);
     };
 
@@ -484,7 +493,7 @@ export function stepFlight(
     let liftTotal = 0;
     for (const side of [-1, 1]) {
       const r = v3(side * p.wingX, p.wingY, p.wingZ);
-      const vb = localAir(r);
+      const vb = localAir(r, side < 0 ? env.inducedVel?.wingL : env.inducedVel?.wingR);
       const uu = -vb.z;
       const sp2 = uu * uu + vb.y * vb.y;
       const qp = 0.5 * env.rho * sp2;
@@ -519,7 +528,7 @@ export function stepFlight(
     // ---- estabilizador horizontal + profundor (downwash reduz o alfa local)
     {
       const r = v3(0, p.tailY, p.tailZ);
-      const vb = localAir(r);
+      const vb = localAir(r, env.inducedVel?.tail);
       // sopro da hélice mantém o profundor vivo em baixa velocidade
       const wash = s.propeller ? clamp(inp.thrustN / Math.max(1, massKg * G), 0, 0.6) * 14 : 0;
       const uu = -vb.z + wash;
@@ -562,7 +571,7 @@ export function stepFlight(
     // ---- deriva + leme: força lateral (cata-vento + comando)
     {
       const r = v3(0, p.finY, p.finZ);
-      const vb = localAir(r);
+      const vb = localAir(r, env.inducedVel?.fin);
       const uu = -vb.z;
       const qp = 0.5 * env.rho * (uu * uu + vb.x * vb.x);
       const betaLoc = Math.atan2(vb.x, Math.max(1, uu));
