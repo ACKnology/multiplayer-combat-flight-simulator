@@ -898,6 +898,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       mixerRef.current?.stop();
     }
     engineRef.current?.setOceanOffset(o.oceanOffset);
+    engineRef.current?.setOceanMode(o.oceanMode ?? "realista");
     engineRef.current?.setDepthOptions(o);
     engineRef.current?.setLightBrightness(o.lightBrightness ?? 1);
     engineRef.current?.setFlybySeconds(o.flybySeconds ?? 3);
@@ -921,7 +922,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
-    engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -956,6 +956,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (!o) next = { ...next, showVirtualControls: window.matchMedia("(pointer: coarse)").matches };
       setOptionsState(next);
       engineRef.current?.setOceanOffset(next.oceanOffset);
+      engineRef.current?.setOceanMode(next.oceanMode ?? "realista");
       engineRef.current?.setDepthOptions(next);
       engineRef.current?.setLightBrightness(next.lightBrightness ?? 1);
       engineRef.current?.setFlybySeconds(next.flybySeconds ?? 3);
@@ -979,7 +980,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
-      engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -1484,6 +1484,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           setReady(true);
           engineRef.current?.setLabels(labelsRef.current.labels3d);
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
+          engineRef.current?.setOceanMode(optionsRef.current.oceanMode ?? "realista");
           engineRef.current?.setDepthOptions(optionsRef.current);
           engineRef.current?.setLightBrightness(optionsRef.current.lightBrightness ?? 1);
           engineRef.current?.setFlybySeconds(optionsRef.current.flybySeconds ?? 3);
@@ -1507,7 +1508,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
-          engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),

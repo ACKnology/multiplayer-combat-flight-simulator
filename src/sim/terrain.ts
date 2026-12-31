@@ -419,6 +419,23 @@ export class Terrain {
     return this.isWaterRaw(x, z);
   }
 
+  /** Máscara de oceano p/ o shader do mar realista (world.ts): grade de
+   *  MASK_N×MASK_N células de MASK_CELL m centrada em (cx,cz) — mask 1 =
+   *  oceano conectado ao mar aberto, shoreDist = distância (m) até a
+   *  terra. `version` muda quando a máscara é reconstruída. Null antes
+   *  da primeira construção (o shader cai p/ mar aberto uniforme). */
+  oceanMaskData(): {
+    mask: Uint8Array; shoreDist: Float32Array;
+    cx: number; cz: number; half: number; n: number; version: number;
+  } | null {
+    if (!this.mask || !this.shoreDist) return null;
+    return {
+      mask: this.mask, shoreDist: this.shoreDist,
+      cx: this.maskCx, cz: this.maskCz,
+      half: MASK_HALF, n: MASK_N, version: this.maskVersion,
+    };
+  }
+
   flatWeight(x: number, z: number): number {
     return this.flatBlend(x, z).w;
   }

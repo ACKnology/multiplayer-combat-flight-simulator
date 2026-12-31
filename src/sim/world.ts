@@ -29,6 +29,10 @@ import {
 import {
   horizonDipDeg, horizonDistanceM, precipOpticsIntensity, rainAhead01,
 } from "./horizonOptics";
+import {
+  DEFAULT_OCEAN_MODE, OCEAN_NORMAL_REPEAT, OCEAN_SNAP_M,
+  oceanMaterialParams, sanitizeOceanMode, type OceanMode,
+} from "./ocean";
 
 export type TimeOfDay = "day" | "sunset" | "night";
 
@@ -173,6 +177,11 @@ export interface World {
   /** Ajusta a altura do plano do oceano acima de seaY (metros). */
   setOceanOffset(m: number): void;
   setWaterPolygonOffset(on: boolean): void;
+  /** Oceano A/B (proposta 27/12): realista (padrão, fosco + cor por
+   *  costa + glint espalhado) / fosco (etapa 8) / espelho (clássico) /
+   *  satelite (sem plano). Trocável em voo, sem reiniciar. */
+  setOceanMode(mode: OceanMode): void;
+  oceanState(): { mode: OceanMode };
   /** Reposiciona a luz solar ancorada no jogador com SNAP à grade de texels da
    *  shadow map — elimina o "crawling" (sombras que tremulam no solo a cada fração
    *  de texel de movimento), segunda fonte real do flickering. */
@@ -411,22 +420,39 @@ export function buildWorld(c: {
   scene.add(opticsDome.mesh);
 
   // água
-  let waterNormal: THREE.Texture | null = null;
+  // Oceano A/B (proposta de 27/12/2026, pedido do Chris): de aeronave o
+  // mar NÃO reflete o céu como espelho — é superfície fosca que espalha
+  // a luz, cor da água por profundidade/distância da costa e, no
+  // máximo, brilho do Sol espalhado pelas ondulações. Quatro modos nas
+  // Opções, trocáveis em voo (src/sim/ocean.ts tem os parâmetros/curvas
+  // puros que o GLSL abaixo espelha):
+  //  - realista (padrão): shader sobre o MeshStandardMaterial — alfa/cor
+  //    pela máscara de oceano do terreno (raso transparente mostrando a
+  //    areia/satélite, fundo escuro quase opaco, some sobre terra sem
+  //    invadir a praia), espuma fina na linha de contato, ondulações
+  //    procedurais em duas escalas rolando em sentidos opostos
+  //    quebrando o glint, Fresnel de céu só de raspão, detalhe some com
+  //    a distância (de altitude é variação ampla de tom);
+  //  - fosco: plano da etapa 8 (roughness 0,45, opacity 0,42);
+  //  - espelho: clássico pré-etapa 8 (roughness 0,07 — a placa polida);
+  //  - satelite: sem plano, a água é a textura dos tiles (o disco do
+  //    horizonte distante continua fechando o fundo).
+  // Lagos mantêm o material clássico. Curvatura do horizonte (etapa 8)
+  // vale p/ todos os modos (applyCurvature encadeia o shader realista).
   const waterMats: THREE.MeshStandardMaterial[] = [];
-  // Oceano fosco (etapa 8, revisita o A/B de 27/12): de aeronave o mar
-  // NÃO é espelho de céu — roughness 0,45 + metalness 0 + envMap quase
-  // nulo deixam só a cor profunda da água (a textura de satélite dos
-  // tiles aparece por baixo, opacity 0,42) e o glint do Sol espalhado
-  // pela ondulação do normal map. Lagos mantêm o material clássico.
+  const waterNormals: THREE.Texture[] = [];
   const waterMat = (opacity: number, repeat: number, matte = false) => {
-    waterNormal = waterNormal ?? waterNormalTexture();
-    waterNormal.repeat.set(repeat, repeat);
+    // textura própria por material: o repeat é da textura, e compartilhar
+    // fazia o último material (lagos) mandar no período do oceano
+    const normal = waterNormalTexture();
+    normal.repeat.set(repeat, repeat);
+    waterNormals.push(normal);
     const m = applyCurvature(new THREE.MeshStandardMaterial({
       color: 0x1d4a63,
       roughness: matte ? 0.45 : 0.07,
       metalness: matte ? 0 : 0.1,
       envMapIntensity: matte ? 0.2 : 1,
-      normalMap: waterNormal,
+      normalMap: normal,
       normalScale: new THREE.Vector2(matte ? 0.55 : 0.35, matte ? 0.55 : 0.35),
       transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
       // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
@@ -437,6 +463,182 @@ export function buildWorld(c: {
     waterMats.push(m);
     return m;
   };
+
+  // ---- shader do oceano realista (uniforms compartilhados, 1 material)
+  const oceanMaskTex = new THREE.DataTexture(
+    new Uint8Array([255, 255, 0, 255]), 1, 1, THREE.RGBAFormat,
+  );
+  oceanMaskTex.magFilter = THREE.LinearFilter;
+  oceanMaskTex.minFilter = THREE.LinearFilter;
+  oceanMaskTex.wrapS = oceanMaskTex.wrapT = THREE.ClampToEdgeWrapping;
+  oceanMaskTex.needsUpdate = true;
+  const oceanUniforms = {
+    uOceanTime: { value: 0 },
+    uOceanMeshXZ: { value: new THREE.Vector2(0, 0) },
+    uOceanCamXZ: { value: new THREE.Vector2(0, 0) },
+    uOceanCamY: { value: 1000 },
+    uOceanMask: { value: oceanMaskTex as THREE.Texture },
+    uOceanMaskCenter: { value: new THREE.Vector2(0, 0) },
+    uOceanMaskHalf: { value: 50000 },
+    uOceanMaskOn: { value: 0 },
+    uOceanSky: { value: new THREE.Color(0xa9c1d9) },
+    uOceanUpView: { value: new THREE.Vector3(0, 1, 0) },
+    uOceanViewRot: { value: new THREE.Matrix3() },
+  };
+  let oceanMaskKey = "";
+  let oceanMaskCheckT = 0;
+  /** Sobe a máscara de oceano do terreno (já calculada p/ a rampa da
+   *  costa) como textura: R = peso de oceano, G = distância da costa
+   *  (cap 4 km). Só quando ela muda — custo zero por quadro. */
+  const refreshOceanMaskTexture = () => {
+    const d = terrain.oceanMaskData();
+    if (!d) return;
+    const key = `${d.cx}|${d.cz}|${d.version}|${d.n}`;
+    if (key === oceanMaskKey) return;
+    oceanMaskKey = key;
+    const data = new Uint8Array(d.n * d.n * 4);
+    for (let k = 0; k < d.n * d.n; k++) {
+      data[k * 4] = d.mask[k] * 255;
+      data[k * 4 + 1] = Math.round(Math.min(4000, Math.max(0, d.shoreDist[k])) / 4000 * 255);
+      data[k * 4 + 3] = 255;
+    }
+    const tex = new THREE.DataTexture(data, d.n, d.n, THREE.RGBAFormat);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    const prev = oceanUniforms.uOceanMask.value;
+    oceanUniforms.uOceanMask.value = tex;
+    if (prev !== oceanMaskTex) prev.dispose();
+    oceanUniforms.uOceanMaskCenter.value.set(d.cx, d.cz);
+    oceanUniforms.uOceanMaskHalf.value = d.half;
+    oceanUniforms.uOceanMaskOn.value = 1;
+  };
+  const oceanRealMat = (() => {
+    const prm = oceanMaterialParams("realista");
+    const m = new THREE.MeshStandardMaterial({
+      color: 0x1d4a63,
+      roughness: prm.roughness,
+      metalness: prm.metalness,
+      envMapIntensity: prm.envMapIntensity,
+      transparent: true, opacity: 1, depthWrite: false,
+      polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+    });
+    m.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, oceanUniforms);
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", `#include <common>\nvarying vec2 vOceanLocal;`)
+        .replace("#include <begin_vertex>", `#include <begin_vertex>\nvOceanLocal = position.xz;`);
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", `#include <common>
+          varying vec2 vOceanLocal;
+          uniform float uOceanTime;
+          uniform vec2 uOceanMeshXZ;
+          uniform vec2 uOceanCamXZ;
+          uniform float uOceanCamY;
+          uniform sampler2D uOceanMask;
+          uniform vec2 uOceanMaskCenter;
+          uniform float uOceanMaskHalf;
+          uniform float uOceanMaskOn;
+          uniform vec3 uOceanSky;
+          uniform vec3 uOceanUpView;
+          uniform mat3 uOceanViewRot;
+          float oceanHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float oceanNoise(vec2 p) {
+            vec2 i = floor(p), f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(oceanHash(i), oceanHash(i + vec2(1.0, 0.0)), f.x),
+                       mix(oceanHash(i + vec2(0.0, 1.0)), oceanHash(i + vec2(1.0, 1.0)), f.x), f.y);
+          }
+          // gradiente das ondulações: vetores de onda INTEIROS sobre a
+          // grade de 1024 m do snap do plano — a fase é invariante ao
+          // reposicionamento (padrão não nada em voo longo) e usa só a
+          // coordenada local do plano (precisão float32 folgada).
+          vec2 oceanRippleGrad(vec2 p, float t, float detail) {
+            vec2 g = vec2(0.0);
+            // ondulação ampla (lambda ~458 m): espalha o glint de longe
+            vec2 k0 = 6.28318 * vec2(2.0, 1.0) / 1024.0;
+            g += normalize(k0) * 0.020 * cos(mod(dot(p, k0) - t * 0.55, 6.28318));
+            vec2 k1 = 6.28318 * vec2(-3.0, 2.0) / 1024.0;
+            g += normalize(k1) * 0.014 * cos(mod(dot(p, k1) + t * 0.42, 6.28318));
+            if (detail > 0.001) {
+              // duas escalas rolando em sentidos opostos (lambda ~60 m
+              // e ~25 m) + miúda de ~8 m: glitter espalhado, sem padrão
+              vec2 ka = 6.28318 * vec2(16.0, 5.0) / 1024.0;
+              g += normalize(ka) * 0.055 * detail * cos(mod(dot(p, ka) - t * 1.15, 6.28318));
+              vec2 kb = 6.28318 * vec2(-38.0, 17.0) / 1024.0;
+              g += normalize(kb) * 0.045 * detail * cos(mod(dot(p, kb) + t * 1.6, 6.28318));
+              vec2 kc = 6.28318 * vec2(110.0, -53.0) / 1024.0;
+              g += normalize(kc) * 0.028 * detail * cos(mod(dot(p, kc) - t * 2.3, 6.28318));
+            }
+            return g;
+          }`)
+        .replace("#include <color_fragment>", `#include <color_fragment>
+          {
+            vec2 worldXZ = vOceanLocal + uOceanMeshXZ;
+            vec2 muv = (worldXZ - uOceanMaskCenter) / (2.0 * uOceanMaskHalf) + 0.5;
+            float inMask = step(0.0, muv.x) * step(muv.x, 1.0) * step(0.0, muv.y) * step(muv.y, 1.0);
+            vec2 shore = texture2D(uOceanMask, clamp(muv, 0.001, 0.999)).rg;
+            float useMask = inMask * uOceanMaskOn;
+            float weight = mix(1.0, shore.r, useMask);
+            float shoreM = mix(4000.0, shore.g * 4000.0, useMask);
+            float camDist = length(worldXZ - uOceanCamXZ);
+            // fora da máscara / longe: mar aberto uniforme (o disco do
+            // horizonte fecha o resto, sem faixa da borda da máscara)
+            float farK = smoothstep(30000.0, 48000.0, camDist);
+            shoreM = mix(shoreM, 4000.0, farK);
+            weight = mix(weight, 1.0, farK);
+            float depthK = smoothstep(0.0, 900.0, shoreM);
+            float dayK = clamp(dot(diffuseColor.rgb, vec3(0.333)) * 5.0, 0.06, 1.0);
+            vec3 deep = diffuseColor.rgb * vec3(0.72, 0.95, 1.08);
+            vec3 shallow = mix(deep, vec3(0.10, 0.42, 0.44) * dayK, 0.75);
+            vec3 col = mix(shallow, deep, depthK);
+            // variação ampla de tom (vento/corrente), escala de km
+            float patch = oceanNoise(mod(worldXZ, 8192.0) / 2600.0 + uOceanTime * 0.004);
+            col *= 0.92 + 0.16 * patch;
+            // espuma fina só na linha de contato, animada, some de longe
+            float dist3 = length(vec3(worldXZ - uOceanCamXZ, uOceanCamY));
+            float foamBand = (1.0 - smoothstep(0.0, 90.0, shoreM))
+              * smoothstep(0.35, 0.75, weight)
+              * (1.0 - smoothstep(4000.0, 12000.0, dist3));
+            float foamN = oceanNoise(mod(worldXZ, 8192.0) / 38.0 + vec2(uOceanTime * 0.05, -uOceanTime * 0.03));
+            float foam = foamBand * smoothstep(0.45, 0.8, foamN);
+            col = mix(col, vec3(0.92) * dayK, foam * 0.55);
+            // céu só de raspão (Fresnel): olhando p/ baixo é cor da água
+            vec3 viewDir = normalize(vViewPosition);
+            float cosV = clamp(dot(viewDir, normalize(uOceanUpView)), 0.0, 1.0);
+            float fres = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
+            col = mix(col, uOceanSky, fres * 0.38 * dayK);
+            float alpha = mix(0.34, 0.90, depthK);
+            alpha = mix(alpha, 0.92, farK);
+            alpha *= smoothstep(0.08, 0.55, weight);
+            alpha = max(alpha, foam * 0.8);
+            diffuseColor.rgb = col;
+            diffuseColor.a = alpha;
+          }`)
+        .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
+          {
+            vec2 worldXZr = vOceanLocal + uOceanMeshXZ;
+            float roughN = oceanNoise(mod(worldXZr, 8192.0) / 900.0);
+            roughnessFactor = clamp(roughnessFactor + (roughN - 0.5) * 0.18, 0.28, 0.55);
+          }`)
+        .replace("#include <normal_fragment_maps>", `
+          {
+            vec2 worldXZn = vOceanLocal + uOceanMeshXZ;
+            float dist3n = length(vec3(worldXZn - uOceanCamXZ, uOceanCamY));
+            float detail = 1.0 - smoothstep(1200.0, 9000.0, dist3n);
+            vec2 g = oceanRippleGrad(vOceanLocal, uOceanTime, detail);
+            vec3 nWorld = normalize(vec3(-g.x, 1.0, -g.y));
+            normal = normalize(mix(normal, normalize(uOceanViewRot * nWorld), 0.85));
+          }`);
+    };
+    m.customProgramCacheKey = () => "oceano-realista1";
+    waterMats.push(m);
+    return applyCurvature(m);
+  })();
+  const oceanMatteMat = waterMat(0.42, OCEAN_NORMAL_REPEAT, true);
+  const oceanMirrorMat = waterMat(0.5, OCEAN_NORMAL_REPEAT, false);
+  let oceanMode: OceanMode = DEFAULT_OCEAN_MODE;
   let ocean: THREE.Mesh | null = null;
   // voo longo: o plano do mar existe em todo modo mapa, não só com partida
   // costeira — quem decola do interior e cruza o Pacífico também precisa
@@ -444,11 +646,18 @@ export function buildWorld(c: {
   // (terra >= +1,5 m MSL, plano em seaY), então não alaga o interior.
   if (terrain.mode === "map") {
     // segmentado (96×96): a queda por curvatura interpola por vértice
-    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000, 96, 96).rotateX(-Math.PI / 2), waterMat(0.42, 9000, true));
+    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000, 96, 96).rotateX(-Math.PI / 2), oceanRealMat);
     ocean.position.y = terrain.seaY + 0.3;
     ocean.renderOrder = 1;
     scene.add(ocean);
   }
+  const applyOceanMode = () => {
+    if (!ocean) return;
+    const prm = oceanMaterialParams(oceanMode);
+    ocean.visible = prm.planeVisible;
+    ocean.material = oceanMode === "realista" ? oceanRealMat
+      : oceanMode === "espelho" ? oceanMirrorMat : oceanMatteMat;
+  };
   // luzes noturnas reais (Black Marble) + pontos procedurais nas cidades
   const nightLights = terrain.mode === "map" ? new NightLights(scene, terrain, quality) : null;
   for (const lk of terrain.lakes) {
@@ -1214,6 +1423,13 @@ export function buildWorld(c: {
     setOceanOffset(m: number) {
       if (ocean) ocean.position.y = terrain.seaY + THREE.MathUtils.clamp(m, -100, 100);
     },
+    setOceanMode(mode: OceanMode) {
+      oceanMode = sanitizeOceanMode(mode);
+      applyOceanMode();
+    },
+    oceanState() {
+      return { mode: oceanMode };
+    },
     setGlare(k: number) {
       glare = THREE.MathUtils.clamp(k, 0.15, 1.85);
       lastElev = 999; // força recálculo imediato na próxima chamada
@@ -1355,13 +1571,26 @@ export function buildWorld(c: {
           glint: terrain.coastal ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0,
           hazeDistM: THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000),
         });
-        // oceano acompanha a câmera (snap em múltiplos do período da
-        // textura normal, 140000/9000 m × 100, p/ o padrão não nadar):
-        // a borda do plano fica sempre a ~70 km, o disco fecha o resto
-        if (ocean) {
-          const snap = 1555.5556;
-          ocean.position.x = Math.round(camera.position.x / snap) * snap;
-          ocean.position.z = Math.round(camera.position.z / snap) * snap;
+      }
+      // oceano acompanha a câmera SEMPRE (voo longo: com ou sem
+      // curvatura, a borda do plano fica a ~70 km e o disco fecha o
+      // resto). Snap em múltiplos de 1024 m: período exato das
+      // ondulações procedurais e do normal map (16 m) — o padrão não
+      // nada nem salta ao reposicionar, longe da origem inclusive.
+      if (ocean) {
+        ocean.position.x = Math.round(camera.position.x / OCEAN_SNAP_M) * OCEAN_SNAP_M;
+        ocean.position.z = Math.round(camera.position.z / OCEAN_SNAP_M) * OCEAN_SNAP_M;
+        oceanUniforms.uOceanTime.value = t / 1000;
+        oceanUniforms.uOceanMeshXZ.value.set(ocean.position.x, ocean.position.z);
+        oceanUniforms.uOceanCamXZ.value.set(camera.position.x, camera.position.z);
+        oceanUniforms.uOceanCamY.value = camera.position.y - ocean.position.y;
+        oceanUniforms.uOceanSky.value.copy((scene.fog as THREE.FogExp2).color);
+        oceanUniforms.uOceanUpView.value.set(0, 1, 0).transformDirection(camera.matrixWorldInverse);
+        oceanUniforms.uOceanViewRot.value.setFromMatrix4(camera.matrixWorldInverse);
+        oceanMaskCheckT -= dt;
+        if (oceanMaskCheckT <= 0) {
+          oceanMaskCheckT = 0.5;
+          if (oceanMode === "realista") refreshOceanMaskTexture();
         }
       }
       // ---- etapa 8: ótica da precipitação (intensidade a ~4 Hz; o
@@ -1405,9 +1634,9 @@ export function buildWorld(c: {
         fog.color.copy(st.baseFogColor).lerp(clearFogColor, aboveK);
         (scene.background as THREE.Color).copy(fog.color);
       }
-      if (waterNormal) {
-        waterNormal.offset.x += dt * 0.012;
-        waterNormal.offset.y += dt * 0.006;
+      for (const n of waterNormals) {
+        n.offset.x += dt * 0.012;
+        n.offset.y += dt * 0.006;
       }
       // biruta aponta para onde o vento sopra e se levanta com a intensidade
       const ws = Math.hypot(wind.x, wind.z);

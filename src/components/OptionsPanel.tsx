@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
 import DrawerPanel, { useDrawer } from "./DrawerPanel";
+import type { OceanMode } from "@/sim/ocean";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -11,6 +12,11 @@ export interface SimOptions {
   controlMode: "stick" | "tilt";
   /** altura do plano do oceano acima de seaY, em metros (ajuste fino anti-flickering/alagamento) */
   oceanOffset: number;
+  /** oceano A/B: realista (padrão — fosco, cor por costa, glint
+      espalhado, céu só de raspão) / fosco (etapa 8) / espelho
+      (clássico polido) / satelite (sem plano, textura dos tiles é a
+      água). Trocável em voo p/ comparar na mesma cena. */
+  oceanMode: OceanMode;
   waterPolygonOffset: boolean;
   dynamicNearFar: boolean;
   logDepthBuffer: boolean;
@@ -127,12 +133,6 @@ export interface SimOptions {
       wind shear localizados na célula, cobrando por peça. Nasce
       LIGADO; desligado = clima só visual/clássico p/ A/B. */
   envDamage: boolean;
-  /** voo longo (Frente 10): antimeridiano sem quebra, reancoragem
-   *  geográfica por latitude, origem flutuante de render e destino do
-   *  catálogo (ex.: Haneda RJTT) com platô+pista ao se aproximar. Nasce
-   *  LIGADO nesta branch; desligado = escala fixa da partida e render
-   *  clássico p/ A/B (o wrap do Pacífico fica sempre). */
-  longFlight: boolean;
   /** som híbrido (Frente 5): amostras reais em loop por regime
       (idle/militar/AB/partida/corte) com crossfade/pitch pelo RPM +
       camada procedural física por cima. Sem amostras de licença livre
@@ -148,6 +148,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   invertHands: false,
   controlMode: "stick",
   oceanOffset: 0.3,
+  oceanMode: "realista",
   waterPolygonOffset: false,
   dynamicNearFar: false,
   logDepthBuffer: false,
@@ -174,7 +175,6 @@ export const DEFAULT_OPTIONS: SimOptions = {
   localizedDamage: true,
   adsbRupture: true,
   envDamage: true,
-  longFlight: true,
   hybridSound: true,
 };
 
@@ -326,6 +326,36 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
         </div>
 
+        {/* oceano A/B: realista / fosco / espelho / sem plano */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> OCEANO (A/B)</span>
+            <span className="font-mono text-[10px] text-amber-300">{snap ? `${snap.fps} FPS` : ""}</span>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {([
+              ["realista", "REALISTA"],
+              ["fosco", "FOSCO"],
+              ["espelho", "ESPELHO"],
+              ["satelite", "SATÉLITE"],
+            ] as const).map(([mode, label]) => (
+              <button key={mode} onClick={() => set({ oceanMode: mode })}
+                className={`rounded-lg border py-2 text-[9px] font-bold ${(options.oceanMode ?? "realista") === mode ? "border-sky-400/70 bg-sky-500/15 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">
+            {(options.oceanMode ?? "realista") === "realista"
+              ? "Novo padrão: mar fosco visto de aeronave — sem reflexo de céu olhando p/ baixo (só de raspão, perto do horizonte), cor/alfa pela distância da costa (raso claro mostrando a areia, fundo escuro), espuma fina na linha da praia e brilho do Sol espalhado pelas ondulações. Troque p/ FOSCO/ESPELHO/SATÉLITE sem mover a câmera e compare o FPS acima na mesma cena."
+              : (options.oceanMode ?? "realista") === "fosco"
+                ? "Plano fosco da etapa 8 (roughness 0,45, opacidade 0,42): cor uniforme, sem espuma nem cor por profundidade. Compare com REALISTA na mesma costa/altitude/Sol."
+                : (options.oceanMode ?? "realista") === "espelho"
+                  ? "Clássico pré-etapa 8 (roughness 0,07): a placa polida que refletia o céu — referência do problema. Compare com REALISTA na mesma cena."
+                  : "Sem plano do mar: a água é a própria textura de satélite dos tiles, com a cor real do lugar (o horizonte distante continua fechando o fundo). Deve ser o modo mais leve — confira o FPS."}
+          </p>
+        </div>
+
         <Toggle on={options.shapePhysics ?? true} onClick={() => set({ shapePhysics: !(options.shapePhysics ?? true) })}
           label="Física pelo formato da aeronave" hint={snap?.shapeGeo
             ? `CG a ${snap.shapeGeo.cgStationPct}% do comprimento · asa ${snap.shapeGeo.wingArea} m² · empenagem ${snap.shapeGeo.tailArea} m² a ${snap.shapeGeo.tailArmM} m do CG · sustentação ${snap.shapeGeo.wingArmM} m atrás do CG (${snap.shapeGeo.source}). Desligado = física só pela ficha, p/ comparar no mesmo voo`
@@ -368,8 +398,6 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Ruptura ADS-B (Mayday + fantasma)" hint={snap ? `Tráfego real intacto segue o dado ADS-B suavizado. Se for atingido EM GUERRA (em paz é protegido: a torre cobra quem atirou), a cópia local assume a física pelo mesmo modelo seu + piloto automático, com o dano localizado da peça que pegou, e DIVERGE do voo real — que continua como fantasma translúcido onde o avião de verdade está. O piloto declara Mayday (Pan-Pan se leve e estabilizado) pedindo direção, a torre libera a pista do aeroporto adequado mais próximo (sem motor, o alcançável no planeio), o tráfego do circuito abre caminho e quem atirou é cobrado na frequência. Dano leve estabiliza e pousa sem pressa; tanque/motor/fogo seguem o dano, explosão só no fim da cadeia. Se o sinal real sumir/voltar, só o fantasma some/reacende — a cópia nunca teleporta. Ao acompanhar um voo rompido, o checkbox no cartão alterna entre simulado avariado e fantasma real. Agora: ${snap.adsbRuptureLabel}. Desligado = tráfego real clássico (hp agregado, some ao zerar), p/ comparar na mesma cena` : "Atingido em guerra vira cópia com física + Mayday; voo real vira fantasma. Em paz, protegido. Desligado = clássico"} />
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}
           label="Danos ambientais (granizo · CB · gelo · raio · wind shear)" hint={snap ? `O perigo mora onde a célula está (a mesma do radar WX/cortina): dentro do núcleo de granizo, bordos de ataque, canopy e superfícies apanham por peça — intensidade × velocidade² × exposição, desacelerar e sair salva. Turbulência de CB cobra estresse estrutural crescente com a velocidade (reduza p/ penetração). Em nuvem úmida perto do nível de congelamento o gelo acumula nos bordos: sustentação cai, arrasto e velocidade de estol sobem até sair da nuvem, descer p/ ar quente ou ligar o anti-gelo (F6). Raio derruba rádio/sistemas por um tempo, sem explodir ninguém. Célula convectiva perto do solo gera outflow + downdraft: wind shear/microburst na final como vento de verdade — arremeta. Vale p/ você, NPC do circuito e cópia ADS-B rompida. Clima real usa o perfil Open-Meteo (freezing level, CAPE/LI/CIN, níveis de pressão); sem perfil, estimativa por lapse rate declarada. Agora em você: ${snap.envSummary}. Desligado = clima só visual, p/ comparar na mesma cena` : "Granizo/CB/gelo/raio/wind shear localizados na célula, por peça. Desligado = clima só visual"} />
-        <Toggle on={options.longFlight ?? true} onClick={() => set({ longFlight: !(options.longFlight ?? true) })}
-          label="Voo longo (antimeridiano · escala · destino)" hint={snap ? `O mundo não acaba no aeroporto de partida: cruzar o Pacífico (Rio→Tóquio) não quebra mais tiles/relevo/meteorologia/ADS-B no antimeridiano, a escala geográfica é corrigida por reancoragem ao mudar de latitude (sem teleporte e sem quebrar multiplayer), a origem de render flutua com você p/ a imagem não tremer a milhões de metros, e aeroporto do catálogo vira destino de verdade ao se aproximar — Haneda (RJTT) entrou no catálogo p/ isso, com platô achatado e pista desenhada. Agora: ${snap.longFlightSummary}. Desligado = escala fixa da partida (~12% de erro Rio→Tóquio) e render clássico, p/ comparar na mesma cena; o wrap do antimeridiano fica sempre, é correção` : "Pacífico sem quebra, escala corrigida por latitude, render sem tremor longe da origem e destino do catálogo utilizável (Haneda RJTT). Desligado = clássico"} />
         <Toggle on={options.hybridSound ?? true} onClick={() => set({ hybridSound: !(options.hybridSound ?? true) })}
           label="Som híbrido (amostras + procedural)" hint={snap ? `Corpo da turbina por amostras reais em loop por regime (idle/militar/pós-combustão, partida e corte) com crossfade e pitch pelo RPM, e a camada procedural por cima p/ o que varia com a física (vento, buffet, Doppler, absorção). Estado agora: ${snap.sampleBankStatus}. Ainda não há amostras de licença livre verificável no repositório — nada foi baixado nem pago; o carregamento está pronto (public/audio/engine/manifest.json, ver README lá) e até lá o procedural melhorado assume. Desligado = procedural puro, p/ comparar na mesma cena` : "Amostras por regime + procedural; sem amostras, procedural melhorado. Desligado = procedural puro"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
