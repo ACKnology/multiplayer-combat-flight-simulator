@@ -908,6 +908,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setCloudShadowRain(o.cloudShadowRain ?? true);
     engineRef.current?.setWakeTurbulence(o.wakeTurbulence ?? true);
     engineRef.current?.setContrail(o.contrail ?? true);
+    engineRef.current?.setOtherAircraftSound(o.otherAircraftSound ?? true);
+    engineRef.current?.setImpactSound(o.impactSound ?? true);
+    engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -958,6 +961,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setCloudShadowRain(next.cloudShadowRain ?? true);
       engineRef.current?.setWakeTurbulence(next.wakeTurbulence ?? true);
       engineRef.current?.setContrail(next.contrail ?? true);
+      engineRef.current?.setOtherAircraftSound(next.otherAircraftSound ?? true);
+      engineRef.current?.setImpactSound(next.impactSound ?? true);
+      engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1430,6 +1436,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setCloudShadowRain(optionsRef.current.cloudShadowRain ?? true);
           engineRef.current?.setWakeTurbulence(optionsRef.current.wakeTurbulence ?? true);
           engineRef.current?.setContrail(optionsRef.current.contrail ?? true);
+          engineRef.current?.setOtherAircraftSound(optionsRef.current.otherAircraftSound ?? true);
+          engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
+          engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

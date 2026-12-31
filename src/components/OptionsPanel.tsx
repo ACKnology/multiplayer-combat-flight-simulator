@@ -97,6 +97,22 @@ export interface SimOptions {
       decide persistência/espalhamento até virar cirrus. Nasce
       LIGADA nesta branch; desligada = sem fitas (A/B). */
   contrail: boolean;
+  /** som das outras aeronaves (Frente 5): pool das mais audíveis
+      (NPC/multiplayer/ADS-B) com Doppler, distância, diretividade
+      frente/trás e absorção por umidade. Nasce LIGADO nesta branch;
+      desligado = só a própria aeronave (antes era assim). */
+  otherAircraftSound: boolean;
+  /** som de impacto (Frente 5/7): tiro no casco no cockpit, estalo
+      espacializado na outra aeronave, crack do projétil que passa
+      perto. Nasce LIGADO nesta branch. */
+  impactSound: boolean;
+  /** som híbrido (Frente 5): amostras reais em loop por regime
+      (idle/militar/AB/partida/corte) com crossfade/pitch pelo RPM +
+      camada procedural física por cima. Sem amostras de licença livre
+      no repositório, o procedural melhorado assume até colocarem
+      arquivos em public/audio/engine (ver README lá). Desligado =
+      procedural puro. Nasce LIGADO (armado). */
+  hybridSound: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -125,6 +141,9 @@ export const DEFAULT_OPTIONS: SimOptions = {
   cloudShadowRain: true,
   wakeTurbulence: true,
   contrail: true,
+  otherAircraftSound: true,
+  impactSound: true,
+  hybridSound: true,
 };
 
 interface Props {
@@ -282,6 +301,12 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Esteira de turbulência (vórtices)" hint={snap ? `Cada aeronave deixa o par de vórtices de ponta com força da sustentação do momento: pesado, lento e com flap (aproximação do 737, Γ≈320 m²/s) é o perigo; leve e rápido quase nada — as categorias emergem da conta. Os vórtices descem ~2 m/s, derivam com o vento (vento cruzado limpa a pista), afastam-se perto do solo e decaem em 1–3 min. Pouse de Cessna logo atrás do 737 do circuito e sinta o tranco de rolagem; em dia úmido as cordas brancas dos núcleos aparecem e dá p/ desviar, em dia seco a esteira é invisível. Vale p/ NPC, multiplayer e ADS-B próximo (${snap.wakeSegments} trechos vivos; induzido em você agora: ${snap.wakeInducedMs.toFixed(1)} m/s). Desligado = sem esteira nem tranco, p/ comparar FPS/sensação na mesma cena` : "Vórtices de ponta pela sustentação real; cruzar atrás dá tranco de rolagem. Desligado = sem esteira"} />
         <Toggle on={options.contrail ?? true} onClick={() => set({ contrail: !(options.contrail ?? true) })}
           label="Esteira de condensação (contrail)" hint={snap ? `Risco no céu só quando a física manda: o critério de Schmidt–Appleman (temperatura/pressão/umidade no nível de voo + eficiência do motor) decide se forma — no FL350 forma abaixo de ≈−48 °C, no FL300 normalmente não, com pós-combustão precisa de ar mais frio. Se a camada estiver supersaturada de gelo, o risco persiste, alarga com o cisalhamento e vira cirrus; ar seco = risco curto ou nenhum. Vale p/ você, NPC e ADS-B em cruzeiro (${snap.contrailSegments} trechos vivos). No seu nível agora: ${snap.contrailForms ? `formando (margem ${snap.contrailMarginC.toFixed(1)} °C)` : `sem formar (margem ${snap.contrailMarginC.toFixed(1)} °C)`}, umidade de gelo estimada ${snap.contrailRhIcePct}%${snap.contrailPersistent ? " — camada supersaturada, risco persistente" : ""}. Perfil vertical estimado da meteorologia de superfície (sem sondagem real). Desligado = sem fitas, p/ comparar FPS na mesma cena` : "Contrail por Schmidt–Appleman + supersaturação de gelo. Desligado = sem fitas"} />
+        <Toggle on={options.otherAircraftSound ?? true} onClick={() => set({ otherAircraftSound: !(options.otherAircraftSound ?? true) })}
+          label="Som das outras aeronaves" hint={snap ? `Quem está perto soa de verdade: pool das aeronaves mais audíveis (NPC do circuito, multiplayer e ADS-B — ${snap.emittersActive} soando agora${snap.emittersLabel ? `: ${snap.emittersLabel}` : ""}) com Doppler de quem passa, distância, direção (escape atrás é rugido, frente é assovio do fan; hélice é pulsação), absorção atmosférica pela umidade (longe perde o agudo primeiro) e cone de Mach. Parado na torre ou no pátio você ouve quem passa, o toque e o chiado de quem pousa, o reverso no rollout e a corrida de quem decola. Desligado = só a sua aeronave, como antes (A/B na mesma cena)` : "NPC/multiplayer/ADS-B próximos soam com Doppler e distância. Desligado = só a sua aeronave"} />
+        <Toggle on={options.impactSound ?? true} onClick={() => set({ impactSound: !(options.impactSound ?? true) })}
+          label="Som de impacto (tiro no casco + crack)" hint="Toda aeronave atingida soa: no seu cockpit, tiro batendo na estrutura por condução pelo casco, com timbre da peça (canopy estilhaça agudo, asa ressoa, fuselagem é baque surdo); de fora, estalos espacializados na outra aeronave, chegando atrasados pela distância. Projétil supersônico passando perto sem acertar faz o crack seco. Desligado = impactos mudos, como antes" />
+        <Toggle on={options.hybridSound ?? true} onClick={() => set({ hybridSound: !(options.hybridSound ?? true) })}
+          label="Som híbrido (amostras + procedural)" hint={snap ? `Corpo da turbina por amostras reais em loop por regime (idle/militar/pós-combustão, partida e corte) com crossfade e pitch pelo RPM, e a camada procedural por cima p/ o que varia com a física (vento, buffet, Doppler, absorção). Estado agora: ${snap.sampleBankStatus}. Ainda não há amostras de licença livre verificável no repositório — nada foi baixado nem pago; o carregamento está pronto (public/audio/engine/manifest.json, ver README lá) e até lá o procedural melhorado assume. Desligado = procedural puro, p/ comparar na mesma cena` : "Amostras por regime + procedural; sem amostras, procedural melhorado. Desligado = procedural puro"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

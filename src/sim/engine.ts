@@ -16,7 +16,8 @@ import { WeaponSystem, type PlayerState, type Warning } from "./weapons";
 import { TrafficSystem } from "./traffic";
 import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic";
 import { Precip } from "./precip";
-import { FlightAudio, type RollSurface } from "./sound";
+import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
+import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
   createGearLegs, resetGearLegs, stepGearLegs, damageGearLeg, applyLegLoad,
@@ -140,6 +141,15 @@ export interface Snapshot {
   contrailMarginC: number;
   contrailRhIcePct: number;
   contrailPersistent: boolean;
+  /** som das outras aeronaves (Frente 5) + emissores ativos no pool */
+  otherAircraftSound: boolean;
+  emittersActive: number;
+  emittersLabel: string;
+  /** som de impacto/crack (Frente 5/7) ligado */
+  impactSound: boolean;
+  /** som híbrido (amostras por regime + procedural) + estado do banco */
+  hybridSound: boolean;
+  sampleBankStatus: string;
   cloudShadows: number;
   precipCurtains: number;
   localPrecip01: number;
@@ -428,6 +438,21 @@ export class FlightEngine {
    *  persistência/espalhamento (perfil vertical estimado da
    *  meteorologia do observador — ver wake.ts). Nasce LIGADA. */
   contrailOn = true;
+  /** som das outras aeronaves (Frente 5): pool das mais audíveis
+   *  (NPC/multiplayer/ADS-B) com Doppler/distância/diretividade/
+   *  absorção por umidade; parado na torre ouve quem passa/pousa/decola.
+   *  Nasce LIGADO nesta branch; desligado = só a própria aeronave. */
+  otherAircraftSoundOn = true;
+  /** som de impacto (Frente 5/7): tiro no casco (cockpit), estalo na
+   *  outra aeronave e crack do projétil que passa perto. Nasce LIGADO. */
+  impactSoundOn = true;
+  /** som híbrido (Frente 5): amostras reais em loop por regime com
+   *  crossfade/pitch + procedural por cima. Sem amostras de licença
+   *  livre no repo, o procedural melhorado assume (status nas Opções).
+   *  Desligado = procedural puro. Nasce LIGADO (armado). */
+  hybridSoundOn = true;
+  /** estado anterior por aeronave alheia (toque/reverso/aceleração) */
+  private emitterPrev = new Map<string, { speed: number; onGround: boolean; phase: string; t: number }>();
   private wakeSys!: WakeSystem;
   /** sustentação do último passo (p/ circulação da própria esteira) */
   private liftNNow = 0;
@@ -523,7 +548,8 @@ export class FlightEngine {
   /** cone de vapor Prandtl–Glauert (asas/fuselagem + bico), procedural */
   private vaporCones: THREE.Mesh[] = [];
   /** rastreio de passagem supersônica p/ o boom (por fonte) */
-  private boomTrack = new Map<string, { ahead: boolean; lastBoomAt: number }>();
+  private boomTrack = new Map<string, { ahead: boolean; aheadSince: number; lastBoomAt: number; seenAt: number }>();
+  private lastBoomGlobalAt = -1e9;
   private lightning = { nextIn: 4, t: -1, pos: new THREE.Vector3(), drift: new THREE.Vector3() };
   private labelTmp = new THREE.Vector3();
   private labelScaleTmp = new THREE.Vector3();
@@ -854,6 +880,19 @@ export class FlightEngine {
         this.blip(1500, 0.25, 0.12, "square");
       },
       onPlayerHit: (dmg, by) => this.applyDamage(dmg, by, `atingido por míssil de ${by}`),
+      onImpactSound: (o) => {
+        if (!this.impactSoundOn || !this.audio) return;
+        const dist = this.camera.position.distanceTo(o.at);
+        this.audio.playHullHit({
+          part: o.part, pan: this.panFor(o.at),
+          intensity: o.weapon === "bullet" ? 0.75 : 1,
+          cockpit: false, distM: dist,
+        });
+      },
+      onCrack: (o) => {
+        if (!this.impactSoundOn || !this.audio) return;
+        this.audio.playBulletCrack({ pan: this.panFor(o.at), intensity: o.intensity });
+      },
     });
     this.weapons.buildTargets(this.layout, this.terrain);
     this.traffic = new TrafficSystem(this.scene, this.layout, this.registry, this.fx, { atcName: ap.atcName, gnd: ap.freqs.gnd, wind: this.windString }, ap.traffic, (c, t, k) => this.opts.onRadio(c, t, k));
@@ -1585,6 +1624,23 @@ export class FlightEngine {
     this.wakeSys?.setContrailEnabled(on);
   }
 
+  /** Liga/desliga o som das outras aeronaves (Frente 5). */
+  setOtherAircraftSound(on: boolean) {
+    this.otherAircraftSoundOn = on;
+    if (!on) this.audio?.silenceEmitters();
+  }
+
+  /** Liga/desliga som de impacto/crack (Frente 5/7). */
+  setImpactSound(on: boolean) {
+    this.impactSoundOn = on;
+  }
+
+  /** Híbrido × procedural puro (Frente 5). */
+  setHybridSound(on: boolean) {
+    this.hybridSoundOn = on;
+    this.audio?.setHybrid(on);
+  }
+
   /**
    * Esteira + contrail de TODAS as aeronaves (etapa 10): jogador, NPC
    * do circuito, multiplayer e ADS-B emitem segmentos pela própria
@@ -1987,6 +2043,8 @@ export class FlightEngine {
     if (this.audio || this.disposed) return;
     try {
       this.audio = new FlightAudio(this.spec);
+      this.audio.setEmitterMax(this.opts.quality === "high" ? 8 : this.opts.quality === "medium" ? 6 : 4);
+      this.audio.setHybrid(this.hybridSoundOn);
     } catch {
       /* sem áudio */
     }
@@ -2116,7 +2174,17 @@ export class FlightEngine {
       this.hurtGearLeg(id, clamp((dmg / this.hpMax) * 1.5, 0.04, 0.55), "dano de combate");
     }
     this.lastHit = performance.now();
-    this.noiseBurst(0.12, 0.25, 1200, "bandpass");
+    if (this.impactSoundOn && (by !== null || cause.includes("estilhaços")) && this.audio) {
+      // tiro/míssil batendo na estrutura, ouvido por dentro (o protocolo
+      // multiplayer não traz peça/direção: casco genérico, centro)
+      this.audio.playHullHit({
+        pan: 0, intensity: clamp(dmg / 38, 0.25, 1),
+        cockpit: this.cameraMode === "cockpit",
+        distM: this.camera.position.distanceTo(this.pos),
+      });
+    } else {
+      this.noiseBurst(0.12, 0.25, 1200, "bandpass");
+    }
     // acerto de arma/míssil pode arrancar peça em vez de só tirar hp:
     // estágios de dano (55% e 30% do hp) desprendem superfície de comando
     const frac = this.hp / this.hpMax;
@@ -3637,6 +3705,7 @@ export class FlightEngine {
           followingExternal: true,
           coneGain: this.coneGainFor(followed.pos, followed.vel),
           rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
+          humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
           ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
           isJetOverride: followed.isJet,
           rollSpeed: followed.info.onGround ? Math.hypot(followed.vel.x, followed.vel.z) : 0,
@@ -3663,6 +3732,7 @@ export class FlightEngine {
           // pela mesma heurística da poeira (pista/pátio x terra/grama)
           coneGain: this.cameraMode === "cockpit" ? 1 : this.coneGainFor(this.pos, this.vel),
           rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
+          humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
           ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
           rollSpeed: contactNow && this.gearPos > 0.5 && !this.crashed ? Math.hypot(this.vel.x, this.vel.z) : 0,
           rollSurface: this.surfaceAt(this.pos.x, this.pos.z),
@@ -3714,18 +3784,31 @@ export class FlightEngine {
     if (speed < 300) { this.boomTrack.delete(key); return; }
     const atm = airDensity(srcPos.y + this.opts.airport.elevM, this.opts.airport.elevM, this.wx);
     const mach = speed / atm.a;
-    if (mach <= 1.0) { this.boomTrack.delete(key); return; }
+    if (mach <= 1.04) { this.boomTrack.delete(key); return; }
     const rel = this.labelTmp.copy(this.camera.position).sub(srcPos);
     const dist = rel.length();
-    if (dist > 12000) { this.boomTrack.delete(key); return; }
+    if (dist > 9000) { this.boomTrack.delete(key); return; }
     const ahead = rel.dot(srcVel) > 0; // ouvinte à frente da aeronave
     const tr = this.boomTrack.get(key);
-    if (tr?.ahead && !ahead && nowMs - tr.lastBoomAt > 4000 && this.cameraMode !== "cockpit") {
+    // anti-pipoco (bug 31/12, ADS-B): exige aproximação sustentada e
+    // cooldown longo por contato + global — jitter de track/velocidade
+    // do feed não vira salva de pá-pá (shouldBoom, soundField.ts)
+    if (tr && shouldBoom({
+      wasAhead: tr.ahead, ahead, aheadForMs: nowMs - tr.aheadSince,
+      nowMs, lastBoomAtMs: tr.lastBoomAt, lastGlobalBoomAtMs: this.lastBoomGlobalAt,
+      mach, distM: dist,
+    }) && this.cameraMode !== "cockpit") {
       this.initAudio();
       this.audio?.sonicBoom(dist, mach, boomDelaySec(dist));
       tr.lastBoomAt = nowMs;
+      this.lastBoomGlobalAt = nowMs;
     }
-    this.boomTrack.set(key, { ahead, lastBoomAt: tr?.lastBoomAt ?? 0 });
+    this.boomTrack.set(key, {
+      ahead,
+      aheadSince: ahead && tr?.ahead ? tr.aheadSince : nowMs,
+      lastBoomAt: tr?.lastBoomAt ?? 0,
+      seenAt: nowMs,
+    });
   }
 
   private updateBooms(nowMs: number) {
@@ -3736,6 +3819,140 @@ export class FlightEngine {
     }
     for (const p of this.traffic.planes) if (p.state === "ok") this.trackBoom(p.id, p.pos, p.vel, nowMs);
     for (const c of this.live.contacts()) this.trackBoom(`adsb-${c.hex}`, c.pos, c.vel, nowMs);
+    if (this.boomTrack.size > 100) {
+      for (const [k, v] of this.boomTrack) if (nowMs - v.seenAt > 30000) this.boomTrack.delete(k);
+    }
+  }
+
+  /** Pan estéreo de um ponto do mundo em relação à câmera. */
+  private panFor(point: THREE.Vector3): number {
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    const dir = point.clone().sub(this.camera.position);
+    if (dir.lengthSq() < 1) return 0;
+    return clamp(dir.normalize().dot(right) * 1.15, -0.92, 0.92);
+  }
+
+  private classKeyFor(spec: AircraftSpec): string {
+    return spec.propeller ? "prop" : spec.afterburner ? "jet" : "bypass";
+  }
+
+  /**
+   * Som das outras aeronaves (Frente 5): coleta NPC do circuito,
+   * multiplayer e ADS-B (menos o acompanhado, que já é a fonte
+   * principal) e entrega ao pool de emissores do FlightAudio, que
+   * escolhe as mais audíveis. Toque (flare→rollout, ADS-B
+   * voo→solo) soa de fora com atraso distância/343; reverso e regime
+   * vêm da fase (NPC) ou da leitura física (velocidade vertical /
+   * aceleração) de quem não reporta manete.
+   */
+  private updateOtherAircraftSound(nowMs: number) {
+    if (!this.audio) return;
+    if (!this.otherAircraftSoundOn) return;
+    const list: EmitterParams[] = [];
+    const groundPhases = ["hold", "lineup", "takeoff", "rollout", "exit", "taxiback"];
+    const accelOf = (id: string, speed: number) => {
+      const prev = this.emitterPrev.get(id);
+      if (!prev) return 0;
+      const dt = Math.max(0.05, (nowMs - prev.t) / 1000);
+      return clamp((speed - prev.speed) / dt, -6, 6);
+    };
+    const touchdown = (id: string, pos: THREE.Vector3, intensity: number) => {
+      this.audio?.playExternalTouchdown({
+        pan: this.panFor(pos),
+        distM: this.camera.position.distanceTo(pos),
+        intensity,
+      });
+      void id;
+    };
+
+    if (this.traffic) {
+      for (const p of this.traffic.planes) {
+        if (p.state !== "ok") continue;
+        const phase = p.wps[p.wpIndex].phase;
+        const { eng01, reverse01 } = phaseEngine01(phase);
+        const prev = this.emitterPrev.get(p.id);
+        if (prev && (prev.phase === "flare" || prev.phase === "final") && phase === "rollout") {
+          touchdown(p.id, p.pos, clamp(p.spec.mass / 30000, 0.35, 1));
+        }
+        const speed = p.vel.length();
+        this.emitterPrev.set(p.id, { speed, onGround: groundPhases.includes(phase), phase, t: nowMs });
+        list.push({
+          id: p.id, label: p.callsign, pos: p.pos, vel: p.vel,
+          fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(p.quat),
+          eng01, reverse01, propeller: p.spec.propeller,
+          thrustN: p.spec.thrust, onGround: groundPhases.includes(phase),
+          coneGain: this.coneGainFor(p.pos, p.vel),
+          classKey: this.classKeyFor(p.spec),
+        });
+      }
+    }
+
+    for (const r of this.remotes.values()) {
+      if (!r.alive) continue;
+      const pos = r.model.group.position;
+      const vel = new THREE.Vector3(r.st.vx, r.st.vy, r.st.vz);
+      const agl = pos.y - groundHeight(pos.x, pos.z);
+      const onGround = agl < r.spec.gearHeight + 2.5;
+      const id = `mp-${r.st.id}`;
+      const prev = this.emitterPrev.get(id);
+      if (prev && !prev.onGround && onGround && r.st.speed > 22) {
+        touchdown(id, pos, clamp(r.spec.mass / 30000, 0.35, 1));
+      }
+      const inferred = inferEngine01({
+        onGround, speedMs: r.st.speed, vsMs: vel.y,
+        accelMs2: accelOf(id, r.st.speed), propeller: r.spec.propeller,
+      });
+      this.emitterPrev.set(id, { speed: r.st.speed, onGround, phase: "", t: nowMs });
+      list.push({
+        id, label: r.st.callsign, pos, vel,
+        fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(r.model.group.quaternion),
+        eng01: onGround ? inferred.eng01 : Math.max(inferred.eng01, r.st.speed > 240 ? 0.85 : 0.55),
+        afterburner: r.spec.afterburner && r.st.speed > 320,
+        reverse01: inferred.reverse01, propeller: r.spec.propeller,
+        thrustN: r.spec.thrust, onGround,
+        coneGain: this.coneGainFor(pos, vel),
+        classKey: this.classKeyFor(r.spec),
+      });
+    }
+
+    if (this.live) {
+      for (const c of this.live.contacts()) {
+        if (c.hex === this.followHex) continue; // acompanhado já é a fonte principal
+        const spec = byId(c.specId);
+        const id = `adsb-${c.hex}`;
+        const speed = c.vel.length();
+        const prev = this.emitterPrev.get(id);
+        if (prev && !prev.onGround && c.onGround && speed > 22) {
+          touchdown(id, c.pos, clamp((spec.mass * Math.pow(c.specScale, 3)) / 60000, 0.35, 1));
+        }
+        const inferred = inferEngine01({
+          onGround: c.onGround, speedMs: speed, vsMs: 0,
+          accelMs2: accelOf(id, speed), propeller: spec.propeller,
+        });
+        this.emitterPrev.set(id, { speed, onGround: c.onGround, phase: "", t: nowMs });
+        list.push({
+          id, label: c.cs, pos: c.pos, vel: c.vel,
+          fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(c.quat),
+          eng01: inferred.eng01, reverse01: inferred.reverse01,
+          propeller: spec.propeller,
+          thrustN: spec.thrust * Math.pow(c.specScale, 2.5),
+          onGround: c.onGround,
+          coneGain: this.coneGainFor(c.pos, c.vel),
+          classKey: this.classKeyFor(spec),
+        });
+      }
+    }
+    if (this.emitterPrev.size > 400) this.emitterPrev.clear();
+
+    this.audio.updateEmitters(list, {
+      pos: this.camera.position,
+      vel: this.camVel,
+      fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion),
+      right: new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion),
+      tempC: this.wx.tempC,
+      rh01: this.wx.humidity / 100,
+      muffle01: this.cameraMode === "cockpit" ? 0.55 : 1,
+    });
   }
 
   /**
@@ -3982,10 +4199,10 @@ export class FlightEngine {
         tang.normalize();
         this.vel.addScaledVector(tang, -Math.min(kin.tangential, 9 * dt) * shareP);
       }
-      if (now - this.scrapeSparkAt > 90) {
+      if (now - this.scrapeSparkAt > 380) {
         this.scrapeSparkAt = now;
         this.fx.spark(point);
-        this.audio?.playImpact(Math.min(0.45, kin.tangential / 70));
+        if (this.impactSoundOn) this.audio?.playImpact(Math.min(0.3, kin.tangential / 90));
       }
     }
 
@@ -4458,6 +4675,7 @@ export class FlightEngine {
     this.fx.update(dt);
     this.updateCamera(dt, t);
     this.updateBooms(t);
+    this.updateOtherAircraftSound(t);
     this.updateLabelScales();
     this.camVel.copy(this.camera.position).sub(this.lastCam).divideScalar(Math.max(dt, 1e-3));
     this.lastCam.copy(this.camera.position);
@@ -4698,6 +4916,12 @@ export class FlightEngine {
       contrailMarginC: Math.round(this.contrailPlayer.marginC * 10) / 10,
       contrailRhIcePct: Math.round(this.contrailPlayer.rhIce01 * 100),
       contrailPersistent: this.contrailPlayer.persistent,
+      otherAircraftSound: this.otherAircraftSoundOn,
+      emittersActive: this.audio?.emitterStats.active ?? 0,
+      emittersLabel: this.audio?.emitterStats.labels ?? "",
+      impactSound: this.impactSoundOn,
+      hybridSound: this.hybridSoundOn,
+      sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",
       cloudShadows: this.world.shadowRainState().shadows,
       precipCurtains: this.world.shadowRainState().curtains,
       localPrecip01: this.localPrecip.intensity01,

@@ -5,6 +5,7 @@ import type { VolumePart } from "./collisionVolumes";
 import type { FX } from "./fx";
 import type { Layout } from "./world";
 import type { Scars } from "./scars";
+import { closestApproach, crackIntensity } from "./soundField";
 
 type PKind = "bullet" | "bomb" | "ir" | "radio";
 
@@ -33,6 +34,7 @@ interface Projectile extends Seeker {
   ttl: number;
   age: number;
   target: Damageable | null;
+  cracked?: boolean; // crack supersônico já soou (uma vez por projétil)
   tgtPrev: THREE.Vector3;
   lastRef: THREE.Vector3 | null;
   trailT: number;
@@ -47,6 +49,7 @@ interface Threat extends Seeker {
   by: string;
   trailT: number;
   lost: boolean;
+  cracked?: boolean;
 }
 
 interface Mover {
@@ -76,6 +79,10 @@ export interface WeaponCallbacks {
   onSound: (kind: "boom" | "impact", dist: number, size: number) => void;
   onThreat: (text: string) => void;
   onPlayerHit: (dmg: number, by: string) => void;
+  /** Frente 5/7: projétil bateu em algo — som do impacto na peça atingida */
+  onImpactSound?: (o: { at: THREE.Vector3; part?: VolumePart; kind: string; weapon: string }) => void;
+  /** Frente 5: projétil/míssil supersônico passou perto do ouvinte sem acertar */
+  onCrack?: (o: { at: THREE.Vector3; missM: number; intensity: number }) => void;
 }
 
 const FWD = new THREE.Vector3(0, 0, -1);
@@ -436,6 +443,7 @@ export class WeaponSystem {
     const solid = direct && ["building", "structure", "vehicle", "ship"].includes(direct.kind);
     if (p.kind === "bullet") {
       if (direct) {
+        this.cb.onImpactSound?.({ at: at.clone(), part: hit?.part, kind: direct.kind, weapon: "bullet" });
         this.registry.damage(direct, p.dmg, at, "bullet", true, now, hit?.part);
         this.fx.spark(at);
         if (solid && hit) this.scars.wall(at, hit.normal);
@@ -452,7 +460,10 @@ export class WeaponSystem {
     const size = p.kind === "bomb" ? 34 : p.kind === "radio" ? 18 : 14;
     const blastR = p.kind === "bomb" ? 48 : p.kind === "radio" ? 24 : 18;
     const blastDmg = p.kind === "bomb" ? 380 : p.kind === "radio" ? 120 : 90;
-    if (direct) this.registry.damage(direct, p.dmg, at, w, true, now, hit?.part);
+    if (direct) {
+      this.cb.onImpactSound?.({ at: at.clone(), part: hit?.part, kind: direct.kind, weapon: p.kind });
+      this.registry.damage(direct, p.dmg, at, w, true, now, hit?.part);
+    }
     const gy = groundHeight(at.x, at.z);
     const water = isWater(at.x, at.z) && at.y - gy < 5;
     this.fx.explosion(at, size, water ? { water: true } : { groundY: gy });
@@ -541,6 +552,17 @@ export class WeaponSystem {
       if (burn && t.trailT <= 0) {
         t.trailT = 0.03;
         this.fx.trail(t.pos);
+      }
+      // crack do míssil supersônico passando perto sem acertar (uma vez)
+      if (!t.cracked && t.age > 1 && player.alive) {
+        const ca = closestApproach(t.prev, t.pos, player.pos);
+        const inten = crackIntensity(ca.distM, speed);
+        if (inten > 0) {
+          t.cracked = true;
+          this.cb.onCrack?.({
+            at: t.prev.clone().lerp(t.pos, ca.t), missM: ca.distM, intensity: inten,
+          });
+        }
       }
       // impacto no jogador (colisão varrida)
       if (player.alive && segSphere(t.prev, t.pos, player.pos, 8 + player.radius) !== null) {
@@ -686,6 +708,18 @@ export class WeaponSystem {
           this.detonate(p, hit.point, hit, now);
           this.remove(i);
           continue;
+        }
+        // crack: bala supersônica passando perto do ouvinte sem acertar
+        // (idade mínima p/ não estalar na própria boca do canhão)
+        if (p.kind === "bullet" && !p.cracked && p.age > 0.45) {
+          const ca = closestApproach(p.prev, p.pos, this.eye);
+          const inten = crackIntensity(ca.distM, p.vel.length());
+          if (inten > 0) {
+            p.cracked = true;
+            this.cb.onCrack?.({
+              at: p.prev.clone().lerp(p.pos, ca.t), missM: ca.distM, intensity: inten,
+            });
+          }
         }
       }
       const floor = groundHeight(p.pos.x, p.pos.z);
