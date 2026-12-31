@@ -14,7 +14,7 @@ import { byId } from "./aircraft";
 import { buildAircraft } from "./models";
 import type { Scars } from "./scars";
 import { solarPosition, sunVec, type Weather } from "./weather";
-import { NightSky, SatelliteLayer, SkyDome } from "./skyRender";
+import { MeteorLayer, NightSky, SatelliteLayer, SkyDome } from "./skyRender";
 import {
   moonBrightLimbAngle, moonlightFactor, moonPhaseName, moonPosition, sunPosition,
 } from "./astro";
@@ -152,6 +152,16 @@ export interface World {
    *  propagação Kepler+J2, sombra da Terra e extinção. Busca preguiçosa
    *  só à noite/crepúsculo. Desligado = sem busca e sem pontos. */
   setRealSatellites(on: boolean): void;
+  /** Meteoros (efemérides): chuvas anuais nas datas reais (Perseidas,
+   *  Geminídeas...) pelo radiante/altura, esporádicos e bólido
+   *  ocasional verde-azulado c/ rastro persistente; taxa visível por
+   *  escuridão/nuvens/Lua/poluíção luminosa estimada. intensity
+   *  multiplica a taxa real (1 = efeméride). Desligado = sem pontos. */
+  setMeteors(on: boolean, intensity: number): void;
+  /** Intensidade configurável do arco-íris (0–2; 1 = cálculo físico
+   *  da dispersão: vermelho fora, violeta dentro, secundário
+   *  invertido e fraco). */
+  setRainbowGain(gain: number): void;
   /** Curvatura real do horizonte (etapa 8): terreno/oceano/nuvens/
    *  prédios descem d²/2R no render (física local plana) + disco do
    *  horizonte distante até ~420 km. Desligado = plano clássico. */
@@ -176,7 +186,7 @@ export interface World {
    *  do céu vivo e dos satélites, como já é da meteorologia (etapa 4). */
   setObserver(lat: number, lon: number, altMslM: number): void;
   /** Estado do céu p/ Opções/snapshot: fase da Lua e satélites visíveis. */
-  skyState(): { moonIllum: number; moonAltDeg: number; moonPhase: string; satellitesVisible: number; satellitesLoaded: number };
+  skyState(): { moonIllum: number; moonAltDeg: number; moonPhase: string; satellitesVisible: number; satellitesLoaded: number; meteorSummary: string; meteorsPerHour: number };
   /** Estado p/ extinção de aeronaves/luzes no motor (params + altitude do observador). */
   atmosphereState(): { on: boolean; params: AtmosphereParams; observerAltMslM: number };
   /** Ajusta a altura do plano do oceano acima de seaY (metros). */
@@ -437,6 +447,9 @@ export function buildWorld(c: {
   // satélites reais (etapa 7): pontos propagados dos TLE do CelesTrak
   const satellites = new SatelliteLayer();
   nightGroup.add(satellites.points);
+  // meteoros (efemérides): chuvas/esporádicos/bólido, pool de pontos
+  const meteors = new MeteorLayer();
+  nightGroup.add(meteors.points);
   scene.add(nightGroup);
 
   // nuvens dinâmicas em múltiplas camadas + cumulonimbus
@@ -1272,6 +1285,10 @@ export function buildWorld(c: {
   // ---- céu vivo + satélites reais (etapa 7): nascem LIGADOS nesta branch
   let livingSkyOn = true;
   let realSatellitesOn = true;
+  let meteorsOn = true;
+  let meteorIntensity = 1;
+  let lastMeteorCover = -1;
+  let meteorEnvBase: Parameters<MeteorLayer["setEnvironment"]>[0] | null = null;
   // ---- curvatura do horizonte + ótica da precipitação (etapa 8):
   // nascem LIGADAS nesta branch; desligar volta ao plano/sem domo
   let horizonCurvatureOn = true;
@@ -1518,6 +1535,19 @@ export function buildWorld(c: {
         : null,
     });
     if (realSatellitesOn && elev < 8) satellites.ensureLoaded();
+    // meteoros: efemérides p/ data/local do observador; poluição
+    // luminosa ESTIMADA (sem mapa de brilho do céu): aeroporto/cidade
+    // perto do solo + visibilidade baixa = céu lavado; subir recupera
+    // (meteors.ts aplica a altitude). Lua entra fase × altura.
+    meteorEnvBase = {
+      ms: date.getTime(), latDeg: obs.lat, lonDeg: obs.lon,
+      observerAltM: obs.altM, dark01: dark, cloud01: lastCloudCover,
+      moonIllum, moonAltDeg,
+      lightPollution01: THREE.MathUtils.clamp(
+        0.62 + (12000 - Math.min(12000, wx.visM)) / 30000, 0.15, 0.95),
+    };
+    lastMeteorCover = lastCloudCover;
+    meteors.setEnvironment(meteorEnvBase);
     // reaplica o fator acima-do-teto vigente sobre os valores recém-
     // calculados (senão o domo cinza volta a cada recálculo de ambiente)
     // e invalida o cache p/ o próximo update conferir com a câmera atual
@@ -1615,6 +1645,13 @@ export function buildWorld(c: {
       realSatellitesOn = on;
       if (on && st.elev < 8) satellites.ensureLoaded();
     },
+    setMeteors(on: boolean, intensity: number) {
+      meteorsOn = on;
+      meteorIntensity = THREE.MathUtils.clamp(intensity, 0, 4);
+    },
+    setRainbowGain(gain: number) {
+      opticsDome.setBowGain(gain);
+    },
     setHorizonCurvature(on: boolean) {
       horizonCurvatureOn = on;
       horizonDisc.mesh.visible = on;
@@ -1650,6 +1687,8 @@ export function buildWorld(c: {
         ...skyInfo,
         satellitesVisible: satellites.visibleCount,
         satellitesLoaded: satellites.loadedCount,
+        meteorSummary: meteors.summary(),
+        meteorsPerHour: meteors.rates?.totalPerHour ?? 0,
       };
     },
     atmosphereState() {
@@ -1679,6 +1718,16 @@ export function buildWorld(c: {
       nightSky.update(t / 1000); // relógio da cintilação das estrelas
       // satélites reais: interpolação por quadro entre propagações a 2 Hz
       satellites.update(simMs ?? lastDate.getTime(), realSatellitesOn);
+      // meteoros: dt REAL (acelerar o relógio muda a data/taxa, não
+      // despeja meteoro); cobertura efetiva recalculada ao furar teto
+      if (meteorEnvBase) {
+        const coverNow = Math.max(lastCloudCover * (1 - Math.max(0, lastAboveK)), inCloud);
+        if (Math.abs(coverNow - lastMeteorCover) > 0.08) {
+          lastMeteorCover = coverNow;
+          meteors.setEnvironment({ ...meteorEnvBase, cloud01: coverNow, observerAltM: ap.elevM + camera.position.y });
+        }
+      }
+      meteors.update(dt, meteorsOn, meteorIntensity);
       // altitude da câmera: degradê do céu + magnitude limite das estrelas;
       // dentro de nuvem (inCloud) a cobertura efetiva fecha o céu
       const altitudeM = ap.elevM + camera.position.y;

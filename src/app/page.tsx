@@ -1048,6 +1048,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setOsmBuildings(o.osmBuildings ?? true);
     engineRef.current?.setLivingSky(o.livingSky ?? true);
     engineRef.current?.setRealSatellites(o.realSatellites ?? true);
+    engineRef.current?.setMeteors(o.meteors ?? true, o.meteorIntensity ?? 1);
+    engineRef.current?.setRainbowGain(o.rainbowIntensity ?? 1);
     engineRef.current?.setHorizonCurvature(o.horizonCurvature ?? true);
     engineRef.current?.setPrecipOptics(o.precipOptics ?? true);
     engineRef.current?.setWxRadarOrganic(o.wxRadarOrganic ?? true);
@@ -1109,6 +1111,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setOsmBuildings(next.osmBuildings ?? true);
       engineRef.current?.setLivingSky(next.livingSky ?? true);
       engineRef.current?.setRealSatellites(next.realSatellites ?? true);
+      engineRef.current?.setMeteors(next.meteors ?? true, next.meteorIntensity ?? 1);
+      engineRef.current?.setRainbowGain(next.rainbowIntensity ?? 1);
       engineRef.current?.setHorizonCurvature(next.horizonCurvature ?? true);
       engineRef.current?.setPrecipOptics(next.precipOptics ?? true);
       engineRef.current?.setWxRadarOrganic(next.wxRadarOrganic ?? true);
@@ -1646,6 +1650,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setOsmBuildings(optionsRef.current.osmBuildings ?? true);
           engineRef.current?.setLivingSky(optionsRef.current.livingSky ?? true);
           engineRef.current?.setRealSatellites(optionsRef.current.realSatellites ?? true);
+          engineRef.current?.setMeteors(optionsRef.current.meteors ?? true, optionsRef.current.meteorIntensity ?? 1);
+          engineRef.current?.setRainbowGain(optionsRef.current.rainbowIntensity ?? 1);
           engineRef.current?.setHorizonCurvature(optionsRef.current.horizonCurvature ?? true);
           engineRef.current?.setPrecipOptics(optionsRef.current.precipOptics ?? true);
           engineRef.current?.setWxRadarOrganic(optionsRef.current.wxRadarOrganic ?? true);

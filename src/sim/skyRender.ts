@@ -23,6 +23,11 @@ import {
   curateSatellites, parseTle, satelliteBrightness, satelliteView,
   type TleElements,
 } from "./satellites";
+import {
+  BOLIDE_PROBABILITY, meteorColor, meteorKinematics, meteorMagnitude,
+  meteorRates, type MeteorRates, type MeteorSkyInput,
+} from "./meteors";
+
 
 const RADIUS = 30000;
 const BACKGROUND_COUNT: Record<Quality, number> = { low: 1400, medium: 3000, high: 5200 };
@@ -650,5 +655,299 @@ export class SatelliteLayer {
     this.sizeAttr.needsUpdate = true;
     this.colorAttr.needsUpdate = true;
     this.points.visible = true;
+  }
+}
+
+// ------------------------------------------------- meteoros (efemérides)
+//
+// Chuvas anuais nas datas reais + esporádicos + bólido ocasional
+// (meteors.ts calcula taxa/cor; aqui só o desenho). Um único Points
+// aditivo: cabeça + pontos do rastro por meteoro, pool fixo de 28 —
+// custo desprezível e zero alocação por quadro. Eventos sorteados
+// por processo de Poisson com a taxa visível/hora das condições
+// (data, radiante, escuridão, nuvens, Lua, poluição luminosa).
+// Cor verde-azulada característica por composição/velocidade;
+// bólido deixa rastro persistente (train) derivando por segundos.
+
+const MET_MAX = 28;
+const MET_TRAIL = 22;
+const MET_RADIUS = 29200;
+
+interface ActiveMeteor {
+  age: number;
+  duration: number;
+  trainSec: number;
+  start: [number, number, number];
+  tangent: [number, number, number];
+  arcRad: number;
+  mag: number;
+  bolide: boolean;
+  trailColor: [number, number, number];
+  headColor: [number, number, number];
+  alphaBase: number;
+  flickerSeed: number;
+}
+
+const MET_VERT = /* glsl */ `
+attribute float aAlpha;
+attribute float aSize;
+attribute vec3 aColor;
+uniform float uScale;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vColor = aColor;
+  vAlpha = aAlpha;
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = aSize * uScale;
+}
+`;
+
+const MET_FRAG = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d2 = dot(p, p) * 4.0;
+  if (d2 > 1.0) discard;
+  float falloff = exp(-d2 * 2.2) + 0.35 * exp(-d2 * 8.0);
+  gl_FragColor = vec4(vColor * falloff * vAlpha, 1.0);
+}
+`;
+
+export class MeteorLayer {
+  readonly points: THREE.Points;
+  /** taxa visível vigente (p/ Opções/snapshot) */
+  rates: MeteorRates | null = null;
+  activeCount = 0;
+  private geo: THREE.BufferGeometry;
+  private posAttr: THREE.BufferAttribute;
+  private alphaAttr: THREE.BufferAttribute;
+  private sizeAttr: THREE.BufferAttribute;
+  private colorAttr: THREE.BufferAttribute;
+  private active: ActiveMeteor[] = [];
+  private nextInSec = 2;
+  private env: MeteorSkyInput | null = null;
+
+  constructor() {
+    const n = MET_MAX * MET_TRAIL;
+    this.geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
+    this.alphaAttr = new THREE.BufferAttribute(new Float32Array(n), 1);
+    this.sizeAttr = new THREE.BufferAttribute(new Float32Array(n), 1);
+    this.colorAttr = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
+    this.geo.setAttribute("position", this.posAttr);
+    this.geo.setAttribute("aAlpha", this.alphaAttr);
+    this.geo.setAttribute("aSize", this.sizeAttr);
+    this.geo.setAttribute("aColor", this.colorAttr);
+    this.geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: MET_VERT,
+      fragmentShader: MET_FRAG,
+      uniforms: { uScale: { value: Math.min(2, window.devicePixelRatio || 1) } },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.points = new THREE.Points(this.geo, mat);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = -1;
+    this.points.visible = false;
+  }
+
+  /** Ambiente vigente (mundo chama no setEnvironment, ~3 s): recalcula
+   *  as taxas das efemérides p/ data/local/condições do observador. */
+  setEnvironment(env: MeteorSkyInput) {
+    this.env = env;
+    this.rates = meteorRates(env);
+  }
+
+  private spawn() {
+    if (!this.rates || this.active.length >= MET_MAX) return;
+    const rates = this.rates;
+    // sorteia a fonte ponderada pela taxa visível
+    let pick = Math.random() * Math.max(1e-9, rates.totalPerHour);
+    let radiant: [number, number, number] | null = null;
+    let velocity = 35 + Math.random() * 30;
+    let popIndex = 3.0;
+    for (const s of rates.showers) {
+      pick -= s.ratePerHour;
+      if (pick <= 0) {
+        radiant = s.radiantVec;
+        velocity = s.shower.velocityKmS;
+        popIndex = s.shower.popIndex;
+        break;
+      }
+    }
+    const bolide = Math.random() < BOLIDE_PROBABILITY;
+    // direção inicial: a 12–55° do radiante (meteoro nasce afastado e
+    // voa p/ longe dele, ao longo do círculo máximo); esporádico nasce
+    // em qualquer ponto alto do céu. Tenta amostras c/ altura > 8°.
+    let start: [number, number, number] | null = null;
+    let tangent: [number, number, number] | null = null;
+    for (let attempt = 0; attempt < 10 && !start; attempt++) {
+      let cand: [number, number, number];
+      let tan: [number, number, number];
+      if (radiant) {
+        const dist = (12 + Math.random() * 43) * Math.PI / 180;
+        const az = Math.random() * Math.PI * 2;
+        // base ortonormal ao redor do radiante
+        const up: [number, number, number] = Math.abs(radiant[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+        let e1: [number, number, number] = [
+          radiant[1] * up[2] - radiant[2] * up[1],
+          radiant[2] * up[0] - radiant[0] * up[2],
+          radiant[0] * up[1] - radiant[1] * up[0],
+        ];
+        const l1 = Math.hypot(...e1) || 1;
+        e1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
+        const e2: [number, number, number] = [
+          radiant[1] * e1[2] - radiant[2] * e1[1],
+          radiant[2] * e1[0] - radiant[0] * e1[2],
+          radiant[0] * e1[1] - radiant[1] * e1[0],
+        ];
+        const side: [number, number, number] = [
+          e1[0] * Math.cos(az) + e2[0] * Math.sin(az),
+          e1[1] * Math.cos(az) + e2[1] * Math.sin(az),
+          e1[2] * Math.cos(az) + e2[2] * Math.sin(az),
+        ];
+        cand = [
+          radiant[0] * Math.cos(dist) + side[0] * Math.sin(dist),
+          radiant[1] * Math.cos(dist) + side[1] * Math.sin(dist),
+          radiant[2] * Math.cos(dist) + side[2] * Math.sin(dist),
+        ];
+        // tangente p/ longe do radiante (derivada do círculo máximo)
+        tan = [
+          -radiant[0] * Math.sin(dist) + side[0] * Math.cos(dist),
+          -radiant[1] * Math.sin(dist) + side[1] * Math.cos(dist),
+          -radiant[2] * Math.sin(dist) + side[2] * Math.cos(dist),
+        ];
+      } else {
+        const alt = (25 + Math.random() * 55) * Math.PI / 180;
+        const az = Math.random() * Math.PI * 2;
+        cand = [Math.sin(az) * Math.cos(alt), Math.sin(alt), -Math.cos(az) * Math.cos(alt)];
+        const th = Math.random() * Math.PI * 2;
+        const up: [number, number, number] = [0, 1, 0];
+        let e1: [number, number, number] = [
+          cand[1] * up[2] - cand[2] * up[1],
+          cand[2] * up[0] - cand[0] * up[2],
+          cand[0] * up[1] - cand[1] * up[0],
+        ];
+        const l1 = Math.hypot(...e1) || 1;
+        e1 = [e1[0] / l1, e1[1] / l1, e1[2] / l1];
+        const e2: [number, number, number] = [
+          cand[1] * e1[2] - cand[2] * e1[1],
+          cand[2] * e1[0] - cand[0] * e1[2],
+          cand[0] * e1[1] - cand[1] * e1[0],
+        ];
+        tan = [
+          e1[0] * Math.cos(th) + e2[0] * Math.sin(th),
+          e1[1] * Math.cos(th) + e2[1] * Math.sin(th),
+          e1[2] * Math.cos(th) + e2[2] * Math.sin(th),
+        ];
+      }
+      if (cand[1] > 0.14 || attempt === 9) { start = cand; tangent = tan; }
+    }
+    if (!start || !tangent) return;
+    const kin = meteorKinematics(velocity, bolide);
+    const color = meteorColor(velocity, Math.random(), bolide);
+    const mag = meteorMagnitude(popIndex, Math.random(), bolide);
+    // brilho: magnitude manda; bólido atravessa Lua/poluição (alpha
+    // já embutido na taxa p/ os comuns — aqui só o envelope visual)
+    const bright = Math.min(2.6, Math.pow(10, -0.20 * (mag - 0.5)));
+    this.active.push({
+      age: 0,
+      duration: kin.durationSec * (0.75 + Math.random() * 0.6),
+      trainSec: kin.trainSec,
+      start, tangent,
+      arcRad: kin.arcDeg * (0.7 + Math.random() * 0.7) * Math.PI / 180,
+      mag, bolide,
+      trailColor: color.trail, headColor: color.head,
+      alphaBase: bolide ? 2.4 : 0.35 + 0.65 * bright,
+      flickerSeed: Math.random() * 100,
+    });
+  }
+
+  /**
+   * Por quadro: avança o relógio de Poisson (dt real, teto p/ troca
+   * de aba não despejar meteoros) e escreve cabeça+rastro no buffer.
+   * intensity: multiplicador das Opções (1 = taxa real das efemérides).
+   */
+  update(dtSec: number, enabled: boolean, intensity = 1) {
+    const dt = Math.min(0.1, Math.max(0, dtSec));
+    if (!enabled) {
+      this.active.length = 0;
+      this.activeCount = 0;
+      this.points.visible = false;
+      return;
+    }
+    const lambda = (this.rates?.totalPerHour ?? 0) / 3600 *
+      Math.max(0, Math.min(4, intensity));
+    if (lambda > 0) {
+      this.nextInSec -= dt;
+      let guard = 0;
+      while (this.nextInSec <= 0 && guard++ < 4) {
+        this.spawn();
+        this.nextInSec += -Math.log(Math.max(1e-9, 1 - Math.random())) / lambda;
+      }
+      if (this.nextInSec <= 0) this.nextInSec = 0.05;
+    }
+    const pos = this.posAttr.array as Float32Array;
+    const alpha = this.alphaAttr.array as Float32Array;
+    const size = this.sizeAttr.array as Float32Array;
+    const color = this.colorAttr.array as Float32Array;
+    let w = 0;
+    for (let i = this.active.length - 1; i >= 0; i--) {
+      const m = this.active[i];
+      m.age += dt;
+      if (m.age > m.duration + m.trainSec) this.active.splice(i, 1);
+    }
+    this.activeCount = this.active.length;
+    for (const m of this.active) {
+      const headK = Math.min(1, m.age / m.duration);
+      const headAngle = m.arcRad * headK;
+      const inTrain = m.age > m.duration;
+      const envelope = inTrain
+        ? Math.exp(-(m.age - m.duration) / Math.max(0.6, m.trainSec * 0.45))
+        : Math.pow(Math.sin(Math.PI * Math.min(1, headK)), 0.65);
+      // tremulação/fragmentação do bólido
+      const flicker = m.bolide && !inTrain
+        ? 0.82 + 0.28 * Math.sin(m.age * 47 + m.flickerSeed) *
+          Math.sin(m.age * 13.7 + m.flickerSeed * 2)
+        : 1;
+      const headSize = Math.max(2.2, Math.min(m.bolide ? 24 : 13, 8.5 - m.mag * 1.15));
+      const trailArc = m.arcRad * (m.bolide ? 0.55 : 0.38);
+      for (let j = 0; j < MET_TRAIL && w < MET_MAX * MET_TRAIL; j++, w++) {
+        const back = j / (MET_TRAIL - 1);
+        const ang = headAngle - back * trailArc;
+        if (ang < 0 || (inTrain && j === 0)) { alpha[w] = 0; size[w] = 0; continue; }
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        pos[w * 3] = (m.start[0] * ca + m.tangent[0] * sa) * MET_RADIUS;
+        pos[w * 3 + 1] = (m.start[1] * ca + m.tangent[1] * sa) * MET_RADIUS;
+        pos[w * 3 + 2] = (m.start[2] * ca + m.tangent[2] * sa) * MET_RADIUS;
+        const taper = Math.exp(-back * (m.bolide ? 2.2 : 3.4));
+        alpha[w] = m.alphaBase * envelope * flicker * taper * (j === 0 ? 1.5 : 0.85);
+        size[w] = headSize * (j === 0 ? 1 : 0.55 + 0.45 * taper) *
+          (inTrain ? 1 + back * 1.6 : 1);
+        const c = j === 0 ? m.headColor : m.trailColor;
+        color[w * 3] = c[0]; color[w * 3 + 1] = c[1]; color[w * 3 + 2] = c[2];
+      }
+    }
+    this.geo.setDrawRange(0, w);
+    this.posAttr.needsUpdate = true;
+    this.alphaAttr.needsUpdate = true;
+    this.sizeAttr.needsUpdate = true;
+    this.colorAttr.needsUpdate = true;
+    this.points.visible = w > 0;
+  }
+
+  /** Resumo p/ Opções/snapshot: chuva dominante + taxa visível. */
+  summary(): string {
+    if (!this.rates) return "sem dados";
+    const r = this.rates;
+    const dom = r.dominant
+      ? `${r.dominant.shower.name} (radiante a ${Math.round(r.dominant.radiantAltDeg)}°)`
+      : "só esporádicos";
+    return `${dom} · ~${r.totalPerHour.toFixed(r.totalPerHour < 10 ? 1 : 0)}/hora visíveis agora`;
   }
 }

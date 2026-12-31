@@ -150,6 +150,10 @@ export interface Snapshot {
   /** satélites reais (CelesTrak) ligados + visíveis agora */
   realSatellites: boolean;
   satellitesVisible: number;
+  /** meteoros (efemérides) ligados + chuva dominante/taxa visível */
+  meteors: boolean;
+  meteorSummary: string;
+  meteorsPerHour: number;
   /** curvatura real do horizonte (etapa 8) + dip/distância atuais */
   horizonCurvature: boolean;
   horizonDipDeg: number;
@@ -479,6 +483,11 @@ export class FlightEngine {
    *  sombra da Terra/extinção/fase. Busca preguiçosa só à noite/
    *  crepúsculo. Nasce LIGADO nesta branch; desligar = sem busca. */
   realSatellitesOn = true;
+  /** meteoros (efemérides): chuvas nas datas reais + esporádicos +
+   *  bólido verde-azulado. Nasce LIGADO; intensidade 1 = taxa real. */
+  meteorsOn = true;
+  meteorIntensity = 1;
+  rainbowGain = 1;
   /** curvatura real do horizonte (Frente 2, fase 5 — etapa 8): render
    *  curvado d²/2R + horizonte distante; física local plana. Nasce
    *  LIGADA nesta branch; desligar volta ao plano clássico (A/B). */
@@ -1193,6 +1202,8 @@ export class FlightEngine {
     this.world.setPhysicalAtmosphere(this.physicalAtmosphereOn);
     this.world.setLivingSky(this.livingSkyOn);
     this.world.setRealSatellites(this.realSatellitesOn);
+    this.world.setMeteors(this.meteorsOn, this.meteorIntensity);
+    this.world.setRainbowGain(this.rainbowGain);
     this.world.setHorizonCurvature(this.horizonCurvatureOn);
     this.world.setPrecipOptics(this.precipOpticsOn);
     this.world.setCloudShadowRain(this.cloudShadowRainOn);
@@ -1875,6 +1886,20 @@ export class FlightEngine {
   setRealSatellites(on: boolean) {
     this.realSatellitesOn = on;
     if (this.ready && this.world) this.world.setRealSatellites(on);
+  }
+
+  /** Meteoros (efemérides) no mesmo voo; intensidade multiplica a
+   *  taxa real das chuvas/esporádicos (1 = efeméride). */
+  setMeteors(on: boolean, intensity: number) {
+    this.meteorsOn = on;
+    this.meteorIntensity = Math.max(0, Math.min(4, intensity));
+    if (this.ready && this.world) this.world.setMeteors(on, this.meteorIntensity);
+  }
+
+  /** Intensidade do arco-íris (0–2; 1 = cálculo da dispersão). */
+  setRainbowGain(gain: number) {
+    this.rainbowGain = Math.max(0, Math.min(2, gain));
+    if (this.ready && this.world) this.world.setRainbowGain(this.rainbowGain);
   }
 
   /** Liga/desliga a curvatura do horizonte no mesmo voo (A/B de FPS).
@@ -5834,6 +5859,9 @@ export class FlightEngine {
       moonPhase: this.world.skyState().moonPhase,
       realSatellites: this.realSatellitesOn,
       satellitesVisible: this.world.skyState().satellitesVisible,
+      meteors: this.meteorsOn,
+      meteorSummary: this.world.skyState().meteorSummary,
+      meteorsPerHour: this.world.skyState().meteorsPerHour,
       horizonCurvature: this.horizonCurvatureOn,
       horizonDipDeg: this.world.horizonState().dipDeg,
       horizonDistanceKm: this.world.horizonState().distanceKm,

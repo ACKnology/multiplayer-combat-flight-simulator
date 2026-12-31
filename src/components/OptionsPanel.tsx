@@ -76,6 +76,16 @@ export interface SimOptions {
       Busca preguiçosa só à noite/crepúsculo. Nasce LIGADO nesta
       branch; desligado = sem busca e sem pontos (A/B de FPS). */
   realSatellites: boolean;
+  /** meteoros (efemérides): chuvas anuais nas datas reais pelo
+      radiante/altura, esporádicos e bólido verde-azulado c/ rastro
+      persistente; taxa visível por escuridão/nuvens/Lua/poluíção.
+      Nasce LIGADO; desligado = sem pontos (A/B de FPS). */
+  meteors?: boolean;
+  /** intensidade dos meteoros: multiplica a taxa real (1 = efeméride) */
+  meteorIntensity?: number;
+  /** intensidade do arco-íris 0–2 (1 = cálculo da dispersão:
+      vermelho fora, violeta dentro, secundário invertido/fraco) */
+  rainbowIntensity?: number;
   /** curvatura real do horizonte (Frente 2, fase 5): terreno/oceano/
       nuvens/prédios descem d²/2R no render (física local plana) e o
       horizonte distante fecha até ~420 km com o mergulho real da
@@ -188,6 +198,9 @@ export const DEFAULT_OPTIONS: SimOptions = {
   osmBuildings: true,
   livingSky: true,
   realSatellites: true,
+  meteors: true,
+  meteorIntensity: 1,
+  rainbowIntensity: 1,
   horizonCurvature: true,
   precipOptics: true,
   wxRadarOrganic: true,
@@ -446,6 +459,28 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Céu vivo (relógio astronômico + Lua física)" hint={snap ? `Sol, Lua, planetas e estrelas calculados p/ a data/hora UTC da simulação e p/ onde você está (aeronave, ADS-B acompanhado ou torre) — voar p/ leste/oeste muda o céu, e mudar a hora nas Opções muda a data junto ao cruzar a meia-noite. Lua de verdade: ${snap.moonPhase.toLowerCase()}, ${snap.moonIllumPct}% iluminada, terminador e luar pela geometria Sol–Terra–Lua, avermelhando baixa pela atmosfera; de dia ela aparece pálida, como na vida real. Desligado = céu clássico ancorado no aeroporto com Lua cheia fictícia oposta ao Sol, p/ comparar FPS no mesmo cenário` : "Sol/Lua/estrelas pela data/hora e posição do observador, Lua com fase e luar reais. Desligado = céu clássico"} />
         <Toggle on={options.realSatellites ?? true} onClick={() => set({ realSatellites: !(options.realSatellites ?? true) })}
           label="Satélites reais (CelesTrak)" hint={snap ? `ISS, estação chinesa, Hubble e dezenas de objetos brilhantes com elementos orbitais públicos do CelesTrak (cache no servidor, busca só à noite/crepúsculo): cruzam o céu no passe real, brilham por distância e fase, esmaecem perto do horizonte e somem ao entrar na sombra da Terra — ${snap.satellitesVisible} visíveis agora. No crepúsculo aparecem os brilhantes primeiro. Desligado = sem busca e sem pontos, p/ comparar FPS no mesmo cenário` : "ISS/estação chinesa/Hubble e objetos brilhantes reais cruzando o céu à noite. Desligado = sem busca"} />
+        <Toggle on={options.meteors ?? true} onClick={() => set({ meteors: !(options.meteors ?? true) })}
+          label="Meteoros (chuvas reais + bólido)" hint={snap ? `Efemérides de verdade: Perseidas em agosto, Geminídeas em dezembro, Quadrántídeas, Eta Aquarídeas, Leonídeas e as outras chuvas nas datas reais, voando p/ longe do radiante na posição certa do céu p/ onde você está — radiante baixo rende pouco, alto rende muito. Entre elas, meteoros esporádicos aleatórios (mais depois da meia-noite) e, raramente, um bólido bem mais brilhante, verde-azulado como o de verdade (magnésio/oxigênio do vapor + ar ionizado; velocidade e composição mudam o tom, nunca branco genérico), deixando rastro que fica segundos no céu. A taxa visível cai com crepúsculo, nuvens, Lua cheia e poluição luminosa da cidade — suba acima das nuvens e da camada urbana e eles voltam. Agora: ${snap.meteorSummary}. Desligado = sem pontos, p/ comparar FPS na mesma cena` : "Chuvas de meteoros nas datas reais pelo radiante, esporádicos e bólido verde-azulado. Desligado = sem pontos"} />
+        <div className="rounded border border-slate-800 bg-slate-900/50 px-2.5 py-2">
+          <div className="flex items-center justify-between text-[11px] font-bold text-slate-200">
+            <span>Intensidade dos meteoros</span>
+            <span className="font-mono text-amber-300">{Math.round((options.meteorIntensity ?? 1) * 100)}%</span>
+          </div>
+          <input type="range" min={0.1} max={4} step={0.1} value={options.meteorIntensity ?? 1}
+            onChange={(e) => set({ meteorIntensity: Number(e.target.value) })}
+            className="w-full accent-amber-400" aria-label="Intensidade dos meteoros" />
+          <div className="text-[10px] leading-snug text-slate-500">100% é a taxa real das efemérides (ZHR × altura do radiante × céu limpo/Lua/poluíção). Aumente p/ ver chuva fora de época ou testar o bólido.</div>
+        </div>
+        <div className="rounded border border-slate-800 bg-slate-900/50 px-2.5 py-2">
+          <div className="flex items-center justify-between text-[11px] font-bold text-slate-200">
+            <span>Intensidade do arco-íris</span>
+            <span className="font-mono text-amber-300">{Math.round((options.rainbowIntensity ?? 1) * 100)}%</span>
+          </div>
+          <input type="range" min={0} max={2} step={0.05} value={options.rainbowIntensity ?? 1}
+            onChange={(e) => set({ rainbowIntensity: Number(e.target.value) })}
+            className="w-full accent-amber-400" aria-label="Intensidade do arco-íris" />
+          <div className="text-[10px] leading-snug text-slate-500">A ordem das cores é cálculo (dispersão na gota): primário vermelho por fora, laranja, amarelo, verde, azul, anil, violeta por dentro; secundário invertido e bem mais fraco, c/ a banda escura de Alexandre entre eles. Este slider só regula a força.</div>
+        </div>
         <Toggle on={options.horizonCurvature ?? true} onClick={() => set({ horizonCurvature: !(options.horizonCurvature ?? true) })}
           label="Curvatura real do horizonte" hint={snap ? `A Terra curva no render (a física local continua plana p/ pouso/colisão): terreno, oceano fosco, nuvens e prédios descem com a distância pela fórmula real d²/2R — 50 km caem ~196 m, 100 km ~785 m — e o horizonte distante fecha até ~420 km. Agora ele está a ~${Math.round(snap.horizonDistanceKm)} km, mergulhando ${snap.horizonDipDeg.toFixed(1)}° abaixo da horizontal (suba a 10 km sobre o mar: ~357 km e 3,2°, e compare ligando/desligando na mesma cena). Objetos distantes somem de baixo p/ cima, como na vida real. Desligado = plano clássico, p/ comparar FPS no mesmo cenário` : "Terreno/oceano descem d²/2R e o horizonte mergulha com a altitude. Desligado = plano clássico"} />
         <Toggle on={options.precipOptics ?? true} onClick={() => set({ precipOptics: !(options.precipOptics ?? true) })}

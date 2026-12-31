@@ -359,6 +359,7 @@ export class PrecipOpticsDome {
       uFogbow: { value: 0 },
       uGlory: { value: 0 },
       uHalo: { value: 0 },
+      uBowGain: { value: 1 },
     };
     const mat = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
@@ -383,16 +384,23 @@ export class PrecipOpticsDome {
         uniform float uFogbow;
         uniform float uGlory;
         uniform float uHalo;
+        uniform float uBowGain;
         varying vec3 vWorld;
         #include <logdepthbuf_pars_fragment>
-        // espelho de spectrumRgb (horizonOptics.ts): 0 violeta → 1 vermelho
+        // espelho de spectrumRgb (horizonOptics.ts): gradiente contínuo
+        // violeta→anil→azul→verde→amarelo→laranja→vermelho (0→1)
         vec3 spectrum(float t) {
           float x = clamp(t, 0.0, 1.0);
-          vec3 c;
-          c.r = clamp(exp(-pow((x - 1.0) / 0.32, 2.0)) + 0.55 * exp(-pow(x / 0.16, 2.0)), 0.0, 1.0);
-          c.g = clamp(exp(-pow((x - 0.52) / 0.30, 2.0)), 0.0, 1.0);
-          c.b = clamp(exp(-pow((x - 0.08) / 0.30, 2.0)) + 0.35 * exp(-pow(x / 0.12, 2.0)), 0.0, 1.0);
-          return c;
+          vec3 c0; vec3 c1; float x0; float x1;
+          if (x < 0.14)      { x0 = 0.00; x1 = 0.14; c0 = vec3(0.42, 0.10, 0.85); c1 = vec3(0.25, 0.12, 0.90); }
+          else if (x < 0.30) { x0 = 0.14; x1 = 0.30; c0 = vec3(0.25, 0.12, 0.90); c1 = vec3(0.05, 0.35, 1.00); }
+          else if (x < 0.48) { x0 = 0.30; x1 = 0.48; c0 = vec3(0.05, 0.35, 1.00); c1 = vec3(0.05, 0.85, 0.35); }
+          else if (x < 0.64) { x0 = 0.48; x1 = 0.64; c0 = vec3(0.05, 0.85, 0.35); c1 = vec3(0.95, 0.90, 0.10); }
+          else if (x < 0.80) { x0 = 0.64; x1 = 0.80; c0 = vec3(0.95, 0.90, 0.10); c1 = vec3(1.00, 0.48, 0.05); }
+          else               { x0 = 0.80; x1 = 1.00; c0 = vec3(1.00, 0.48, 0.05); c1 = vec3(1.00, 0.06, 0.03); }
+          float u = (x - x0) / max(x1 - x0, 1e-5);
+          float k = u * u * (3.0 - 2.0 * u);
+          return mix(c0, c1, k);
         }
         void main() {
           #include <logdepthbuf_fragment>
@@ -406,7 +414,7 @@ export class PrecipOpticsDome {
           // os arcos — desenhada primeiro, os arcos pintam por cima
           if (uDarkBand > 0.003) {
             float band = smoothstep(42.4, 43.6, anti) * (1.0 - smoothstep(49.2, 50.4, anti));
-            float a = band * uDarkBand * 0.16;
+            float a = band * uDarkBand * 0.16 * min(uBowGain, 1.0);
             col = mix(col, vec3(0.10, 0.13, 0.18), a / max(alpha + a, 1e-4));
             alpha += a;
           }
@@ -415,10 +423,10 @@ export class PrecipOpticsDome {
           if (uPrimary > 0.003 && anti > 38.0 && anti < 43.2) {
             float t = (anti - 40.6) / 1.8;
             float prof = (anti >= 40.6 && anti <= 42.4)
-              ? 0.25 + 0.75 * pow(sin(3.14159 * clamp(t, 0.0, 1.0)), 0.6)
+              ? pow(sin(3.14159 * clamp(t, 0.0, 1.0)), 0.75)
               : 0.22 * exp(-(40.6 - anti) / 0.9) * (0.5 + 0.5 * cos((40.6 - anti) * 9.0));
             vec3 c = spectrum(anti >= 40.6 ? t : 0.25 + 0.2 * sin((40.6 - anti) * 4.5));
-            float a = prof * uPrimary * 0.42;
+            float a = prof * uPrimary * 0.42 * uBowGain;
             col = mix(col, c, a / max(alpha + a, 1e-4));
             alpha += a;
           }
@@ -426,9 +434,9 @@ export class PrecipOpticsDome {
           if (uSecondary > 0.003 && anti > 50.0 && anti < 54.0) {
             float t = (anti - 50.4) / 3.2;
             float prof = (anti >= 50.4 && anti <= 53.6)
-              ? 0.34 * (0.3 + 0.7 * pow(sin(3.14159 * clamp(t, 0.0, 1.0)), 0.7))
+              ? 0.30 * pow(sin(3.14159 * clamp(t, 0.0, 1.0)), 0.8)
               : 0.0;
-            float a = prof * uSecondary * 0.42;
+            float a = prof * uSecondary * 0.42 * uBowGain;
             col = mix(col, spectrum(1.0 - t), a / max(alpha + a, 1e-4));
             alpha += a;
           }
@@ -479,6 +487,11 @@ export class PrecipOpticsDome {
     // sobre a nuvem/chuva abaixo
     this.mesh.renderOrder = 6;
     this.mesh.visible = false;
+  }
+
+  /** Intensidade configurável do arco (Opções, 0–2; 1 = cálculo). */
+  setBowGain(gain: number) {
+    this.uniforms.uBowGain.value = Math.max(0, Math.min(2, gain));
   }
 
   /** Atualiza Sol + intensidades; some de vez quando tudo é ~0. */

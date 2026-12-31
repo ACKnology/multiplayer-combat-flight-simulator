@@ -89,18 +89,40 @@ export const FOGBOW_WIDTH_DEG = 5;
 export type Rgb = [number, number, number];
 
 /**
- * Cor espectral aproximada p/ t em 0..1 (0 = violeta, 1 = vermelho),
- * via gaussianas por canal — espelhada no shader do domo. Serve aos
- * dois arcos: primário usa t crescente p/ fora, secundário invertido.
+ * Cor espectral p/ t em 0..1 (0 = violeta ~380 nm, 1 = vermelho
+ * ~700 nm): gradiente contínuo pelas cores físicas na ordem —
+ * violeta, anil, azul, verde, amarelo, laranja, vermelho — com
+ * interpolação suave entre paradas. (Antes eram gaussianas largas
+ * por canal: verde borrado, violeta rosado, sem anil/amarelo —
+ * o arco saía feio e com cores fora de ordem percebida.) É cálculo,
+ * não configuração: a ordem vem da dispersão na gota (vermelho
+ * desvia menos, fica por fora no primário). Espelhada no shader.
  */
+const SPECTRUM_STOPS: readonly (readonly [number, Rgb])[] = [
+  [0.00, [0.42, 0.10, 0.85]], // violeta
+  [0.14, [0.25, 0.12, 0.90]], // anil
+  [0.30, [0.05, 0.35, 1.00]], // azul
+  [0.48, [0.05, 0.85, 0.35]], // verde
+  [0.64, [0.95, 0.90, 0.10]], // amarelo
+  [0.80, [1.00, 0.48, 0.05]], // laranja
+  [1.00, [1.00, 0.06, 0.03]], // vermelho
+];
 export function spectrumRgb(t: number): Rgb {
   const x = clamp01(t);
-  const g = (c: number, w: number) => Math.exp(-(((x - c) / w) ** 2));
-  return [
-    clamp01(g(1.0, 0.32) + 0.55 * g(0.0, 0.16)), // vermelho (+ violeta no extremo)
-    clamp01(g(0.52, 0.30)),
-    clamp01(g(0.08, 0.30) + 0.35 * g(0.0, 0.12)),
-  ];
+  for (let i = 1; i < SPECTRUM_STOPS.length; i++) {
+    const [x1, c1] = SPECTRUM_STOPS[i];
+    if (x <= x1) {
+      const [x0, c0] = SPECTRUM_STOPS[i - 1];
+      const u = (x - x0) / Math.max(1e-9, x1 - x0);
+      const k = u * u * (3 - 2 * u); // suave, sem degrau entre cores
+      return [
+        c0[0] + (c1[0] - c0[0]) * k,
+        c0[1] + (c1[1] - c0[1]) * k,
+        c0[2] + (c1[2] - c0[2]) * k,
+      ];
+    }
+  }
+  return [...SPECTRUM_STOPS[SPECTRUM_STOPS.length - 1][1]] as Rgb;
 }
 
 /**
@@ -120,8 +142,10 @@ export function primaryBowAt(angleDeg: number): { rgb: Rgb; alpha: number } {
   }
   if (angleDeg < lo || angleDeg > hi) return { rgb: [0, 0, 0], alpha: 0 };
   const t = (angleDeg - lo) / (hi - lo); // 0 violeta (dentro) → 1 vermelho (fora)
-  const profile = Math.sin(Math.PI * clamp01(t)) ** 0.6;
-  return { rgb: spectrumRgb(t), alpha: 0.25 + 0.75 * profile };
+  // perfil sem piso: bordas nascem e morrem suaves (o piso antigo
+  // cortava o arco com borda dura); leve reforço nas causticas
+  const profile = Math.sin(Math.PI * clamp01(t)) ** 0.75;
+  return { rgb: spectrumRgb(t), alpha: profile };
 }
 
 /** Arco secundário: faixa 50,4–53,6°, cores invertidas, alpha ~1/3. */
@@ -130,8 +154,8 @@ export function secondaryBowAt(angleDeg: number): { rgb: Rgb; alpha: number } {
   const hi = RAINBOW_SECONDARY_VIOLET_DEG;
   if (angleDeg < lo || angleDeg > hi) return { rgb: [0, 0, 0], alpha: 0 };
   const t = (angleDeg - lo) / (hi - lo); // 0 vermelho (dentro) → 1 violeta (fora)
-  const profile = Math.sin(Math.PI * clamp01(t)) ** 0.7;
-  return { rgb: spectrumRgb(1 - t), alpha: 0.34 * (0.3 + 0.7 * profile) };
+  const profile = Math.sin(Math.PI * clamp01(t)) ** 0.8;
+  return { rgb: spectrumRgb(1 - t), alpha: 0.30 * profile };
 }
 
 /** Peso da banda escura de Alexandre (0..1) num ângulo do antissolar. */
@@ -195,7 +219,7 @@ export function precipOpticsIntensity(o: PrecipOpticsInput): PrecipOpticsIntensi
   // forte com Sol baixo (amanhecer/entardecer com chuva oposta)
   const bowSun = sunUp * (1 - smooth(30, RAINBOW_PRIMARY_RED_DEG, o.sunElevDeg));
   const primary = clamp01(bowSun * rain * sunBreak * clear * 1.25);
-  const secondary = clamp01(primary * 0.85);
+  const secondary = clamp01(primary * 0.55); // secundário bem mais fraco
   const darkBand = clamp01(primary * 0.9);
 
   // fogbow: névoa/neblina (vis baixa + umidade alta) com Sol baixo atrás;
