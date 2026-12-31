@@ -40,7 +40,8 @@ export type VolumePart =
   | "fin" | "finL" | "finR"
   | "nacelleL" | "nacelleR"
   | "engine" | "propeller"
-  | "rotor" | "tailBoom";
+  | "rotor" | "tailBoom"
+  | "building"; // prédio destrutível do OSM (etapa 6): colunas da pegada
 
 /** cápsula no referencial local da aeronave: segmento a→b com raio */
 export interface CapsuleVolume {
@@ -58,6 +59,7 @@ export const VOLUME_PART_LABEL: Record<VolumePart, string> = {
   nacelleL: "motor esquerdo", nacelleR: "motor direito",
   engine: "motor", propeller: "hélice",
   rotor: "rotor principal", tailBoom: "cone de cauda",
+  building: "prédio",
 };
 
 /** peça desprendível (damageModel) associada ao volume atingido, da
@@ -72,7 +74,7 @@ export function partIdsForVolume(part: VolumePart): PartId[] {
     case "nacelleL": return ["flapL", "wingL"];
     case "nacelleR": return ["flapR", "wingR"];
     case "engine": return ["elevator", "rudder"];
-    case "propeller": case "rotor": return [];
+    case "propeller": case "rotor": case "building": return [];
     case "fuselage": return ["fuselage", "cockpit"];
   }
 }
@@ -85,6 +87,7 @@ export function contactKindForVolume(part: VolumePart, local: Vec3, length: numb
     case "stabL": case "stabR": case "fin": case "finL": case "finR": case "tailBoom": case "engine": return "tail";
     case "canopy": return "top";
     case "propeller": case "rotor": return "nose";
+    case "building": return "sideL"; // contato com estrutura: lado genérico
     case "fuselage":
       if (local.z < -length * 0.22) return "nose";
       if (local.z > length * 0.28) return "tail";

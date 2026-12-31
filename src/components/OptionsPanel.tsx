@@ -46,6 +46,11 @@ export interface SimOptions {
       nascem do ponto/peça reais, tiro acerta a peça onde pegou.
       Nasce LIGADA nesta branch; desligado = esfera clássica exata. */
   geometryCollision: boolean;
+  /** prédios destrutíveis do OpenStreetMap (Frente 4 item 1): pegadas
+      reais extrudadas em voo baixo sobre a cidade, fachada procedural,
+      saúde/entulho próprios, dano como evento no multiplayer. Nasce
+      LIGADO nesta branch; desligado = mundo atual exato (A/B de FPS). */
+  osmBuildings: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -65,6 +70,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   calculatedEffects: true,
   physicalAtmosphere: true,
   geometryCollision: true,
+  osmBuildings: true,
 };
 
 interface Props {
@@ -204,6 +210,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Atmosfera física (Sol/céu/extinção)" hint="Uma atmosfera calculada p/ tudo: disco do Sol avermelha no amanhecer/entardecer pela extinção Rayleigh/Mie/ozônio (e clareia em altitude), zênite escurece p/ azul profundo acima da camada, horizonte vira airlight no lugar do fog, aeronaves/luzes/estrelas distantes esmaecem pela transmitância do caminho. A meteorologia segue o observador (sua aeronave ou o ADS-B acompanhado), com transição suave. Desligado = céu/fog atuais, p/ comparar FPS no mesmo cenário" />
         <Toggle on={options.geometryCollision ?? true} onClick={() => set({ geometryCollision: !(options.geometryCollision ?? true) })}
           label="Colisão pela geometria (volumes por peça)" hint="Cada aeronave vira cápsulas por peça (fuselagem, semiasas, estabilizador, deriva, nacelas): estacionar asa sobre asa no pátio ou passar em formação com folga vertical NÃO é colisão; encostar ponta de asa na fuselagem do outro empurra/gira pelo ponto real e quebra a peça que encostou, raspão solta faísca com dano progressivo. Em paz há empurrão sem dano; em guerra o dano vale. Tiro também acerta a peça real (passar entre as asas não acerta). Desligado = esfera clássica, p/ comparar FPS/sensação no mesmo cenário" />
+        <Toggle on={options.osmBuildings ?? true} onClick={() => set({ osmBuildings: !(options.osmBuildings ?? true) })}
+          label="Prédios destrutíveis (OSM)" hint={snap ? `Pegadas reais do OpenStreetMap extrudadas ao redor da aeronave em voo baixo (${snap.osmBuildingsActive} ativos agora): fachada com janelas, acesas à noite, sombra do Sol; em altitude somem e o satélite basta. Cada prédio tem saúde própria — canhão avaria (fumaça), míssil/bomba/colisão derrubam p/ entulho, recompõe em 150 s (pausa em guerra) e o dano é evento no multiplayer (todos veem o mesmo entulho). Desligado = mundo atual, p/ comparar FPS no mesmo cenário. Dados © OpenStreetMap contributors (ODbL)` : "Pegadas reais do OpenStreetMap em voo baixo, destrutíveis. Desligado = mundo atual"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

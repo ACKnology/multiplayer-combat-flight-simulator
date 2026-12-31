@@ -48,6 +48,7 @@ import {
   blendWeather, segmentExtinction, shouldRefetchObserverWeather, weatherCellKey,
   OBSERVER_WX_CHECK_MS, type ObserverFix,
 } from "./atmosphere";
+import { CityBuildings } from "./cityBuildings";
 import {
   boundingRadius, buildAircraftVolumes, contactKindForVolume, contactKinematics,
   dimsForSpec, partIdsForVolume, rotateVec, sweptContactVolumes, worldToLocal,
@@ -100,6 +101,9 @@ export interface Snapshot {
   physicalAtmosphere: boolean;
   /** colisão pela geometria (volumes por peça) ligada */
   geometryCollision: boolean;
+  /** prédios destrutíveis do OpenStreetMap ligados + ativos no LOD */
+  osmBuildings: boolean;
+  osmBuildingsActive: number;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -326,6 +330,14 @@ export class FlightEngine {
    *  impulso/torque e dano nascem do ponto/peça reais. Nasce LIGADA
    *  nesta branch de teste; desligar volta à esfera clássica exata. */
   geometryCollisionOn = true;
+  /** prédios destrutíveis do OSM (Frente 4 item 1 — etapa 6): pegadas
+   *  reais extrudadas em voo baixo, saúde/entulho próprios, dano como
+   *  evento no multiplayer. Nasce LIGADO nesta branch de teste;
+   *  desligar volta ao mundo atual exato (A/B de FPS). Só em modo mapa
+   *  (procedural já tem a cidade própria). */
+  osmBuildingsOn = true;
+  private cityBuildings: CityBuildings | null = null;
+  private lastOsmRadioAt = 0;
   private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
   /** último dano de impacto por aeronave (evita triturar em contato contínuo) */
   private collisionDamageAt = new Map<string, number>();
@@ -707,6 +719,21 @@ export class FlightEngine {
       scene: this.scene, renderer: this.renderer, airport: ap, layout: this.layout, terrain: this.terrain,
       quality: this.opts.quality, registry: this.registry, fx: this.fx, scars: this.scars, wx: this.wx,
     });
+    if (this.terrain.mode === "map") {
+      this.cityBuildings = new CityBuildings({
+        scene: this.scene, frame: this.frame, quality: this.opts.quality,
+        registry: this.registry, fx: this.fx, scars: this.scars,
+        // terminal/torre/hangares procedurais já ocupam o aeroporto:
+        // pegada do OSM ali duplicaria os prédios do world.ts
+        exclude: (x, z) => !!insideRunway(this.layout, x, z, 300)
+          || Math.hypot(x - this.layout.apron.x, z - this.layout.apron.z) < 460,
+        isWater: (x, z) => isWater(x, z),
+        // dano local agregado vira evento no sync (alvo osm-<id>):
+        // todos os jogadores veem o mesmo prédio avariado/entulho
+        onLocalDamage: (osmId, dmg, w) => this.opts.onRemoteHit(`osm-${osmId}`, dmg, w),
+      });
+      this.cityBuildings.setEnabled(this.osmBuildingsOn);
+    }
     this.weapons = new WeaponSystem(this.scene, this.registry, this.fx, this.scars, {
       onEvent: (t) => this.opts.onRadio("SISTEMA", t, "system"),
       onSound: (_k, d, s) => this.boomSound(d, s),
@@ -1367,6 +1394,23 @@ export class FlightEngine {
     this.collisionDamageAt.clear();
   }
 
+  /** Liga/desliga os prédios destrutíveis do OSM no mesmo voo (A/B de
+   *  FPS). Desligado: sem fetch, sem malha, sem Damageables — mundo
+   *  atual exato. Em modo procedural não há pegada real (cidade própria). */
+  setOsmBuildings(on: boolean) {
+    this.osmBuildingsOn = on;
+    this.cityBuildings?.setEnabled(on);
+  }
+
+  /** Dano a prédio do OSM causado por outro jogador (evento do sync):
+   *  aplica no prédio local de mesmo id (ou guarda p/ quando spawnar).
+   *  `replay` = histórico recebido ao entrar (sem explosão retroativa). */
+  applyBuildingEvent(targetId: string, dmg: number, weapon: string, replay = false) {
+    const id = Number(targetId.replace(/^osm-/, ""));
+    if (!Number.isFinite(id)) return;
+    this.cityBuildings?.applyRemoteDamage(id, dmg, weapon, replay);
+  }
+
   /** Extinção atmosférica por aeronave (ADS-B/multiplayer/NPC): as luzes
    *  pontuais (halos fog:false) são multiplicadas pela transmitância do
    *  caminho observador->aeronave; o corpo já mistura com o airlight pelo
@@ -1587,6 +1631,12 @@ export class FlightEngine {
       if (now - this.lastFriendly > 15000) {
         this.lastFriendly = now;
         this.opts.onRadio(`TORRE ${this.opts.airport.atcName.toUpperCase()}`, `${this.opts.callsign}, CESSAR FOGO IMEDIATAMENTE! Você atingiu ${d.name}. Isto será reportado ao comando.`, "atc");
+      }
+    } else if (d.id.startsWith("osm-")) {
+      // prédio da cidade: rádio com throttle (bomba derruba vários)
+      if (now - this.lastOsmRadioAt > 4000) {
+        this.lastOsmRadioAt = now;
+        this.opts.onRadio("SISTEMA", `Dano colateral: ${d.name} desabou (${d.points} pts)`, "system");
       }
     } else {
       this.opts.onRadio("SISTEMA", `Dano colateral: ${d.name} (${d.points} pts)`, "system");
@@ -3319,9 +3369,11 @@ export class FlightEngine {
         );
         if (!hit) continue; // perto na esfera, livre na geometria
         if (this.handleAircraftContact(d, hit.contact, now, dt)) return;
-      } else if (this.registry.distanceTo(d, this.pos) < this.spec.span * 0.42 * 0.3) {
-        // prédios/estruturas/veículos: mesmo desfecho clássico por ora
-        // (Frente 4 troca a caixa por volumes destrutíveis do mesmo sistema)
+      } else if (d.center.distanceToSquared(this.pos) < (d.radius + this.spec.span) ** 2
+        && this.registry.distanceTo(d, this.pos) < this.spec.span * 0.42 * 0.3) {
+        // prédios/estruturas/veículos (incl. OSM destrutíveis, etapa 6):
+        // rejeição barata por esfera antes da distância à caixa — com
+        // centenas de prédios ativos o loop não pode custar trig/prédio
         const name = d.name;
         const speed = this.vel.length();
         const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose", fuelKg: this.fuelKgNow(), span: this.spec.span });
@@ -3602,7 +3654,8 @@ export class FlightEngine {
           }
           return;
         }
-      } else if (this.registry.distanceTo(d, this.pos) < r * 0.3) {
+      } else if (d.center.distanceToSquared(this.pos) < (d.radius + this.spec.span) ** 2
+        && this.registry.distanceTo(d, this.pos) < r * 0.3) {
         const name = d.name;
         const speed = this.vel.length();
         const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose", fuelKg: this.fuelKgNow(), span: this.spec.span });
@@ -3864,6 +3917,11 @@ export class FlightEngine {
 
     this.registry.update(t);
     this.scars.update(t);
+    // prédios do OSM: LOD por proximidade/altitude + janelas da noite
+    this.cityBuildings?.update(
+      dt, this.followHex ? (this.live?.getFollowView(this.followHex)?.pos ?? this.pos) : this.pos,
+      gAgl, this.world.state.dark, t,
+    );
     this.fx.update(dt);
     this.updateCamera(dt, t);
     this.updateBooms(t);
@@ -4064,6 +4122,8 @@ export class FlightEngine {
       calculatedEffects: this.calculatedEffectsOn,
       physicalAtmosphere: this.physicalAtmosphereOn,
       geometryCollision: this.geometryCollisionOn,
+      osmBuildings: this.osmBuildingsOn,
+      osmBuildingsActive: this.cityBuildings?.activeCount ?? 0,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
@@ -4086,6 +4146,8 @@ export class FlightEngine {
 
   dispose() {
     this.disposed = true;
+    this.cityBuildings?.dispose();
+    this.cityBuildings = null;
     cancelAnimationFrame(this.raf);
     clearInterval(this.wxTimer);
     window.removeEventListener("keydown", this.onKeyDown);

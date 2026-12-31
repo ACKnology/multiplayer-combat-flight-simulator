@@ -899,6 +899,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setCalculatedEffects(o.calculatedEffects ?? true);
     engineRef.current?.setPhysicalAtmosphere(o.physicalAtmosphere ?? true);
     engineRef.current?.setGeometryCollision(o.geometryCollision ?? true);
+    engineRef.current?.setOsmBuildings(o.osmBuildings ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -940,6 +941,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setCalculatedEffects(next.calculatedEffects ?? true);
       engineRef.current?.setPhysicalAtmosphere(next.physicalAtmosphere ?? true);
       engineRef.current?.setGeometryCollision(next.geometryCollision ?? true);
+      engineRef.current?.setOsmBuildings(next.osmBuildings ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1403,6 +1405,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setCalculatedEffects(optionsRef.current.calculatedEffects ?? true);
           engineRef.current?.setPhysicalAtmosphere(optionsRef.current.physicalAtmosphere ?? true);
           engineRef.current?.setGeometryCollision(optionsRef.current.geometryCollision ?? true);
+          engineRef.current?.setOsmBuildings(optionsRef.current.osmBuildings ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {
@@ -1451,9 +1454,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onlineKey.current = key;
           setOnline(list.map((p) => ({ id: p.id, callsign: p.callsign, aircraft: p.aircraft })));
         }
-        for (const ev of (j.events ?? []) as { id: number; dmg: number; fromCallsign: string; weapon: string }[]) {
+        for (const ev of (j.events ?? []) as { id: number; targetId?: string; dmg: number; fromCallsign: string; weapon: string }[]) {
           lastEvent.current = Math.max(lastEvent.current, ev.id);
-          eng.applyExternalDamage(ev.dmg, ev.fromCallsign, ev.weapon);
+          // prédio do OSM (etapa 6): dano de outro jogador no prédio
+          // local de mesmo id; na 1ª sincronização é histórico (replay)
+          if (ev.targetId?.startsWith("osm-")) eng.applyBuildingEvent(ev.targetId, ev.dmg, ev.weapon, first);
+          else eng.applyExternalDamage(ev.dmg, ev.fromCallsign, ev.weapon);
         }
         const ms = (j.messages ?? []) as RadioMsg[];
         if (ms.length) {

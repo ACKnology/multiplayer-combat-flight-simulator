@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { events, messages, players } from "@/db/schema";
-import { and, asc, desc, eq, gt, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, like, lt, ne, or } from "drizzle-orm";
 
 export const dynamic = "force-dynamic";
 
@@ -51,7 +51,17 @@ export async function POST(req: NextRequest) {
   const scope = or(eq(messages.airport, airport), eq(messages.channel, "global"));
   const [plist, evs, msgs] = await Promise.all([
     db.select().from(players).where(and(eq(players.airport, airport), gt(players.updatedAt, cutoff))),
-    db.select().from(events).where(and(eq(events.targetId, id), gt(events.id, lastEvent))).orderBy(asc(events.id)).limit(60),
+    // danos recebidos + dano a prédios do OSM (alvo "osm-<id>", etapa 6):
+    // broadcast p/ todos verem o mesmo entulho; quem causou não recebe
+    // de volta. Ao entrar (lastEvent=0) o histórico recente é replay —
+    // prédio derrubado há pouco já nasce entulho p/ quem chegou depois.
+    db.select().from(events).where(and(
+      gt(events.id, lastEvent),
+      or(
+        eq(events.targetId, id),
+        and(like(events.targetId, "osm-%"), ne(events.fromId, id)),
+      ),
+    )).orderBy(asc(events.id)).limit(120),
     lastMsg > 0
       ? db.select().from(messages).where(and(gt(messages.id, lastMsg), scope)).orderBy(asc(messages.id)).limit(60)
       : db.select().from(messages).where(scope).orderBy(desc(messages.id)).limit(25).then((r) => r.reverse()),
