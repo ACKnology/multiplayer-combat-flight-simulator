@@ -1019,6 +1019,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       (hover no topo atrapalhava: ao aproximar o mouse p/ clicar em outra
       janela, o menu aparecia na frente — pedido do Chris) */
   const [toolbarOpen, setToolbarOpen] = useState(false);
+  /** recolhimento automático (opção, gavetinha desligada): mouse perto
+      do topo/menu mantém aberto; afastou, recolhe após uma folga */
+  const [toolbarHover, setToolbarHover] = useState(false);
+  const toolbarHoverTimer = useRef<number | null>(null);
   /** Visibilidade geral das janelas flutuantes (VIEWS) e da barra superior (tecla \\) */
   const [windowsVisible, setWindowsVisible] = useState(true);
   const [toolbarVisible, setToolbarVisible] = useState(true);
@@ -1716,11 +1720,33 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAtcTarget((prev) => (prev ? { ...prev, aircraft: undefined, route: undefined, source: "auto", autoPlay: false } : prev));
   }, []);
 
-  // gavetinha do menu superior: sem hover — só a linguetinha clicável
-  // abre/fecha (ver render da barra); desligar o auto-recolher mostra tudo
+  // menu superior, três modos (Chris, 31/12/2026):
+  // 1) gavetinha (autoHideToolbar): sem hover — só a linguetinha clicável;
+  // 2) recolhimento automático (autoRetractToolbar, gavetinha desligada):
+  //    como antigamente, aproxima o mouse do topo e ele aparece, afasta
+  //    e recolhe sozinho — agora COM a abinha também (clique fixa aberto);
+  // 3) nenhum dos dois: menu sempre visível.
+  const toolbarAutoRetract = !options.autoHideToolbar && (options.autoRetractToolbar ?? false);
+  const toolbarShown = options.autoHideToolbar || toolbarAutoRetract
+    ? toolbarOpen || (toolbarAutoRetract && toolbarHover)
+    : true;
   useEffect(() => {
-    if (!options.autoHideToolbar) setToolbarOpen(true);
-  }, [options.autoHideToolbar]);
+    // trocar de modo solta a fixação: gavetinha/automático começam
+    // recolhidos; sem nenhum, o menu fica sempre à mostra
+    setToolbarOpen(false);
+    setToolbarHover(false);
+  }, [options.autoHideToolbar, options.autoRetractToolbar]);
+  const toolbarHoverIn = useCallback(() => {
+    if (toolbarHoverTimer.current !== null) {
+      window.clearTimeout(toolbarHoverTimer.current);
+      toolbarHoverTimer.current = null;
+    }
+    setToolbarHover(true);
+  }, []);
+  const toolbarHoverOut = useCallback(() => {
+    if (toolbarHoverTimer.current !== null) window.clearTimeout(toolbarHoverTimer.current);
+    toolbarHoverTimer.current = window.setTimeout(() => setToolbarHover(false), 700);
+  }, []);
 
   // atalhos de interface: R Radar · M Mapa · T Tags/rótulos · L luz do cockpit (motor) · J Rádio · Y Live ATC · Enter chat
   useEffect(() => {
@@ -1863,24 +1889,38 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onSelectFlight={onSelectFlight}
       />
 
-      {toolbarVisible && options.autoHideToolbar && (
+      {toolbarVisible && toolbarAutoRetract && (
+        <div
+          aria-hidden
+          onMouseEnter={toolbarHoverIn}
+          onMouseLeave={toolbarHoverOut}
+          className="absolute inset-x-0 top-0 z-40 h-2.5"
+        />
+      )}
+      {toolbarVisible && (options.autoHideToolbar || toolbarAutoRetract) && (
         <button
           onClick={() => setToolbarOpen((v) => !v)}
-          title={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
-          aria-label={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
-          aria-expanded={toolbarOpen}
+          onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
+          onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
+          title={toolbarAutoRetract
+            ? (toolbarOpen ? "Soltar o menu superior (volta a recolher sozinho)" : "Fixar o menu superior aberto")
+            : (toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior")}
+          aria-label={toolbarShown ? "Recolher o menu superior" : "Abrir o menu superior"}
+          aria-expanded={toolbarShown}
           data-testid="toolbar-tab-btn"
-          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest backdrop-blur transition ${toolbarOpen ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-emerald-500 hover:text-emerald-300"}`}
+          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest backdrop-blur transition ${toolbarShown ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-emerald-500 hover:text-emerald-300"}`}
         >
-          MENU {toolbarOpen ? "▴" : "▾"}
+          MENU {toolbarShown ? "▴" : "▾"}
         </button>
       )}
       {toolbarVisible ? (
       <div
+        onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
+        onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
         className={`absolute left-1/2 top-2 z-40 flex w-max max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 transition-transform duration-300 ${
-          options.autoHideToolbar && !toolbarOpen ? "pointer-events-none -translate-y-[130%] opacity-0" : "translate-y-0 opacity-100"
+          !toolbarShown ? "pointer-events-none -translate-y-[130%] opacity-0" : "translate-y-0 opacity-100"
         }`}
-        aria-hidden={options.autoHideToolbar && !toolbarOpen || undefined}
+        aria-hidden={!toolbarShown || undefined}
       >
         <button onClick={onExit} className={`${topBtn(false)} hover:!border-red-500 hover:!text-red-400`}><LogOut size={12} /> HANGAR</button>
         <div className="shrink-0 whitespace-nowrap rounded border border-slate-700 bg-slate-950/80 px-3 py-1.5 font-display text-[11px] font-bold tracking-widest text-amber-300">

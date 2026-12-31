@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
@@ -7,6 +7,11 @@ import type { OceanMode } from "@/sim/ocean";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
+  /** recolhimento automático do menu superior (como antigamente):
+      com a gavetinha por clique DESABILITADA, o menu recolhe sozinho e
+      reaparece ao aproximar o mouse do topo; a abinha MENU continua
+      presente p/ abrir/fechar (fixar) por clique. Padrão desligado. */
+  autoRetractToolbar?: boolean;
   showVirtualControls: boolean;
   invertHands: boolean;
   controlMode: "stick" | "tilt";
@@ -154,6 +159,7 @@ export interface SimOptions {
 
 export const DEFAULT_OPTIONS: SimOptions = {
   autoHideToolbar: false,
+  autoRetractToolbar: false,
   showVirtualControls: false,
   invertHands: false,
   controlMode: "stick",
@@ -221,10 +227,26 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
   const [hour, setHour] = useState(12);
   // opções também são gavetinha: arrastar p/ borda encaixa, lingueta reabre
   const drawer = useDrawer("options", {
-    x: typeof window !== "undefined" ? Math.max(8, window.innerWidth / 2 - 165) : 400,
+    x: typeof window !== "undefined" ? Math.max(8, window.innerWidth / 2 - 330) : 400,
     y: 56,
   });
   const [rolled, setRolled] = useRolled("options");
+  /** janela redimensionável (Chris, 31/12/2026): largura padrão dobrada
+      (660) e alça no canto inferior p/ arrastar largura/altura; o
+      tamanho fica gravado entre sessões */
+  const [panelSize, setPanelSize] = useState<{ w: number; h: number }>(() => {
+    if (typeof window === "undefined") return { w: 660, h: 0 };
+    try {
+      const raw = JSON.parse(localStorage.getItem("sbvs-options-size") ?? "null") as { w?: number; h?: number } | null;
+      return {
+        w: Math.min(1200, Math.max(330, raw?.w ?? 660)),
+        h: Math.min(2000, Math.max(0, raw?.h ?? 0)),
+      };
+    } catch {
+      return { w: 660, h: 0 };
+    }
+  });
+  const resizeDrag = useRef<{ sx: number; sy: number; w: number; h: number; sign: number } | null>(null);
   useEffect(() => {
     if (!open || !snap) return;
     const d = new Date(snap.simMs);
@@ -238,7 +260,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
   return (
     <DrawerPanel
       title="OPÇÕES"
-      width={330}
+      width={panelSize.w}
       drawer={drawer}
       zIndex={50}
       className="pointer-events-auto relative rounded-xl border border-slate-700 bg-slate-950/96 shadow-2xl backdrop-blur-md"
@@ -265,7 +287,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       </div>
 
       <RollUp rolled={rolled}>
-      <div className="max-h-[70vh] space-y-2.5 overflow-y-auto p-3">
+      <div className="space-y-2.5 overflow-y-auto p-3" style={{ maxHeight: panelSize.h > 0 ? `${panelSize.h}px` : "78vh" }}>
         {/* hora da simulação */}
         <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
@@ -430,6 +452,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
           label="Menu superior em gavetinha" hint="Recolhe o menu de botões; abre/fecha só clicando na linguetinha MENU no topo (sem abrir ao aproximar o mouse)" />
+        <Toggle on={options.autoRetractToolbar ?? false} onClick={() => set({ autoRetractToolbar: !(options.autoRetractToolbar ?? false) })}
+          label="Recolhimento automático do menu superior" hint="Como antigamente: com a gavetinha acima desabilitada, o menu recolhe sozinho e reaparece ao aproximar o mouse do topo, recolhendo de novo ao afastar. A abinha MENU continua no topo: clicar nela fixa o menu aberto (clicar de novo solta). Com a gavetinha habilitada, vale só o clique na abinha" />
         <Toggle on={options.drawerTabNames ?? false} onClick={() => set({ drawerTabNames: !(options.drawerTabNames ?? false) })}
           label="Nomes nas abinhas das gavetinhas" hint="Desligado (padrão): na lateral fica só o puxadorzinho e o nome da gaveta aparece ao passar o mouse. Ligado: nome escrito na aba fechada. Gaveta aberta nunca mostra nome na aba — só o puxador com a setinha p/ recolher" />
 
@@ -474,6 +498,47 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         </div>
       </div>
       </RollUp>
+      {/* alça de redimensionar: arrastar o canto ajusta largura/altura */}
+      {!rolled && (
+        <div
+          role="separator"
+          aria-label="Redimensionar janela de opções"
+          title="Arraste para redimensionar a janela de opções"
+          onPointerDown={(e) => {
+            resizeDrag.current = {
+              sx: e.clientX, sy: e.clientY,
+              w: panelSize.w,
+              h: panelSize.h > 0 ? panelSize.h : Math.round(window.innerHeight * 0.78),
+              sign: api.state.dock === "right" ? -1 : 1,
+            };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onPointerMove={(e) => {
+            const d = resizeDrag.current;
+            if (!d) return;
+            const next = {
+              w: Math.min(1200, Math.max(330, Math.round(d.w + d.sign * (e.clientX - d.sx)))),
+              h: Math.min(Math.round(window.innerHeight * 0.92), Math.max(240, Math.round(d.h + (e.clientY - d.sy)))),
+            };
+            setPanelSize(next);
+            try { localStorage.setItem("sbvs-options-size", JSON.stringify(next)); } catch { /* storage bloqueado */ }
+          }}
+          onPointerUp={() => { resizeDrag.current = null; }}
+          onPointerCancel={() => { resizeDrag.current = null; }}
+          onDoubleClick={() => {
+            const next = { w: 660, h: 0 };
+            setPanelSize(next);
+            try { localStorage.setItem("sbvs-options-size", JSON.stringify(next)); } catch { /* storage bloqueado */ }
+          }}
+          className="absolute bottom-0 right-0 z-10 flex h-5 w-5 cursor-nwse-resize touch-none items-end justify-end p-0.5 text-slate-500 transition hover:text-emerald-300"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+            <path d="M11 5 L5 11 M11 9 L9 11" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" fill="none" />
+          </svg>
+        </div>
+      )}
       </>
       )}
     </DrawerPanel>
