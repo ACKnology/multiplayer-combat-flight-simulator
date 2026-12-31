@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { byId, type AircraftSpec } from "./aircraft";
+import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec } from "./aircraft";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import type { GeoFrame } from "./geo";
 import { groundHeight } from "./terrain";
@@ -9,10 +9,23 @@ import { resolveAdsbIdentity, type ResolvedIdentity } from "@/lib/aircraft/ident
 import { loadCatalog, refFromEntry, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { DamageRegistry, Damageable } from "./damage";
-import type { FX } from "./fx";
-import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
+import { attachHole, clearHoles, makeHolePool, type FX, type HolePool } from "./fx";
+import { deriveParams, stepFlight, type FlightParams, type FlightState } from "./flightModel";
+import { npcPilotCommand, npcLod, type NpcPhase } from "./npcPilot";
+import {
+  createPartDamage, applyLocalizedHit, stepPartDamage, aeroFromHealth,
+  thrustFactor, controlFactor, systems, hpScaleForVolume, damageSummary,
+  HEALTH_LABEL, type PartDamageState, type HealthPartId,
+} from "./partDamage";
+import {
+  ruptureDecision, scaledSpecFields, glideReachM, minRunwayM, chooseDiversion,
+  ruptureSeverity, divertTargetAltY, divertSpeedMs, ruptureRadioScript,
+  divergenceM, type FollowMode, type RuptureSeverity,
+} from "./adsbRupture";
+import { explosionSize, explosionThreshold, fireIntensity, PART_LABEL } from "./damageModel";
 import {
   boundingRadius, buildAircraftVolumes, buildHelicopterVolumes, dimsForSpec,
+  type VolumePart,
 } from "./collisionVolumes";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
 import type { AdsbTowerContact } from "@/lib/atc/adsbTower";
@@ -28,6 +41,20 @@ export interface LiveFlightInfo {
   lat: number; lon: number; trackDeg: number;
   /** identidade resolvida pelo Aircraft Registry (geometria/livery/confiança) */
   identity?: ResolvedIdentity | null;
+  /** Frente 8: cópia local rompida (avariada, física própria) */
+  ruptured?: boolean;
+  /** modo de acompanhamento vigente (simulado avariado × fantasma real) */
+  followMode?: FollowMode;
+  /** separação cópia×fantasma (km) */
+  divergenceKm?: number;
+  /** resumo do dano localizado da cópia ("leme 32% · fogo: tanque") */
+  damageSummary?: string;
+  /** alternativa da emergência */
+  destIcao?: string;
+  destIdent?: string;
+  severity?: RuptureSeverity;
+  /** sinal real perdido: fantasma sumiu, cópia rompida continua */
+  ghostLost?: boolean;
 }
 
 export interface LiveFollowState {
@@ -69,7 +96,7 @@ interface LiveModel {
 }
 
 /** pista de um aeroporto do catálogo em coordenadas do mundo */
-interface GroundRunway { cx: number; cz: number; ux: number; uz: number; len: number; wid: number }
+interface GroundRunway { cx: number; cz: number; ux: number; uz: number; len: number; wid: number; leId: string; heId: string }
 /** contexto de solo de um aeroporto (ativo ou vizinho com pista procedural) */
 interface GroundCtx {
   icao: string;
@@ -77,6 +104,80 @@ interface GroundCtx {
   runways: GroundRunway[];
   apronX: number; apronZ: number;
   outX: number; outZ: number; // lado físico do pátio
+}
+
+/** ganchos do motor p/ a ruptura (guerra/paz, rádio, NPC abre caminho) */
+export interface LiveTrafficHooks {
+  isWarDeclared: () => boolean;
+  playerCallsign: () => string;
+  /** nome da torre do aeroporto ativo (ex.: "Guarulhos") */
+  towerName: () => string;
+  onRadio: (callsign: string, text: string, kind: "pilot" | "atc") => void;
+  /** Mayday ouvido: tráfego do circuito cede a pista da alternativa */
+  onEmergencyYield: (destIcao: string, callsign: string) => void;
+}
+
+/** ambiente físico da cópia rompida (mesmo que o engine passa ao NPC) */
+export interface LiveEnv {
+  observer: THREE.Vector3;
+  windAt: (agl: number, out: THREE.Vector3) => void;
+  rhoAt: (posY: number) => number;
+  grip: number;
+  wakeSample: ((pos: THREE.Vector3, selfId: string) => { x: number; y: number; z: number }) | null;
+}
+
+type RupturePhase = "stabilize" | "divert" | "hold" | "base" | "final" | "flare" | "rollout" | "exit" | "stopped" | "dead";
+
+/**
+ * Cópia local rompida (Frente 8): corpo rígido próprio no flightModel,
+ * piloto automático NPC, dano localizado por peça. O Entry continua
+ * sendo o voo REAL (fantasma translúcido seguindo o feed); esta cópia
+ * diverge dele e nunca é teleportada de volta pelo sinal.
+ */
+interface RuptureCopy {
+  model: LiveModel;
+  label: THREE.Sprite;
+  spec: AircraftSpec; // spec da identidade, escalada
+  params: FlightParams;
+  phys: FlightState;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  quat: THREE.Quaternion;
+  massKg: number;
+  fuelFrac: number;
+  eng: number;
+  throttleCmd: number;
+  gearPos: number;
+  flapsPos: number;
+  steerAngle: number;
+  alpha: number;
+  liftN: number;
+  contact: boolean;
+  gForce: number;
+  cmdFilt: { pitch: number; roll: number; throttle: number };
+  lodAcc: number;
+  prevPos: THREE.Vector3;
+  prevQuat: THREE.Quaternion;
+  partDmg: PartDamageState;
+  holes: HolePool;
+  fxAcc: number;
+  scrapeT: number;
+  phase: RupturePhase;
+  phaseT: number; // performance.now() da entrada na fase
+  startedAt: number;
+  severity: RuptureSeverity;
+  destCtx: GroundCtx;
+  destRwy: GroundRunway;
+  destDirX: number; destDirZ: number; // sentido de pouso escolhido
+  destIdent: string;
+  holdCenter: THREE.Vector3 | null;
+  announced: Set<string>;
+  shooterWarnedAt: number;
+  stoppedAt: number;
+  /** materiais originais do fantasma p/ restaurar ao devolver ao pool */
+  ghostMats: { mesh: THREE.Mesh; mat: THREE.Material | THREE.Material[] }[];
+  /** modelo já devolvido ao pool pelo destroço (evita liberação dupla) */
+  modelReleased: boolean;
 }
 
 interface Entry {
@@ -123,6 +224,10 @@ interface Entry {
   specId: string;
   specScale: number;
   glbTried: boolean;
+  /** Frente 8: cópia rompida (null = intacta, segue só o dado real) */
+  rupture: RuptureCopy | null;
+  /** fantasma sem sinal (feed sumiu depois da ruptura): cópia continua */
+  ghostLost: boolean;
 }
 
 const MAX_MODELS = 36;
@@ -247,6 +352,17 @@ export class LiveTraffic {
   /** GLBs ativos do catálogo por spec (b737/c172/caças), p/ tráfego próximo */
   private glbRefs = new Map<string, ImportedModelRef>();
   private glbCount = 0;
+  /** Frente 8: ruptura ADS-B ligada (Opções, A/B). Desligar não
+      "des-rompe" quem já rompeu: só impede novas rupturas. */
+  ruptureOn = true;
+  /** dano localizado ligado (sincronizado pelo engine, Frente 7) */
+  localizedDamageOn = true;
+  /** checkbox de acompanhamento: simulado avariado × fantasma real */
+  followMode: FollowMode = "simulated";
+  private hooks: LiveTrafficHooks | null = null;
+  private radioQueue: { at: number; callsign: string; text: string; kind: "pilot" | "atc" }[] = [];
+  private peaceHitRadioAt = 0;
+  private lastEnv: LiveEnv | null = null;
 
   constructor(
     private scene: THREE.Scene,
@@ -257,8 +373,10 @@ export class LiveTraffic {
     private lat: number,
     private lon: number,
     private onEvent: (text: string) => void,
-    private layout?: Layout
+    private layout?: Layout,
+    hooks?: LiveTrafficHooks
   ) {
+    this.hooks = hooks ?? null;
     // Contexto de solo de TODOS os aeroportos do catálogo no raio das pistas
     // procedurais — pouso em vizinho (ex.: Congonhas visto de Guarulhos)
     // também freia, sai da pista e taxia até o pátio daquele aeroporto.
@@ -270,7 +388,7 @@ export class LiveTraffic {
       const runways: GroundRunway[] = ap.runways.map((r) => {
         const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
         const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
-        return { cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC, len: Math.max(lenC, r.lengthM), wid: r.widthM };
+        return { cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC, len: Math.max(lenC, r.lengthM), wid: r.widthM, leId: r.le.ident, heId: r.he.ident };
       });
       const act = ap.runways.findIndex((r) => r.le.ident === ap.active || r.he.ident === ap.active);
       const ar = runways[Math.max(0, act)];
@@ -288,7 +406,7 @@ export class LiveTraffic {
         ctx.level = 0;
         ctx.apronX = layout.apron.x; ctx.apronZ = layout.apron.z;
         ctx.outX = layout.out.x; ctx.outZ = layout.out.z;
-        ctx.runways = layout.runways.map((r) => ({ cx: r.cx, cz: r.cz, ux: r.ux, uz: r.uz, len: r.len, wid: r.wid }));
+        ctx.runways = layout.runways.map((r) => ({ cx: r.cx, cz: r.cz, ux: r.ux, uz: r.uz, len: r.len, wid: r.wid, leId: r.leId, heId: r.heId }));
       }
       this.groundCtxs.push(ctx);
     }
@@ -329,7 +447,7 @@ export class LiveTraffic {
    * Qualquer falha mantém o procedural.
    */
   private maybeUpgradeGlb(e: Entry) {
-    if (e.glbTried || e.model.imported || this.disposed) return;
+    if (e.glbTried || e.model.imported || this.disposed || e.rupture) return; // fantasma não troca de visual
     if (HELI_TYPES.test(e.data.type || "")) return; // sem GLB de helicóptero no catálogo
     const ref = this.glbRefs.get(e.specId);
     if (!ref || this.glbCount >= 8) return;
@@ -366,7 +484,11 @@ export class LiveTraffic {
   toggle(): boolean {
     this.enabled = !this.enabled;
     for (const e of this.entries.values()) {
-      e.model.group.visible = this.enabled;
+      e.model.group.visible = this.enabled && !e.ghostLost;
+      if (e.rupture) {
+        e.rupture.model.group.visible = this.enabled;
+        e.rupture.label.visible = false;
+      }
       e.label.visible = false;
     }
     if (this.enabled) { this.failStreak = 0; void this.poll(); }
@@ -472,7 +594,37 @@ export class LiveTraffic {
     };
   }
 
+  /** devolve um modelo ao pool (ou descarta o GLB), sem furos presos */
+  private releaseModel(model: LiveModel, poolKey: string, holes?: HolePool) {
+    this.scene.remove(model.group);
+    if (holes) {
+      clearHoles(holes);
+      for (const m of holes.meshes) m.parent?.remove(m);
+    }
+    if (model.imported) {
+      model.imported.dispose();
+      this.glbCount = Math.max(0, this.glbCount - 1);
+    } else {
+      const arr = this.pool.get(poolKey) ?? [];
+      if (arr.length < 10) arr.push(model);
+      this.pool.set(poolKey, arr);
+    }
+  }
+
   private release(e: Entry) {
+    // fantasma: restaura os materiais originais antes de devolver ao
+    // pool (senão o próximo tráfego nasce translúcido)
+    if (e.rupture) {
+      for (const { mesh, mat } of e.rupture.ghostMats) mesh.material = mat;
+      this.scene.remove(e.rupture.label);
+      if (!e.rupture.modelReleased) {
+        e.rupture.modelReleased = true;
+        // destroço ainda caindo: cancela sem explosão e devolve o modelo
+        if (e.rupture.phase === "dead") this.fx.cancelWreck(e.rupture.model.group);
+        this.releaseModel(e.rupture.model, e.poolKey, e.rupture.holes);
+      }
+      e.rupture = null;
+    }
     this.scene.remove(e.model.group);
     this.scene.remove(e.label);
     this.registry.remove(e.dmg);
@@ -485,6 +637,377 @@ export class LiveTraffic {
       this.pool.set(e.poolKey, arr);
     }
     this.entries.delete(e.hex);
+  }
+
+  /**
+   * Fim do sinal/sequência do voo REAL. Intacta: some como sempre.
+   * Rompida: só o fantasma some — a cópia local continua voando pela
+   * física até pousar/cair (o sinal voltar reacende o fantasma onde o
+   * avião real estiver, sem tocar na cópia).
+   */
+  private releaseOrGhostLost(e: Entry) {
+    if (e.rupture && e.rupture.phase !== "dead") {
+      if (!e.ghostLost) {
+        e.ghostLost = true;
+        e.model.group.visible = false;
+        e.label.visible = false;
+        this.onEvent(`👻 Sinal real de ${this.callsignOf(e)} perdido — o fantasma some, mas a cópia avariada continua voando pela física local.`);
+      }
+      return;
+    }
+    this.release(e);
+  }
+
+  private callsignOf(e: Entry): string {
+    return e.data.flight || e.data.reg || e.hex.toUpperCase();
+  }
+
+  /** Liga/desliga novas rupturas (Opções, A/B). Quem já rompeu segue. */
+  setRuptureOn(on: boolean) { this.ruptureOn = on; }
+
+  /** Checkbox de acompanhamento: simulado avariado × fantasma real. */
+  setFollowMode(mode: FollowMode) { this.followMode = mode; }
+
+  /** Resumo p/ Opções: cópias rompidas vivas e a pior delas. */
+  ruptureLabel(): string {
+    const ruptured = [...this.entries.values()].filter((e) => e.rupture && e.rupture.phase !== "dead");
+    if (!ruptured.length) return "nenhuma cópia rompida agora";
+    const worst = ruptured[0];
+    return `${ruptured.length} rompida(s): ${this.callsignOf(worst)} → ${worst.rupture!.destCtx.icao} pista ${worst.rupture!.destIdent} (${damageSummary(worst.rupture!.partDmg)})`;
+  }
+
+  private queueRadioLines(lines: { who: "pilot" | "atc"; callsign: string; text: string; delayMs: number }[]) {
+    const now = performance.now();
+    for (const l of lines) {
+      this.radioQueue.push({ at: now + l.delayMs, callsign: l.callsign, text: l.text, kind: l.who });
+    }
+  }
+
+  /**
+   * Acerto em aeronave ADS-B. Em paz: protegida — hp restaurado, sem
+   * ruptura, torre cobra quem atirou. Em guerra com a ruptura ligada:
+   * o primeiro acerto ROMPE (cópia local assume a física); os seguintes
+   * agravam a cópia pela peça atingida. Desligada: clássico (hp).
+   */
+  private onAdsbHit(e: Entry, amount: number, at: THREE.Vector3, w: string, part?: VolumePart) {
+    if (e.rupture) { this.applyRuptureHit(e, amount, at, part); return; }
+    const dec = ruptureDecision({
+      enabled: this.ruptureOn,
+      warDeclared: this.hooks?.isWarDeclared() ?? false,
+      alreadyRuptured: false, amount,
+    });
+    if (dec.reason === "paz") {
+      e.dmg.hp = e.dmg.maxHp; // tráfego real protegido em paz
+      this.fx.puff(at, [0.7, 0.75, 0.8], 0.5, 1.5, 5, 2);
+      const now = performance.now();
+      if (this.hooks && now - this.peaceHitRadioAt > 12000) {
+        this.peaceHitRadioAt = now;
+        this.hooks.onRadio(
+          `TORRE ${(this.activeIcao || "LOCAL")}`,
+          `${this.hooks.playerCallsign()}, cessar fogo! ${this.callsignOf(e)} é tráfego civil real identificado e estamos em paz. Afaste-se.`,
+          "atc",
+        );
+      }
+      return;
+    }
+    if (!dec.rupture) {
+      this.fx.puff(at, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+      return;
+    }
+    this.startRupture(e, amount, at, part, w);
+    // o primeiro acerto rompe, não apaga: a cadeia física decide o fim
+    e.dmg.hp = Math.max(e.dmg.hp, e.dmg.maxHp * 0.3);
+    e.dmg.alive = true;
+  }
+
+  /** escolhe alternativa + sentido de pouso (vento de proa + alinhamento) */
+  private chooseDest(e: Entry, spec: AircraftSpec, pos: THREE.Vector3, partDmg: PartDamageState) {
+    const headingVec = new THREE.Vector3(Math.sin(e.trackRad), 0, -Math.cos(e.trackRad));
+    const wind = new THREE.Vector3();
+    this.lastEnv?.windAt(Math.max(0, pos.y - groundHeight(pos.x, pos.z)), wind);
+    type Cand = {
+      icao: string; ident: string; distM: number; runwayLenM: number; levelY: number;
+      ctx: GroundCtx; rwy: GroundRunway; dirX: number; dirZ: number;
+    };
+    const cands: Cand[] = [];
+    for (const ctx of this.groundCtxs) {
+      for (const rwy of ctx.runways) {
+        let bestDir = 1, bestScore = -Infinity;
+        for (const sign of [1, -1]) {
+          const dx = rwy.ux * sign, dz = rwy.uz * sign;
+          // pouso contra o vento (wind = p/ onde o ar vai) e sem curva
+          // de 180° desnecessária quando o vento é fraco
+          const score = -(dx * wind.x + dz * wind.z) * 1.6
+            + (dx * headingVec.x + dz * headingVec.z) * 2.2;
+          if (score > bestScore) { bestScore = score; bestDir = sign; }
+        }
+        const dirX = rwy.ux * bestDir, dirZ = rwy.uz * bestDir;
+        const thrX = rwy.cx - dirX * (rwy.len / 2), thrZ = rwy.cz - dirZ * (rwy.len / 2);
+        cands.push({
+          icao: ctx.icao, ident: bestDir > 0 ? rwy.leId : rwy.heId,
+          distM: Math.hypot(pos.x - thrX, pos.z - thrZ),
+          runwayLenM: rwy.len, levelY: ctx.level, ctx, rwy, dirX, dirZ,
+        });
+      }
+    }
+    if (!cands.length) {
+      const ctx: GroundCtx = {
+        icao: "LOCAL", level: 0,
+        runways: [{ cx: 0, cz: 0, ux: 0, uz: -1, len: 3000, wid: 45, leId: "36", heId: "18" }],
+        apronX: 300, apronZ: 0, outX: 1, outZ: 0,
+      };
+      cands.push({
+        icao: "LOCAL", ident: "36", distM: Math.hypot(pos.x, pos.z),
+        runwayLenM: 3000, levelY: 0, ctx, rwy: ctx.runways[0], dirX: 0, dirZ: -1,
+      });
+    }
+    const engineDead = partDmg.health.engine < 0.22;
+    const choice = chooseDiversion(cands, {
+      minRunwayM: minRunwayM(spec),
+      glideReachM: engineDead
+        ? glideReachM(Math.max(0, pos.y - cands[0].levelY), spec)
+        : null,
+    })!;
+    return choice.cand;
+  }
+
+  /**
+   * A RUPTURA: nasce a cópia local na pose/velocidade do dado real
+   * daquele instante, o modelo real vira fantasma translúcido e segue
+   * o feed, e a cópia passa a voar pela física com o dano localizado
+   * do acerto. Mayday no rádio, torre libera a pista da alternativa,
+   * tráfego do circuito abre caminho, atirador é cobrado.
+   */
+  private startRupture(e: Entry, amount: number, at: THREE.Vector3, part: VolumePart | undefined, _w: string) {
+    const cs = this.callsignOf(e);
+    const baseSpec = byId(e.specId);
+    const spec = scaledSpecFields(baseSpec, e.specScale);
+    const model = this.acquire(e.poolKey, baseSpec, e.specScale, cs);
+    const label = makeLabel(`${cs} ⚠`, "#f87171", "SIMULADO AVARIADO");
+    label.position.y = model.span * 0.28 + 5;
+    model.group.add(label);
+    const pos = e.pos.clone();
+    const quat = e.model.group.quaternion.clone();
+    model.group.position.copy(pos);
+    model.group.quaternion.copy(quat);
+    model.group.visible = this.enabled;
+    this.scene.add(model.group);
+
+    // fantasma: modelo real translúcido (materiais clonados, originais
+    // guardados p/ restaurar ao devolver ao pool) + rótulo próprio
+    const ghostMats: RuptureCopy["ghostMats"] = [];
+    e.model.group.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      ghostMats.push({ mesh, mat: mesh.material });
+      const clone = (m: THREE.Material) => {
+        const c = m.clone();
+        c.transparent = true;
+        c.opacity = 0.3;
+        c.depthWrite = false;
+        return c;
+      };
+      mesh.material = Array.isArray(mesh.material) ? mesh.material.map(clone) : clone(mesh.material);
+      mesh.castShadow = false;
+    });
+    e.model.group.remove(e.label);
+    e.label = makeLabel(cs, "#7dd3fc", "FANTASMA — voo real");
+    e.label.position.y = e.model.span * 0.28 + 5;
+    e.model.group.add(e.label);
+
+    const partDmg = createPartDamage();
+    // combustível real desconhecido: 62% é a hipótese declarada da cópia
+    const fuelFrac = 0.62;
+    const ev = this.localizedDamageOn
+      ? applyLocalizedHit(partDmg, { part, dmg: amount, maxHp: e.dmg.maxHp, fuelFrac })
+      : null;
+    const severity = ruptureSeverity(partDmg);
+    const dest = this.chooseDest(e, spec, pos, partDmg);
+    const agl = pos.y - groundHeight(pos.x, pos.z);
+    const onGround = e.data.onGround || agl < spec.gearHeight + 2;
+    const vel = new THREE.Vector3(e.vel.x, onGround ? 0 : e.vsMs, e.vel.z);
+    const rupture: RuptureCopy = {
+      model, label, spec, params: deriveParams(spec),
+      phys: {
+        pos: { x: pos.x, y: pos.y, z: pos.z },
+        vel: { x: vel.x, y: vel.y, z: vel.z },
+        quat: { x: quat.x, y: quat.y, z: quat.z, w: quat.w },
+        omega: { x: 0, y: 0, z: 0 }, trim: -0.06,
+      },
+      pos, vel, quat,
+      massKg: computeMassKg(spec, fuelFrac, { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0 }).totalKg,
+      fuelFrac,
+      eng: onGround ? 0.25 : 0.62, throttleCmd: onGround ? 0.25 : 0.62,
+      gearPos: onGround || agl < 320 ? 1 : 0,
+      flapsPos: agl < 700 ? 0.5 : 0,
+      steerAngle: 0, alpha: 0, liftN: 0, contact: onGround, gForce: 1,
+      cmdFilt: { pitch: 0, roll: 0, throttle: onGround ? 0.25 : 0.62 },
+      lodAcc: 0, prevPos: pos.clone(), prevQuat: quat.clone(),
+      partDmg, holes: makeHolePool(), fxAcc: 0, scrapeT: 0,
+      phase: onGround ? "stopped" : "stabilize",
+      phaseT: performance.now(), startedAt: performance.now(),
+      severity,
+      destCtx: dest.ctx, destRwy: dest.rwy,
+      destDirX: dest.dirX, destDirZ: dest.dirZ, destIdent: dest.ident,
+      holdCenter: null, announced: new Set(), shooterWarnedAt: performance.now(),
+      stoppedAt: onGround ? performance.now() : 0, ghostMats, modelReleased: false,
+    };
+    e.rupture = rupture;
+    if (onGround) e.dmg.alive = false; // atingida no solo: para ali, não taxia p/ a alternativa
+    // furo onde pegou, preso à cópia
+    const local = model.group.worldToLocal(at.clone());
+    const nrm = local.clone(); nrm.z *= 0.3;
+    attachHole(rupture.holes, model.group, local,
+      nrm.lengthSq() > 0.01 ? nrm : new THREE.Vector3(0, 1, 0),
+      Math.min(2.2, 0.45 + amount / 26));
+    for (const det of ev?.detached ?? []) this.detachRupturePart(e, det);
+    // o registro de dano passa a ser da cópia (fantasma não é alvo)
+    e.dmg.center.copy(pos);
+    e.dmg.poseQuat = model.group.quaternion;
+    e.dmg.name = `${cs} (SIMULADO AVARIADO)`;
+    e.dmg.vel = vel.clone();
+
+    const firePart = (Object.keys(partDmg.fire) as HealthPartId[]).find((id) => partDmg.fire[id] > 0.05);
+    const damageLabel = firePart
+      ? `fogo no ${HEALTH_LABEL[firePart]}`
+      : `${HEALTH_LABEL[ev?.main ?? "fuselage"]} avariado`;
+    const thrX = dest.rwy.cx - dest.dirX * (dest.rwy.len / 2);
+    const thrZ = dest.rwy.cz - dest.dirZ * (dest.rwy.len / 2);
+    const headingDeg = (Math.atan2(thrX - pos.x, -(thrZ - pos.z)) * 180) / Math.PI;
+    if (this.hooks) {
+      this.queueRadioLines(ruptureRadioScript({
+        callsign: cs,
+        towerName: dest.ctx.icao === this.activeIcao ? this.hooks.towerName() : dest.ctx.icao,
+        destIcao: dest.ctx.icao, ident: dest.ident,
+        damageLabel, severity,
+        shooterCallsign: this.hooks.playerCallsign(),
+        headingDeg,
+      }));
+      this.hooks.onEmergencyYield(dest.ctx.icao, cs);
+    }
+    this.onEvent(
+      `⚠ RUPTURA ADS-B: ${cs} foi atingido e a cópia local assumiu a física (${damageSummary(partDmg)}), ` +
+      `divergindo do voo real. O avião de verdade segue como fantasma translúcido; ` +
+      `ao acompanhar, o checkbox alterna entre simulado avariado e fantasma. Alternativa: ${dest.ctx.icao} pista ${dest.ident}.`,
+    );
+  }
+
+  private detachRupturePart(e: Entry, det: import("./damageModel").PartId) {
+    const r = e.rupture;
+    if (!r) return;
+    this.fx.breakBurst(r.pos.clone(), r.spec.span, r.vel);
+    this.fx.dropWreck({
+      obj: null, pos: r.pos.clone(),
+      vel: r.vel.clone().multiplyScalar(0.9).add(new THREE.Vector3(det.endsWith("L") ? -5 : det.endsWith("R") ? 5 : 0, 2, 3).applyQuaternion(r.quat)),
+      quat: r.quat.clone(), span: r.spec.span * 0.24, quiet: true,
+    });
+    this.hooks?.onRadio(this.callsignOf(e),
+      `${this.callsignOf(e)}: perdi o ${PART_LABEL[det]}!`, "pilot");
+  }
+
+  /** acertos seguintes: agravam a cópia pela peça, nunca o fantasma */
+  private applyRuptureHit(e: Entry, amount: number, at: THREE.Vector3, part?: VolumePart) {
+    const r = e.rupture;
+    if (!r || r.phase === "dead" || r.phase === "stopped") return;
+    if (!this.localizedDamageOn) {
+      this.fx.puff(r.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+      return;
+    }
+    const engineWasOk = r.partDmg.health.engine >= 0.22;
+    const ev = applyLocalizedHit(r.partDmg, { part, dmg: amount, maxHp: e.dmg.maxHp, fuelFrac: r.fuelFrac });
+    const local = r.model.group.worldToLocal(at.clone());
+    const nrm = local.clone(); nrm.z *= 0.3;
+    attachHole(r.holes, r.model.group, local,
+      nrm.lengthSq() > 0.01 ? nrm : new THREE.Vector3(0, 1, 0),
+      Math.min(2.2, 0.45 + amount / 26));
+    for (const det of ev.detached) this.detachRupturePart(e, det);
+    for (const crit of ev.becameCritical) {
+      this.hooks?.onRadio(this.callsignOf(e),
+        `${this.callsignOf(e)}: ${HEALTH_LABEL[crit]} crítico!`, "pilot");
+    }
+    for (const ig of ev.ignited) {
+      this.hooks?.onRadio(this.callsignOf(e),
+        `MAYDAY, MAYDAY — ${this.callsignOf(e)} com fogo no ${HEALTH_LABEL[ig]}!`, "pilot");
+    }
+    r.severity = ruptureSeverity(r.partDmg);
+    // motor morreu agora: reavalia a alternativa pelo alcance de planeio
+    if (engineWasOk && r.partDmg.health.engine < 0.22 && r.phase !== "final" && r.phase !== "flare") {
+      const dest = this.chooseDest(e, r.spec, r.pos, r.partDmg);
+      if (dest.ctx.icao !== r.destCtx.icao || dest.ident !== r.destIdent) {
+        r.destCtx = dest.ctx; r.destRwy = dest.rwy;
+        r.destDirX = dest.dirX; r.destDirZ = dest.dirZ; r.destIdent = dest.ident;
+        r.phase = "divert"; r.phaseT = performance.now(); r.holdCenter = null;
+        this.hooks?.onRadio(`TORRE ${dest.ctx.icao}`,
+          `${this.callsignOf(e)}, sem motor a alternativa passa a ser ${dest.ctx.icao} pista ${dest.ident}, liberada. Planeie direto.`, "atc");
+        this.hooks?.onEmergencyYield(dest.ctx.icao, this.callsignOf(e));
+      }
+    }
+    // consequência p/ quem continua atirando na emergência
+    const now = performance.now();
+    if (this.hooks && now - r.shooterWarnedAt > 20000) {
+      r.shooterWarnedAt = now;
+      this.hooks.onRadio(`TORRE ${r.destCtx.icao}`,
+        `${this.hooks.playerCallsign()}, você está atirando numa aeronave em emergência declarada. Cessar fogo — última advertência.`, "atc");
+    }
+  }
+
+  /**
+   * Fim da cópia rompida: hp zerado/fire chain/impacto. Explosão só se
+   * a cadeia física completou (tanque em fogo) ou no impacto final
+   * velocidade × combustível — tiro que zera hp despedaça sem bola de
+   * fogo, igual ao NPC. O fantasma real continua (ou some com o sinal).
+   */
+  private destroyRupture(e: Entry, at: THREE.Vector3, explode: boolean) {
+    const r = e.rupture;
+    if (!r || r.phase === "dead") return;
+    r.phase = "dead";
+    e.dmg.alive = false;
+    e.dmg.hp = 0;
+    const fuelKg = r.spec.fuelKg * r.fuelFrac;
+    const spd = r.vel.length();
+    if (explode) {
+      this.fx.explosion(at, Math.max(12, explosionSize(r.spec.span, fuelKg, Math.max(38, spd)) * 0.55));
+    }
+    this.fx.breakBurst(r.pos.clone(), r.spec.span * 1.2, r.vel);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(r.quat);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(r.quat);
+    for (const sep of [
+      right.clone().multiplyScalar(-8).addScaledVector(up, 3),
+      right.clone().multiplyScalar(8).addScaledVector(up, 3),
+      up.clone().multiplyScalar(6),
+      right.clone().multiplyScalar(-10),
+      right.clone().multiplyScalar(10),
+    ]) {
+      this.fx.dropWreck({
+        obj: null, pos: r.pos.clone(),
+        vel: r.vel.clone().multiplyScalar(0.88).add(sep),
+        quat: r.quat.clone(), span: r.spec.span * 0.24, quiet: true,
+      });
+    }
+    r.label.visible = false;
+    this.hooks?.onRadio(`TORRE ${r.destCtx.icao}`,
+      `${this.callsignOf(e)}, torre chamando... ${this.callsignOf(e)}, responda. Atenção tráfego: perdemos contato com a emergência.`, "atc");
+    this.onEvent(`💥 A cópia avariada de ${this.callsignOf(e)} se perdeu (${damageSummary(r.partDmg)}). O voo real segue no fantasma translúcido.`);
+    const model = r.model, holes = r.holes, label = r.label;
+    this.fx.dropWreck({
+      obj: model.group, pos: r.pos.clone(), vel: r.vel.clone(),
+      quat: r.quat.clone(), span: r.spec.span,
+      impactBlast: (speed) => speed >= explosionThreshold(fuelKg, "nose")
+        ? explosionSize(r.spec.span, fuelKg, speed) : 0,
+      fire: fireIntensity(fuelKg, 55),
+      onImpact: (hit, _gy, _water, speed) => {
+        if (speed >= explosionThreshold(fuelKg, "nose")) {
+          this.registry.explode(hit, Math.max(30, explosionSize(r.spec.span, fuelKg, speed) * 0.9), 140, "blast", false, performance.now());
+        }
+      },
+      onDone: () => {
+        if (r.modelReleased) return;
+        r.modelReleased = true;
+        this.scene.remove(label);
+        this.releaseModel(model, e.poolKey, holes);
+        if (this.entries.get(e.hex) === e && e.ghostLost) this.release(e);
+      },
+    });
   }
 
   private ingest(list: AdsbAircraft[]) {
@@ -505,7 +1028,7 @@ export class LiveTraffic {
           let far: Entry | null = null;
           let fd = 0;
           for (const x of this.entries.values()) {
-            if (x.hex === this.followHex) continue;
+            if (x.hex === this.followHex || x.rupture) continue; // cópia rompida nunca é despejada
             const d = x.pos.distanceToSquared(this.playerPos);
             if (d > fd) { fd = d; far = x; }
           }
@@ -532,6 +1055,7 @@ export class LiveTraffic {
           center: pos.clone(), radius: Math.max(6, model.span * 0.42), hp: 160, points: -500, heat: 0.8, respawnMs: 0,
           volumes, poseQuat: model.group.quaternion,
           boundingRadius: boundingRadius(volumes), massKg: spec.mass * scale ** 3,
+          hpScaleForHit: (part) => (this.localizedDamageOn ? hpScaleForVolume(part) : 1),
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
@@ -539,8 +1063,31 @@ export class LiveTraffic {
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
           wasAirborne: !a.onGround, gndCtx: null, gndRwy: null,
           specId: identity.proceduralSpec, specScale: scale, glbTried: false,
+          rupture: null, ghostLost: false,
         };
-        dmg.onDestroyed = (_w, at) => {
+        dmg.onHit = (amount, at, w, part) => { const ent = this.entries.get(a.hex); if (ent) this.onAdsbHit(ent, amount, at, w, part); };
+        dmg.onDestroyed = (w, at) => {
+          // Frente 8: hp zerado no primeiro acerto letal ainda rompe —
+          // a cópia assume a física e a cadeia (fogo/impacto) decide,
+          // em vez de o tráfego real simplesmente explodir e sumir.
+          const entR = this.entries.get(a.hex);
+          if (entR && !entR.rupture) {
+            const dec = ruptureDecision({
+              enabled: this.ruptureOn,
+              warDeclared: this.hooks?.isWarDeclared() ?? false,
+              alreadyRuptured: false, amount: 1,
+            });
+            if (dec.rupture) {
+              entR.dmg.alive = true;
+              entR.dmg.hp = entR.dmg.maxHp * 0.3;
+              this.startRupture(entR, entR.dmg.maxHp * 0.55, at, entR.dmg.lastHitPart, w);
+              return;
+            }
+          }
+          if (entR?.rupture) {
+            this.destroyRupture(entR, at, !this.localizedDamageOn || entR.rupture.partDmg.exploded);
+            return;
+          }
           this.downed.add(a.hex);
           const ent0 = this.entries.get(a.hex);
           // combustível da spec resolvida (qualquer aeronave): explosão
@@ -601,6 +1148,18 @@ export class LiveTraffic {
         this.entries.set(a.hex, e);
         this.maybeUpgradeGlb(e);
       } else {
+        if (e.ghostLost) {
+          // sinal real voltou: o fantasma reacende onde o avião de
+          // verdade está — a cópia rompida NÃO é teleportada p/ ele
+          e.ghostLost = false;
+          e.phase = "live"; e.phaseT = now;
+          e.pos.set(w.x, altY + (a.onGround ? e.model.gearH : 0), w.z);
+          e.target.copy(e.pos);
+          e.vel.copy(vel); e.velT.copy(vel);
+          e.trackRad = trackRad; e.trackT = trackRad;
+          e.model.group.visible = this.enabled;
+          this.onEvent(`👻 Sinal real de ${this.callsignOf(e)} de volta — fantasma reacendido na posição verdadeira; a cópia avariada segue divergindo.`);
+        }
         // Idade REAL do fix: o adsb.fi mantém a aeronave na lista com a
         // posição velha (seen_pos crescendo) durante pouso/taxi. Antes
         // lastFix=now a cada poll, então o gatilho de "feed sumiu" (>8 s)
@@ -674,7 +1233,7 @@ export class LiveTraffic {
     const feedDown = this.status !== "live";
     for (const e of [...this.entries.values()]) {
       if (!seen.has(e.hex) && e.phase === "live"
-        && now - e.lastFix > extrapolateLimitMs(e.data.onGround, feedDown)) this.release(e);
+        && now - e.lastFix > extrapolateLimitMs(e.data.onGround, feedDown)) this.releaseOrGhostLost(e);
     }
   }
 
@@ -756,11 +1315,447 @@ export class LiveTraffic {
     ];
   }
 
-  update(dt: number, now: number, playerPos: THREE.Vector3, labelsOn: boolean, followHex: string | null = null) {
+  /** posição mundial aproximada de uma peça da cópia (emissão visual) */
+  private rupturePartPos(r: RuptureCopy, id: HealthPartId): THREE.Vector3 {
+    const s = r.spec;
+    const local =
+      id === "wingL" || id === "flapL" ? new THREE.Vector3(-s.span * 0.3, 0, s.length * 0.05)
+      : id === "wingR" || id === "flapR" ? new THREE.Vector3(s.span * 0.3, 0, s.length * 0.05)
+      : id === "elevator" ? new THREE.Vector3(0, 0, s.length * 0.42)
+      : id === "rudder" ? new THREE.Vector3(0, s.length * 0.13, s.length * 0.42)
+      : id === "engine" ? new THREE.Vector3(0, 0, s.propeller ? -s.length * 0.42 : s.length * 0.3)
+      : id === "canopy" ? new THREE.Vector3(0, s.cockpit[0] * 0.8, s.cockpit[1])
+      : id === "gear" ? new THREE.Vector3(0, -s.gearHeight * 0.7, s.length * 0.05)
+      : new THREE.Vector3(0, -s.length * 0.02, s.length * 0.08);
+    return local.applyQuaternion(r.quat).add(r.pos);
+  }
+
+  /** passo contínuo do dano da cópia: vazamento drena, fogo espalha,
+      estrutura cede sob G — igual ao NPC (Frente 7), visual conta */
+  private stepRuptureDamage(e: Entry, dt: number) {
+    const r = e.rupture;
+    if (!r || !this.localizedDamageOn || r.phase === "dead") return;
+    const ev = stepPartDamage(r.partDmg, dt, {
+      fuelFrac: r.fuelFrac, gForce: r.gForce, gLimit: r.spec.gLimit,
+      airspeed: r.vel.length(),
+    });
+    r.fuelFrac = Math.max(0, r.fuelFrac - ev.fuelLeakFrac);
+    if (ev.hpDrainFrac > 0) {
+      e.dmg.hp -= ev.hpDrainFrac * e.dmg.maxHp;
+      if (e.dmg.hp <= 0) { this.destroyRupture(e, r.pos.clone(), r.partDmg.exploded); return; }
+    }
+    for (const det of ev.detached) this.detachRupturePart(e, det);
+    for (const sp of ev.spreadTo) {
+      this.hooks?.onRadio(this.callsignOf(e),
+        `MAYDAY — ${this.callsignOf(e)}: fogo se espalhando p/ o ${HEALTH_LABEL[sp]}!`, "pilot");
+    }
+    if (ev.exploded) { this.destroyRupture(e, r.pos.clone(), true); return; }
+    r.severity = ruptureSeverity(r.partDmg);
+    r.fxAcc += dt;
+    if (r.fxAcc < 0.08) return;
+    const step = r.fxAcc;
+    r.fxAcc = 0;
+    const back = new THREE.Vector3(0, 0, 1).applyQuaternion(r.quat);
+    const trail = back.multiplyScalar(Math.min(60, r.vel.length() * 0.35)).add(new THREE.Vector3(0, -2, 0));
+    if (ev.leakRate > 0) {
+      const at = this.rupturePartPos(r, "tank");
+      const n = Math.max(1, Math.round(step * 90 * Math.min(1, ev.leakRate / 0.002)));
+      for (let i = 0; i < n; i++) {
+        this.fx.puff(at, [0.75, 0.78, 0.8], 0.34, 0.5, 3.2, 1.6, trail.clone().multiplyScalar(0.55));
+      }
+    }
+    const engH = r.partDmg.health.engine;
+    if (engH < 0.72 && r.fuelFrac > 0) {
+      const at = this.rupturePartPos(r, "engine");
+      this.fx.puff(at, [0.1, 0.1, 0.1], 0.25 + (0.72 - engH) * 0.8, 0.7, 4.5, 2.2, trail.clone().multiplyScalar(0.7));
+    }
+    for (const id of Object.keys(r.partDmg.fire) as HealthPartId[]) {
+      const f = r.partDmg.fire[id];
+      if (f <= 0.03) continue;
+      const at = this.rupturePartPos(r, id);
+      this.fx.flame(at, r.spec.span * 0.05 * (0.4 + f));
+      this.fx.puff(at, [0.07, 0.07, 0.07], 0.55 * f, 1.2, 7, 3, trail.clone().multiplyScalar(0.8));
+    }
+  }
+
+  private ruptureVisual(e: Entry, dt: number, now: number, labelsOn: boolean, dispPos: THREE.Vector3, dispQuat: THREE.Quaternion) {
+    const r = e.rupture;
+    if (!r) return;
+    const dist = r.pos.distanceTo(this.playerPos);
+    const vis = this.enabled && (dist < RENDER_DIST || e.hex === this.followHex);
+    r.model.group.visible = vis && r.phase !== "dead";
+    r.model.group.position.copy(dispPos);
+    r.model.group.quaternion.copy(dispQuat);
+    r.model.gear.visible = r.spec.fixedGear || r.gearPos > 0.05;
+    if (r.model.prop) r.model.prop.rotation.z += dt * (4 + r.eng * 55);
+    if (r.model.rotor) r.model.rotor.rotation.y += dt * (4 + r.eng * 26);
+    if (r.model.tailRotor) r.model.tailRotor.rotation.x += dt * (8 + r.eng * 50);
+    for (const st of r.model.strobes) st.visible = r.phase !== "stopped" && now % 1200 < 70;
+    for (const b of r.model.beacons) b.visible = r.phase !== "stopped" && now % 1000 < 120;
+    r.label.visible = vis && labelsOn && dist < LABEL_DIST;
+    if (r.phase !== "dead" && r.phase !== "stopped") {
+      e.dmg.center.copy(r.pos);
+      e.dmg.vel = e.dmg.vel ?? new THREE.Vector3();
+      e.dmg.vel.copy(r.vel);
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(r.quat);
+      e.dmg.rotY = -Math.atan2(fwd.x, -fwd.z);
+      e.dmg.alive = vis;
+    }
+  }
+
+  /**
+   * A cópia rompida voando: MESMO flightModel do jogador + piloto
+   * automático NPC (Frente 6), ambiente igual (vento por altitude,
+   * densidade, grip, esteira amostrada), dano localizado interpolando
+   * a aerodinâmica (Frente 7). Estabiliza, desvia p/ a alternativa,
+   * espera descendo se estiver alto demais p/ a distância, intercepta
+   * a final, pousa, sai da pista e para no pátio — ou a física acaba
+   * antes (motor/tanque/fogo conforme o dano). LOD igual ao NPC.
+   */
+  private updateRupture(e: Entry, dt: number, now: number, env: LiveEnv, labelsOn: boolean) {
+    const r = e.rupture;
+    if (!r || r.phase === "dead") return;
+    if (r.phase === "stopped") {
+      this.ruptureVisual(e, dt, now, labelsOn, r.pos, r.quat);
+      if (e.ghostLost && now - r.stoppedAt > 90000) this.release(e);
+      return;
+    }
+    this.stepRuptureDamage(e, dt);
+    if ((r.phase as RupturePhase) === "dead") return;
+
+    const spec = r.spec;
+    const gy = groundHeight(r.pos.x, r.pos.z);
+    const agl = r.pos.y - gy;
+    const gs = Math.hypot(r.vel.x, r.vel.z);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(r.quat);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(r.quat);
+    const heading = Math.atan2(fwd.x, -fwd.z);
+    const dir = { x: r.destDirX, z: r.destDirZ };
+    const thr = {
+      x: r.destRwy.cx - dir.x * (r.destRwy.len / 2),
+      z: r.destRwy.cz - dir.z * (r.destRwy.len / 2),
+    };
+    const touch = { x: thr.x + dir.x * 300, z: thr.z + dir.z * 300 };
+    const fixDist = clamp(spec.span * 200, 6000, 13000);
+    const fix = { x: thr.x - dir.x * fixDist, z: thr.z - dir.z * fixDist };
+    const relThr = { x: r.pos.x - thr.x, z: r.pos.z - thr.z };
+    const along = relThr.x * dir.x + relThr.z * dir.z;
+    const lateral = relThr.x * -dir.z + relThr.z * dir.x;
+    const distThr = Math.hypot(relThr.x, relThr.z);
+    const distFix = Math.hypot(r.pos.x - fix.x, r.pos.z - fix.z);
+    const turnR = Math.max(500, (gs * gs) / (9.81 * Math.tan(0.44)));
+    const maxDescent = r.partDmg.health.engine < 0.22 ? 6
+      : r.severity === "critica" ? 16 : r.severity === "emergencia" ? 12 : 8;
+    const profileY = divertTargetAltY({
+      levelY: r.destCtx.level, distToThrM: distThr, currentY: r.pos.y, severity: r.severity,
+    });
+    const setPhase = (ph: RupturePhase) => { r.phase = ph; r.phaseT = now; };
+
+    // ---- transições do plano de emergência
+    if (r.phase === "stabilize") {
+      if (now - r.phaseT > (r.severity === "critica" ? 2500 : 5500)) {
+        setPhase("divert");
+        if (!r.announced.has("stabilized")) {
+          r.announced.add("stabilized");
+          this.hooks?.onRadio(this.callsignOf(e),
+            r.severity === "leve"
+              ? `${this.callsignOf(e)}: aeronave estabilizada, seguindo p/ ${r.destCtx.icao} pista ${r.destIdent}.`
+              : `${this.callsignOf(e)}: tentando manter controle, rumo a ${r.destCtx.icao} pista ${r.destIdent}.`,
+            "pilot");
+        }
+      }
+    } else if (r.phase === "divert") {
+      const excess = r.pos.y - profileY;
+      const descentNeedDist = (excess / maxDescent) * Math.max(gs, 60);
+      if (excess > 650 && distFix < descentNeedDist * 0.75 && r.partDmg.health.engine >= 0.22) {
+        // alto demais p/ a distância: espera descendo em órbita ao
+        // lado do fixo final, em vez de mergulhar na pista
+        const px = -dir.z, pz = dir.x;
+        const side = lateral >= 0 ? 1 : -1;
+        r.holdCenter = new THREE.Vector3(
+          fix.x + px * side * turnR * 1.15, profileY, fix.z + pz * side * turnR * 1.15);
+        setPhase("hold");
+        this.hooks?.onRadio(`TORRE ${r.destCtx.icao}`,
+          `${this.callsignOf(e)}, mantenha espera descendo ao lado do fixo final até interceptar a rampa. Pista continua liberada.`, "atc");
+      } else if (distFix < turnR * 1.3 || (along > -fixDist && Math.abs(lateral) < turnR)) {
+        setPhase(Math.abs(lateral) < 380 && along < 0 ? "final" : "base");
+      }
+    } else if (r.phase === "hold") {
+      if (r.pos.y <= profileY + 320 || now - r.phaseT > 300000) {
+        r.holdCenter = null;
+        setPhase(Math.abs(lateral) < 500 && along < 0 ? "final" : "base");
+        this.hooks?.onRadio(this.callsignOf(e),
+          `${this.callsignOf(e)} saindo da espera, interceptando a final da pista ${r.destIdent}.`, "pilot");
+      }
+    } else if (r.phase === "base") {
+      if ((Math.abs(lateral) < 320 && along < -500) || along > -500) setPhase("final");
+    } else if (r.phase === "final") {
+      if (r.contact && gs > 8) setPhase("rollout");
+      else if (agl < spec.gearHeight + 14 && along > -1100) setPhase("flare");
+      else if (along > r.destRwy.len * 0.55 && agl > 70 && r.partDmg.health.engine >= 0.35 && r.fuelFrac > 0.02) {
+        setPhase("divert");
+        this.hooks?.onRadio(this.callsignOf(e),
+          `${this.callsignOf(e)} arremetendo, aproximação não estabilizada. Nova tentativa p/ a pista ${r.destIdent}.`, "pilot");
+      }
+    } else if (r.phase === "flare") {
+      if (r.contact) setPhase("rollout");
+    } else if (r.phase === "rollout") {
+      const offField = Math.abs(lateral) > r.destRwy.wid / 2 + 60
+        || along < -200 || along > r.destRwy.len + 200;
+      if (gs < 1.6 && r.contact) {
+        setPhase("stopped");
+        r.stoppedAt = now;
+        e.dmg.alive = false;
+        this.hooks?.onRadio(this.callsignOf(e),
+          offField
+            ? `${this.callsignOf(e)} no solo, pouso forçado fora de pista. Solicito resgate.`
+            : `${this.callsignOf(e)} no solo na pista ${r.destIdent}. Obrigado pela prioridade.`,
+          "pilot");
+        this.onEvent(`🛬 A cópia avariada de ${this.callsignOf(e)} pousou em ${r.destCtx.icao} (${damageSummary(r.partDmg)}). O voo real segue no fantasma.`);
+      } else if (gs < 16 && !offField && distThr < r.destRwy.len + 400) {
+        setPhase("exit");
+      }
+    } else if (r.phase === "exit") {
+      const distApron = Math.hypot(r.pos.x - r.destCtx.apronX, r.pos.z - r.destCtx.apronZ);
+      if ((gs < 1.4 && r.contact) || distApron < 30) {
+        setPhase("stopped");
+        r.stoppedAt = now;
+        e.dmg.alive = false;
+        this.hooks?.onRadio(this.callsignOf(e),
+          `${this.callsignOf(e)} no pátio de ${r.destCtx.icao}, motores cortando. Equipes podem aproximar.`, "pilot");
+        this.onEvent(`🛬 A cópia avariada de ${this.callsignOf(e)} está no pátio de ${r.destCtx.icao} (${damageSummary(r.partDmg)}). O voo real segue no fantasma.`);
+      }
+    }
+    if ((r.phase as RupturePhase) === "stopped") { this.ruptureVisual(e, dt, now, labelsOn, r.pos, r.quat); return; }
+
+    // ---- LOD igual ao NPC: só a cadência muda, desenho interpola
+    const lod = npcLod(r.pos.distanceTo(env.observer), r.contact);
+    r.lodAcc += dt;
+    if (lod.periodS > 0 && r.lodAcc < lod.periodS) {
+      const a = Math.min(1, r.lodAcc / lod.periodS);
+      this.ruptureVisual(e, dt, now, labelsOn,
+        r.prevPos.clone().lerp(r.pos, a), r.prevQuat.clone().slerp(r.quat, a));
+      return;
+    }
+    const stepDt = lod.periodS === 0 ? dt : Math.min(r.lodAcc, 0.25);
+    r.lodAcc = 0;
+    r.prevPos.copy(r.pos);
+    r.prevQuat.copy(r.quat);
+
+    // ---- alvo do piloto automático conforme a fase
+    let pilotPhase: NpcPhase;
+    let wp: { x: number; y: number; z: number };
+    let wpSpeed: number;
+    const apron = { x: r.destCtx.apronX, y: r.destCtx.level, z: r.destCtx.apronZ };
+    switch (r.phase) {
+      case "stabilize":
+        pilotPhase = "crosswind";
+        wp = { x: r.pos.x + Math.sin(heading) * 9000, y: r.pos.y, z: r.pos.z - Math.cos(heading) * 9000 };
+        wpSpeed = divertSpeedMs(spec, r.severity);
+        break;
+      case "hold": {
+        pilotPhase = "downwind";
+        const c = r.holdCenter ?? new THREE.Vector3(fix.x, profileY, fix.z);
+        const ang = Math.atan2(r.pos.z - c.z, r.pos.x - c.x) + 0.85;
+        wp = { x: c.x + Math.cos(ang) * turnR * 1.15, y: profileY, z: c.z + Math.sin(ang) * turnR * 1.15 };
+        wpSpeed = divertSpeedMs(spec, r.severity) * 0.92;
+        break;
+      }
+      case "base":
+        pilotPhase = "base";
+        wp = { x: fix.x, y: profileY, z: fix.z };
+        wpSpeed = spec.stallSpeed * 1.55;
+        break;
+      case "final":
+        pilotPhase = "final";
+        wp = { x: touch.x, y: r.destCtx.level, z: touch.z };
+        wpSpeed = spec.stallSpeed * 1.32;
+        break;
+      case "flare":
+        pilotPhase = "flare";
+        wp = { x: touch.x, y: r.destCtx.level, z: touch.z };
+        wpSpeed = spec.stallSpeed * 1.24;
+        break;
+      case "rollout":
+        pilotPhase = "rollout";
+        wp = { x: thr.x + dir.x * Math.min(r.destRwy.len * 0.72, 1700), y: r.destCtx.level, z: thr.z + dir.z * Math.min(r.destRwy.len * 0.72, 1700) };
+        wpSpeed = 12;
+        break;
+      case "exit":
+        pilotPhase = "exit";
+        wp = apron;
+        wpSpeed = 9;
+        break;
+      default: // divert
+        pilotPhase = distThr > 16000 ? "crosswind" : "downwind";
+        wp = { x: fix.x, y: profileY, z: fix.z };
+        wpSpeed = divertSpeedMs(spec, r.severity);
+        break;
+    }
+    const aheadPos = r.pos.clone().addScaledVector(fwd, 800);
+    const cmd = npcPilotCommand(
+      {
+        pos: { x: r.pos.x, y: r.pos.y, z: r.pos.z },
+        vel: { x: r.vel.x, y: r.vel.y, z: r.vel.z },
+        heading,
+        bank: Math.atan2(-right.y, Math.hypot(right.x, right.z)),
+        pitchAtt: Math.asin(clamp(fwd.y, -1, 1)),
+        omega: { x: r.phys.omega.x, y: r.phys.omega.y, z: r.phys.omega.z },
+        agl, contact: r.contact, alpha: r.alpha,
+      },
+      spec, r.massKg, env.rhoAt(r.pos.y),
+      {
+        phase: pilotPhase, wp, wpSpeed,
+        nextWp: r.phase === "exit" ? apron : { x: touch.x, y: r.destCtx.level, z: touch.z },
+        nextPhase: "final",
+        prevWp: r.phase === "final" || r.phase === "flare"
+          ? { x: fix.x, y: profileY, z: fix.z }
+          : { x: r.pos.x - r.vel.x * 8, y: r.pos.y, z: r.pos.z - r.vel.z * 8 },
+        runwayThr: { x: thr.x, y: r.destCtx.level, z: thr.z },
+        runwayDir: { x: dir.x, y: 0, z: dir.z },
+        groundY: gy,
+        groundAheadY: groundHeight(aheadPos.x, aheadPos.z),
+        speedOffset: 0, altOffset: 0, headingOffset: 0, holdShort: false,
+        maxDescentMs: maxDescent,
+      },
+    );
+
+    // atuadores com taxa limitada, spool e transições iguais ao NPC;
+    // trem avariado baixa só até onde a saúde deixa (barriga se preciso)
+    const pitchLim = spec.propeller ? 0.35 : 0.8;
+    r.cmdFilt.pitch += clamp(cmd.pitch - r.cmdFilt.pitch, -pitchLim * stepDt, pitchLim * stepDt);
+    r.cmdFilt.roll += clamp(cmd.roll - r.cmdFilt.roll, -1.2 * stepDt, 1.2 * stepDt);
+    r.cmdFilt.throttle += clamp(cmd.throttle - r.cmdFilt.throttle, -0.6 * stepDt, 1.5 * stepDt);
+    r.throttleCmd = r.cmdFilt.throttle;
+    const spool = spec.propeller ? 2.4 : spec.id === "b737" ? (r.cmdFilt.throttle > r.eng ? 0.35 : 0.65) : r.cmdFilt.throttle > r.eng ? 0.85 : 1.4;
+    r.eng += Math.sign(r.cmdFilt.throttle - r.eng) * Math.min(Math.abs(r.cmdFilt.throttle - r.eng), spool * stepDt);
+    const gearMax = this.localizedDamageOn
+      ? (r.partDmg.health.gear > 0.25 ? 1 : Math.max(0, r.partDmg.health.gear * 1.6))
+      : 1;
+    const gearTgt = Math.min(cmd.gearDown ? 1 : 0, gearMax);
+    r.gearPos += Math.sign(gearTgt - r.gearPos) * Math.min(Math.abs(gearTgt - r.gearPos), stepDt / 3.2);
+    if (spec.fixedGear) r.gearPos = 1;
+    r.flapsPos += Math.sign(cmd.flaps - r.flapsPos) * Math.min(Math.abs(cmd.flaps - r.flapsPos), stepDt / 2.4);
+    const steerAuth = clamp(1.7 / (1 + gs / 7), 0.16, 1);
+    const steerTgt = gs > 0.35 ? cmd.steer * steerAuth : cmd.steer;
+    r.steerAngle += clamp(steerTgt - r.steerAngle, -2.4 * stepDt, 2.4 * stepDt);
+
+    const wind = new THREE.Vector3();
+    env.windAt(Math.max(0, agl), wind);
+    const airspeed = Math.hypot(r.vel.x - wind.x, r.vel.y, r.vel.z - wind.z);
+    let thrustN = spec.thrust * (0.02 + (0.98 * Math.min(r.eng, 0.9)) / 0.9);
+    if (spec.propeller) thrustN *= Math.max(0.22, 1 - airspeed / (1.35 * spec.maxSpeed));
+    if (this.localizedDamageOn) {
+      thrustN *= thrustFactor(r.partDmg) * (r.fuelFrac > 0 ? 1 : 0);
+    }
+    // consumo real (TSFC): tanque furado + voo longo = motor apaga
+    if (r.fuelFrac > 0 && r.eng > 0.02) {
+      const flow = fuelFlowKgPerSec(spec, {
+        thrustN, afterburner: false, throttle: r.eng, rpmFrac: r.eng, arcade: false,
+      });
+      r.fuelFrac = Math.max(0, r.fuelFrac - (flow * stepDt) / Math.max(1, spec.fuelKg));
+      r.massKg = computeMassKg(spec, r.fuelFrac, { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0 }).totalKg;
+      if (r.fuelFrac <= 0 && !r.announced.has("flameout")) {
+        r.announced.add("flameout");
+        this.hooks?.onRadio(this.callsignOf(e),
+          `MAYDAY — ${this.callsignOf(e)} sem combustível, motor apagou. Planeando p/ ${r.destCtx.icao}.`, "pilot");
+      }
+    }
+    let inducedVel: { wingL: { x: number; y: number; z: number }; wingR: { x: number; y: number; z: number }; tail: { x: number; y: number; z: number }; fin: { x: number; y: number; z: number } } | undefined;
+    if (lod.sampleWake && env.wakeSample && !r.contact) {
+      const off = spec.span * 0.3;
+      const tailPos = r.pos.clone().addScaledVector(fwd, -spec.length * 0.42);
+      const selfId = `adsb-${e.hex}`;
+      inducedVel = {
+        wingL: env.wakeSample(r.pos.clone().addScaledVector(right, -off), selfId),
+        wingR: env.wakeSample(r.pos.clone().addScaledVector(right, off), selfId),
+        tail: env.wakeSample(tailPos, selfId),
+        fin: env.wakeSample(tailPos.clone().add(new THREE.Vector3(0, spec.span * 0.12, 0)), selfId),
+      };
+    }
+    const aero = this.localizedDamageOn ? aeroFromHealth(r.partDmg) : {
+      liftL: 1, liftR: 1, elevEff: 1, rudEff: 1, flapL: 1, flapR: 1, dragAdd: 0,
+    };
+    const ev = stepFlight(r.phys, spec, r.params, r.massKg, {
+      pitch: r.cmdFilt.pitch, roll: r.cmdFilt.roll, yaw: cmd.yaw, thrustN,
+      flaps: r.flapsPos, spoiler: cmd.spoiler, gearPos: r.gearPos,
+      allAttitudeContact: true,
+      brake: false, brakeForce: cmd.brakeForce, steer: r.steerAngle, grip: env.grip,
+      offroad: Math.abs(lateral) > r.destRwy.wid / 2 + 20 || along < -100 || along > r.destRwy.len + 100,
+      controlEff: this.localizedDamageOn ? controlFactor(r.partDmg) : 1,
+      arcade: false,
+      dmg: aero,
+    }, {
+      rho: env.rhoAt(r.pos.y),
+      wind: { x: wind.x, y: wind.y, z: wind.z },
+      groundHeight: (x, z) => groundHeight(x, z),
+      inducedVel,
+      gearDrag: spec.fixedGear ? 0 : 0.02 * r.gearPos,
+      flapDrag: r.flapsPos * 0.018,
+      damageDrag: aero.dragAdd,
+      substepHz: lod.substepHz,
+    }, stepDt);
+
+    r.pos.set(r.phys.pos.x, r.phys.pos.y, r.phys.pos.z);
+    r.vel.set(r.phys.vel.x, r.phys.vel.y, r.phys.vel.z);
+    r.quat.set(r.phys.quat.x, r.phys.quat.y, r.phys.quat.z, r.phys.quat.w);
+    r.alpha = ev.alpha;
+    r.gForce = ev.gForce;
+    r.liftN = ev.liftN;
+    r.contact = ev.contact;
+
+    if (ev.touchdown) {
+      const hard = ev.touchdown.vy < -6;
+      if (ev.touchdown.vy < -13 || (ev.touchdown.kind === "top" && ev.touchdown.speed > 25)) {
+        this.destroyRupture(e, r.pos.clone(),
+          ev.touchdown.speed >= explosionThreshold(spec.fuelKg * r.fuelFrac, "nose"));
+        return;
+      }
+      if (hard) {
+        e.dmg.hp -= (-ev.touchdown.vy - 6) * e.dmg.maxHp * 0.04;
+        this.fx.puff(r.pos, [0.2, 0.18, 0.16], 0.8, 4, 12, 3);
+        this.hooks?.onRadio(this.callsignOf(e),
+          `${this.callsignOf(e)} no solo, toque firme. Solicito inspeção e resgate no pátio.`, "pilot");
+        if (e.dmg.hp <= 0) { this.destroyRupture(e, r.pos.clone(), r.partDmg.exploded); return; }
+      }
+      if (r.phase === "final" || r.phase === "flare" || r.phase === "base" || r.phase === "divert") {
+        r.phase = "rollout"; r.phaseT = now;
+      }
+    }
+    if (ev.scrapeSpeed > 8) {
+      r.scrapeT += stepDt;
+      e.dmg.hp -= stepDt * e.dmg.maxHp * 0.02;
+      if (r.scrapeT > 0.4) { r.scrapeT = 0; this.fx.puff(r.pos, [0.25, 0.2, 0.15], 0.6, 3, 8, 2); }
+      if (e.dmg.hp <= 0) { this.destroyRupture(e, r.pos.clone(), r.partDmg.exploded); return; }
+    }
+    this.ruptureVisual(e, dt, now, labelsOn, r.pos, r.quat);
+  }
+
+  update(dt: number, now: number, playerPos: THREE.Vector3, labelsOn: boolean, followHex: string | null = null, env?: LiveEnv) {
     this.playerPos.copy(playerPos);
     this.followHex = followHex;
+    if (env) this.lastEnv = env;
     if (!this.enabled) return;
+    // rádio da ruptura (Mayday → torre → tráfego → atirador), em fila
+    for (let i = this.radioQueue.length - 1; i >= 0; i--) {
+      if (now >= this.radioQueue[i].at) {
+        const r = this.radioQueue.splice(i, 1)[0];
+        this.hooks?.onRadio(r.callsign, r.text, r.kind);
+      }
+    }
+    const liveEnv: LiveEnv = env ?? this.lastEnv ?? {
+      observer: playerPos,
+      windAt: (_agl, out) => out.set(0, 0, 0),
+      rhoAt: () => 1.1,
+      grip: 1,
+      wakeSample: null,
+    };
     for (const e of [...this.entries.values()]) {
+      // cópia rompida voa pela física, independente do feed/fantasma
+      if (e.rupture) this.updateRupture(e, dt, now, liveEnv, labelsOn);
+      if (this.entries.get(e.hex) !== e) continue; // liberada no passo acima
+      if (e.ghostLost) continue; // sem sinal real: só a cópia existe
+      // ---- voo real (fantasma translúcido quando rompida) ----
       // ---- continuação sintética de pouso ----
       // O feed ADS-B costuma sumir em baixa altitude na aproximação; em vez de
       // a aeronave parar/oscilar na rampa e sumir, ela completa o pouso,
@@ -793,11 +1788,11 @@ export class LiveTraffic {
           } else if (e.data.onGround && fixAge > 20000) {
             // no solo sem sequência (taxi/decolagem de quem nunca voou aqui)
             // e sem fix fresco: encerra em vez de extrapolar para fora
-            this.release(e); continue;
+            this.releaseOrGhostLost(e); continue;
           } else if (fixAge > extrapolateLimitMs(false, this.status !== "live")) {
             // sumiu com feed vivo: 25 s. Feed caído: extrapola até 3 min
             // pela velocidade conhecida — tempo parado, nunca.
-            this.release(e); continue;
+            this.releaseOrGhostLost(e); continue;
           }
           // sem sinal por muito tempo a razão vertical conhecida nivela
           // aos poucos (ninguém sobe/desce reto por 3 min); a velocidade
@@ -812,7 +1807,7 @@ export class LiveTraffic {
         }
       }
       if (e.phase === "synthetic") {
-        if (now - e.phaseT > 180000) { this.release(e); continue; }
+        if (now - e.phaseT > 180000) { this.releaseOrGhostLost(e); continue; }
         // mira um ponto do eixo da pista (do aeroporto certo) à frente:
         // alinha o rumo E corrige o deslocamento lateral
         const near = e.gndCtx && e.gndRwy
@@ -856,10 +1851,10 @@ export class LiveTraffic {
           const alongC = (e.pos.x - e.gndRwy.cx) * e.gndDirX + (e.pos.z - e.gndRwy.cz) * e.gndDirZ;
           if ((dCenter > e.gndRwy.len / 2 + 1500 && dApron > 1500)
             || (e.phase === "rollout" && alongC > e.gndRwy.len / 2 + 250)) {
-            this.release(e); continue;
+            this.releaseOrGhostLost(e); continue;
           }
         } else if (e.taxiPts.length && e.pos.distanceTo(e.taxiPts[e.taxiPts.length - 1]) > 1200) {
-          this.release(e); continue;
+          this.releaseOrGhostLost(e); continue;
         }
         if (e.phase === "rollout") {
           const exit = e.taxiPts[0];
@@ -914,7 +1909,7 @@ export class LiveTraffic {
         } else {
           // estacionado: para de vez e some após ~35 s (pousou, acabou ali)
           e.gndSpd = Math.max(0, e.gndSpd - 3 * dt);
-          if (now - e.phaseT > 35000) { this.release(e); continue; }
+          if (now - e.phaseT > 35000) { this.releaseOrGhostLost(e); continue; }
         }
         e.vel.set(Math.sin(e.trackRad) * e.gndSpd, 0, -Math.cos(e.trackRad) * e.gndSpd);
         e.velT.copy(e.vel);
@@ -952,7 +1947,8 @@ export class LiveTraffic {
       const dist = e.pos.distanceTo(playerPos);
       const vis = dist < RENDER_DIST || e.hex === followHex;
       e.model.group.visible = vis;
-      e.dmg.alive = vis;
+      // rompida: quem é alvo/registro é a cópia, nunca o fantasma
+      if (!e.rupture) e.dmg.alive = vis;
       if (!vis) continue;
 
       // atitude: rumo verdadeiro + inclinação de curva + arfagem pela razão de subida
@@ -962,10 +1958,12 @@ export class LiveTraffic {
       const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(e.pitch, -e.trackRad, -e.bank, "YXZ"));
       e.model.group.quaternion.slerp(q, 1 - Math.exp(-3 * dt));
       e.model.group.position.copy(e.pos);
-      e.dmg.center.copy(e.pos);
-      e.dmg.vel = e.dmg.vel ?? new THREE.Vector3();
-      e.dmg.vel.set(e.vel.x, e.vsMs, e.vel.z);
-      e.dmg.rotY = -e.trackRad;
+      if (!e.rupture) {
+        e.dmg.center.copy(e.pos);
+        e.dmg.vel = e.dmg.vel ?? new THREE.Vector3();
+        e.dmg.vel.set(e.vel.x, e.vsMs, e.vel.z);
+        e.dmg.rotY = -e.trackRad;
+      }
 
       const parked = e.phase === "parked" || (ground && e.phase === "live" && e.data.gsKt < 2);
       e.model.gear.visible = ground || e.pos.y - gy < 300;
@@ -975,7 +1973,7 @@ export class LiveTraffic {
       for (const s of e.model.strobes) s.visible = !parked && now % 1300 < 70;
       for (const b of e.model.beacons) b.visible = !parked && now % 1000 < 120;
       e.label.visible = labelsOn && dist < LABEL_DIST;
-      if (!e.model.imported && dist < 18000) this.maybeUpgradeGlb(e);
+      if (!e.model.imported && dist < 18000 && !e.rupture) this.maybeUpgradeGlb(e);
       if (e.model.imported) {
         const gearPos = ground || e.pos.y - gy < 300 ? 1 : 0;
         e.model.imported.update(dt, {
@@ -988,8 +1986,9 @@ export class LiveTraffic {
         e.model.imported.updateLod(playerPos);
       }
 
-      // esteira de condensação em altitude de cruzeiro
-      if (!ground && e.pos.y > 8200 && dist < 26000) {
+      // esteira de condensação em altitude de cruzeiro (rompida: quem
+      // emite é a cópia, via contatos do motor — fantasma não duplica)
+      if (!e.rupture && !ground && e.pos.y > 8200 && dist < 26000) {
         e.trailT -= dt;
         if (e.trailT <= 0) {
           e.trailT = 0.16;
@@ -1004,42 +2003,67 @@ export class LiveTraffic {
   /** Rótulos p/ escala de tela constante no motor de voo. */
   /** grupos visíveis p/ extinção atmosférica no motor (etapa 4) */
   aircraftGroups(): { group: THREE.Group; pos: THREE.Vector3; label: THREE.Sprite }[] {
-    return [...this.entries.values()].filter((e) => e.model.group.visible)
-      .map((e) => ({ group: e.model.group, pos: e.pos, label: e.label }));
+    const out: { group: THREE.Group; pos: THREE.Vector3; label: THREE.Sprite }[] = [];
+    for (const e of this.entries.values()) {
+      if (e.model.group.visible) out.push({ group: e.model.group, pos: e.pos, label: e.label });
+      // cópia rompida também sofre extinção/curvatura como aeronave
+      if (e.rupture && e.rupture.model.group.visible) {
+        out.push({ group: e.rupture.model.group, pos: e.rupture.pos, label: e.rupture.label });
+      }
+    }
+    return out;
   }
 
   labelSprites(): { label: THREE.Sprite; pos: THREE.Vector3 }[] {
-    return [...this.entries.values()].filter((e) => e.model.group.visible).map((e) => ({ label: e.label, pos: e.pos }));
+    const out: { label: THREE.Sprite; pos: THREE.Vector3 }[] = [];
+    for (const e of this.entries.values()) {
+      if (e.model.group.visible) out.push({ label: e.label, pos: e.pos });
+      if (e.rupture && e.rupture.model.group.visible) out.push({ label: e.rupture.label, pos: e.rupture.pos });
+    }
+    return out;
   }
 
-  contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; specId: string; specScale: number; span: number; quat: THREE.Quaternion }[] {
+  contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; specId: string; specScale: number; span: number; quat: THREE.Quaternion; ruptured: boolean; ghostPos: THREE.Vector3 | null }[] {
     if (!this.enabled) return [];
     return [...this.entries.values()]
-      .filter((e) => e.model.group.visible)
-      .map((e) => ({
-        hex: e.hex,
-        cs: e.data.flight || e.data.reg || e.hex.toUpperCase(),
-        type: e.data.type || "ADSB",
-        // posição extrapolada (não a última reportada): mapa/radar
-        // continuam andando durante a queda do feed
-        ...(() => { const [la, lo] = this.frame.toLatLon(e.pos.x, e.pos.z); return { lat: la, lon: lo }; })(),
-        pos: e.pos,
-        vel: e.vel,
-        altFt: e.data.onGround ? this.elevM * FT : (e.pos.y + this.elevM) * FT,
-        gsKt: e.vel.length() * 1.94384,
-        trackDeg: ((e.trackRad * 180) / Math.PI + 360) % 360,
-        onGround: e.data.onGround,
-        // etapa 10: identidade/envergadura/pose p/ esteira e contrail
-        // nascerem da aeronave real (massa da spec × escala³, como na colisão)
-        specId: e.specId,
-        specScale: e.specScale,
-        span: e.model.span,
-        quat: e.model.group.quaternion,
-      }));
+      .filter((e) => e.model.group.visible || (e.rupture && e.rupture.model.group.visible))
+      .map((e) => {
+        // rompida: o contato físico (esteira/contrail/som/boom/mapa) é
+        // a CÓPIA avariada; o fantasma vai à parte p/ quem quiser ver
+        const r = e.rupture && e.rupture.phase !== "dead" ? e.rupture : null;
+        const pos = r ? r.pos : e.pos;
+        const vel = r ? r.vel : e.vel;
+        const [la, lo] = this.frame.toLatLon(pos.x, pos.z);
+        const fwd = r ? new THREE.Vector3(0, 0, -1).applyQuaternion(r.quat) : null;
+        return {
+          hex: e.hex,
+          cs: e.data.flight || e.data.reg || e.hex.toUpperCase(),
+          type: e.data.type || "ADSB",
+          lat: la, lon: lo,
+          pos,
+          vel,
+          altFt: (r ? r.contact : e.data.onGround) ? this.elevM * FT : (pos.y + this.elevM) * FT,
+          gsKt: Math.hypot(vel.x, vel.z) * 1.94384,
+          trackDeg: fwd
+            ? ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360
+            : ((e.trackRad * 180) / Math.PI + 360) % 360,
+          onGround: r ? r.contact : e.data.onGround,
+          specId: e.specId,
+          specScale: e.specScale,
+          span: r ? r.model.span : e.model.span,
+          quat: r ? r.model.group.quaternion : e.model.group.quaternion,
+          ruptured: Boolean(r),
+          ghostPos: r && !e.ghostLost ? e.pos : null,
+        };
+      });
   }
 
-  private toInfo(e: Entry): LiveFlightInfo {
-    const [lat, lon] = this.frame.toLatLon(e.pos.x, e.pos.z);
+  private toInfo(e: Entry, mode: FollowMode = this.followMode): LiveFlightInfo {
+    const r = e.rupture && e.rupture.phase !== "dead" ? e.rupture : null;
+    const showSim = Boolean(r) && (mode === "simulated" || e.ghostLost);
+    const pos = showSim && r ? r.pos : e.pos;
+    const [lat, lon] = this.frame.toLatLon(pos.x, pos.z);
+    const fwd = showSim && r ? new THREE.Vector3(0, 0, -1).applyQuaternion(r.quat) : null;
     return {
       hex: e.hex,
       cs: e.data.flight || e.data.reg || e.hex.toUpperCase(),
@@ -1047,17 +2071,28 @@ export class LiveTraffic {
       reg: e.data.reg,
       desc: e.data.desc,
       squawk: e.data.squawk,
-      // valores extrapolados ao vivo: painel/mapa não congelam sem sinal
-      altFt: e.data.onGround ? this.elevM * FT : (e.pos.y + this.elevM) * FT,
-      gsKt: Math.round(e.vel.length() * 1.94384),
-      vsFpm: Math.round((e.data.onGround ? 0 : e.vsMs) * 196.85),
-      distKm: e.pos.distanceTo(this.playerPos) / 1000,
-      onGround: e.data.onGround,
-      emergency: emergencyOf(e.data),
+      // valores extrapolados ao vivo: painel/mapa não congelam sem sinal;
+      // rompida acompanhada no simulado mostra a cópia, no fantasma o real
+      altFt: (showSim && r ? r.contact : e.data.onGround) ? this.elevM * FT : (pos.y + this.elevM) * FT,
+      gsKt: Math.round((showSim && r ? Math.hypot(r.vel.x, r.vel.z) : e.vel.length()) * 1.94384),
+      vsFpm: Math.round((showSim && r ? r.vel.y : e.data.onGround ? 0 : e.vsMs) * 196.85),
+      distKm: pos.distanceTo(this.playerPos) / 1000,
+      onGround: showSim && r ? r.contact : e.data.onGround,
+      emergency: emergencyOf(e.data) || Boolean(r && r.severity !== "leve"),
       lat,
       lon,
-      trackDeg: ((e.trackRad * 180) / Math.PI + 360) % 360,
+      trackDeg: fwd
+        ? ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360
+        : ((e.trackRad * 180) / Math.PI + 360) % 360,
       identity: e.identity ?? null,
+      ruptured: Boolean(r),
+      followMode: mode,
+      divergenceKm: r && !e.ghostLost ? divergenceM(r.pos, e.pos) / 1000 : undefined,
+      damageSummary: r ? damageSummary(r.partDmg) : undefined,
+      destIcao: r ? r.destCtx.icao : undefined,
+      destIdent: r ? r.destIdent : undefined,
+      severity: r ? r.severity : undefined,
+      ghostLost: e.ghostLost,
     };
   }
 
@@ -1071,13 +2106,26 @@ export class LiveTraffic {
   getFollowView(hex: string): LiveFollowState | null {
     const e = this.entries.get(hex);
     if (!e) return null;
+    // checkbox: simulado avariado (padrão) × fantasma real translúcido;
+    // fantasma sem sinal cai p/ a cópia (nunca câmera no vazio)
+    const r = e.rupture && e.rupture.phase !== "dead" ? e.rupture : null;
+    if (r && (this.followMode === "simulated" || e.ghostLost)) {
+      return {
+        pos: r.pos.clone(),
+        quat: r.model.group.quaternion.clone(),
+        vel: r.vel.clone(),
+        span: r.model.span,
+        isJet: e.poolKey !== "c172" && e.poolKey !== "heli",
+        info: this.toInfo(e, "simulated"),
+      };
+    }
     return {
       pos: e.pos.clone(),
       quat: e.model.group.quaternion.clone(),
       vel: e.vel.clone(),
       span: e.model.span,
       isJet: e.poolKey !== "c172" && e.poolKey !== "heli",
-      info: this.toInfo(e),
+      info: this.toInfo(e, r ? "ghost" : this.followMode),
     };
   }
 
@@ -1092,7 +2140,9 @@ export class LiveTraffic {
     const rwyHeading = this.layout
       ? ((Math.atan2(this.layout.dir.x, -this.layout.dir.z) * 180) / Math.PI + 360) % 360
       : undefined;
-    return [...this.entries.values()].map((e) => {
+    return [...this.entries.values()]
+      .filter((e) => !e.rupture || e.rupture.phase === "dead")
+      .map((e) => {
       const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
       const onGround = e.data.onGround || synthGround;
       const near = this.nearestCtx(e.pos.x, e.pos.z, 90);

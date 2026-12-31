@@ -10,13 +10,16 @@ interface Props {
   flight: LiveFollowState["info"];
   route: FlightRouteInfo | null;
   onExit: () => void;
+  /** Frente 8: simulado avariado × fantasma real (checkbox) */
+  followMode?: "simulated" | "ghost";
+  onFollowMode?: (mode: "simulated" | "ghost") => void;
 }
 
 /**
  * Cartão exibido na tela durante o acompanhamento 3D de um voo ADS-B real.
  * Mostra Origem/Destino, Altitude, Velocidade, Razão vertical, Proa e controles da câmera livre.
  */
-export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
+export default function AdsbFollowOverlay({ flight, route, onExit, followMode = "simulated", onFollowMode }: Props) {
   const orig = route?.origin;
   const dest = route?.destination;
   const reg = route?.registration || flight.reg;
@@ -82,6 +85,30 @@ export default function AdsbFollowOverlay({ flight, route, onExit }: Props) {
       </div>
 
       {open && (<>
+      {flight.ruptured && (
+        <div className="mt-2.5 rounded-md border border-red-500/60 bg-red-950/50 px-3 py-2">
+          <div className="text-[10px] font-black tracking-wider text-red-300">
+            ⚠ CÓPIA ROMPIDA — {flight.severity === "leve" ? "PAN-PAN" : "MAYDAY"} · {flight.damageSummary ?? "avariada"}
+            {flight.destIcao ? ` · alternativa ${flight.destIcao} pista ${flight.destIdent ?? ""}` : ""}
+            {flight.divergenceKm !== undefined ? ` · divergência ${flight.divergenceKm.toFixed(1)} km` : ""}
+            {flight.ghostLost ? " · sinal real perdido (sem fantasma)" : ""}
+          </div>
+          <label className="mt-1.5 flex cursor-pointer items-center gap-2 text-[11px] font-bold text-sky-200">
+            <input
+              type="checkbox"
+              checked={followMode === "ghost"}
+              disabled={flight.ghostLost}
+              onChange={(ev) => onFollowMode?.(ev.target.checked ? "ghost" : "simulated")}
+              className="h-4 w-4 accent-sky-400"
+            />
+            Acompanhar voo real (fantasma translúcido)
+          </label>
+          <div className="mt-0.5 text-[9px] leading-3 text-slate-400">
+            Desmarcado: câmera na cópia simulada avariada, voando pela física.
+            Marcado: câmera onde o avião de verdade está agora.
+          </div>
+        </div>
+      )}
       {/* Origem e Destino */}
       <div className="mt-2.5 flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/70 px-3 py-1.5">
         <div className="min-w-0">

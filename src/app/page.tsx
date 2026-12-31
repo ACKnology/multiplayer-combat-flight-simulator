@@ -912,6 +912,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setNpcPhysics(o.npcPhysics ?? true);
     engineRef.current?.setImpactSound(o.impactSound ?? true);
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
+    engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -967,6 +968,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setNpcPhysics(next.npcPhysics ?? true);
       engineRef.current?.setImpactSound(next.impactSound ?? true);
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
+      engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -1444,6 +1446,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setNpcPhysics(optionsRef.current.npcPhysics ?? true);
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
+          engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
@@ -1741,6 +1744,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         <AdsbFollowOverlay
           flight={snap.followed}
           route={routeInfo}
+          followMode={snap.followMode}
+          onFollowMode={(m) => engineRef.current?.setFollowMode(m)}
           onExit={() => engineRef.current?.setFollowAdsb(null)}
         />
       )}

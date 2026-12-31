@@ -368,6 +368,35 @@ export class TrafficSystem {
     if (wp.radio) this.queueRadio(p, wp.radio, now);
   }
 
+  /**
+   * Frente 8: o tráfego do circuito OUVE o Mayday da cópia ADS-B
+   * rompida e abre caminho p/ a pista liberada — quem está na final
+   * arremete, quem espera no solo continua esperando, quem taxia p/
+   * decolar segura. Retorna quantos cederam (p/ o rádio/relato).
+   */
+  yieldForEmergency(emergencyCallsign: string): number {
+    const now = performance.now();
+    let yielded = 0;
+    for (const p of this.planes) {
+      if (p.state !== "ok") continue;
+      const phase = p.wps[p.wpIndex].phase;
+      if ((phase === "final" || phase === "flare") && !p.goAround) {
+        this.startGoAround(p, now, [
+          ["TWR", `{CS}, ARREMETA! Pista liberada p/ ${emergencyCallsign} em emergência.`],
+          ["{CS}", `Arremetendo, abrindo caminho p/ a emergência, {CS}.`],
+        ]);
+        yielded++;
+      } else if (phase === "hold" || phase === "lineup") {
+        p.holdTimer = Math.max(p.holdTimer, 45);
+        if (phase === "hold") {
+          this.queueRadio(p, [["{CS}", `{TWR}, {CS} mantendo posição, pista livre p/ ${emergencyCallsign}.`]], now);
+        }
+        yielded++;
+      }
+    }
+    return yielded;
+  }
+
   /** Liga/desliga a física do NPC (Frente 6, A/B nas Opções). Ligar no meio
    *  do voo sincroniza o corpo rígido da pose cinemática atual — sem
    *  teleporte; desligar, o cinemático continua de onde o físico parou. */

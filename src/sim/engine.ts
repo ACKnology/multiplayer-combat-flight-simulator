@@ -15,6 +15,7 @@ import { DamageRegistry, segSphere, type Damageable, type WeaponType } from "./d
 import { WeaponSystem, type PlayerState, type Warning } from "./weapons";
 import { TrafficSystem } from "./traffic";
 import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic";
+import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
@@ -160,6 +161,11 @@ export interface Snapshot {
   /** dano localizado completo (Frente 7) + resumo da pior peça */
   localizedDamage: boolean;
   damageSummary: string;
+  /** ruptura ADS-B (Frente 8) + cópias rompidas agora */
+  adsbRupture: boolean;
+  adsbRuptureLabel: string;
+  /** checkbox de acompanhamento: simulado avariado × fantasma real */
+  followMode: FollowMode;
   /** som híbrido (amostras por regime + procedural) + estado do banco */
   hybridSound: boolean;
   sampleBankStatus: string;
@@ -469,6 +475,12 @@ export class FlightEngine {
    *  eficiência interpolada, fogo/vazamento/sistemas, explosão só no
    *  fim da cadeia. Nasce LIGADO; desligado = estágios clássicos. */
   localizedDamageOn = true;
+  /** ruptura ADS-B com Mayday/fantasma (Frente 8): tráfego real
+      atingido em guerra vira cópia local com física + piloto NPC,
+      divergindo do fantasma translúcido que segue o feed. Em paz o
+      tráfego real é protegido. Nasce LIGADA; desligada = clássico. */
+  adsbRuptureOn = true;
+  followMode: FollowMode = "simulated";
   /** som híbrido (Frente 5): amostras reais em loop por regime com
    *  crossfade/pitch + procedural por cima. Sem amostras de licença
    *  livre no repo, o procedural melhorado assume (status nas Opções).
@@ -931,7 +943,23 @@ export class FlightEngine {
       this.opts.onRadio(c, t, k);
     });
     this.traffic.localizedDamageOn = this.localizedDamageOn;
-    this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout);
+    this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout, {
+      isWarDeclared: () => this.warDeclared,
+      playerCallsign: () => this.opts.callsign,
+      towerName: () => ap.atcName,
+      onRadio: (c, t, k) => {
+        // rádio perdido (Frente 7): Mayday alheio também some do fone
+        if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
+        this.opts.onRadio(c, t, k);
+      },
+      onEmergencyYield: (destIcao, cs) => {
+        // NPC do circuito ouve o Mayday e abre caminho p/ a pista
+        if (destIcao === ap.icao) this.traffic?.yieldForEmergency(cs);
+      },
+    });
+    this.live.ruptureOn = this.adsbRuptureOn;
+    this.live.localizedDamageOn = this.localizedDamageOn;
+    this.live.setFollowMode(this.followMode);
     this.registry.remoteHit = (owner, dmg, w, part) => {
       // a peça viaja no weapon ("bullet:fin") — sem migração de banco
       this.opts.onRemoteHit(owner, dmg, this.localizedDamageOn ? encodeHitWeapon(w, part) : w);
@@ -1681,6 +1709,30 @@ export class FlightEngine {
   setLocalizedDamage(on: boolean) {
     this.localizedDamageOn = on;
     if (this.traffic) this.traffic.localizedDamageOn = on;
+    if (this.live) this.live.localizedDamageOn = on;
+  }
+
+  /** Liga/desliga novas rupturas ADS-B (Frente 8, A/B). Quem já
+      rompeu continua até pousar — nada teleporta de volta ao feed. */
+  setAdsbRupture(on: boolean) {
+    this.adsbRuptureOn = on;
+    this.live?.setRuptureOn(on);
+  }
+
+  /** Checkbox ao acompanhar voo rompido: simulado avariado × fantasma. */
+  setFollowMode(mode: FollowMode) {
+    this.followMode = mode;
+    this.live?.setFollowMode(mode);
+    if (this.followHex) {
+      const f = this.live?.getFlight(this.followHex);
+      if (f?.ruptured) {
+        this.opts.onRadio("SISTEMA",
+          mode === "ghost"
+            ? `👻 Acompanhando o FANTASMA de ${f.cs}: onde o avião real está agora (translúcido). A cópia avariada segue divergindo${f.divergenceKm !== undefined ? `, já a ${f.divergenceKm.toFixed(1)} km` : ""}.`
+            : `⚠ Acompanhando a cópia SIMULADA avariada de ${f.cs} (${f.damageSummary ?? ""}) rumo a ${f.destIcao ?? ""} pista ${f.destIdent ?? ""}. O fantasma real segue translúcido.`,
+          "system");
+      }
+    }
   }
 
   /** Híbrido × procedural puro (Frente 5). */
@@ -2960,8 +3012,17 @@ export class FlightEngine {
     for (const c of this.live.contacts()) {
       contacts.push({
         id: `adsb-${c.hex}`, hex: c.hex, x: c.pos.x, z: c.pos.z, altFt: (c.pos.y + elev) * FT, gsKt: c.vel.length() * KTS,
-        hdg: hdgOf(c.vel.x, c.vel.z), vx: c.vel.x, vz: c.vel.z, callsign: c.cs, type: c.type, kind: "traffic",
+        hdg: hdgOf(c.vel.x, c.vel.z), vx: c.vel.x, vz: c.vel.z,
+        callsign: c.ruptured ? `${c.cs} ⚠` : c.cs, type: c.type, kind: "traffic",
       });
+      // fantasma do voo real no radar: ver a divergência crescendo
+      if (c.ghostPos) {
+        contacts.push({
+          id: `adsb-ghost-${c.hex}`, hex: c.hex, x: c.ghostPos.x, z: c.ghostPos.z,
+          altFt: (c.ghostPos.y + elev) * FT, gsKt: 0, hdg: c.trackDeg, vx: 0, vz: 0,
+          callsign: `${c.cs} (fantasma)`, type: c.type, kind: "traffic",
+        });
+      }
     }
     for (const [id, r] of this.remotes) {
       if (!r.alive) continue;
@@ -3003,9 +3064,12 @@ export class FlightEngine {
     return {
       self: { lat: sLat, lon: sLon, hdg: hdgOf(fwd.x, fwd.z), altFt: (this.pos.y + elev) * FT, gsKt: this.vel.length() * KTS, callsign: this.opts.callsign },
       trail: this.trailGeo,
-      adsb: this.live.contacts().map((c) => {
+      adsb: this.live.contacts().flatMap((c) => {
         const [lat, lon] = this.frame.toLatLon(c.pos.x, c.pos.z);
-        return { hex: c.hex, cs: c.cs, type: c.type, lat, lon, altFt: c.altFt, gsKt: Math.round(c.gsKt), trackDeg: c.trackDeg, onGround: c.onGround };
+        const main = { hex: c.hex, cs: c.ruptured ? `${c.cs} ⚠ simulado` : c.cs, type: c.type, lat, lon, altFt: c.altFt, gsKt: Math.round(c.gsKt), trackDeg: c.trackDeg, onGround: c.onGround };
+        if (!c.ghostPos) return [main];
+        const [gLat, gLon] = this.frame.toLatLon(c.ghostPos.x, c.ghostPos.z);
+        return [main, { hex: `${c.hex}-ghost`, cs: `${c.cs} fantasma`, type: c.type, lat: gLat, lon: gLon, altFt: (c.ghostPos.y + elev) * FT, gsKt: 0, trackDeg: c.trackDeg, onGround: false }];
       }),
       traffic: this.traffic.planes.filter((p) => p.state === "ok").map((p) => {
         const [lat, lon] = this.frame.toLatLon(p.pos.x, p.pos.z);
@@ -4865,16 +4929,18 @@ export class FlightEngine {
     this.weapons.update(dt, this.guide(), t, this.playerState());
     const gAgl = this.pos.y - groundHeight(this.pos.x, this.pos.z);
     const onRunway = !this.crashed && gAgl < this.spec.gearHeight + 1 && insideRunway(this.layout, this.pos.x, this.pos.z, 5) === this.layout.active;
-    this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, {
+    const trafficEnv = {
       observer: this.camera.position,
-      windAt: (agl, out) => { this.windVectorAt(agl, t, out); },
-      rhoAt: (posY) => airDensity(posY + this.opts.airport.elevM, this.opts.airport.elevM, this.wx).rho,
+      windAt: (agl: number, out: THREE.Vector3) => { this.windVectorAt(agl, t, out); },
+      rhoAt: (posY: number) => airDensity(posY + this.opts.airport.elevM, this.opts.airport.elevM, this.wx).rho,
       grip: 1 - 0.4 * clamp(this.wx.precip / 3 + this.wx.snow, 0, 1),
       wakeSample: this.wakeTurbulenceOn && this.wakeSys
-        ? (pos, selfId) => this.wakeSys.sampleInduced(pos, selfId)
+        ? (pos: THREE.Vector3, selfId: string) => this.wakeSys.sampleInduced(pos, selfId)
         : null,
-    });
-    this.live.update(dt, t, this.pos, this.labelsOn, this.followHex);
+    };
+    this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, trafficEnv);
+    // cópia ADS-B rompida voa no MESMO ambiente (vento/densidade/esteira)
+    this.live.update(dt, t, this.pos, this.labelsOn, this.followHex, trafficEnv);
     this.trailGeoT -= dt;
     if (this.trailGeoT <= 0) {
       this.trailGeoT = 1.5;
@@ -5164,6 +5230,9 @@ export class FlightEngine {
       impactSound: this.impactSoundOn,
       localizedDamage: this.localizedDamageOn,
       damageSummary: damageSummary(this.partDmg),
+      adsbRupture: this.adsbRuptureOn,
+      adsbRuptureLabel: this.live ? this.live.ruptureLabel() : "",
+      followMode: this.followMode,
       hybridSound: this.hybridSoundOn,
       sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",
       cloudShadows: this.world.shadowRainState().shadows,

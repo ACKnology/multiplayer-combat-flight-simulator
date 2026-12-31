@@ -101,6 +101,10 @@ export interface NpcTarget {
   altOffset: number; // m somados à altitude alvo (pernas aéreas)
   headingOffset: number; // rad somados ao rumo desejado (desvio)
   holdShort: boolean; // parar e esperar (solo)
+  /** razão máxima de descida nas pernas aéreas (m/s, positivo).
+      Ausente = 4 m/s do circuito. A cópia ADS-B rompida (Frente 8)
+      desce em emergência a 10–16 m/s p/ interceptar a rampa. */
+  maxDescentMs?: number;
 }
 
 export interface NpcCommand {
@@ -327,7 +331,7 @@ export function npcPilotCommand(
   } else {
     // pernas do circuito: segura a altura do circuito; morro à frente manda subir
     altTgt = Math.max(altTgt, tgt.groundAheadY + 150);
-    vsTgt = clamp(0.05 * (altTgt - st.pos.y), -4, maxClimb);
+    vsTgt = clamp(0.05 * (altTgt - st.pos.y), -(tgt.maxDescentMs ?? 4), maxClimb);
   }
   cmd.targetAlt = altTgt;
   cmd.targetVs = vsTgt;
