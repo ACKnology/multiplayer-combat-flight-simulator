@@ -533,7 +533,14 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     const ortho = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.05, 800);
     const controls = new OrbitControls(persp, renderer.domElement);
     controls.enableDamping = true;
+    controls.enableRotate = true;
+    controls.enableZoom = true;
     controls.enablePan = true;
+    // Botão esquerdo é dono do arrasto manual abaixo (orbita sempre, mesmo
+    // começando sobre fundo de toolbar/painel). OrbitControls fica com
+    // roda (zoom), botão direito (pan) e toque/pinça — sem rotação dupla.
+    controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+    controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
     controls.target.set(0, 1.4, 0);
 
     const e: Engine = {
@@ -586,6 +593,109 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
 
+    // ---- arrasto manual garantido (regressão relatada pelo Chris) ----
+    // Depois do enquadramento automático da hierarquia ele não conseguia
+    // mais rotacionar com o botão esquerdo: overlays (toolbar que quebra
+    // em várias linhas, painel da vista isolada) cobrem boa parte da área
+    // 3D e engolem o pointerdown antes do canvas/OrbitControls. Aqui o
+    // arrasto é ouvido em CAPTURA no contêiner inteiro do viewport:
+    // esquerdo arrastando orbita SEMPRE (canvas ou fundo de painel),
+    // direito arrastando faz pan, roda dá zoom. Só elementos interativos
+    // de verdade (botão, input, select, label, link) ficam de fora, e a
+    // vista COCKPIT continua travada no olho do piloto. Seleção por
+    // clique, raio X e plano de corte não capturam o arrasto.
+    const viewportEl = hostRef.current;
+    const interactive = (t: EventTarget | null) =>
+      t instanceof Element && !!t.closest("button, input, select, textarea, label, a, [role='separator']");
+    const activeCam = () => (e.active === "persp" ? e.persp : e.ortho);
+    const syncCams = () => {
+      const cam = activeCam();
+      const other = cam === e.persp ? e.ortho : e.persp;
+      other.position.copy(cam.position);
+      other.quaternion.copy(cam.quaternion);
+    };
+    let drag: { id: number; button: number; x: number; y: number; moved: boolean; t: number } | null = null;
+    const onDragDown = (ev: PointerEvent) => {
+      if (e.cockpitCam || interactive(ev.target)) return;
+      if (ev.pointerType === "touch") return; // toque/pinça: OrbitControls
+      if (ev.button !== 0 && ev.button !== 2) return;
+      drag = { id: ev.pointerId, button: ev.button, x: ev.clientX, y: ev.clientY, moved: false, t: performance.now() };
+      try { viewportEl?.setPointerCapture(ev.pointerId); } catch { /* captura é reforço, não requisito */ }
+      if (viewportEl) viewportEl.style.cursor = "grabbing";
+    };
+    const onDragMove = (ev: PointerEvent) => {
+      if (!drag || ev.pointerId !== drag.id || e.cockpitCam) return;
+      const dx = ev.clientX - drag.x;
+      const dy = ev.clientY - drag.y;
+      if (!dx && !dy) return;
+      drag.x = ev.clientX; drag.y = ev.clientY;
+      if (Math.abs(dx) + Math.abs(dy) > 0) drag.moved = true;
+      const cam = activeCam();
+      if (drag.button === 0) {
+        // orbitar ao redor do alvo, preservando distância/zoom exatos
+        const offset = cam.position.clone().sub(e.controls.target);
+        if (offset.lengthSq() < 1e-9) offset.set(1, 0.55, 1);
+        const sph = new THREE.Spherical().setFromVector3(offset);
+        sph.theta -= dx * 0.0055;
+        sph.phi = THREE.MathUtils.clamp(sph.phi - dy * 0.0055, 0.04, Math.PI - 0.04);
+        cam.position.copy(e.controls.target).add(new THREE.Vector3().setFromSpherical(sph));
+        cam.lookAt(e.controls.target);
+      } else {
+        // pan no plano da tela, proporcional à distância (ou ao frustum orto)
+        const h = Math.max(1, hostEl.clientHeight || 1);
+        const scale = e.active === "ortho"
+          ? ((e.ortho.top - e.ortho.bottom) / Math.max(0.01, e.ortho.zoom)) / h
+          : (2 * cam.position.distanceTo(e.controls.target) * Math.tan(THREE.MathUtils.degToRad(e.persp.fov) / 2)) / h;
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
+        const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+        const delta = right.multiplyScalar(-dx * scale).add(up.multiplyScalar(dy * scale));
+        cam.position.add(delta);
+        e.controls.target.add(delta);
+        cam.lookAt(e.controls.target);
+      }
+      syncCams();
+      e.controls.enabled = true;
+      e.controls.update();
+      ev.preventDefault();
+    };
+    const onDragUp = (ev: PointerEvent) => {
+      if (!drag || ev.pointerId !== drag.id) return;
+      const wasClick = drag.button === 0 && !drag.moved;
+      const startedOnCanvas = ev.target === renderer.domElement;
+      drag = null;
+      if (viewportEl) viewportEl.style.cursor = "";
+      // clique (sem arrastar) sobre fundo de overlay também seleciona;
+      // no canvas quem seleciona é o onPointerUp acima (sem duplicar)
+      if (wasClick && !startedOnCanvas && !interactive(ev.target)) pickAtRef.current?.(ev.clientX, ev.clientY);
+    };
+    const onWheelZoom = (ev: WheelEvent) => {
+      if (e.cockpitCam || interactive(ev.target)) return;
+      if (ev.target instanceof Element && ev.target.closest("[data-testid='isolation-panel']")) return; // rolar o painel
+      if (ev.target === renderer.domElement) return; // no canvas o OrbitControls já dá zoom
+      ev.preventDefault();
+      const cam = activeCam();
+      const factor = Math.exp(THREE.MathUtils.clamp(ev.deltaY, -240, 240) * 0.0012);
+      if (e.active === "ortho") {
+        e.ortho.zoom = THREE.MathUtils.clamp(e.ortho.zoom / factor, 0.02, 200);
+        e.ortho.updateProjectionMatrix();
+      } else {
+        const offset = cam.position.clone().sub(e.controls.target);
+        const len = THREE.MathUtils.clamp(offset.length() * factor, 0.15, 600);
+        cam.position.copy(e.controls.target).add(offset.setLength(len));
+        cam.lookAt(e.controls.target);
+      }
+      syncCams();
+      e.controls.enabled = true;
+      e.controls.update();
+    };
+    const onContextMenu = (ev: Event) => { if (!interactive(ev.target)) ev.preventDefault(); };
+    viewportEl?.addEventListener("pointerdown", onDragDown, true);
+    viewportEl?.addEventListener("pointermove", onDragMove, true);
+    viewportEl?.addEventListener("pointerup", onDragUp, true);
+    viewportEl?.addEventListener("pointercancel", onDragUp, true);
+    viewportEl?.addEventListener("wheel", onWheelZoom, { capture: true, passive: false });
+    viewportEl?.addEventListener("contextmenu", onContextMenu, true);
+
     const loop = () => {
       e.raf = requestAnimationFrame(loop);
       const dt = Math.min(0.05, e.clock.getDelta());
@@ -632,6 +742,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       window.removeEventListener("resize", resize);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
+      viewportEl?.removeEventListener("pointerdown", onDragDown, true);
+      viewportEl?.removeEventListener("pointermove", onDragMove, true);
+      viewportEl?.removeEventListener("pointerup", onDragUp, true);
+      viewportEl?.removeEventListener("pointercancel", onDragUp, true);
+      viewportEl?.removeEventListener("wheel", onWheelZoom, true);
+      viewportEl?.removeEventListener("contextmenu", onContextMenu, true);
       cancelAnimationFrame(e.raf);
       if (e.testIv) window.clearInterval(e.testIv);
       e.controls.dispose();
@@ -715,10 +831,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     if (box.isEmpty()) return;
     const center = box.getCenter(new THREE.Vector3());
     const radius = Math.max(0.05, box.getBoundingSphere(new THREE.Sphere()).radius);
-    const aspect = Math.max(0.4, (e.hostW() || 1) / (e.hostH() || 1));
-    const vFov = THREE.MathUtils.degToRad(e.persp.fov);
-    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
-    const dist = Math.max(radius * 2.2, (radius / Math.sin(Math.min(vFov, hFov) / 2)) * 1.12);
+    // Zoom/distância atuais são SAGRADOS (pedido do Chris): clicar na
+    // hierarquia só ROTACIONA a vista p/ o elemento aparecer — nada de
+    // aproximar/afastar. Zoom só na roda/controle. O raio só serve p/
+    // testar oclusão a partir da distância atual.
+    const camNow = e.active === "persp" ? e.persp : e.ortho;
+    const dist = Math.max(0.15, camNow.position.distanceTo(e.controls.target));
     const currentDir = e.persp.position.clone().sub(e.controls.target);
     if (currentDir.lengthSq() < 1e-6) currentDir.set(1, 0.55, 1);
     currentDir.normalize();
@@ -751,11 +869,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     e.controls.target.copy(center);
     e.persp.position.copy(center).addScaledVector(bestDir, dist);
     e.ortho.position.copy(e.persp.position);
-    const hs = radius * 1.35;
-    e.ortho.top = hs; e.ortho.bottom = -hs;
-    e.ortho.left = -hs * aspect; e.ortho.right = hs * aspect;
-    e.ortho.updateProjectionMatrix();
-    e.persp.updateProjectionMatrix();
+    // frustum/zoom orto intocados (sem zoom); só direção e alvo mudam
+    e.persp.lookAt(center);
+    e.ortho.quaternion.copy(e.persp.quaternion);
+    e.controls.object = e.active === "persp" ? e.persp : e.ortho;
+    e.controls.enabled = true; // enquadrar nunca trava o arrasto manual
     e.controls.update();
   }, []);
 
@@ -2970,7 +3088,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
         {/* ------- viewport ------- */}
         <div
           ref={hostRef}
-          className={`relative flex-1 bg-slate-950 ${dragOn ? "outline outline-2 -outline-offset-2 outline-amber-400" : ""}`}
+          className={`relative flex-1 cursor-grab bg-slate-950 ${dragOn ? "outline outline-2 -outline-offset-2 outline-amber-400" : ""}`}
           onDragOver={(e) => { e.preventDefault(); if (!dragOn) setDragOn(true); }}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOn(false); }}
           onDrop={(e) => void onDrop(e)}
@@ -3190,7 +3308,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           )}
 
           {/* toolbar de visualização (topo do viewport) */}
-          <div className="absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px]">
+          <div className="pointer-events-none absolute left-2 right-2 top-2 z-10 flex flex-wrap items-center gap-1.5 text-[9px] [&>*]:pointer-events-auto">
             {(
               [
                 ["persp", "PERSP"], ["front", "FRENTE"], ["rear", "TRÁS"], ["right", "DIR."], ["left", "ESQ."], ["top", "TOPO"],
@@ -3269,7 +3387,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
 
           {/* avisos */}
           {warnings.length > 0 && (
-            <div className="absolute bottom-2 right-2 z-10 max-w-[300px] rounded border border-amber-600/60 bg-amber-950/80 px-3 py-2 text-[9px] leading-4 text-amber-200 backdrop-blur">
+            <div className="pointer-events-none absolute bottom-2 right-2 z-10 max-w-[300px] rounded border border-amber-600/60 bg-amber-950/80 px-3 py-2 text-[9px] leading-4 text-amber-200 backdrop-blur">
               {warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
             </div>
           )}
@@ -3317,7 +3435,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             </div>
           )}
           {assetAvailable === false && mode === "registry" && !loading && (
-            <div className="absolute left-3 top-14 z-10 max-w-xs rounded-md border border-amber-600/60 bg-amber-950/70 px-3 py-2 text-[10px] leading-4 text-amber-200 backdrop-blur">
+            <div className="pointer-events-none absolute left-3 top-14 z-10 max-w-xs rounded-md border border-amber-600/60 bg-amber-950/70 px-3 py-2 text-[10px] leading-4 text-amber-200 backdrop-blur">
               <b>GLB não disponível no servidor.</b> Fallback procedural ativo — use IMPORTAR para carregar o arquivo local.
             </div>
           )}
