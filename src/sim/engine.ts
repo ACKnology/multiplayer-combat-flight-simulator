@@ -23,6 +23,8 @@ import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import { IceVisual } from "./iceVisual";
+import { WindshieldRainFx } from "./windshieldFx";
+import { stepWetness, dropFlowDir, dropFlowSpeed01 } from "./windshieldRain";
 import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
@@ -628,6 +630,9 @@ export class FlightEngine {
   private vaporCones: THREE.Mesh[] = [];
   /** gelo visual nos bordos (cresce com envState.ice01) */
   private iceVisual: IceVisual | null = null;
+  private windshieldFx: WindshieldRainFx | null = null;
+  private glassWet01 = 0;
+  private rainOnGlass01 = 0;
   /** rastreio de passagem supersônica p/ o boom (por fonte) */
   private boomTrack = new Map<string, { ahead: boolean; aheadSince: number; lastBoomAt: number; seenAt: number }>();
   private lastBoomGlobalAt = -1e9;
@@ -722,6 +727,13 @@ export class FlightEngine {
     setActiveTerrain(this.terrain);
     this.scene.add(this.terrain.group);
     this.fx = new FX(this.scene, q);
+    // advecção unificada: fumaça/condensação/exaustão derivam com o
+    // MESMO vento do modelo de voo (altura aprox. = y do mundo)
+    this.fx.setWindAt((y) => {
+      const w = this.windVectorAt(Math.max(0, y), performance.now(), new THREE.Vector3());
+      return { x: w.x, z: w.z };
+    });
+    this.windshieldFx = new WindshieldRainFx(this.scene);
     this.wakeSys = new WakeSystem(this.scene, q);
     this.scars = new Scars(this.scene, q);
     // crateras sobre pista se recompõem no prazo dos prédios (150 s);
@@ -1962,11 +1974,12 @@ export class FlightEngine {
     }
 
     // ---- evolui segmentos (descida/deriva/decaimento/cordas/fitas)
-    const windDirRad = (wx.windDir * Math.PI) / 180;
     this.wakeSys.update(
       dt,
-      { x: -Math.sin(windDirRad) * wx.windMs, z: Math.cos(windDirRad) * wx.windMs },
-      Math.sign(this.opts.airport.lat) || -1,
+      (agl) => {
+        const w = this.windVectorAt(agl, performance.now(), new THREE.Vector3());
+        return { x: w.x, z: w.z };
+      },
       this.camera.position,
       (x, z) => groundHeight(x, z),
     );
@@ -3577,14 +3590,15 @@ export class FlightEngine {
         } else this.crash("consumido pelo fogo", null, undefined, false);
         return;
       }
-      // visual conta o estado (~12 Hz): fita de combustível do furo,
-      // óleo/fumaça do motor, fogo localizado na peça
-      this.dmgFxAcc += dt;
-      if (this.dmgFxAcc >= 0.08) {
-        const stepFx = this.dmgFxAcc;
-        this.dmgFxAcc = 0;
+      // visual conta o estado: fumaça/vazamento em FITA CONTÍNUA a
+      // cada quadro (sem bolotinhas — Chris: "não existe fumaça em
+      // bolotinhas"), nascendo com o jato p/ trás e relaxando p/ o
+      // mesmo vento da esteira; chama localizada ~12 Hz.
+      {
         const back = new THREE.Vector3(0, 0, 1).applyQuaternion(this.quat);
-        const trail = back.multiplyScalar(Math.min(60, V * 0.35)).add(new THREE.Vector3(0, -2, 0));
+        const upS = new THREE.Vector3(0, 1, 0).applyQuaternion(this.quat);
+        const rightS = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
+        const jetVel = back.clone().multiplyScalar(Math.min(55, V * 0.32)).add(new THREE.Vector3(0, -2, 0));
         const partWorld = (id: HealthPartId) => {
           const lp = id === "tank" || id === "fuselage" ? new THREE.Vector3(0, -s.length * 0.02, s.length * 0.08)
             : id === "engine" ? new THREE.Vector3(0, 0, s.propeller ? -s.length * 0.42 : s.length * 0.3)
@@ -3592,24 +3606,29 @@ export class FlightEngine {
             : this.partLocalPos(id === "canopy" ? "cockpit" : id);
           return lp.applyQuaternion(this.quat).add(this.pos);
         };
-        if (dev.leakRate > 0) {
-          const at = partWorld("tank");
-          const n = Math.max(1, Math.round(stepFx * 90 * Math.min(1, dev.leakRate / 0.002)));
-          for (let i = 0; i < n; i++) {
-            this.fx.puff(at, [0.75, 0.78, 0.8], 0.34, 0.5, 3.2, 1.6, trail.clone().multiplyScalar(0.55));
-          }
-        }
+        const leakStr = dev.leakRate > 0 ? Math.min(1, dev.leakRate / 0.002) : 0;
+        this.fx.damageTrail("leak", leakStr > 0 ? partWorld("tank") : null, upS, rightS, leakStr,
+          { color: [0.75, 0.78, 0.8], alpha: 0.34, width0: 0.35, width1: 2.6, lifeS: 2.2, tauS: 3.5 },
+          jetVel.clone().multiplyScalar(0.55));
         const engH = this.partDmg.health.engine;
-        if (engH < 0.72 && this.fuel > 0 && this.rpm > 0.03) {
-          this.fx.puff(partWorld("engine"), [0.1, 0.1, 0.1],
-            0.25 + (0.72 - engH) * 0.8, 0.7, 4.5, 2.2, trail.clone().multiplyScalar(0.7));
-        }
+        const engStr = engH < 0.72 && this.fuel > 0 && this.rpm > 0.03
+          ? Math.min(1, 0.3 + (0.72 - engH) * 1.1) : 0;
+        this.fx.damageTrail("engine-smoke", engStr > 0 ? partWorld("engine") : null, upS, rightS, engStr,
+          { color: [0.1, 0.1, 0.1], alpha: 0.62, width0: 0.55, width1: 5.5, lifeS: 4.5 },
+          jetVel.clone().multiplyScalar(0.75));
+        this.dmgFxAcc += dt;
+        const flameTick = this.dmgFxAcc >= 0.08;
+        if (flameTick) this.dmgFxAcc = 0;
         for (const id of Object.keys(this.partDmg.fire) as HealthPartId[]) {
           const f = this.partDmg.fire[id];
-          if (f <= 0.03) continue;
-          const at = partWorld(id);
-          this.fx.flame(at, s.span * 0.05 * (0.4 + f));
-          this.fx.puff(at, [0.07, 0.07, 0.07], 0.55 * f, 1.2, 7, 3, trail.clone().multiplyScalar(0.8));
+          const at = f > 0.03 ? partWorld(id) : null;
+          if (at && flameTick) {
+            this.fx.flame(at, s.span * 0.05 * (0.4 + f));
+            this.fx.flame(at, s.span * 0.04 * (0.4 + f));
+          }
+          this.fx.damageTrail(`fire-${id}`, at, upS, rightS, Math.min(1, f * 1.2),
+            { color: [0.07, 0.07, 0.07], alpha: 0.72, width0: 0.8, width1: 8, lifeS: 5 },
+            jetVel.clone().multiplyScalar(0.85));
         }
       }
     }
@@ -4036,8 +4055,9 @@ export class FlightEngine {
       const str = this.engineOn && this.rpm > 0.05 ? clamp(power, 0, 1.25) * thrustF : 0;
       exList.forEach((ex, i) => {
         const head = str > 0.02 ? mdl.group.localToWorld(ex.clone()) : null;
-        this.fx.exhaustTrail(i * 2, head, upV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
-        this.fx.exhaustTrail(i * 2 + 1, head, rightV, str * 0.62, spacing, 0.7 + thrustF * 0.45);
+        const jetVel = fwd.clone().multiplyScalar(-Math.min(55, V * 0.3)).add(new THREE.Vector3(0, -1, 0));
+        this.fx.exhaustTrail(i * 2, head, upV, str * 0.62, spacing, 0.7 + thrustF * 0.45, jetVel);
+        this.fx.exhaustTrail(i * 2 + 1, head, rightV, str * 0.62, spacing, 0.7 + thrustF * 0.45, jetVel);
       });
       if (this.calculatedEffectsOn) {
         // exaustão dinâmica: temperatura por classe/regime, pluma misturando
@@ -4108,14 +4128,27 @@ export class FlightEngine {
         } else this.dustAcc = 0;
       } else this.dustAcc = 0;
     }
-    this.trailT -= dt;
-    if (this.trailT <= 0) {
-      this.trailT = 0.04;
-      if (hpFrac < 0.6) {
-        for (const ex of mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)]) {
-          const p = mdl.group.localToWorld(ex.clone());
-          this.fx.puff(p, [0.12, 0.11, 0.1], 0.75, 1.5, 9, 3.5);
-          if (hpFrac < 0.3) this.fx.flame(p, 1.6);
+    // fumaça de dano geral: fita contínua atrás da turbina (sem
+    // bolotinhas), mesma advecção da esteira
+    {
+      const upS = new THREE.Vector3(0, 1, 0).applyQuaternion(mdl.group.quaternion);
+      const rightS = new THREE.Vector3(1, 0, 0).applyQuaternion(mdl.group.quaternion);
+      const jetVel = fwd.clone().multiplyScalar(-Math.min(55, V * 0.32)).add(new THREE.Vector3(0, -2, 0));
+      (mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)])
+        .slice(0, 4).forEach((ex, i) => {
+          const p = hpFrac < 0.6 ? mdl.group.localToWorld(ex.clone()) : null;
+          this.fx.damageTrail(`hp-smoke-${i}`, p, upS, rightS,
+            hpFrac < 0.6 ? Math.min(1, 0.45 + (0.6 - hpFrac)) : 0,
+            { color: [0.12, 0.11, 0.1], alpha: 0.78, width0: 0.7, width1: 8.5, lifeS: 5 },
+            jetVel);
+        });
+      this.trailT -= dt;
+      if (this.trailT <= 0) {
+        this.trailT = 0.04;
+        if (hpFrac < 0.3) {
+          for (const ex of mdl.exhausts.length ? mdl.exhausts : [new THREE.Vector3(0, 0, s.length * 0.5)]) {
+            this.fx.flame(mdl.group.localToWorld(ex.clone()), 1.6);
+          }
         }
       }
     }
@@ -5204,7 +5237,16 @@ export class FlightEngine {
       r.dmg.center.copy(g.position);
       r.dmg.vel = r.dmg.vel ?? new THREE.Vector3();
       r.dmg.vel.set(r.st.vx, r.st.vy, r.st.vz);
-      if (r.st.hp < 50 && Math.random() < 0.3) this.fx.puff(g.position, [0.12, 0.11, 0.1], 0.7, 2, 9, 3);
+      {
+        const upS = new THREE.Vector3(0, 1, 0).applyQuaternion(g.quaternion);
+        const rightS = new THREE.Vector3(1, 0, 0).applyQuaternion(g.quaternion);
+        const backS = new THREE.Vector3(0, 0, 1).applyQuaternion(g.quaternion);
+        const spd = Math.hypot(r.st.vx, r.st.vy, r.st.vz);
+        this.fx.damageTrail(`mp-smoke-${r.st.id}`, r.st.hp < 50 ? g.position.clone() : null,
+          upS, rightS, r.st.hp < 50 ? Math.min(1, 0.4 + (50 - r.st.hp) / 60) : 0,
+          { color: [0.12, 0.11, 0.1], alpha: 0.75, width0: 0.8, width1: 8.5, lifeS: 5 },
+          backS.multiplyScalar(Math.min(55, spd * 0.32)));
+      }
     }
 
     this.updateWakeContrail(dt);
@@ -5242,6 +5284,18 @@ export class FlightEngine {
     }
     this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
+    // chuva no para-brisa: gotas molham e escorrem p/ trás com a
+    // velocidade (gravidade p/ baixo parado) — só na cabine
+    {
+      const spd = this.vel.length();
+      this.glassWet01 = stepWetness(this.glassWet01, this.rainOnGlass01, spd, dt);
+      this.windshieldFx?.update({
+        timeS: t / 1000, wet01: this.glassWet01, rain01: this.rainOnGlass01,
+        flowDir: dropFlowDir(spd), flowSpeed01: dropFlowSpeed01(spd),
+        aspect: this.camera.aspect,
+        visible: this.cameraMode === "cockpit" && !this.followHex,
+      });
+    }
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB, this.simMs);
     this.terrain.update(this.pos.x, this.pos.z, t);
@@ -5275,14 +5329,16 @@ export class FlightEngine {
       const intensity = lp.intensity01 * k;
       const hail = lp.hail01 * k;
       const sig = intensity * 4 + hail * 2 + (mode === "snow" ? 10 : 0);
+      this.rainOnGlass01 = mode === "rain" ? intensity : intensity * 0.25;
       if (Math.abs(sig - this.precipK) < 0.05) return;
       this.precipK = sig;
       this.precip.set(mode, intensity, this.windVec, hail);
       return;
     }
+    const b = this.precipBase;
+    this.rainOnGlass01 = (b.mode === "rain" ? b.intensity : b.intensity * 0.25) * k;
     if (Math.abs(k - this.precipK) < 0.02) return;
     this.precipK = k;
-    const b = this.precipBase;
     this.precip.set(b.mode, b.intensity * k, this.windVec, b.hail * k);
   }
   private applyWeather0() {

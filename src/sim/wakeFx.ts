@@ -16,9 +16,10 @@
 
 import * as THREE from "three";
 import {
-  contrailAlpha, coreRadiusAt, gammaAtAge, inducedVelocityAt, windProfile,
+  contrailAlpha, coreRadiusAt, gammaAtAge, inducedVelocityAt,
   type Vec3Like, type WakeSegment,
 } from "./wake";
+import { relaxVel, ADVECT_TAU, type WindXZ } from "./advection";
 import { curvatureUniforms } from "./horizonRender";
 import { EARTH_RADIUS_M } from "./horizonOptics";
 import type { Quality } from "./terrain";
@@ -32,6 +33,9 @@ interface WakeSeg extends WakeSegment {
   coreR0: number;
   vis01: number;
   sink0: number;
+  /** velocidade do material (advecção unificada: nasce parado na
+   *  trajetória, entrainment gradual p/ o vento) */
+  vx: number; vz: number;
   /** onde o groundY foi medido (re-mede se derivar p/ longe) */
   gx: number; gz: number;
 }
@@ -47,6 +51,7 @@ interface ContrailSeg {
   growthMs: number;
   strength01: number;
   sink0: number;
+  vx: number; vz: number;
 }
 
 export interface WakeEmitParams {
@@ -263,7 +268,7 @@ export class WakeSystem {
       halfSep: p.b0 / 2, halfLen: spacingM / 2,
       gamma: p.gamma, gamma0: p.gamma, tauS: p.tauS,
       coreR: p.coreRadius0, coreR0: p.coreRadius0,
-      vis01: p.vis01, sink0: p.sinkMs,
+      vis01: p.vis01, sink0: p.sinkMs, vx: 0, vz: 0,
       groundY: p.groundY, gx: pos.x, gz: pos.z, age: 0,
     });
     if (this.wakeSegs.length > this.wakeCap) {
@@ -293,7 +298,7 @@ export class WakeSystem {
       src, seq: e.contrailSeq++,
       x: pos.x, y: pos.y, z: pos.z, age: 0,
       lifeS: p.lifeS, width: p.width0M, width0: p.width0M,
-      growthMs: p.growthMs, strength01: p.strength01, sink0: p.sinkMs,
+      growthMs: p.growthMs, strength01: p.strength01, sink0: p.sinkMs, vx: 0, vz: 0,
     });
     if (this.contrailSegs.length > this.contrailCap) {
       this.contrailSegs.splice(0, this.contrailSegs.length - this.contrailCap);
@@ -309,15 +314,16 @@ export class WakeSystem {
   }
 
   /**
-   * Evolui os segmentos e reconstrói as fitas. `surfaceWind` é o
-   * vento de superfície (mundo); a deriva em altitude usa o perfil
-   * estimado (windProfile) — o cisalhamento entre camadas estica o
-   * contrail e desloca a esteira p/ fora da pista com vento cruzado.
+   * Evolui os segmentos e reconstrói as fitas. Advecção UNIFICADA
+   * (advection.ts): o segmento nasce parado no ponto da trajetória
+   * e é entrainado gradualmente p/ o MESMO vento que o modelo de
+   * voo sente (`windAt`, por altura acima do solo) — perto da
+   * aeronave a esteira segue a trajetória sem curvar; lá para trás
+   * o vento desloca. Fumaça/condensação usam a mesma física.
    */
   update(
     dt: number,
-    surfaceWind: { x: number; z: number },
-    latSign: number,
+    windAt: (aglM: number) => WindXZ,
     cameraPos: Vec3Like,
     groundHeightAt: (x: number, z: number) => number,
   ) {
@@ -343,10 +349,11 @@ export class WakeSystem {
         // efeito solo: núcleos se afastam lateralmente quando baixos
         const groundK = Math.max(0, Math.min(1, 1 - hAbove / Math.max(4, s.halfSep * 2.4)));
         if (groundK > 0) s.halfSep += s.sink0 * 0.85 * groundK * dt;
-        // deriva com o vento na altura do segmento
-        const wind = windProfile(surfaceWind, Math.max(0, hAbove), latSign);
-        s.cx += wind.x * dt;
-        s.cz += wind.z * dt;
+        // deriva: entrainment gradual p/ o vento na altura do segmento
+        const rv = relaxVel(s.vx, s.vz, windAt(Math.max(0, hAbove)), dt, ADVECT_TAU.wake);
+        s.vx = rv.x; s.vz = rv.z;
+        s.cx += s.vx * dt;
+        s.cz += s.vz * dt;
         // re-mede o solo se derivou p/ longe de onde foi medido
         if (Math.hypot(s.cx - s.gx, s.cz - s.gz) > 260) {
           s.gx = s.cx; s.gz = s.cz;
@@ -392,9 +399,10 @@ export class WakeSystem {
         const s = segs[i];
         s.age += dt;
         if (s.age > s.lifeS) { segs.splice(i, 1); continue; }
-        const wind = windProfile(surfaceWind, Math.max(0, s.y), latSign);
-        s.x += wind.x * dt;
-        s.z += wind.z * dt;
+        const rv = relaxVel(s.vx, s.vz, windAt(Math.max(0, s.y)), dt, ADVECT_TAU.contrail);
+        s.vx = rv.x; s.vz = rv.z;
+        s.x += s.vx * dt;
+        s.z += s.vz * dt;
         // a esteira arrasta a pluma p/ baixo no início, depois estratifica
         s.y -= s.sink0 * Math.exp(-s.age / 60) * dt; // ~80–160 m até estratificar
         s.width = Math.min(460, s.width + s.growthMs * dt);

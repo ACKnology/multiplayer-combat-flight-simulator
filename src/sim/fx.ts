@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { groundHeight, isWater, type Quality } from "./terrain";
 import { terrainGradient, slopeSlideAccel } from "./flightModel";
 import type { Scars } from "./scars";
+import { relaxVel, ADVECT_TAU, type WindXZ } from "./advection";
 
 function canvasTex(size: number, draw: (c: CanvasRenderingContext2D, s: number) => void): THREE.CanvasTexture {
   const cv = document.createElement("canvas");
@@ -183,7 +184,7 @@ export class ParticleLayer {
     this.dg.copyWithin(i * 2, j * 2, j * 2 + 2);
   }
 
-  update(dt: number) {
+  update(dt: number, windAt?: (y: number) => WindXZ) {
     let i = 0;
     while (i < this.n) {
       this.life[i * 2] -= dt;
@@ -193,10 +194,21 @@ export class ParticleLayer {
     const size = this.aSize.array as Float32Array, col = this.aCol.array as Float32Array, rot = this.aRot.array as Float32Array;
     for (let k = 0; k < this.n; k++) {
       const t = 1 - this.life[k * 2] / this.life[k * 2 + 1];
-      const damp = Math.max(0, 1 - this.dg[k * 2] * dt);
-      this.vel[k * 3] *= damp;
+      const drag = this.dg[k * 2];
+      const damp = Math.max(0, 1 - drag * dt);
+      if (windAt && drag > 0) {
+        // advecção unificada: a partícula relaxa p/ o vento do
+        // modelo de voo (não p/ zero) — fumaça/poeira derivam igual
+        // à esteira e ao contrail, gradualmente (advection.ts).
+        const w = windAt(this.pos[k * 3 + 1]);
+        const rv = relaxVel(this.vel[k * 3], this.vel[k * 3 + 2], w, dt, 1 / drag);
+        this.vel[k * 3] = rv.x;
+        this.vel[k * 3 + 2] = rv.z;
+      } else {
+        this.vel[k * 3] *= damp;
+        this.vel[k * 3 + 2] *= damp;
+      }
       this.vel[k * 3 + 1] = this.vel[k * 3 + 1] * damp - this.dg[k * 2 + 1] * dt;
-      this.vel[k * 3 + 2] *= damp;
       this.pos[k * 3] += this.vel[k * 3] * dt;
       this.pos[k * 3 + 1] += this.vel[k * 3 + 1] * dt;
       this.pos[k * 3 + 2] += this.vel[k * 3 + 2] * dt;
@@ -225,22 +237,25 @@ interface Emitter {
 
 const R = (a: number, b: number) => a + Math.random() * (b - a);
 
-interface RibbonOpts { color: [number, number, number]; life: number; width0: number; width1: number; alpha: number; spacing: number; max: number }
+interface RibbonOpts { color: [number, number, number]; life: number; width0: number; width1: number; alpha: number; spacing: number; max: number; tauS?: number; noise01?: number }
 
 /** Fita contínua semitransparente (condensação / fumaça de exaustão) — sem bolotinhas. */
 class CondensationRibbon {
   readonly mesh: THREE.Mesh;
   private o: RibbonOpts;
-  private pts: { p: THREE.Vector3; side: THREE.Vector3; age: number; str: number }[] = [];
+  private pts: { p: THREE.Vector3; side: THREE.Vector3; age: number; str: number; vx: number; vy: number; vz: number; s: number }[] = [];
+  get empty() { return this.pts.length === 0; }
   private posAttr: THREE.BufferAttribute;
   private alphaAttr: THREE.BufferAttribute;
   private edgeAttr: THREE.BufferAttribute;
+  private sAttr: THREE.BufferAttribute;
   constructor(o: RibbonOpts = { color: [1.05, 1.06, 1.08], life: 1.7, width0: 0.22, width1: 1.72, alpha: 0.55, spacing: 1.2, max: 140 }) {
     this.o = o;
     const geo = new THREE.BufferGeometry();
     this.posAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2 * 3), 3);
     this.alphaAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
     this.edgeAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
+    this.sAttr = new THREE.BufferAttribute(new Float32Array(o.max * 2), 1);
     for (let i = 0; i < o.max; i++) { this.edgeAttr.setX(i * 2, -1); this.edgeAttr.setX(i * 2 + 1, 1); }
     const idx: number[] = [];
     for (let i = 0; i < o.max - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
@@ -248,30 +263,48 @@ class CondensationRibbon {
     geo.setAttribute("position", this.posAttr);
     geo.setAttribute("aAlpha", this.alphaAttr);
     geo.setAttribute("aEdge", this.edgeAttr);
+    geo.setAttribute("aS", this.sAttr);
     geo.setDrawRange(0, 0);
     const mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
-      vertexShader: "attribute float aAlpha; attribute float aEdge; varying float vA; varying float vE;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
-      uniforms: { uColor: { value: new THREE.Vector3(...o.color) } },
-      fragmentShader: "uniform vec3 uColor; varying float vA; varying float vE;\n#include <logdepthbuf_pars_fragment>\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); gl_FragColor=vec4(uColor, vA*edge*edge); }",
+      vertexShader: "attribute float aAlpha; attribute float aEdge; attribute float aS; varying float vA; varying float vE; varying float vS;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; vS=aS; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
+      uniforms: { uColor: { value: new THREE.Vector3(...o.color) }, uNoise: { value: o.noise01 ?? 0.35 } },
+      fragmentShader: "uniform vec3 uColor; uniform float uNoise; varying float vA; varying float vE; varying float vS;\n#include <logdepthbuf_pars_fragment>\nfloat hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); float n = vnoise(vec2(vS, vE * 1.6)) * 0.65 + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35; float a = vA * edge * edge * mix(1.0, 0.35 + 0.95 * n, uNoise); gl_FragColor=vec4(uColor, a); }",
     });
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 5;
   }
   /** head=null: só envelhece a cauda. side: direção lateral da fita (normalizada). */
-  push(head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing = this.o.spacing) {
+  push(head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing = this.o.spacing, initVel?: THREE.Vector3) {
     if (head && strength > 0.02) {
       const last = this.pts[0];
       if (!last || last.p.distanceToSquared(head) > spacing * spacing) {
-        this.pts.unshift({ p: head.clone(), side: side.clone(), age: 0, str: strength });
+        const sCoord = last ? last.s + last.p.distanceTo(head) * 0.09 : 0;
+        this.pts.unshift({
+          p: head.clone(), side: side.clone(), age: 0, str: strength,
+          vx: initVel?.x ?? 0, vy: initVel?.y ?? 0, vz: initVel?.z ?? 0, s: sCoord,
+        });
         if (this.pts.length > this.o.max) this.pts.pop();
       } else { last.str = Math.max(last.str, strength); }
     }
   }
-  update(dt: number) {
+  update(dt: number, windAt?: (y: number) => WindXZ) {
     const LIFE = this.o.life;
-    for (let i = this.pts.length - 1; i >= 0; i--) { this.pts[i].age += dt; if (this.pts[i].age > LIFE) this.pts.splice(i, 1); }
+    const tau = this.o.tauS ?? ADVECT_TAU.condensation;
+    for (let i = this.pts.length - 1; i >= 0; i--) {
+      const q = this.pts[i];
+      q.age += dt;
+      if (q.age > LIFE) { this.pts.splice(i, 1); continue; }
+      // advecção unificada: nasce na trajetória, entrainment gradual
+      // p/ o vento (perto não curva; longe deriva com o vento)
+      if (windAt) {
+        const rv = relaxVel(q.vx, q.vz, windAt(q.p.y), dt, tau);
+        q.vx = rv.x; q.vz = rv.z;
+      }
+      q.vy *= Math.exp(-dt / tau);
+      q.p.x += q.vx * dt; q.p.y += q.vy * dt; q.p.z += q.vz * dt;
+    }
     const n = this.pts.length;
     for (let i = 0; i < n; i++) {
       const q = this.pts[i], k = q.age / LIFE;
@@ -280,9 +313,10 @@ class CondensationRibbon {
       this.posAttr.setXYZ(i * 2, q.p.x - q.side.x * w, q.p.y - q.side.y * w, q.p.z - q.side.z * w);
       this.posAttr.setXYZ(i * 2 + 1, q.p.x + q.side.x * w, q.p.y + q.side.y * w, q.p.z + q.side.z * w);
       this.alphaAttr.setX(i * 2, a); this.alphaAttr.setX(i * 2 + 1, a);
+      this.sAttr.setX(i * 2, q.s); this.sAttr.setX(i * 2 + 1, q.s);
     }
     this.mesh.geometry.setDrawRange(0, Math.max(0, (n - 1) * 6));
-    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true;
+    this.posAttr.needsUpdate = true; this.alphaAttr.needsUpdate = true; this.sAttr.needsUpdate = true;
     this.mesh.visible = n > 1;
   }
 }
@@ -349,6 +383,10 @@ export class FX {
   private emitters: Emitter[] = [];
   private ribbons: CondensationRibbon[] = [];
   private exhaustRibbons: CondensationRibbon[] = [];
+  private damageRibbons = new Map<string, [CondensationRibbon, CondensationRibbon]>();
+  private windAt: ((y: number) => WindXZ) | undefined;
+  /** vento do modelo de voo (advecção unificada de tudo que fica p/ trás) */
+  setWindAt(fn: (y: number) => WindXZ) { this.windAt = fn; }
   private wrecks: WreckBody[] = [];
   private maxDecals: number;
 
@@ -532,13 +570,41 @@ export class FX {
    * Fica no caminho percorrido e dissipa em ~8 s. strength ~0..1.6 conforme
    * empuxo/potência; widthScale acompanha o porte da turbina.
    */
-  exhaustTrail(idx: number, head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing: number, widthScale = 1) {
+  exhaustTrail(idx: number, head: THREE.Vector3 | null, side: THREE.Vector3, strength: number, spacing: number, widthScale = 1, initVel?: THREE.Vector3) {
     while (this.exhaustRibbons.length <= idx) {
-      const r = new CondensationRibbon({ color: [0.32, 0.24, 0.16], life: 8, width0: 0.35 * widthScale, width1: 5.5 * widthScale, alpha: 0.16, spacing: 2.5, max: 240 });
+      const r = new CondensationRibbon({ color: [0.32, 0.24, 0.16], life: 8, width0: 0.35 * widthScale, width1: 5.5 * widthScale, alpha: 0.16, spacing: 2.5, max: 240, tauS: ADVECT_TAU.exhaust, noise01: 0.6 });
       this.exhaustRibbons.push(r);
       this.scene.add(r.mesh);
     }
-    this.exhaustRibbons[idx].push(head, side, strength, spacing);
+    this.exhaustRibbons[idx].push(head, side, strength, spacing, initVel);
+  }
+
+  /**
+   * Fumaça de dano CONTÍNUA (fita cruzada com ruído, sem bolotinhas —
+   * Chris, 31/12/2026: "não existe fumaça em bolotinhas"). Chamar a
+   * cada quadro com a cabeça na peça; head=null só envelhece a cauda.
+   * Nasce com a velocidade do jato p/ trás e relaxa p/ o mesmo vento
+   * da esteira/contrail (advecção unificada).
+   */
+  damageTrail(
+    key: string, head: THREE.Vector3 | null,
+    sideA: THREE.Vector3, sideB: THREE.Vector3, strength: number,
+    o: { color: [number, number, number]; alpha: number; width0: number; width1: number; lifeS?: number; tauS?: number },
+    initVel?: THREE.Vector3,
+  ) {
+    let pair = this.damageRibbons.get(key);
+    if (!pair) {
+      const mk = () => new CondensationRibbon({
+        color: o.color, life: o.lifeS ?? 5, width0: o.width0, width1: o.width1,
+        alpha: o.alpha, spacing: 1.1, max: 320,
+        tauS: o.tauS ?? ADVECT_TAU.damageSmoke, noise01: 0.85,
+      });
+      pair = [mk(), mk()];
+      this.damageRibbons.set(key, pair);
+      this.scene.add(pair[0].mesh, pair[1].mesh);
+    }
+    pair[0].push(head, sideA, strength, 1.1, initVel);
+    pair[1].push(head, sideB, strength, 1.1, initVel);
   }
 
   /** vaporzinho branco leve do pneu no toque do pouso (intensity 0..1) */
@@ -829,11 +895,19 @@ export class FX {
         this.rings.splice(i, 1);
       }
     }
-    for (const r of this.ribbons) r.update(dt);
-    for (const r of this.exhaustRibbons) r.update(dt);
+    for (const r of this.ribbons) r.update(dt, this.windAt);
+    for (const r of this.exhaustRibbons) r.update(dt, this.windAt);
+    for (const [key, pair] of this.damageRibbons) {
+      pair[0].update(dt, this.windAt);
+      pair[1].update(dt, this.windAt);
+      if (pair[0].empty && pair[1].empty) {
+        this.scene.remove(pair[0].mesh, pair[1].mesh);
+        this.damageRibbons.delete(key);
+      }
+    }
     this.updateWrecks(dt);
-    this.fire.update(dt);
-    this.smoke.update(dt);
+    this.fire.update(dt, this.windAt);
+    this.smoke.update(dt, this.windAt);
   }
 }
 // ------------------------------------------------- furos na aeronave
