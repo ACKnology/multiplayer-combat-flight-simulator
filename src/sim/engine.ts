@@ -987,9 +987,18 @@ export class FlightEngine {
         scene: this.scene, frame: this.frame, quality: this.opts.quality,
         registry: this.registry, fx: this.fx, scars: this.scars,
         // terminal/torre/hangares procedurais já ocupam o aeroporto:
-        // pegada do OSM ali duplicaria os prédios do world.ts
-        exclude: (x, z) => !!insideRunway(this.layout, x, z, 300)
-          || Math.hypot(x - this.layout.apron.x, z - this.layout.apron.z) < 460,
+        // pegada do OSM ali duplicaria os prédios do world.ts. EXCEÇÃO
+        // Santos Dumont detalhado (Chris): o OSM É o terminal/hangares
+        // (procedural desligado no world.ts) — só a pista continua fora,
+        // e a torre procedural fica sem duplicata por perto.
+        exclude: ap.icao === "SBRJ"
+          ? (x, z) => !!insideRunway(this.layout, x, z, 25)
+            || Math.hypot(x - this.layout.tower.x, z - this.layout.tower.z) < 45
+          : (x, z) => !!insideRunway(this.layout, x, z, 300)
+            || Math.hypot(x - this.layout.apron.x, z - this.layout.apron.z) < 460,
+        detailCenter: ap.icao === "SBRJ"
+          ? { x: this.layout.apron.x, z: this.layout.apron.z, radiusM: 700 }
+          : undefined,
         isWater: (x, z) => isWater(x, z),
         // dano local agregado vira evento no sync (alvo osm-<id>):
         // todos os jogadores veem o mesmo prédio avariado/entulho

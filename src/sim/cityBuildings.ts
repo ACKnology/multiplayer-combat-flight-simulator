@@ -54,6 +54,8 @@ interface Prepared {
   groundY: number; baseY: number; topY: number;
   maxHp: number;
   name: string;
+  /** dentro da área detalhada do aeroporto (Santos Dumont) */
+  detail: boolean;
 }
 
 interface Active {
@@ -112,6 +114,11 @@ export class CityBuildings {
     isWater: (x: number, z: number) => boolean;
     /** dano local agregado p/ virar evento no multiplayer */
     onLocalDamage: (osmId: number, dmg: number, weapon: WeaponType) => void;
+    /** aeroporto detalhado (Chris, 31/12/2026 — Santos Dumont): prédios
+     *  OSM dentro do raio ganham fachada de terminal, prioridade total
+     *  no LOD e visibilidade mesmo em altitude de aproximação. Só o
+     *  aeroporto; o resto da cidade segue o LOD comum. */
+    detailCenter?: { x: number; z: number; radiusM: number };
   }) {
     this.radiusM = OSM_SPAWN_RADIUS_M[c.quality];
     this.maxActive = OSM_MAX_ACTIVE[c.quality];
@@ -176,6 +183,22 @@ export class CityBuildings {
               // teto amostrado/escuro com variação por quadra de 7 m
               float h = osmHash(floor(vWPos.xz / 7.0) + vFacade.z);
               diffuseColor.rgb *= 0.42 + 0.30 * h;
+            } else if (kind > 2.5 && kind < 3.5) {
+              // fachada de aeroporto detalhado: painéis claros, faixa de
+              // vidro envidraçada com montantes a cada 1,8 m, embasamento
+              float mullion = step(fract(vFacade.x / 1.8), 0.07);
+              float band = smoothstep(2.6, 3.4, vFacade.y);
+              vec3 glass = mix(vec3(0.10, 0.16, 0.22), vec3(0.38, 0.50, 0.58),
+                               step(0.7, osmHash12(vec2(floor(vFacade.x / 1.8), floor(vFacade.y / 3.1)))));
+              diffuseColor.rgb = mix(diffuseColor.rgb * 0.72, diffuseColor.rgb, smoothstep(0.0, 2.6, vFacade.y));
+              diffuseColor.rgb = mix(diffuseColor.rgb, glass, band * (1.0 - mullion));
+              diffuseColor.rgb *= 1.0 - mullion * band * 0.55;
+              // juntas horizontais dos painéis a cada 3,1 m
+              diffuseColor.rgb *= 1.0 - step(fract(vFacade.y / 3.1), 0.045) * 0.18;
+            } else if (kind > 3.5) {
+              // teto de terminal/hangar: claro, costuras a cada 6 m
+              float seam = max(step(fract(vWPos.x / 6.0), 0.03), step(fract(vWPos.z / 6.0), 0.03));
+              diffuseColor.rgb *= 0.92 - seam * 0.22;
             } else {
               // entulho: blocos quebrados por célula de ~1,4 m
               float h = osmHash(floor(vWPos.xz / 1.4) + floor(vWPos.y * 1.7) + vFacade.z);
@@ -188,9 +211,9 @@ export class CityBuildings {
             // varia por prédio e cada janela acende/apaga num ciclo bem
             // lento e aleatório — período de 40 a 80 min, acesa por
             // muitos minutos seguidos, fade de ~3 s. Nada de pisca-pisca.
-            if (vFacade.w < 0.5 && uNight > 0.01) {
+            if ((vFacade.w < 0.5 || (vFacade.w > 2.5 && vFacade.w < 3.5)) && uNight > 0.01) {
               vec4 win = osmWindow();
-              float occupancy = mix(0.18, 0.42, osmHash12(vec2(vFacade.z * 13.7, 4.2)));
+              float occupancy = vFacade.w > 2.5 ? 0.85 : mix(0.18, 0.42, osmHash12(vec2(vFacade.z * 13.7, 4.2))); // terminal aceso à noite
               float period = mix(2400.0, 4800.0, win.w); // 40–80 min
               float phase = fract(uTime / period + win.y);
               float fade = 3.0 / period;
@@ -278,6 +301,8 @@ export class CityBuildings {
     // visibilidade por altitude com histerese (malha some em altitude;
     // Damageables ficam: bomba de altitude ainda acerta a cidade)
     this.visible = lodVisibleByAltitude(this.visible, aglM);
+    const dc = this.c.detailCenter;
+    if (dc && Math.hypot(pos.x - dc.x, pos.z - dc.z) < 7000) this.visible = true;
     this.group.visible = this.visible && this.active.size > 0;
 
     // emite dano local agregado ~1×/s (canhão não vira 60 eventos)
@@ -292,7 +317,7 @@ export class CityBuildings {
     if (this.checkT > 0) return;
     this.checkT = 0.7;
     // busca/seleção só em voo baixo/médio: cruzeiro não gasta Overpass
-    if (aglM > 2000) return;
+    if (aglM > 2000 && !(dc && Math.hypot(pos.x - dc.x, pos.z - dc.z) < 7000)) return;
     this.requestCells(pos, nowMs);
     const moved = Math.hypot(pos.x - this.lastSelectPos.x, pos.z - this.lastSelectPos.z);
     if (this.dirtySelect || moved > 260) {
@@ -369,7 +394,9 @@ export class CityBuildings {
     const groundY = groundHeight(cx, cz);
     let minG = groundY;
     for (const p of ring) minG = Math.min(minG, groundHeight(p.x, p.z));
+    const dc = this.c.detailCenter;
     return {
+      detail: !!dc && Math.hypot(cx - dc.x, cz - dc.z) < dc.radiusM,
       fp, ring, cx, cz, areaM2,
       halfX: m.halfX, halfZ: m.halfZ, radius: m.radius,
       groundY, baseY: minG - 1.2, topY: groundY + fp.heightM,
@@ -388,10 +415,15 @@ export class CityBuildings {
         if (seen.has(p.fp.id)) continue;
         seen.add(p.fp.id);
         const dist = Math.hypot(p.cx - pos.x, p.cz - pos.z);
-        if (dist > this.radiusM * 1.25 + p.fp.heightM) continue;
-        // sticky: quem já está ativo ganha folga (menos churn de rebuild)
+        if (!p.detail && dist > this.radiusM * 1.25 + p.fp.heightM) continue;
+        if (p.detail && dist > 9000) continue; // aeroporto some só longe de verdade
+        // sticky: quem já está ativo ganha folga (menos churn de rebuild);
+        // detalhe do aeroporto entra sempre, na frente de tudo
         const sticky = this.active.has(p.fp.id) ? 280 : 0;
-        cands.push(Object.assign(p, { id: p.fp.id, distM: dist - sticky, heightM: p.fp.heightM }));
+        cands.push(Object.assign(p, {
+          id: p.fp.id, heightM: p.fp.heightM,
+          distM: p.detail ? -100000 + dist : dist - sticky,
+        }));
       }
     }
     const chosen = selectLod(cands, this.radiusM, this.maxActive);
@@ -457,7 +489,7 @@ export class CityBuildings {
           posArr.push(x, y, z);
           nrmArr.push(nx, 0, nz);
           colArr.push(base[0], base[1], base[2]);
-          facArr.push(uu, y - p.groundY, seed, 0);
+          facArr.push(uu, y - p.groundY, seed, p.detail ? 3 : 0);
         }
         idxArr.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
       }
@@ -466,13 +498,13 @@ export class CityBuildings {
       posArr.push(p.cx, p.topY, p.cz);
       nrmArr.push(0, 1, 0);
       colArr.push(base[0], base[1], base[2]);
-      facArr.push(0, p.fp.heightM, seed, 1);
+      facArr.push(0, p.fp.heightM, seed, p.detail ? 4 : 1);
       const roofStart = posArr.length / 3;
       for (let i = 0; i < n; i++) {
         posArr.push(ring[i].x, p.topY, ring[i].z);
         nrmArr.push(0, 1, 0);
         colArr.push(base[0], base[1], base[2]);
-        facArr.push(0, p.fp.heightM, seed, 1);
+        facArr.push(0, p.fp.heightM, seed, p.detail ? 4 : 1);
       }
       for (let i = 0; i < n; i++) {
         idxArr.push(cIdx, roofStart + ((i + 1) % n), roofStart + i);

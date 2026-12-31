@@ -998,10 +998,16 @@ export function buildWorld(c: {
     scene.add(towerBeacon);
   }
   L.tower.copy(at(120, 130)).setY(gy(L.tower.x, L.tower.z) + 45);
-  building({ name: "TERMINAL DE PASSAGEIROS", a: -90, o: 160, w: 230, h: 17, d: 52, color: 0xa7adb5, hp: 900, points: -800, glass: true });
-  building({ name: "HANGAR 1", a: 240, o: 115, w: 70, h: 14, d: 60, color: 0x7b8088, hp: 520, points: -300, arch: true });
-  building({ name: "HANGAR 2", a: 325, o: 115, w: 70, h: 14, d: 60, color: 0x6b7a6e, hp: 520, points: -300, arch: true });
-  building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250 });
+  // Santos Dumont detalhado (Chris, 31/12/2026): terminal/hangares vêm
+  // das pegadas reais do OSM (cityBuildings, fachada de aeroporto) sobre
+  // a foto de satélite transmitida — procedural aqui duplicaria. A torre
+  // procedural fica (cabine/beacon/olho do controlador amarrados nela).
+  if (ap.icao !== "SBRJ") {
+    building({ name: "TERMINAL DE PASSAGEIROS", a: -90, o: 160, w: 230, h: 17, d: 52, color: 0xa7adb5, hp: 900, points: -800, glass: true });
+    building({ name: "HANGAR 1", a: 240, o: 115, w: 70, h: 14, d: 60, color: 0x7b8088, hp: 520, points: -300, arch: true });
+    building({ name: "HANGAR 2", a: 325, o: 115, w: 70, h: 14, d: 60, color: 0x6b7a6e, hp: 520, points: -300, arch: true });
+    building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250 });
+  }
 
   // tanques de combustível (explodem em cadeia)
   const tankMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xd9d6cc, roughness: 0.45, metalness: 0.5 }));

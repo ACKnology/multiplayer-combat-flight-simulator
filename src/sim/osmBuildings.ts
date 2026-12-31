@@ -103,7 +103,8 @@ export function estimateHeightM(
   const k = kind.toLowerCase();
   let base: number;
   if (/house|detached|bungalow|hut|shed|garage|roof/.test(k)) base = 3.2 + r * 2.4;
-  else if (/warehouse|industrial|hangar|barn|greenhouse/.test(k)) base = 6 + r * 6;
+  else if (/transportation|terminal|airport/.test(k)) base = 10 + r * 5; // terminal: baixo e largo
+  else if (/warehouse|industrial|hangar|barn|greenhouse/.test(k)) base = 8 + r * 6;
   else if (/church|chapel|cathedral|mosque|temple/.test(k)) base = 12 + r * 16;
   else if (/hospital|school|university|public|government|train_station/.test(k)) base = 10 + r * 14;
   else if (/commercial|retail|office|hotel/.test(k)) base = 12 + r * 34;
@@ -202,6 +203,10 @@ export function buildingState(hpFrac: number): BuildingState {
 /** Nome exibido (rádio/rótulo): nome do OSM ou genérico pela altura. */
 export function buildingDisplayName(fp: OsmFootprint): string {
   if (fp.name) return fp.name.toUpperCase();
+  const k = fp.kind.toLowerCase();
+  if (/transportation|terminal/.test(k)) return "TERMINAL DO AEROPORTO";
+  if (/hangar/.test(k)) return "HANGAR";
+  if (/airport/.test(k)) return "PRÉDIO DO AEROPORTO";
   if (fp.heightM >= 60) return "ARRANHA-CÉU";
   if (fp.heightM >= 18) return "EDIFÍCIO";
   return "PRÉDIO";
@@ -367,6 +372,8 @@ export function wallColor(id: number, kind: string): [number, number, number] {
     [0.68, 0.64, 0.58], [0.57, 0.50, 0.44], [0.52, 0.56, 0.58],
     [0.64, 0.58, 0.50],
   ];
+  if (/transportation|terminal|airport|hangar/.test(kind.toLowerCase()))
+    return [0.76, 0.78, 0.80]; // painéis claros de terminal/hangar
   const glassy = /office|commercial|hotel/.test(kind.toLowerCase()) && hash01(id, 11) < 0.45;
   if (glassy) return [0.32, 0.42, 0.50]; // torre de vidro
   const c = palette[Math.floor(hash01(id, 3) * palette.length) % palette.length];
