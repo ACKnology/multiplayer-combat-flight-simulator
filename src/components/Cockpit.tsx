@@ -548,7 +548,7 @@ export default function Cockpit({
           <div className="absolute left-1/2 top-1/2 h-3 w-3 rounded-full border-2 border-sky-300 bg-sky-300/30"
             style={{ transform: `translate(calc(-50% + ${snap.mouse.x * 20}vh), calc(-50% + ${snap.mouse.y * 20}vh))` }} />
           <div className="absolute left-1/2 top-[66%] -translate-x-1/2 rounded bg-slate-950/70 px-2 py-0.5 font-mono text-[9px] tracking-wider text-sky-300">
-            MOUSE · {snap.mouse.y < -0.05 ? "↑" : snap.mouse.y > 0.05 ? "↓" : "·"}{Math.abs(Math.round(snap.mouse.y * 100))}% PROF · {Math.round(snap.mouse.x * 100)}% AIL · RODA=POTÊNCIA · {snap.invert ? "INVERTIDO" : "PADRÃO"}
+            MOUSE · {snap.mouse.y < -0.05 ? "↑" : snap.mouse.y > 0.05 ? "↓" : "·"}{Math.abs(Math.round(snap.mouse.y * 100))}% PROF · {Math.round(snap.mouse.x * 100)}% AIL · RODA=POTÊNCIA
           </div>
         </div>
       )}

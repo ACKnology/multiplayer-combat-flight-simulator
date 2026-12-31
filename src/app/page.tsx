@@ -1951,7 +1951,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </div>
           <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-slate-300">
             {([
-              ["↑ / ↓", "Profundor: ↑ nariz p/ baixo · ↓ p/ cima (I inverte)"], ["← / →", "Rolar esquerda / direita"],
+              ["↑ / ↓", "Profundor (como no avião): ↓ sobe · ↑ desce"], ["← / →", "Rolar esquerda / direita"],
               ["Q / E · < / >", "Leme independente (guinada)"], ["* (asterisco)", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],
               ["TAB", "Leme + ailerons: acoplados vs. separados"],
               ["SHIFT / CTRL", "Potência + / −"], ["F2 ou Ç", "Partida / corte do motor (spool gradual)"], ["G / F / B", "Trem · Flaps · Freio estacionário"],

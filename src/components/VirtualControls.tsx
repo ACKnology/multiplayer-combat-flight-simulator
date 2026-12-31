@@ -137,8 +137,8 @@ function ThrottleLever({ engineRef, snap }: { engineRef: React.RefObject<FlightE
 
 // ------------------------------------------------ MANCHE 3D
 function Stick3D({
-  engineRef, snap, invertPitch,
-}: { engineRef: React.RefObject<FlightEngine | null>; snap: Snapshot | null; invertPitch: boolean }) {
+  engineRef, snap,
+}: { engineRef: React.RefObject<FlightEngine | null>; snap: Snapshot | null }) {
   const [pos, setPos] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -160,11 +160,11 @@ function Stick3D({
       }
       setPos({ x: dx, y: dy });
       // arrastar para baixo = puxar o nariz para cima (padrão de manche)
-      const pitch = clamp(dy / R) * (invertPitch ? -1 : 1);
+      const pitch = clamp(dy / R); // normal de avião: puxar p/ baixo sobe
       const roll = clamp(dx / R);
       engineRef.current?.setVirtualStick(pitch, roll);
     },
-    [engineRef, invertPitch]
+    [engineRef]
   );
 
   const down = (e: React.PointerEvent) => {
@@ -407,7 +407,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
         </button>
       </div>
     )
-    : <Stick3D engineRef={engineRef} snap={snap} invertPitch={snap?.invert ?? false} />;
+    : <Stick3D engineRef={engineRef} snap={snap} />;
 
   return (
     <>

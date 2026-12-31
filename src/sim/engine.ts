@@ -202,7 +202,6 @@ export interface Snapshot {
   opticsFogbow: number;
   opticsHalo: number;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
-  invert: boolean;
   rudderCoupled: boolean;
   massKg: number; fuelKg: number; weaponsKg: number;
   gearCompression: number;
@@ -369,7 +368,6 @@ export class FlightEngine {
   simMs = Date.now();
   timeScale = 1;
   mouseMode = false;
-  invertPitch = false;
   /** leme acoplado aos ailerons (false = independente nas teclas < / > e Q / E) */
   rudderCoupled = false;
   /** luzes — 5 nav · 6 beacon · 7 strobe · 8 pouso/táxi · L luz do cockpit */
@@ -1256,10 +1254,6 @@ export class FlightEngine {
       case "F6": e.preventDefault(); this.toggleAntiIce(); break;
       case "KeyO":
         this.setMouseMode(!this.mouseMode);
-        break;
-      case "KeyI":
-        this.invertPitch = !this.invertPitch;
-        say(this.invertPitch ? "Profundor das setas/mouse INVERTIDO (↑ puxa o nariz para cima)." : "Profundor padrão: ↑ empurra o nariz para baixo, ↓ puxa para cima.");
         break;
       case "KeyU": this.toggleLiveTraffic(); break;
       case "Digit5": this.toggleLight("nav"); break;
@@ -3221,27 +3215,27 @@ export class FlightEngine {
     const s = this.spec, k = this.keys, arcade = this.opts.arcade;
     const key = (c: string) => (k.has(c) ? 1 : 0);
 
-    // ---- comandos (teclado + mouse). Setas voam o avião: ↑ empurra o nariz
-    // para baixo, ↓ puxa (padrão de aviação). W/S/A/D não voam: são a cabeça
-    // do piloto na cabine (ver updateCamera; * = guerra).
-    const inv = this.invertPitch ? -1 : 1;
+    // ---- comandos (teclado + mouse). Profundor SEMPRE no modo normal de
+    // avião, sem opção de inversão (pedido do Chris): ↓ profundor levanta
+    // e a aeronave sobe; ↑ profundor p/ baixo e a aeronave desce.
+    // W/S/A/D não voam: são a cabeça do piloto na cabine.
     // compensador de arfagem: Insert/PgUp cabra, Home/PgDn pica (segurar
     // ajusta ~50%/s; Shift+Insert/Home zera). Delete/End são das janelas,
     // ,/. são do leme — por isso Insert/Home.
     if ((k.has("ShiftLeft") || k.has("ShiftRight")) && (k.has("Insert") || k.has("Home"))) this.trimPilot = 0;
     else this.trimPilot = clamp(this.trimPilot
       + ((key("Insert") + key("PageUp")) - (key("Home") + key("PageDown"))) * 0.5 * dt, -1, 1);
-    let pitchIn = (key("ArrowDown") - key("ArrowUp")) * inv;
+    let pitchIn = key("ArrowDown") - key("ArrowUp");
     let rollIn = key("ArrowRight") - key("ArrowLeft");
     // leme: Q/E e < / > (Comma / Period) — acoplado aos ailerons se rudderCoupled estiver ligado
     const rawYaw = key("KeyE") + key("Period") - key("KeyQ") - key("Comma");
     if (this.mouseMode) {
-      pitchIn += this.mouse.y * inv;
+      pitchIn += this.mouse.y;
       rollIn += this.mouse.x;
     }
     // manche virtual (mobile) — mesmas variáveis de comando do teclado/mouse
     if (this.virtualStick.active) {
-      pitchIn += this.virtualStick.pitch * inv;
+      pitchIn += this.virtualStick.pitch;
       rollIn += this.virtualStick.roll;
     }
     pitchIn = clamp(pitchIn, -1, 1);
@@ -5413,7 +5407,6 @@ export class FlightEngine {
       towerAlive: this.world.towerAlive(),
       runway: this.layout.activeIdent,
       mouse: { on: this.mouseMode, x: this.mouse.x, y: this.mouse.y },
-      invert: this.invertPitch,
       rudderCoupled: this.rudderCoupled,
       massKg: Math.round(this.currentMassKg),
       fuelKg: Math.round(this.currentFuelKg),
