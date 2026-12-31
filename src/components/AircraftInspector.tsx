@@ -44,7 +44,7 @@ import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { aircraftLightGroup, beaconOnAt, strobeOnAt } from "@/sim/models";
 import { findArticulationForChain, isClickGesture, pickAnchorId, resolvePickTag, type InspectorPick, type PickTag } from "@/lib/aircraft/inspectorPick";
 import {
-  applySeparations, separateObjects, regroupSeparation, findSeparatedNode, nodeRefOf, cutMeshByPlane,
+  applySeparations, separateObjects, regroupSeparation, findSeparatedNode, nodeRefOf, cutMeshByPlane, clipGeometryByPlane,
   allNodeNames, separationIdOf, sanitizeSeparations, uniqueSeparationName, nextSeparationId,
   type SeparationDef,
 } from "@/lib/aircraft/separation";
@@ -456,6 +456,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [cutAxis, setCutAxis] = useState<"x" | "y" | "z">("x");
   const [cutPos, setCutPos] = useState(50);
   const [cutNameB, setCutNameB] = useState("");
+  /** inclinação do plano vermelho (graus) e lado que vira a parte B */
+  const [cutTilt, setCutTilt] = useState(0);
+  const [cutFlip, setCutFlip] = useState(false);
+  const [cutPreviewOn, setCutPreviewOn] = useState(true);
 
 
   // ---------------- engine persistente (monta 1×) ----------------
@@ -2513,31 +2517,136 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   };
 
   /**
-   * Corta o mesh selecionado DE VERDADE em duas partes (malha recortada
-   * pelo plano eixo+posição), gerando dois nós nomeados. Pendente e
-   * desfazível como as outras operações; o plano fica gravado na
-   * definição e o corte é refeito a cada carga do modelo.
+   * Mesh alvo do corte: o selecionado, se for mesh (inclusive o próprio
+   * objeto isolado); se for grupo, o maior mesh dentro dele; sem seleção,
+   * o maior mesh do objeto isolado. Sem isso o Chris isolava o objeto,
+   * clicava CORTAR e nada acontecia (seleção era o grupo/raiz).
+   */
+  const resolveCutMesh = (): THREE.Mesh | null => {
+    const e = engineRef.current;
+    const iso = isoRef.current;
+    if (!e?.model || !iso) return null;
+    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
+    if ((obj as THREE.Mesh | null)?.isMesh) return obj as THREE.Mesh;
+    const root = obj && (obj === iso.root || isDescendantOf(obj, iso.root)) ? obj : iso.root;
+    let best: THREE.Mesh | null = null;
+    let bestVol = -1;
+    root.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh || !m.visible || o.name.startsWith("__")) return;
+      m.geometry.computeBoundingBox();
+      const bb = m.geometry.boundingBox;
+      if (!bb) return;
+      const size = bb.getSize(new THREE.Vector3());
+      const vol = Math.max(size.x, 1e-6) * Math.max(size.y, 1e-6) * Math.max(size.z, 1e-6);
+      if (vol > bestVol) { bestVol = vol; best = m; }
+    });
+    return best;
+  };
+
+  /**
+   * Plano de corte (espaço local da geometria) a partir dos controles:
+   * plano YZ/XZ/XY (normal X/Y/Z), posição % ao longo da normal na caixa
+   * do mesh, inclinação e lado B. A prévia vermelha e o corte usam
+   * EXATAMENTE este plano — o que ele vê é onde corta.
+   */
+  const cutPlaneFor = (mesh: THREE.Mesh): THREE.Plane | null => {
+    mesh.geometry.computeBoundingBox();
+    const bb = mesh.geometry.boundingBox;
+    if (!bb || bb.isEmpty()) return null;
+    const axisIdx = cutAxis === "x" ? 0 : cutAxis === "y" ? 1 : 2;
+    const normal = new THREE.Vector3(axisIdx === 0 ? 1 : 0, axisIdx === 1 ? 1 : 0, axisIdx === 2 ? 1 : 0);
+    if (cutTilt !== 0) {
+      const tiltAxis = axisIdx === 1 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      normal.applyAxisAngle(tiltAxis, THREE.MathUtils.degToRad(cutTilt)).normalize();
+    }
+    const center = bb.getCenter(new THREE.Vector3());
+    const size = bb.getSize(new THREE.Vector3());
+    const extent = Math.abs(normal.x) * size.x + Math.abs(normal.y) * size.y + Math.abs(normal.z) * size.z;
+    if (extent < 1e-9) return null;
+    const frac = Math.min(0.98, Math.max(0.02, cutPos / 100));
+    const point = center.clone().addScaledVector(normal, (frac - 0.5) * extent);
+    if (cutFlip) normal.negate();
+    return new THREE.Plane(normal, -normal.dot(point));
+  };
+
+  /** Prévia: plano VERMELHO visível no 3D + pedaço B destacado em vermelho. */
+  useEffect(() => {
+    const e = engineRef.current;
+    if (!e || !isolation || !cutPreviewOn) return;
+    const mesh = resolveCutMesh();
+    if (!mesh) return;
+    const plane = cutPlaneFor(mesh);
+    if (!plane) return;
+    mesh.geometry.computeBoundingBox();
+    const bb = mesh.geometry.boundingBox!;
+    const size = bb.getSize(new THREE.Vector3());
+    const diag = Math.max(size.length(), 1e-6) * 1.15;
+    const group = new THREE.Group();
+    group.name = "__cut_preview";
+    const point = plane.normal.clone().multiplyScalar(-plane.constant);
+    const fill = new THREE.Mesh(
+      new THREE.PlaneGeometry(diag, diag),
+      new THREE.MeshBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
+    );
+    fill.position.copy(point);
+    fill.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), plane.normal.clone().normalize());
+    fill.renderOrder = 997;
+    fill.raycast = () => undefined;
+    group.add(fill);
+    const half = diag / 2;
+    const borderGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-half, -half, 0), new THREE.Vector3(half, -half, 0),
+      new THREE.Vector3(half, half, 0), new THREE.Vector3(-half, half, 0),
+    ]);
+    const border = new THREE.LineLoop(borderGeo, new THREE.LineBasicMaterial({ color: 0xff3333, depthTest: false, transparent: true, opacity: 0.95 }));
+    border.position.copy(fill.position);
+    border.quaternion.copy(fill.quaternion);
+    border.renderOrder = 999;
+    border.raycast = () => undefined;
+    group.add(border);
+    // pedaço que será separado (parte B, lado positivo do plano) destacado
+    const halves = clipGeometryByPlane(mesh.geometry, plane);
+    if (halves) {
+      const overlay = new THREE.Mesh(
+        halves[1],
+        new THREE.MeshBasicMaterial({ color: 0xff2222, transparent: true, opacity: 0.45, depthTest: false, depthWrite: false }),
+      );
+      overlay.renderOrder = 998;
+      overlay.raycast = () => undefined;
+      group.add(overlay);
+      halves[0].dispose();
+    }
+    mesh.add(group);
+    return () => {
+      group.removeFromParent();
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        m.geometry?.dispose?.();
+        const mat = m.material as THREE.Material | undefined;
+        mat?.dispose?.();
+      });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isolation, selNode, cutAxis, cutPos, cutTilt, cutFlip, cutPreviewOn, isoTick]);
+
+  /**
+   * Corta o mesh DE VERDADE em duas partes a partir do plano vermelho
+   * posicionado na prévia, gerando dois nós nomeados. Pendente e
+   * desfazível; o plano fica gravado e o corte é refeito a cada carga.
    */
   const stageCut = () => {
     const e = engineRef.current;
     const iso = isoRef.current;
     if (!e?.model || !iso) return;
-    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
-    const mesh = obj as THREE.Mesh | null;
-    if (!mesh?.isMesh || mesh === (iso.root as unknown)) {
-      setIsoMsg("Selecione um mesh (não um grupo) para cortar a malha em duas partes.");
+    const mesh = resolveCutMesh();
+    if (!mesh) {
+      setIsoMsg("Nenhum mesh dentro do objeto isolado para cortar. Clique num mesh na lista ou no 3D.");
       return;
     }
-    mesh.geometry.computeBoundingBox();
-    const bb = mesh.geometry.boundingBox;
-    if (!bb) return;
-    const axisIdx = cutAxis === "x" ? 0 : cutAxis === "y" ? 1 : 2;
-    const min = bb.min.getComponent(axisIdx);
-    const max = bb.max.getComponent(axisIdx);
-    if (max - min < 1e-9) { setIsoMsg("Este mesh não tem espessura nesse eixo para cortar."); return; }
-    const at = min + (max - min) * Math.min(0.98, Math.max(0.02, cutPos / 100));
-    const normal = new THREE.Vector3(axisIdx === 0 ? 1 : 0, axisIdx === 1 ? 1 : 0, axisIdx === 2 ? 1 : 0);
-    const plane = new THREE.Plane(normal, -at);
+    const plane = cutPlaneFor(mesh);
+    if (!plane) { setIsoMsg("Este mesh não tem espessura nesse plano para cortar."); return; }
+    selectNodeForce(mesh);
     const taken = allNodeNames(e.model);
     const nameA = uniqueSeparationName(isoName || `${mesh.name || "mesh"} parte A`, taken);
     const nameB = uniqueSeparationName(cutNameB || `${mesh.name || "mesh"} parte B`, [...taken, nameA]);
@@ -2546,7 +2655,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       name: nameA,
       sources: [nodeRefOf(glbRootOf(e.model), mesh)],
       parent: null,
-      cut: { normal: [normal.x, normal.y, normal.z], constant: -at, nameB },
+      cut: { normal: [plane.normal.x, plane.normal.y, plane.normal.z], constant: plane.constant, nameB },
     };
     const op: IsoOp = { kind: "cut", def, undo: () => undefined, redo: () => undefined };
     const apply = () => {
@@ -2555,7 +2664,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       return r;
     };
     if (!apply()) {
-      setIsoMsg("O plano não dividiu o mesh em duas partes (tente outra posição/eixo).");
+      setIsoMsg("O plano vermelho não dividiu o mesh em duas partes (mova a posição ou troque o plano).");
       return;
     }
     op.redo = () => { apply(); };
@@ -2563,7 +2672,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     iso.redoStack = [];
     setIsoName("");
     setCutNameB("");
-    setIsoMsg(`Mesh cortado em "${nameA}" + "${nameB}" (pendente). SALVAR grava; VOLTAR SEM SALVAR restaura o mesh original.`);
+    setIsoMsg(`Mesh "${mesh.name || "mesh"}" cortado em "${nameA}" + "${nameB}" (pendente). SALVAR grava; VOLTAR SEM SALVAR restaura o mesh original.`);
     refreshTree();
     bumpIso();
   };
@@ -2929,16 +3038,28 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 <div className="mb-2 rounded border border-red-900/60 bg-red-950/20 px-2 py-2">
                   <div className="mb-1 text-[9px] font-black tracking-widest text-red-300">CORTAR O MESH EM DUAS PARTES</div>
                   <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
-                    Recorta a malha do mesh selecionado pelo plano (eixo + posição). Nascem dois nós: o nome acima é a parte A; a parte B vai abaixo. A superfície do corte fica aberta.
+                    Escolha o plano (YZ, XZ ou XY), posicione o plano VERMELHO no 3D e corte a partir dele. O pedaço destacado em vermelho é a parte B. Sem mesh clicado, corta o maior mesh do objeto isolado.
                   </div>
                   <div className="mb-1.5 flex items-center gap-1.5">
-                    {(["x", "y", "z"] as const).map((ax) => (
-                      <button key={ax} onClick={() => setCutAxis(ax)} className={`rounded px-2 py-1 text-[9px] font-black ${cutAxis === ax ? "bg-red-500 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`} title={`Plano perpendicular ao eixo ${ax.toUpperCase()} do mesh`}>
-                        {ax.toUpperCase()}
+                    {([["x", "YZ"], ["y", "XZ"], ["z", "XY"]] as const).map(([ax, label]) => (
+                      <button key={ax} onClick={() => setCutAxis(ax)} className={`rounded px-2 py-1 text-[9px] font-black ${cutAxis === ax ? "bg-red-500 text-white" : "border border-slate-700 text-slate-300 hover:border-red-400"}`} title={`Plano de corte ${label} (vermelho no 3D)`}>
+                        {label}
                       </button>
                     ))}
                     <input type="range" min={2} max={98} step={1} value={cutPos} onChange={(e) => setCutPos(Number(e.target.value))} className="min-w-0 flex-1 accent-red-400" aria-label="Posição do corte no mesh (%)" data-testid="iso-cut-pos" />
                     <span className="shrink-0 font-mono text-[9px] text-slate-300">{cutPos}%</span>
+                  </div>
+                  <div className="mb-1.5 flex items-center gap-1.5">
+                    <span className="shrink-0 text-[9px] font-bold text-slate-400">INCLINAÇÃO</span>
+                    <input type="range" min={-60} max={60} step={1} value={cutTilt} onChange={(e) => setCutTilt(Number(e.target.value))} className="min-w-0 flex-1 accent-red-400" aria-label="Inclinação do plano de corte (graus)" />
+                    <span className="shrink-0 font-mono text-[9px] text-slate-300">{cutTilt}°</span>
+                    <button onClick={() => setCutFlip((v) => !v)} className="shrink-0 rounded border border-red-800 px-2 py-1 text-[9px] font-bold text-red-300 hover:border-red-400" title="Trocar o lado destacado em vermelho (parte B)">
+                      LADO B ⇄
+                    </button>
+                    <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[9px] font-bold text-slate-300" title="Mostrar o plano vermelho e o pedaço destacado no 3D">
+                      <input type="checkbox" checked={cutPreviewOn} onChange={(e) => setCutPreviewOn(e.target.checked)} className="accent-red-500" />
+                      PLANO
+                    </label>
                   </div>
                   <input
                     value={cutNameB}
