@@ -23,8 +23,6 @@ import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
-import { WindshieldRainFx } from "./windshieldFx";
-import { stepWetness, dropFlowDir, dropFlowSpeed01 } from "./windshieldRain";
 import { inferEngine01, phaseEngine01, reverseEnvelope, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
@@ -666,11 +664,8 @@ export class FlightEngine {
   private vaporCones: THREE.Mesh[] = [];
   // Sem acúmulo visual de neve/gelo nas asas (removido a pedido do
   // Chris); o gelo físico, avisos e anti-gelo continuam valendo.
-  // Chuva: gotas no ambiente E no para-brisa pelo lado de FORA —
-  // nunca dentro do cockpit (correção do Chris, 31/12/2026).
-  private windshieldFx: WindshieldRainFx | null = null;
-  private glassWet01 = 0;
-  private rainOnGlass01 = 0;
+  // Chuva: só spray sutil no AMBIENTE — sem gotas no para-brisa/
+  // vidro do cockpit, nem por fora nem dentro (Chris, 31/12/2026).
   /** rastreio de passagem supersônica p/ o boom (por fonte) */
   private boomTrack = new Map<string, { ahead: boolean; aheadSince: number; lastBoomAt: number; seenAt: number }>();
   private lastBoomGlobalAt = -1e9;
@@ -788,7 +783,6 @@ export class FlightEngine {
       const w = this.windVectorAt(Math.max(0, y), performance.now(), new THREE.Vector3());
       return { x: w.x, z: w.z };
     });
-    this.windshieldFx = new WindshieldRainFx(this.scene);
     this.wakeSys = new WakeSystem(this.scene, q);
     this.scars = new Scars(this.scene, q);
     // crateras sobre pista se recompõem no prazo dos prédios (150 s);
@@ -5668,20 +5662,6 @@ export class FlightEngine {
     this.precip.update(dt, this.camera.position, this.camVel, {
       insideCockpit: this.cameraMode === "cockpit" && !this.followHex && this.crashZoomK < 0.05,
     });
-    // Gotas no para-brisa, pelo lado de FORA do vidro: molham e
-    // escorrem p/ trás com a velocidade (gravidade p/ baixo parado).
-    // Só na vista de cabine e só dentro do desenho do para-brisa.
-    {
-      const spd = this.vel.length();
-      this.glassWet01 = stepWetness(this.glassWet01, this.rainOnGlass01, spd, dt);
-      this.windshieldFx?.update({
-        timeS: t / 1000, wet01: this.glassWet01, rain01: this.rainOnGlass01,
-        flowDir: dropFlowDir(spd), flowSpeed01: dropFlowSpeed01(spd),
-        aspect: this.camera.aspect,
-        visible: this.cameraMode === "cockpit" && !this.followHex && this.crashZoomK < 0.05,
-        headYaw: this.head.yaw, headPitch: this.head.pitch,
-      });
-    }
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB, this.simMs);
     // tiles SEMPRE sob quem está sendo assistido (aeronave própria ou
@@ -5718,14 +5698,12 @@ export class FlightEngine {
       const intensity = lp.intensity01 * k;
       const hail = lp.hail01 * k;
       const sig = intensity * 4 + hail * 2 + (mode === "snow" ? 10 : 0);
-      this.rainOnGlass01 = mode === "rain" ? intensity : intensity * 0.25;
       if (Math.abs(sig - this.precipK) < 0.05) return;
       this.precipK = sig;
       this.precip.set(mode, intensity, this.windVec, hail);
       return;
     }
     const b = this.precipBase;
-    this.rainOnGlass01 = (b.mode === "rain" ? b.intensity : b.intensity * 0.25) * k;
     if (Math.abs(k - this.precipK) < 0.02) return;
     this.precipK = k;
     this.precip.set(b.mode, b.intensity * k, this.windVec, b.hail * k);
