@@ -8,7 +8,8 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "db:push": "drizzle-kit push --force",
-    "vercel-build": "drizzle-kit push --force && next build"
+    "vercel-build": "drizzle-kit push --force && next build",
+    "mcp": "node mcp/server.mjs"
   },
   "dependencies": {
     "@types/three": "^0.186.0",

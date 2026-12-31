@@ -419,6 +419,11 @@ export class FlightEngine {
   private virtualFire = false;
   private virtualFlares = false;
   private virtualChaff = false;
+  /** MCP: leme virtual + piloto automático por alvos + log de rádio/eventos */
+  private virtualYaw = 0;
+  mcpAuto: { on: boolean; headingDeg: number | null; altitudeFt: number | null; speedKt: number | null; waypoint: { lat: number; lon: number } | null } =
+    { on: false, headingDeg: null, altitudeFt: null, speedKt: null, waypoint: null };
+  private mcpLog: { at: string; from: string; text: string; kind: string }[] = [];
 
   private mouse = { x: 0, y: 0 };
   private mouseFire = false;
@@ -698,7 +703,12 @@ export class FlightEngine {
   private lastCam = new THREE.Vector3();
 
   constructor(container: HTMLElement, opts: EngineOpts) {
-    this.opts = opts;
+    const origRadio = opts.onRadio;
+    this.opts = { ...opts, onRadio: (c, t, k) => {
+      this.mcpLog.push({ at: new Date(this.simMs).toISOString(), from: c, text: t, kind: k });
+      if (this.mcpLog.length > 200) this.mcpLog.splice(0, this.mcpLog.length - 200);
+      origRadio(c, t, k);
+    } };
     this.spec = byId(opts.aircraftId);
     this.ammo = { ...this.spec.loadout };
     this.cm = { ...this.spec.cm };
@@ -3334,9 +3344,38 @@ export class FlightEngine {
       pitchIn += this.virtualStick.pitch;
       rollIn += this.virtualStick.roll;
     }
+    // MCP piloto automático: alvos de proa/altitude/velocidade/waypoint
+    // viram manche+manete (a IA externa navega; a física continua a mesma)
+    if (this.mcpAuto.on && !this.crashed) {
+      const fwdA = this.forward();
+      let hdgA = (Math.atan2(fwdA.x, -fwdA.z) * 180) / Math.PI; if (hdgA < 0) hdgA += 360;
+      let targetHdg = this.mcpAuto.headingDeg;
+      if (this.mcpAuto.waypoint) {
+        const [la, lo] = this.frame.toLatLon(this.pos.x, this.pos.z);
+        const dLa = this.mcpAuto.waypoint.lat - la;
+        const dLo = (this.mcpAuto.waypoint.lon - lo) * Math.cos((la * Math.PI) / 180);
+        targetHdg = ((Math.atan2(dLo, dLa) * 180) / Math.PI + 360) % 360;
+      }
+      const euA = new THREE.Euler().setFromQuaternion(this.quat, "YXZ");
+      const rollDegA = (-euA.z * 180) / Math.PI;
+      if (targetHdg !== null && !this.onGroundNow) {
+        let err = ((targetHdg - hdgA + 540) % 360) - 180;
+        const desiredBank = clamp(err * 1.2, -30, 30);
+        rollIn = clamp((desiredBank - rollDegA) / 25, -1, 1);
+      }
+      if (this.mcpAuto.altitudeFt !== null && !this.onGroundNow) {
+        const altFtA = (this.pos.y + this.opts.airport.elevM) * FT;
+        const desiredVs = clamp((this.mcpAuto.altitudeFt - altFtA) * 4, -1800, 1800);
+        pitchIn = clamp((desiredVs - this.vel.y * 196.85) / 2200, -0.7, 0.7);
+      }
+      if (this.mcpAuto.speedKt !== null) {
+        const gsKtA = this.vel.length() * KTS;
+        this.virtualThrottle = clamp(this.throttle + (this.mcpAuto.speedKt - gsKtA) / 220, 0, 1);
+      }
+    }
     pitchIn = clamp(pitchIn, -1, 1);
     rollIn = clamp(rollIn, -1, 1);
-    const yawIn = clamp(rawYaw + (this.rudderCoupled ? rollIn * 0.45 : 0), -1, 1);
+    const yawIn = clamp(rawYaw + this.virtualYaw + (this.rudderCoupled ? rollIn * 0.45 : 0), -1, 1);
     const rate = Math.min(1, 7 * dt);
     this.ctl.pitch += (pitchIn - this.ctl.pitch) * rate;
     this.ctl.roll += (rollIn - this.ctl.roll) * rate;
@@ -5686,6 +5725,137 @@ export class FlightEngine {
       adsb: this.live.info(),
     };
   }
+
+  // ------------------------------------------------------------ MCP
+  /** Estado COMPLETO p/ MCP: telemetria, guerra, clima, tráfego, aeroportos.
+   *  Quem conecta escolhe o que quer saber (ferramentas filtram daqui). */
+  mcpState() {
+    const snap = this.ready ? this.snapshot(performance.now()) : null;
+    const [lat, lon] = this.frame.toLatLon(this.pos.x, this.pos.z);
+    const distKm = (a: { lat: number; lon: number }) => {
+      const dLa = (a.lat - lat) * 111.32, dLo = (a.lon - lon) * 111.32 * Math.cos((lat * Math.PI) / 180);
+      return Math.hypot(dLa, dLo);
+    };
+    const bearing = (a: { lat: number; lon: number }) =>
+      ((Math.atan2((a.lon - lon) * Math.cos((lat * Math.PI) / 180), a.lat - lat) * 180) / Math.PI + 360) % 360;
+    return {
+      ready: this.ready,
+      simTimeIso: new Date(this.simMs).toISOString(),
+      aircraft: {
+        callsign: this.opts.callsign, spec: this.spec, lat, lon,
+        posM: { x: this.pos.x, y: this.pos.y, z: this.pos.z },
+        velMs: { x: this.vel.x, y: this.vel.y, z: this.vel.z },
+        quat: { x: this.quat.x, y: this.quat.y, z: this.quat.z, w: this.quat.w },
+        controls: { ...this.ctl, trimPilot: this.trimPilot, throttle: this.throttle, eng: this.eng },
+        omegaRadS: { ...this.omega }, windMs: { x: this.windVec.x, y: this.windVec.y, z: this.windVec.z },
+        clearance: this.clearance, autopilot: this.mcpAuto,
+        partDamage: this.partDmg, envDamage: this.envState, envHazard: this.envHazard,
+        telemetry: snap,
+      },
+      war: {
+        declared: this.warDeclared, score: this.score, kills: this.kills,
+        weapon: this.weapon, ammo: this.ammo, countermeasures: this.cm,
+        threat: snap?.threat ?? null, lock: snap?.lock ?? null,
+        projectiles: (this.weapons?.projectiles ?? []).map((pr) => ({
+          kind: pr.kind, posM: { x: pr.pos.x, y: pr.pos.y, z: pr.pos.z },
+          velMs: { x: pr.vel.x, y: pr.vel.y, z: pr.vel.z },
+          distM: pr.pos.distanceTo(this.pos), ageS: pr.age, ttlS: pr.ttl,
+          target: pr.target?.name ?? null,
+        })),
+        decoys: (this.weapons?.decoys ?? []).map((d) => ({ kind: d.kind, owner: d.owner, ageS: d.age, distM: d.pos.distanceTo(this.pos) })),
+        hostiles: (this.registry?.items ?? []).filter((d) => d.team === "hostile").map((d) => ({
+          id: d.id, name: d.name, kind: d.kind, alive: d.alive, hp: d.hp, hpMax: d.maxHp,
+          distM: d.center.distanceTo(this.pos),
+          posM: { x: d.center.x, y: d.center.y, z: d.center.z },
+        })),
+      },
+      weather: this.wx,
+      airport: this.opts.airport,
+      airportsNearby: [...AIRPORTS].sort((a, b) => distKm(a) - distKm(b)).slice(0, 12)
+        .map((a) => ({ ...a, distKm: distKm(a), bearingDeg: bearing(a) })),
+      trafficNpc: (this.traffic?.planes ?? []).map((pl) => {
+        const [pla, plo] = this.frame.toLatLon(pl.pos.x, pl.pos.z);
+        return {
+          id: pl.id, callsign: pl.callsign, type: pl.spec.short, state: pl.state,
+          phase: pl.wps[pl.wpIndex]?.phase ?? null, lat: pla, lon: plo,
+          altFt: (pl.pos.y + this.opts.airport.elevM) * FT, gsKt: pl.vel.length() * KTS,
+          distM: pl.pos.distanceTo(this.pos), gearPos: pl.gearPos, flapsPos: pl.flapsPos,
+          throttle: pl.throttleCmd, gForce: pl.gForce, fuelFrac: pl.fuelFrac,
+          goAround: pl.goAround, holdTimerS: pl.holdTimer,
+        };
+      }),
+      players: [...this.remotes.values()].map((r) => ({ ...r.st, alive: r.alive })),
+      adsb: this.live ? this.live.info() : null,
+      radar: this.getRadarData(),
+      map: this.getMapData(),
+      events: this.mcpLog.slice(-80),
+    };
+  }
+
+  /** Controle completo via MCP (pilotagem, armas, ATC, tráfego, simulação). */
+  mcpControl(action: string, a: Record<string, unknown> = {}): { ok: boolean; message: string } {
+    const num = (k: string, d = 0) => (typeof a[k] === "number" && Number.isFinite(a[k] as number) ? (a[k] as number) : d);
+    const bool = (k: string, d = false) => (typeof a[k] === "boolean" ? (a[k] as boolean) : d);
+    const str = (k: string, d = "") => (typeof a[k] === "string" ? (a[k] as string) : d);
+    switch (action) {
+      case "stick": this.mcpAuto.on = false; this.setVirtualStick(num("pitch"), num("roll")); this.virtualYaw = clamp(num("yaw"), -1, 1); break;
+      case "release_stick": this.releaseVirtualStick(); this.virtualYaw = 0; break;
+      case "throttle": this.setVirtualThrottle(a.value === null ? null : clamp(num("value"), 0, 1)); break;
+      case "autopilot":
+        this.mcpAuto = {
+          on: bool("on", true),
+          headingDeg: typeof a.headingDeg === "number" ? ((a.headingDeg % 360) + 360) % 360 : this.mcpAuto.headingDeg,
+          altitudeFt: typeof a.altitudeFt === "number" ? a.altitudeFt : this.mcpAuto.altitudeFt,
+          speedKt: typeof a.speedKt === "number" ? a.speedKt : this.mcpAuto.speedKt,
+          waypoint: a.waypoint && typeof a.waypoint === "object"
+            ? (a.waypoint as { lat: number; lon: number })
+            : a.waypoint === null ? null : this.mcpAuto.waypoint,
+        };
+        if (!this.mcpAuto.on) { this.releaseVirtualStick(); this.setVirtualThrottle(null); }
+        break;
+      case "gear": { const want = bool("down", !this.gear); if (want !== this.gear) this.toggleGearVirtual(); break; }
+      case "flaps": this.flaps = clamp(num("value"), 0, 1); break;
+      case "brake": this.brake = bool("on", !this.brake); break;
+      case "engine": this.engineOn = bool("on", !this.engineOn); break;
+      case "trim": this.trimPilot = clamp(num("value"), -1, 1); break;
+      case "spoiler": if (bool("on", !this.spoiler) !== this.spoiler) this.toggleSpoiler(); break;
+      case "speed_brake": if (bool("on", !this.speedBrake) !== this.speedBrake) this.toggleSpeedBrake(); break;
+      case "weapon": this.setWeapon(str("weapon", "cannon") as WeaponKind); break;
+      case "fire": this.setVirtualFire(bool("on", true)); if (!bool("on", true)) this.setVirtualFire(false); break;
+      case "fire_once": this.fireVirtualOnce(); break;
+      case "countermeasure": this.setVirtualCountermeasure(str("kind", "flare") as "flare" | "chaff", bool("on", true)); break;
+      case "war": if (bool("declared", !this.warDeclared) !== this.warDeclared) this.toggleWar(); break;
+      case "camera": this.cameraMode = str("mode", "chase") as CameraMode; break;
+      case "lights": this.toggleLight(str("light", "nav") as keyof FlightEngine["lights"]); break;
+      case "respawn": this.respawn(); break;
+      case "pause": this.setPaused(bool("on", true)); break;
+      case "time_scale": this.setTimeScale(clamp(num("value", 1), 0.1, 16)); break;
+      case "shift_time": this.shiftTime(num("hours")); break;
+      case "qnh": this.altimeterQnh = clampQnhSet(num("hpa", 1013)); break;
+      // ---- ATC / tráfego ----
+      case "atc_message":
+        this.opts.onRadio(str("from", "TORRE"), str("text"), (str("kind", "atc") as "pilot" | "atc" | "system"));
+        break;
+      case "clearance": this.setClearance(a as Partial<FlightEngine["clearance"]>); break;
+      case "traffic_command": {
+        const pl = this.traffic?.planes.find((x) => x.id === str("id") || x.callsign === str("callsign"));
+        if (!pl) return { ok: false, message: "tráfego NPC não encontrado" };
+        const cmd = str("command");
+        if (cmd === "go_around") { pl.goAround = true; pl.goAroundFrom = pl.pos.clone(); }
+        else if (cmd === "hold") pl.holdTimer = Math.max(pl.holdTimer, num("seconds", 60));
+        else if (cmd === "release") { pl.goAround = false; pl.holdTimer = 0; }
+        else return { ok: false, message: `comando de tráfego desconhecido: ${cmd}` };
+        this.opts.onRadio("TORRE", `${pl.callsign}, ${cmd === "go_around" ? "arremeta" : cmd === "hold" ? "mantenha posição" : "autorizado a prosseguir"}.`, "atc");
+        break;
+      }
+      case "adsb_select": this.setSelectedAdsb(a.hex === null ? null : str("hex")); break;
+      case "adsb_follow": this.setFollowAdsb(a.hex === null ? null : str("hex")); break;
+      case "adsb_pin": this.setAdsbPinned(str("hex"), bool("on", true)); break;
+      default: return { ok: false, message: `ação desconhecida: ${action}` };
+    }
+    return { ok: true, message: `${action} aplicado` };
+  }
+
 
   dispose() {
     this.disposed = true;

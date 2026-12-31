@@ -24,6 +24,7 @@ import LiveTrafficPanel from "@/components/LiveTrafficPanel";
 import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
 import { BUILD_INFO } from "@/lib/buildInfo";
+import { startMcpBridge } from "@/lib/mcpBridge";
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
 import type { Quality } from "@/sim/terrain";
@@ -1476,6 +1477,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   // motor 3D
   useEffect(() => {
     let engine: FlightEngine | null = null;
+    let stopMcp: (() => void) | null = null;
     let cancelled = false;
     (async () => {
       const { FlightEngine } = await import("@/sim/engine");
@@ -1530,9 +1532,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       });
       engineRef.current = engine;
       (window as unknown as { __sim?: FlightEngine }).__sim = engine; // gancho de depuração/testes
+      stopMcp = startMcpBridge(engine); // MCP: só liga com ?mcp=TOKEN (ver mcp/README.md)
     })();
     return () => {
       cancelled = true;
+      stopMcp?.();
       engine?.dispose();
       engineRef.current = null;
       mixerRef.current?.dispose();
