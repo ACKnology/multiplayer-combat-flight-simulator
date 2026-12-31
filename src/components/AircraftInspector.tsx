@@ -2124,11 +2124,11 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const original = mesh.material;
       const tint = (m: THREE.Material) => {
         const c = m.clone() as THREE.MeshStandardMaterial;
-        if ("emissive" in c) { c.emissive = new THREE.Color(0x0e7490); c.emissiveIntensity = 0.85; }
+        if ("emissive" in c) { c.emissive = new THREE.Color(0xf59e0b); c.emissiveIntensity = 0.9; } // destaque AMARELO
         return c;
       };
       mesh.material = Array.isArray(original) ? original.map(tint) : tint(original);
-      const box = new THREE.BoxHelper(mesh, 0x22d3ee);
+      const box = new THREE.BoxHelper(mesh, 0xfacc15);
       e.scene.add(box);
       identifyRef.current = { mesh, material: original, box };
       const names: string[] = [];
@@ -2350,9 +2350,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
           </div>
           {identifyOn && (
-            <div className="pointer-events-none absolute bottom-8 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-cyan-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
+            <div className="pointer-events-none absolute bottom-8 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-yellow-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
               {identifyInfo ? (<>
-                <div className="font-mono text-[11px] font-bold text-cyan-200">{identifyInfo.name}</div>
+                <div className="font-mono text-[11px] font-bold text-yellow-200">{identifyInfo.name}</div>
                 {identifyInfo.path && identifyInfo.path !== identifyInfo.name && (
                   <div className="truncate font-mono text-[8px] text-slate-400">{identifyInfo.path}</div>
                 )}
@@ -2375,7 +2375,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             ))}
             <button
               onClick={() => { setOrtho(false); ensureEyeEstimate(); setCockpitView((v) => !v); }}
-              className={`rounded border px-2 py-1 font-bold backdrop-blur ${cockpitView ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-cyan-800 bg-slate-950/85 text-cyan-300 hover:border-cyan-400"}`}
+              className={`rounded border px-2 py-1 font-bold backdrop-blur ${cockpitView ? "border-yellow-300 bg-yellow-500/25 text-yellow-100" : "border-cyan-800 bg-slate-950/85 text-cyan-300 hover:border-cyan-400"}`}
               title="Vista da câmera do cockpit: exatamente o que o piloto vê (posição X/Y/Z ajustável no LABORATÓRIO, com prévia em tempo real vendo os painéis). Clique de novo ou numa vista orbital para sair."
               data-testid="cockpit-view-btn"
             >
@@ -2392,9 +2392,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               </button>
             ))}
             <div className="mx-1 h-4 w-px bg-slate-700" />
-            <label className={`flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-bold backdrop-blur ${identifyOn ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-cyan-400"}`}
+            <label className={`flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-bold backdrop-blur ${identifyOn ? "border-yellow-300 bg-yellow-500/25 text-yellow-100" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-cyan-400"}`}
               title="Modo raio X: com a caixinha marcada, passar o mouse sobre o modelo destaca o mesh e mostra o nome do nó embaixo. Desmarcada, nenhum destaque nem legenda.">
-              <input type="checkbox" checked={identifyOn} onChange={(e) => setIdentifyOn(e.target.checked)} className="accent-cyan-400" />
+              <input type="checkbox" checked={identifyOn} onChange={(e) => setIdentifyOn(e.target.checked)} className="accent-yellow-400" />
               MODO RAIO X
             </label>
             <button onClick={() => setBg(bg === "dark" ? "light" : bg === "light" ? "grid" : "dark")} className="rounded border border-slate-700 bg-slate-950/85 px-2 py-1 font-bold text-slate-300 backdrop-blur hover:border-amber-400" title="Fundo">
@@ -2796,7 +2796,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                     <span>CÂMERA DO COCKPIT (olho do piloto)</span>
                     <button
                       onClick={() => { setOrtho(false); ensureEyeEstimate(); setCockpitView((v) => !v); }}
-                      className={`rounded border px-1.5 py-0.5 text-[8px] font-bold ${cockpitView ? "border-cyan-300 bg-cyan-500/25 text-cyan-100" : "border-cyan-800 text-cyan-300 hover:border-cyan-400"}`}
+                      className={`rounded border px-1.5 py-0.5 text-[8px] font-bold ${cockpitView ? "border-yellow-300 bg-yellow-500/25 text-yellow-100" : "border-cyan-800 text-cyan-300 hover:border-cyan-400"}`}
                       title="Mostrar no display exatamente o que a câmera do cockpit vê, para ajustar X/Y/Z vendo os painéis"
                     >{cockpitView ? "■ SAIR DA VISTA COCKPIT" : "👁 VISTA COCKPIT"}</button>
                   </div>
