@@ -223,10 +223,20 @@ export function npcPilotCommand(
       const wpAlong = (tgt.wp.x - tgt.runwayThr.x) * tgt.runwayDir.x + (tgt.wp.z - tgt.runwayThr.z) * tgt.runwayDir.z;
       vt = along > wpAlong - 120 ? 9 : Math.min(tgt.wpSpeed, Math.max(6, distWp * 0.18));
     }
-    if (tgt.holdShort && tgt.phase !== "takeoff") vt = 0;
+    if (tgt.holdShort) vt = 0;
     cmd.targetSpeed = vt;
 
     if (tgt.phase === "takeoff") {
+      // Tráfego à frente ainda em baixa velocidade: aborta a corrida e
+      // freia antes do conflito. Perto de Vr, parar já não é a opção
+      // segura — continua e sai do solo (a separação não manda parar).
+      if (tgt.holdShort && gs < vs * 0.85) {
+        cmd.throttle = 0;
+        cmd.brakeForce = 1;
+        cmd.spoiler = 1;
+        cmd.mode = "abort-takeoff";
+        return cmd;
+      }
       // corrida: potência de decolagem, nariz no chão até Vr, rotação suave
       cmd.throttle = spec.afterburner ? 0.9 : 1;
       cmd.brakeForce = 0;
@@ -338,9 +348,14 @@ export function npcPilotCommand(
 
   // ---- velocidade alvo (com piso de segurança sobre o estol)
   let vt = tgt.wpSpeed + tgt.speedOffset;
+  // Separação atrás de tráfego mais lento precisa poder baixar a
+  // velocidade de verdade: os pisos normais de padrão (96 m/s no 737)
+  // anulavam o speedOffset e o NPC alcançava/batia em quem ia à frente.
+  // Com conflito, o piso vira margem segura sobre o estol, não o padrão.
+  const separating = tgt.speedOffset < -0.5;
   if (tgt.phase === "flare") vt = Math.max(vt, vs * 1.12);
-  else if (tgt.phase === "final" || tgt.phase === "base") vt = Math.max(vt, vs * 1.38);
-  else vt = Math.max(vt, vs * 1.35);
+  else if (tgt.phase === "final" || tgt.phase === "base") vt = Math.max(vt, vs * (separating ? 1.24 : 1.38));
+  else vt = Math.max(vt, vs * (separating ? 1.18 : 1.35));
   // teto de velocidade do circuito por categoria: a tabela cinemática antiga
   // mandava o 737 a 130 m/s na perna do vento (raio de curva de 5 km, o
   // circuito não fecha com física) — piloto de verdade voa o padrão na
@@ -350,7 +365,7 @@ export function npcPilotCommand(
   // o arrasto induzido (e a sustentação inclinada do modelo) come o empuxo
   // e a aeronave afunda na curva — piloto voa o padrão com margem de alfa.
   const patternMin = spec.propeller ? 36 : spec.span > 30 ? 96 : spec.gLimit >= 7.5 ? 100 : 86;
-  if (!["base", "final", "flare"].includes(tgt.phase)) vt = Math.max(vt, patternMin);
+  if (!["base", "final", "flare"].includes(tgt.phase) && !separating) vt = Math.max(vt, patternMin);
   vt = Math.min(vt, patternCap, spec.maxSpeed * 0.72);
   if (tgt.phase === "final") vt = Math.min(vt, vs * 1.34);
   if (tgt.phase === "flare") vt = vs * 1.24;
@@ -413,6 +428,10 @@ export function npcPilotCommand(
 // ------------------------------------------------------------ separação
 export interface NpcTrafficInfo {
   pos: NpcVec; vel: NpcVec; phase: NpcPhase; onGround: boolean;
+  /** identidade estável p/ desempate de prioridade no solo */
+  id?: string;
+  /** prioridade explícita (maior = passa primeiro); ausente = pela fase */
+  priority?: number;
 }
 export interface SeparationResult {
   speedOffset: number; altOffset: number; headingOffset: number; holdShort: boolean;
@@ -422,12 +441,42 @@ export interface SeparationResult {
 }
 
 /**
+ * Prioridade de passagem no solo. Sem isto, dois NPC de frente na
+ * taxiway viam um ao outro "à frente", os dois paravam (holdShort
+ * mútuo) e ninguém mais decolava — o deadlock relatado. Quem tem
+ * prioridade maior segue; o outro espera fora do conflito. A fila de
+ * taxiback atrás do ponto de espera NÃO bloqueia quem vai alinhar:
+ * hold/lineup passam antes de taxiback/exit.
+ */
+export function groundPriority(phase: NpcPhase): number {
+  switch (phase) {
+    case "takeoff": return 90;
+    case "rollout": return 85;
+    case "lineup": return 80;
+    case "hold": return 70;
+    case "exit": return 60;
+    case "taxiback": return 50;
+    default: return 40;
+  }
+}
+
+function yieldsTo(self: NpcTrafficInfo, other: NpcTrafficInfo): boolean {
+  const sp = self.priority ?? groundPriority(self.phase);
+  const op = other.priority ?? groundPriority(other.phase);
+  if (sp !== op) return sp < op;
+  // mesma prioridade: desempate estável pela identidade (um só espera)
+  return (self.id ?? "") > (other.id ?? "");
+}
+
+/**
  * Separação do piloto automático: olha os outros NPC e o jogador.
  * - mesma direção à frente (perna do circuito/final): reduz p/ não alcançar;
  *   perto demais na final = arremetida (a torre fala no traffic.ts).
- * - conflito cruzando/de frente com CPA < 200 m em < 14 s: desvia p/ o lado
- *   que abre a geometria e sobe um pouco (fora da final).
- * - no solo: quem está à frente no caminho manda parar (holdShort).
+ * - conflito cruzando/de frente com CPA curto: desvia p/ o lado que abre
+ *   a geometria e separa na vertical (um sobe, o outro desce).
+ * - no solo: conflito à frente/cruzando manda esperar — mas só quem tem
+ *   menor prioridade (sem deadlock mútuo); corrida de decolagem em baixa
+ *   velocidade aborta, rollout freia atrás de quem está na pista.
  * Jogador em voo NÃO é desviado agressivamente (ele é quem manda no céu):
  * só redução de velocidade se o NPC estiver alcançando por trás.
  */
@@ -445,53 +494,99 @@ export function separationAdjustment(
     const distH = Math.hypot(dx, dz);
     const ahead = dx * fwd.x + dz * fwd.z;
     const lateral = dx * -fwd.z + dz * fwd.x;
+    // CPA horizontal (solo e ar): quando/onde as trajetórias se cruzam
+    const rvx = o.vel.x - self.vel.x, rvz = o.vel.z - self.vel.z;
+    const rv2 = rvx * rvx + rvz * rvz;
+    const tCpaRaw = rv2 > 0.25 ? -(dx * rvx + dz * rvz) / rv2 : 99;
+    const tCpa = clamp(tCpaRaw, 0, 30);
+    const cpa = Math.hypot(dx + rvx * tCpa, dz + rvz * tCpa);
+    const closing = rv2 > 0.25 ? -(dx * rvx + dz * rvz) / Math.max(1, distH) : 0;
 
     if (self.onGround && o.onGround) {
-      // táxi: para se há aeronave à frente no corredor
-      if (self.phase !== "takeoff" && self.phase !== "rollout" && ahead > 0 && ahead < 150 && Math.abs(lateral) < 42) {
-        out.holdShort = true;
-        out.reason = "tráfego à frente no táxi";
+      if (distH > 340) return;
+      const otherGs = Math.hypot(o.vel.x, o.vel.z);
+      // corredor à frente: distância de parada pela velocidade de
+      // fechamento (táxi lento para perto; corrida/rollout olham longe)
+      const lookAhead = self.phase === "takeoff" || self.phase === "rollout"
+        ? clamp(180 + selfGs * 7, 220, 620)
+        : clamp(105 + Math.max(0, closing) * 9, 115, 230);
+      const inCorridor = ahead > -18 && ahead < lookAhead && Math.abs(lateral) < 48;
+      // cruzamento/de frente: trajetórias vão se encontrar perto, mesmo
+      // que o outro ainda esteja de lado (antes só o corredor contava e
+      // eles se encontravam no cruzamento da taxiway com a pista)
+      const crossing = tCpaRaw > 0.4 && tCpaRaw < 11 && cpa < 58 && closing > 0.8;
+      // colado e na frente: espera, qualquer que seja a geometria fina
+      const tooClose = distH < 72 && ahead > -10;
+      if (!inCorridor && !crossing && !tooClose) return;
+      // Quem espera depende da geometria, p/ nunca travar os dois:
+      // - fila na mesma direção / tráfego parado à frente: quem está
+      //   atrás espera (rollout freia atrás de quem alinhou, táxi para
+      //   atrás da fila);
+      // - de frente ou cruzando: só a menor prioridade espera, a maior
+      //   segue e libera o cruzamento (sem holdShort mútuo);
+      // - taxiback parado na fila atrás do ponto de espera não bloqueia
+      //   quem está no hold/alinhando p/ decolar — ele é quem espera.
+      const otherInfo = isPlayer ? { ...o, priority: 100 } : o;
+      const velDot = self.vel.x * o.vel.x + self.vel.z * o.vel.z;
+      const headOn = velDot < -4 && otherGs > 1.5 && selfGs > 1.5;
+      let shouldYield: boolean;
+      if (headOn || (crossing && !inCorridor)) {
+        shouldYield = yieldsTo(self, otherInfo) && ahead > -40;
+      } else if ((self.phase === "hold" || self.phase === "lineup")
+        && o.phase === "taxiback" && otherGs < 2) {
+        shouldYield = false;
+      } else {
+        shouldYield = true;
       }
+      if (!shouldYield) return;
+      out.holdShort = true;
+      out.reason = self.phase === "takeoff"
+        ? "tráfego à frente na pista — abortar corrida"
+        : crossing && !inCorridor
+          ? "tráfego cruzando no solo — esperar"
+          : "tráfego à frente no solo";
       return;
     }
     if (self.onGround || o.onGround) return;
     if (Math.abs(dy) > 260) return; // separação vertical já resolve
 
-    // CPA (closest point of approach) horizontal
-    const rvx = o.vel.x - self.vel.x, rvz = o.vel.z - self.vel.z;
-    const rv2 = rvx * rvx + rvz * rvz;
-    const tCpa = rv2 > 1 ? clamp(-(dx * rvx + dz * rvz) / rv2, 0, 30) : 30;
-    const cpa = Math.hypot(dx + rvx * tCpa, dz + rvz * tCpa);
     const sameDir = (o.vel.x * self.vel.x + o.vel.z * self.vel.z) > 0;
 
-    if (sameDir && ahead > 0 && Math.abs(lateral) < 320 && distH < 2600) {
-      // alcançando quem vai à frente na mesma perna: iguala/reduz
+    if (sameDir && ahead > 0 && Math.abs(lateral) < 340 && distH < 2800) {
+      // alcançando quem vai à frente na mesma perna: iguala/reduz de
+      // verdade (o piloto agora respeita a redução abaixo do padrão)
       const otherGs = Math.hypot(o.vel.x, o.vel.z);
       if (selfGs > otherGs - 2) {
-        const k = clamp(1 - distH / 2600, 0, 1);
-        out.speedOffset = Math.min(out.speedOffset, -(selfGs - otherGs + 4) * (0.35 + 0.65 * k));
+        const k = clamp(1 - distH / 2800, 0, 1);
+        out.speedOffset = Math.min(out.speedOffset, -(selfGs - otherGs + 5) * (0.45 + 0.75 * k));
         out.reason = "tráfego à frente na mesma perna";
       }
-      if (distH < 850 && self.phase === "final") {
+      if (distH < 900 && self.phase === "final") {
         out.goAround = true;
         out.reason = "tráfego à frente na final";
-      } else if (distH < 620 && self.phase !== "final" && self.phase !== "flare") {
-        out.altOffset = Math.max(out.altOffset, 55);
+      } else if (distH < 1100 && self.phase !== "final" && self.phase !== "flare") {
+        // perto demais atrás: além de reduzir, abre lateral/vertical
+        // p/ não ficar no rastro nem alcançar por cima
+        const side = lateral >= 0 ? -1 : 1;
+        out.headingOffset += side * 0.22 * clamp(1 - distH / 1100, 0.25, 1);
+        out.altOffset = Math.max(out.altOffset, 60);
       }
       return;
     }
 
-    if (!isPlayer && cpa < 210 && tCpa < 14 && distH < 3200 && self.phase !== "final" && self.phase !== "flare") {
-      // desvia p/ o lado oposto ao do conflito e sobe um pouco
+    if (!isPlayer && cpa < 260 && tCpa < 16 && distH < 3600 && self.phase !== "final" && self.phase !== "flare") {
+      // desvia p/ o lado oposto ao do conflito; na vertical, um sobe e
+      // o outro desce (antes os dois subiam juntos e o conflito ficava)
       const side = lateral >= 0 ? -1 : 1;
-      out.headingOffset += side * 0.38 * clamp(1 - tCpa / 14, 0.35, 1);
-      out.altOffset = Math.max(out.altOffset, 45);
+      out.headingOffset += side * 0.42 * clamp(1 - tCpa / 16, 0.35, 1);
+      const vertical = yieldsTo(self, o) ? -55 : 65;
+      out.altOffset = vertical > 0 ? Math.max(out.altOffset, vertical) : Math.min(out.altOffset, vertical);
       out.reason = "conflito cruzando — desvio";
     }
   };
 
   for (const o of others) consider(o, false);
-  if (player) consider({ pos: player.pos, vel: player.vel, phase: "downwind", onGround: player.onGround }, true);
+  if (player) consider({ pos: player.pos, vel: player.vel, phase: "downwind", onGround: player.onGround, id: "player", priority: 100 }, true);
   return out;
 }
 

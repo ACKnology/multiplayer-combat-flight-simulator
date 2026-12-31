@@ -301,3 +301,33 @@ test("manete inverte a curva do motor (737 e hélice)", () => {
   assert.ok(throttleForThrust(c, 1800, 30) > throttleForThrust(c, 1800, 0), "hélice pede mais manete em velocidade");
   assert.ok(throttleForThrust(byId("f16"), 1e9, 100) <= 0.9, "NPC caça não usa pós-combustão");
 });
+
+test("separação solo: de frente não trava os dois — menor prioridade espera", () => {
+  const a = { pos: { x: 0, y: 2, z: 0 }, vel: { x: 0, y: 0, z: -9 }, phase: "taxiback" as NpcPhase, onGround: true, heading: 0, id: "ai-0" };
+  const b = { pos: { x: 0, y: 2, z: -120 }, vel: { x: 0, y: 0, z: 9 }, phase: "exit" as NpcPhase, onGround: true, heading: Math.PI, id: "ai-1" };
+  assert.equal(separationAdjustment(a, [b], null).holdShort, true, "taxiback espera a saída");
+  assert.equal(separationAdjustment(b, [a], null).holdShort, false, "saída segue e libera");
+});
+
+test("separação solo: fila de taxiback não bloqueia quem vai alinhar/decolar", () => {
+  const hold = { pos: { x: 140, y: 2, z: 90 }, vel: { x: 0, y: 0, z: 0 }, phase: "hold" as NpcPhase, onGround: true, heading: Math.PI, id: "ai-0" };
+  const queue = { pos: { x: 140, y: 2, z: 20 }, vel: { x: 0, y: 0, z: 0 }, phase: "taxiback" as NpcPhase, onGround: true, heading: Math.PI, id: "ai-1" };
+  assert.equal(separationAdjustment(hold, [queue], null).holdShort, false);
+  assert.equal(separationAdjustment(queue, [hold], null).holdShort, true);
+});
+
+test("separação solo: corrida com tráfego à frente aborta em baixa velocidade", () => {
+  const self = { pos: { x: 0, y: 2, z: 0 }, vel: { x: 0, y: 0, z: -25 }, phase: "takeoff" as NpcPhase, onGround: true, heading: 0, id: "ai-0" };
+  const ahead = { pos: { x: 0, y: 2, z: -260 }, vel: { x: 0, y: 0, z: -8 }, phase: "rollout" as NpcPhase, onGround: true, id: "ai-1" };
+  assert.equal(separationAdjustment(self, [ahead], null).holdShort, true);
+  const spec = byId("b737");
+  const cmd = npcPilotCommand(
+    { pos: self.pos, vel: self.vel, heading: 0, bank: 0, pitchAtt: 0, omega: { x: 0, y: 0, z: 0 }, agl: spec.gearHeight, contact: true, alpha: 0 },
+    spec, computeMassKg(spec, 0.85, { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0 }).totalKg, 1.225,
+    { phase: "takeoff", wp: { x: 0, y: 0, z: -1800 }, wpSpeed: 80, nextWp: { x: 0, y: 300, z: -4000 }, nextPhase: "climb",
+      prevWp: { x: 0, y: 0, z: 0 }, runwayThr: { x: 0, y: 0, z: 0 }, runwayDir: { x: 0, y: 0, z: -1 },
+      groundY: 0, groundAheadY: 0, speedOffset: 0, altOffset: 0, headingOffset: 0, holdShort: true },
+  );
+  assert.equal(cmd.throttle, 0);
+  assert.equal(cmd.brakeForce, 1);
+});

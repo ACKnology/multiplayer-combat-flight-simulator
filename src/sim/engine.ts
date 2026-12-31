@@ -26,7 +26,7 @@ import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import { IceVisual } from "./iceVisual";
 import { WindshieldRainFx } from "./windshieldFx";
 import { stepWetness, dropFlowDir, dropFlowSpeed01 } from "./windshieldRain";
-import { inferEngine01, phaseEngine01, shouldBoom } from "./soundField";
+import { inferEngine01, phaseEngine01, reverseEnvelope, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
   createGearLegs, resetGearLegs, stepGearLegs, damageGearLeg, applyLegLoad,
@@ -538,7 +538,7 @@ export class FlightEngine {
    *  Desligado = procedural puro. Nasce LIGADO (armado). */
   hybridSoundOn = true;
   /** estado anterior por aeronave alheia (toque/reverso/aceleração) */
-  private emitterPrev = new Map<string, { speed: number; onGround: boolean; phase: string; t: number }>();
+  private emitterPrev = new Map<string, { speed: number; onGround: boolean; phase: string; t: number; tdT: number }>();
   private wakeSys!: WakeSystem;
   /** sustentação do último passo (p/ circulação da própria esteira) */
   private liftNNow = 0;
@@ -1003,11 +1003,27 @@ export class FlightEngine {
         // Santos Dumont detalhado (Chris): o OSM É o terminal/hangares
         // (procedural desligado no world.ts) — só a pista continua fora,
         // e a torre procedural fica sem duplicata por perto.
-        exclude: ap.icao === "SBRJ"
-          ? (x, z) => !!insideRunway(this.layout, x, z, 25)
-            || Math.hypot(x - this.layout.tower.x, z - this.layout.tower.z) < 45
-          : (x, z) => !!insideRunway(this.layout, x, z, 300)
-            || Math.hypot(x - this.layout.apron.x, z - this.layout.apron.z) < 460,
+        exclude: (x, z) => {
+          // corredor operacional livre: pista + taxiway paralela + saída/
+          // táxi de volta do NPC. Prédio OSM aqui = NPC nascendo/taxiando
+          // dentro/entre prédios e preso no fluxo de solo.
+          const L = this.layout;
+          const relX = x - L.thr.x, relZ = z - L.thr.z;
+          const along = relX * L.dir.x + relZ * L.dir.z;
+          const lat = relX * L.right.x + relZ * L.right.z;
+          const outSign = Math.sign(L.out.dot(L.right)) || 1;
+          const taxiLat = outSign * (L.active.wid / 2 + 110);
+          const inCorridor = along > -260 && along < L.active.len + 260
+            && lat * outSign > -L.active.wid / 2 - 60
+            && lat * outSign < Math.abs(taxiLat) + 55;
+          if (inCorridor) return true;
+          if (ap.icao === "SBRJ") {
+            return !!insideRunway(L, x, z, 25)
+              || Math.hypot(x - L.tower.x, z - L.tower.z) < 45;
+          }
+          return !!insideRunway(L, x, z, 300)
+            || Math.hypot(x - L.apron.x, z - L.apron.z) < 460;
+        },
         detailCenter: ap.icao === "SBRJ"
           ? { x: this.layout.apron.x, z: this.layout.apron.z, radiusM: 700 }
           : undefined,
@@ -4452,6 +4468,13 @@ export class FlightEngine {
       });
       void id;
     };
+    // reverso por envelope desde o toque: bem alto 5–10 s e para
+    const revEnv = (id: string, massKg: number, speed: number, fallback: number) => {
+      const tdT = this.emitterPrev.get(id)?.tdT ?? 0;
+      if (!tdT) return fallback;
+      const large01 = clamp((massKg - 12000) / 70000, 0, 1);
+      return Math.max(fallback * 0.4, reverseEnvelope((nowMs - tdT) / 1000, speed, large01));
+    };
 
     if (this.traffic) {
       for (const p of this.traffic.planes) {
@@ -4461,15 +4484,19 @@ export class FlightEngine {
           ? { eng01: p.eng, reverse01: phase === "rollout" && p.vel.length() > 20 ? 0.7 : 0 }
           : phaseEngine01(phase);
         const prev = this.emitterPrev.get(p.id);
+        let tdT = prev?.tdT ?? 0;
         if (prev && (prev.phase === "flare" || prev.phase === "final") && phase === "rollout") {
           touchdown(p.id, p.pos, clamp(p.spec.mass / 30000, 0.35, 1));
+          tdT = nowMs;
         }
+        if (phase === "takeoff" || phase === "climb") tdT = 0;
         const speed = p.vel.length();
-        this.emitterPrev.set(p.id, { speed, onGround: groundPhases.includes(phase), phase, t: nowMs });
+        this.emitterPrev.set(p.id, { speed, onGround: groundPhases.includes(phase), phase, t: nowMs, tdT });
         list.push({
           id: p.id, label: p.callsign, pos: p.pos, vel: p.vel,
           fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(p.quat),
-          eng01, reverse01, propeller: p.spec.propeller,
+          eng01: Math.max(eng01, revEnv(p.id, p.spec.mass, speed, reverse01) * 0.9),
+          reverse01: p.spec.propeller ? 0 : revEnv(p.id, p.spec.mass, speed, reverse01), propeller: p.spec.propeller,
           thrustN: p.spec.thrust, onGround: groundPhases.includes(phase),
           coneGain: this.coneGainFor(p.pos, p.vel),
           classKey: this.classKeyFor(p.spec),
@@ -4485,20 +4512,23 @@ export class FlightEngine {
       const onGround = agl < r.spec.gearHeight + 2.5;
       const id = `mp-${r.st.id}`;
       const prev = this.emitterPrev.get(id);
+      let tdT = prev?.tdT ?? 0;
       if (prev && !prev.onGround && onGround && r.st.speed > 22) {
         touchdown(id, pos, clamp(r.spec.mass / 30000, 0.35, 1));
+        tdT = nowMs;
       }
+      if (!onGround) tdT = 0;
       const inferred = inferEngine01({
         onGround, speedMs: r.st.speed, vsMs: vel.y,
         accelMs2: accelOf(id, r.st.speed), propeller: r.spec.propeller,
       });
-      this.emitterPrev.set(id, { speed: r.st.speed, onGround, phase: "", t: nowMs });
+      this.emitterPrev.set(id, { speed: r.st.speed, onGround, phase: "", t: nowMs, tdT });
       list.push({
         id, label: r.st.callsign, pos, vel,
         fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(r.model.group.quaternion),
         eng01: onGround ? inferred.eng01 : Math.max(inferred.eng01, r.st.speed > 240 ? 0.85 : 0.55),
         afterburner: r.spec.afterburner && r.st.speed > 320,
-        reverse01: inferred.reverse01, propeller: r.spec.propeller,
+        reverse01: r.spec.propeller ? 0 : revEnv(id, r.spec.mass, r.st.speed, inferred.reverse01), propeller: r.spec.propeller,
         thrustN: r.spec.thrust, onGround,
         coneGain: this.coneGainFor(pos, vel),
         classKey: this.classKeyFor(r.spec),
@@ -4512,18 +4542,22 @@ export class FlightEngine {
         const id = `adsb-${c.hex}`;
         const speed = c.vel.length();
         const prev = this.emitterPrev.get(id);
+        let tdT = prev?.tdT ?? 0;
         if (prev && !prev.onGround && c.onGround && speed > 22) {
           touchdown(id, c.pos, clamp((spec.mass * Math.pow(c.specScale, 3)) / 60000, 0.35, 1));
+          tdT = nowMs;
         }
+        if (!c.onGround) tdT = 0;
         const inferred = inferEngine01({
           onGround: c.onGround, speedMs: speed, vsMs: 0,
           accelMs2: accelOf(id, speed), propeller: spec.propeller,
         });
-        this.emitterPrev.set(id, { speed, onGround: c.onGround, phase: "", t: nowMs });
+        this.emitterPrev.set(id, { speed, onGround: c.onGround, phase: "", t: nowMs, tdT });
         list.push({
           id, label: c.cs, pos: c.pos, vel: c.vel,
           fwd: new THREE.Vector3(0, 0, -1).applyQuaternion(c.quat),
-          eng01: inferred.eng01, reverse01: inferred.reverse01,
+          eng01: Math.max(inferred.eng01, revEnv(id, spec.mass * Math.pow(c.specScale, 3), speed, inferred.reverse01) * 0.9),
+          reverse01: spec.propeller ? 0 : revEnv(id, spec.mass * Math.pow(c.specScale, 3), speed, inferred.reverse01),
           propeller: spec.propeller,
           thrustN: spec.thrust * Math.pow(c.specScale, 2.5),
           onGround: c.onGround,
@@ -4617,7 +4651,7 @@ export class FlightEngine {
 
   private collisions(now: number, dt: number) {
     if (this.geometryCollisionOn) this.collisionsGeometry(now, dt);
-    else this.collisionsClassic(now, dt);
+    else { this.collisionsClassic(now, dt); this.npcNpcCollisions(now, dt); }
   }
 
   /** volumes do jogador (cache por tipo/geometria medida; peça já
@@ -4754,6 +4788,8 @@ export class FlightEngine {
       if (npc) {
         npc.pos.addScaledVector(nPush, -push * (1 - shareP));
         npc.dmg.center.copy(npc.pos);
+        npc.phys.pos = { x: npc.pos.x, y: npc.pos.y, z: npc.pos.z };
+        npc.prevPos.copy(npc.pos);
       }
     }
 
@@ -4773,7 +4809,10 @@ export class FlightEngine {
         y: this.omega.y + dOmegaBody.y,
         z: this.omega.z + dOmegaBody.z,
       };
-      if (npc) npc.vel.addScaledVector(n, -kin.closing * (1 + restitution) * (1 - shareP) * 0.9);
+      if (npc) {
+        npc.vel.addScaledVector(n, -kin.closing * (1 + restitution) * (1 - shareP) * 0.9);
+        npc.phys.vel = { x: npc.vel.x, y: npc.vel.y, z: npc.vel.z };
+      }
     }
 
     // raspão: deslizando tangencialmente com contato — atrito, faísca e
@@ -4927,9 +4966,19 @@ export class FlightEngine {
         a.dmg.center.copy(a.pos);
         b.dmg.center.copy(b.pos);
         if (kin.closing > 0) {
-          const dv = kin.closing * 1.2;
+          // cancela o fechamento (sem quique que realimenta o contato)
+          const dv = kin.closing;
           a.vel.addScaledVector(n, dv * shareA);
           b.vel.addScaledVector(n, -dv * (1 - shareA));
+        }
+        // CRÍTICO: gravar no corpo físico — sem isto o traffic.ts
+        // sobrescrevia pos/vel com phys no quadro seguinte, a
+        // separação era apagada e os NPC ficavam interpenetrados/
+        // parados um contra o outro sem decolar
+        for (const q of [a, b]) {
+          q.phys.pos = { x: q.pos.x, y: q.pos.y, z: q.pos.z };
+          q.phys.vel = { x: q.vel.x, y: q.vel.y, z: q.vel.z };
+          q.prevPos.copy(q.pos);
         }
         if (kin.tangential > 4 && now - this.scrapeSparkAt > 90) {
           this.scrapeSparkAt = now;
@@ -5395,6 +5444,13 @@ export class FlightEngine {
       dt, this.followHex ? (this.live?.getFollowView(this.followHex)?.pos ?? this.pos) : this.pos,
       gAgl, this.world.state.dark, t,
     );
+    // Santos Dumont: reserva procedural some só quando o terminal/
+    // hangares OSM detalhado já estão ativos (sem aeroporto pelado
+    // esperando o Overpass, sem duplicata depois que ele chega)
+    if (this.opts.airport.icao === "SBRJ") {
+      this.world.setAirportFallbackVisible(!this.cityBuildings || !this.osmBuildingsOn
+        || this.cityBuildings.detailActiveCount < 2);
+    }
     this.fx.update(dt);
     this.updateCamera(dt, t);
     this.updateBooms(t);

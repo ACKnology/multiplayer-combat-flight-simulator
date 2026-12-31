@@ -134,6 +134,9 @@ export interface World {
   clouds: CloudField;
   state: { elev: number; dark: number; daylight: number; over: number; baseFogDensity: number; baseFogColor: THREE.Color };
   towerAlive: () => boolean;
+  /** terminal/hangares procedurais de reserva (Santos Dumont): visíveis
+   *  desde o primeiro quadro; escondem quando o OSM detalhado chega */
+  setAirportFallbackVisible(on: boolean): void;
   setEnvironment(date: Date, wx: Weather): void;
   setGlare(k: number): void;
   /** Atmosfera física (etapa 4): Sol/céu/airlight/extinção calculados;
@@ -773,11 +776,11 @@ export function buildWorld(c: {
   }
 
   // ---------------------------------------------------------- luzes de pista
-  const lights: { p: THREE.Vector3; c: THREE.Color }[] = [];
+  const lights: { p: THREE.Vector3; c: THREE.Color; edge?: boolean }[] = [];
   const W = new THREE.Color(1, 0.95, 0.82), G = new THREE.Color(0.25, 1, 0.45), Rd = new THREE.Color(1, 0.12, 0.08);
   // luzes que delimitam a pista: azul quase roxo, quase ultravioleta —
   // o azul característico da luz de aeroporto no chão (Chris, 31/12/2026)
-  const BV = new THREE.Color(0.36, 0.20, 1.65);
+  const BV = new THREE.Color(0.10, 0.03, 1.0); // saturado: intensidade alta dessatura p/ branco no ACES
   for (const r of L.runways) {
     const isActive = r === L.active;
     const n = Math.floor(r.len / 60);
@@ -787,7 +790,7 @@ export function buildWorld(c: {
       const col = BV; void fromThr;
       for (const sd of [-1, 1]) {
         const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
-        lights.push({ p: new THREE.Vector3(x, 0.45, z), c: col });
+        lights.push({ p: new THREE.Vector3(x, 0.52, z), c: col, edge: true });
       }
     }
     for (const end of [-1, 1]) {
@@ -805,7 +808,7 @@ export function buildWorld(c: {
         const a = -r.len / 2 + (i * r.len) / n;
         for (const sd of [-1, 1]) {
           const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
-          lights.push({ p: new THREE.Vector3(x, nb.level + 0.45, z), c: BV });
+          lights.push({ p: new THREE.Vector3(x, nb.level + 0.52, z), c: BV, edge: true });
         }
       }
       for (const end of [-1, 1]) {
@@ -828,16 +831,37 @@ export function buildWorld(c: {
     p.y = Math.max(gy(p.x, p.z), terrain.seaY + 1) + 0.6;
     lights.push({ p, c: W });
   }
+  // duas malhas: borda azul-violeta com intensidade contida (senão o
+  // tone mapping lava a cor p/ branco) e demais luzes bem fortes
   const lightMat = applyCurvature(new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1).multiplyScalar(2.2) }));
-  const lmesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.34, 10, 8), lightMat, lights.length);
+  const edgeMat = applyCurvature(new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1) }));
+  const edgeLights = lights.filter((l) => l.edge);
+  const otherLights = lights.filter((l) => !l.edge);
+  const lmesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.34, 10, 8), lightMat, otherLights.length);
+  const emesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.30, 12, 10), edgeMat, edgeLights.length);
+  // base escura de cada luminária de borda (bem-feitinha, alinhada em pares)
+  const baseMesh = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.30, 0.38, 0.42, 10),
+    applyCurvature(new THREE.MeshStandardMaterial({ color: 0x22262b, roughness: 0.7, metalness: 0.4 })),
+    edgeLights.length,
+  );
   lmesh.visible = false; // luz de aeroporto só acende à noite (Chris)
+  emesh.visible = false;
+  baseMesh.visible = false;
   const m4 = new THREE.Matrix4();
-  lights.forEach((l, i) => {
+  otherLights.forEach((l, i) => {
     m4.makeTranslation(l.p.x, l.p.y, l.p.z);
     lmesh.setMatrixAt(i, m4);
     lmesh.setColorAt(i, l.c);
   });
-  scene.add(lmesh);
+  edgeLights.forEach((l, i) => {
+    m4.makeTranslation(l.p.x, l.p.y, l.p.z);
+    emesh.setMatrixAt(i, m4);
+    emesh.setColorAt(i, l.c);
+    m4.makeTranslation(l.p.x, l.p.y - 0.31, l.p.z);
+    baseMesh.setMatrixAt(i, m4);
+  });
+  scene.add(lmesh, emesh, baseMesh);
   const rabbit: THREE.Mesh[] = [];
   const rabbitMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(14, 14, 14) });
   for (let d = 900; d >= 330; d -= 30) {
@@ -871,9 +895,11 @@ export function buildWorld(c: {
       const a = dx * r.ux + dz * r.uz, lat = -dx * r.uz + dz * r.ux;
       return Math.abs(a) > r.len / 2 + 40 || Math.abs(lat) > r.wid / 2 + 40;
     });
-    const p = [-(L.active.wid / 2 + 90), L.active.wid / 2 + 90, -(L.active.wid / 2 + 170), L.active.wid / 2 + 170]
+    // mesmo lado de sempre (right+), só mais p/ fora até sair de
+    // qualquer pista — sem trocar de lado (Chris)
+    const p = [90, 130, 180, 240, 320].map((d) => L.active.wid / 2 + d)
       .map((off) => L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, off))
-      .find(clearOfRunways) ?? L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, -(L.active.wid / 2 + 90));
+      .find(clearOfRunways) ?? L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, L.active.wid / 2 + 320);
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.2, 9, 8), new THREE.MeshStandardMaterial({ color: 0xdddddd }));
     pole.position.set(p.x, 4.5, p.z);
     const sock = new THREE.Mesh(new THREE.ConeGeometry(1.1, 4.5, 12, 1, true).rotateZ(-Math.PI / 2), sockMat);
@@ -890,9 +916,12 @@ export function buildWorld(c: {
   const towerGlass = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x23455e, roughness: 0.06, metalness: 0.9, emissive: 0x3a5a70, emissiveIntensity: 0 }));
   const UPV = new THREE.Vector3(0, 1, 0);
 
+  const fallbackBuildings: { g: THREE.Group; rubble: THREE.Group; d: Damageable; wasAlive: boolean }[] = [];
+  let fallbackVisible = true;
   function building(o: {
     name: string; a: number; o: number; w: number; h: number; d: number; color: number; hp: number; points: number;
-    team?: Team; arch?: boolean; glass?: boolean; extra?: (g: THREE.Group) => void; onDie?: () => void; onLive?: () => void;
+    team?: Team; arch?: boolean; glass?: boolean; fallback?: boolean;
+    extra?: (g: THREE.Group) => void; onDie?: () => void; onLive?: () => void;
   }): Damageable {
     const p = at(o.a, o.o);
     const y0 = gy(p.x, p.z);
@@ -964,6 +993,7 @@ export function buildWorld(c: {
         o.onLive?.();
       },
     });
+    if (o.fallback) fallbackBuildings.push({ g, rubble, d, wasAlive: true });
     d.onHit = () => {
       // fachada enegrece conforme o dano acumulado
       mat.color.copy(base).multiplyScalar(0.3 + 0.7 * Math.max(0, d.hp / d.maxHp));
@@ -998,16 +1028,16 @@ export function buildWorld(c: {
     scene.add(towerBeacon);
   }
   L.tower.copy(at(120, 130)).setY(gy(L.tower.x, L.tower.z) + 45);
-  // Santos Dumont detalhado (Chris, 31/12/2026): terminal/hangares vêm
-  // das pegadas reais do OSM (cityBuildings, fachada de aeroporto) sobre
-  // a foto de satélite transmitida — procedural aqui duplicaria. A torre
-  // procedural fica (cabine/beacon/olho do controlador amarrados nela).
-  if (ap.icao !== "SBRJ") {
-    building({ name: "TERMINAL DE PASSAGEIROS", a: -90, o: 160, w: 230, h: 17, d: 52, color: 0xa7adb5, hp: 900, points: -800, glass: true });
-    building({ name: "HANGAR 1", a: 240, o: 115, w: 70, h: 14, d: 60, color: 0x7b8088, hp: 520, points: -300, arch: true });
-    building({ name: "HANGAR 2", a: 325, o: 115, w: 70, h: 14, d: 60, color: 0x6b7a6e, hp: 520, points: -300, arch: true });
-    building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250 });
-  }
+  // Terminal/hangares procedurais SEMPRE desde o primeiro quadro —
+  // inclusive no Santos Dumont, como reserva: o OSM detalhado chega
+  // async (Overpass) e, quando chega, o engine esconde esta reserva
+  // (setAirportFallbackVisible). Sem reserva, o aeroporto ficava sem
+  // saguão/hangar até o OSM responder — ou p/ sempre se falhasse.
+  const fb = ap.icao === "SBRJ";
+  building({ name: "TERMINAL DE PASSAGEIROS", a: -90, o: 160, w: 230, h: 17, d: 52, color: 0xa7adb5, hp: 900, points: -800, glass: true, fallback: fb });
+  building({ name: "HANGAR 1", a: 240, o: 115, w: 70, h: 14, d: 60, color: 0x7b8088, hp: 520, points: -300, arch: true, fallback: fb });
+  building({ name: "HANGAR 2", a: 325, o: 115, w: 70, h: 14, d: 60, color: 0x6b7a6e, hp: 520, points: -300, arch: true, fallback: fb });
+  building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250, fallback: fb });
 
   // tanques de combustível (explodem em cadeia)
   const tankMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xd9d6cc, roughness: 0.45, metalness: 0.5 }));
@@ -1468,7 +1498,11 @@ export function buildWorld(c: {
     moon.position.copy(moonDir).multiplyScalar(28000);
     // só à noite: de dia apagadas, acendem no crepúsculo (dark sobe)
     lmesh.visible = dark > 0.03;
-    lightMat.color.setScalar(THREE.MathUtils.lerp(0, 9, Math.min(1, dark * 1.6)));
+    emesh.visible = dark > 0.03;
+    baseMesh.visible = dark > 0.03;
+    lightMat.color.setScalar(THREE.MathUtils.lerp(0, 7, Math.min(1, dark * 1.6)));
+    // azul quase roxo sem lavar: teto baixo de intensidade mantém a cor
+    edgeMat.color.setScalar(THREE.MathUtils.lerp(0, 2.6, Math.min(1, dark * 1.6)));
     winMat.emissiveIntensity = dark * 0.9;
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
@@ -1495,6 +1529,24 @@ export function buildWorld(c: {
   return {
     sun, hemi, lightDir, layout: L, clouds, state: st,
     towerAlive: () => towerAlive,
+    setAirportFallbackVisible(on: boolean) {
+      if (on === fallbackVisible) return;
+      fallbackVisible = on;
+      for (const f of fallbackBuildings) {
+        if (on) {
+          f.d.alive = f.wasAlive;
+          f.d.deadUntil = 0;
+          f.g.visible = f.wasAlive;
+          f.rubble.visible = !f.wasAlive;
+        } else {
+          f.wasAlive = f.d.alive;
+          f.d.alive = false; // sem colisão/dano invisível duplicando o OSM
+          f.d.deadUntil = Number.MAX_SAFE_INTEGER;
+          f.g.visible = false;
+          f.rubble.visible = false;
+        }
+      }
+    },
     setEnvironment,
     setWaterPolygonOffset(on: boolean) {
       for (const m of waterMats) { m.polygonOffset = on; m.needsUpdate = true; }

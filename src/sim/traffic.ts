@@ -85,6 +85,9 @@ export interface TrafficPlane {
   gForce: number;
   fxAcc: number;
   emergencyAnnounced: boolean;
+  /** idade da fase atual e tempo parado no solo sem motivo (watchdog) */
+  phaseAge: number;
+  stuckAge: number;
 }
 
 export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean; vel?: THREE.Vector3 }
@@ -108,7 +111,7 @@ export interface TrafficEnv {
 const UP = new THREE.Vector3(0, 1, 0);
 const ZAXIS = new THREE.Vector3(0, 0, 1);
 const GROUND: Phase[] = ["hold", "lineup", "takeoff", "rollout", "exit", "taxiback"];
-const RUNWAY_USE: Phase[] = ["lineup", "takeoff", "flare", "rollout"];
+const RUNWAY_USE: Phase[] = ["lineup", "takeoff", "flare", "rollout", "exit"];
 
 export class TrafficSystem {
   planes: TrafficPlane[] = [];
@@ -173,7 +176,7 @@ export class TrafficSystem {
         partDmg: createPartDamage(), envState: createEnvDamage(idx * 13 + 3),
         envFx: null, holes: makeHolePool(),
         fuelFrac: spec.propeller ? 0.5 : 0.85, gForce: 1, fxAcc: 0,
-        emergencyAnnounced: false,
+        emergencyAnnounced: false, phaseAge: 0, stuckAge: 0,
       };
       const volumes = buildAircraftVolumes(dimsForSpec(spec));
       plane.dmg = registry.add({
@@ -348,7 +351,25 @@ export class TrafficSystem {
       if (o === except || o.state !== "ok") return false;
       const ph = o.wps[o.wpIndex].phase;
       if (RUNWAY_USE.includes(ph)) return true;
-      return ph === "final" && o.pos.distanceTo(this.L.thr) < 4500;
+      return ph === "final" && o.pos.distanceTo(this.L.thr) < 5200;
+    });
+  }
+
+  /** tráfego ocupando a pista À FRENTE de quem alinhou (rollout/saída/
+   *  outra corrida/jogador): alinhado não entra em corrida atrás dele;
+   *  final atrás não segura — quem alinhou expedita e libera a pista */
+  private runwayAheadBusy(p: TrafficPlane, player: PlayerCtx): boolean {
+    const relP = p.pos.clone().sub(this.L.thr);
+    const alongP = relP.dot(this.L.dir);
+    const blockedBy = (pos: THREE.Vector3) => {
+      const rel = pos.clone().sub(this.L.thr);
+      return rel.dot(this.L.dir) > alongP - 60 && Math.abs(rel.dot(this.L.right)) < 95;
+    };
+    if (player.onRunway && blockedBy(player.pos)) return true;
+    return this.planes.some((o) => {
+      if (o === p || o.state !== "ok") return false;
+      const ph = o.wps[o.wpIndex].phase;
+      return (ph === "rollout" || ph === "exit" || ph === "takeoff" || ph === "flare") && blockedBy(o.pos);
     });
   }
 
@@ -373,6 +394,8 @@ export class TrafficSystem {
   }
 
   private advance(p: TrafficPlane, now: number) {
+    p.phaseAge = 0;
+    p.stuckAge = 0;
     p.wpIndex = (p.wpIndex + 1) % p.wps.length;
     const wp = p.wps[p.wpIndex];
     if (wp.phase === "hold") p.holdTimer = 20 + Math.random() * 25;
@@ -571,9 +594,10 @@ export class TrafficSystem {
         vel: { x: o.vel.x, y: o.vel.y, z: o.vel.z },
         phase: o.wps[o.wpIndex].phase as NpcPhase,
         onGround: o.contact,
+        id: o.id,
       }));
     const sep = separationAdjustment(
-      { pos: { x: p.pos.x, y: p.pos.y, z: p.pos.z }, vel: { x: p.vel.x, y: p.vel.y, z: p.vel.z }, phase, onGround: p.contact, heading },
+      { pos: { x: p.pos.x, y: p.pos.y, z: p.pos.z }, vel: { x: p.vel.x, y: p.vel.y, z: p.vel.z }, phase, onGround: p.contact, heading, id: p.id },
       others,
       { pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z }, vel: player.vel ? { x: player.vel.x, y: player.vel.y, z: player.vel.z } : { x: 0, y: 0, z: 0 }, onGround: player.onGround },
     );
@@ -599,6 +623,41 @@ export class TrafficSystem {
       }
     }
 
+    // ---- watchdog anti-travamento no solo: parado sem motivo legítimo
+    // (sem holdShort de separação e sem pista ocupada à frente) por
+    // muito tempo = fluxo quebrado; destrava pela fase seguinte ou
+    // reiniciando os atuadores, em vez de ficar parado p/ sempre
+    // bloqueando a pista/taxiway e impedindo os outros de decolar.
+    p.phaseAge += dt;
+    const legitWait = phase === "hold" || sep.holdShort
+      || (phase === "lineup" && this.runwayAheadBusy(p, player));
+    if (groundPhase && gs < 0.7 && !legitWait) p.stuckAge += dt;
+    else p.stuckAge = 0;
+    if (p.stuckAge > 18) {
+      p.stuckAge = 0;
+      if (phase === "rollout") {
+        // parado na pista: sai p/ a taxiway e libera p/ quem vem
+        this.advance(p, now);
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+      if (phase === "lineup" && Math.abs(lateral) < 48 && !this.runwayAheadBusy(p, player)) {
+        this.advance(p, now); // alinhado o bastante: corrida de decolagem
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+      if ((phase === "exit" || phase === "taxiback") && distWp < 85) {
+        this.advance(p, now); // encostado no ponto: próxima perna
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+      // atuadores/comando presos: reinicia filtro e spool p/ o piloto
+      // voltar a comandar do estado físico atual (sem teleporte)
+      p.cmdFilt = { pitch: 0, roll: 0, throttle: phase === "takeoff" ? 0.9 : 0.25 };
+      p.eng = Math.max(p.eng, phase === "takeoff" ? 0.85 : 0.3);
+      p.steerAngle = 0;
+    }
+
     // ---- avanço de perna (mesma regra validada no teste puro)
     let advance = false;
     if (phase === "hold") {
@@ -611,7 +670,11 @@ export class TrafficSystem {
       const runwayHdg = Math.atan2(this.L.dir.x, -this.L.dir.z);
       let hErr = Math.abs(heading - runwayHdg);
       if (hErr > Math.PI) hErr = Math.PI * 2 - hErr;
-      advance = Math.abs(lateral) < 18 && hErr < 0.55 && along > 50;
+      // só entra em corrida com a pista livre à frente; tráfego atrás
+      // na final não segura (expedita e libera), rollout/saída à
+      // frente seguram — antes alinhava e decolava atrás/encima deles
+      advance = Math.abs(lateral) < 18 && hErr < 0.55 && along > 50
+        && !sep.holdShort && !this.runwayAheadBusy(p, player);
     } else if (phase === "takeoff") advance = agl > p.spec.gearHeight + 6 || (abeam && distWp < 500);
     else if (phase === "flare") advance = p.contact && gs > 10;
     else if (phase === "rollout") advance = gs < 15 && (distWp < wp.radius * 1.8 || abeam);

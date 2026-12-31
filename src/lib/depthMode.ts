@@ -1,15 +1,14 @@
-/** Sinal do polygonOffset conforme o modo de profundidade do renderer.
- *  No depth clássico, offset NEGATIVO puxa a superfície p/ a câmera
- *  (vence o empate). Com reverse-Z (engine, anti-flickering do oceano)
- *  a ordem inverte e o mesmo efeito pede offset POSITIVO — o three
- *  (0.186) não inverte sozinho em setPolygonOffset. O engine fixa o
- *  sinal logo após criar o renderer, antes de construir o mundo;
- *  telas sem reverse-Z (ex.: Inspector) ficam no clássico (-1). */
-let sign = -1;
-export function setPolygonOffsetSign(reversedDepth: boolean) {
-  sign = reversedDepth ? 1 : -1;
+/** Sinal do polygonOffset p/ puxar uma superfície p/ a câmera.
+ *  Convenção clássica do material: offset NEGATIVO puxa p/ a câmera.
+ *  Com reverse-Z, o three (>= r183; projeto usa 0.186) JÁ inverte
+ *  factor/units internamente em WebGLState.setPolygonOffset — inverter
+ *  aqui também (como na v2.30) empurrava pista/pátio p/ BAIXO do
+ *  terreno e o aeroporto sumia. Portanto: sempre negativo, em
+ *  qualquer modo de profundidade. */
+export function setPolygonOffsetSign(_reversedDepth: boolean) {
+  // mantido p/ compatibilidade de chamada; o sinal não muda mais
 }
 /** magnitude positiva -> offset assinado p/ puxar p/ a câmera. */
 export function pullOffset(magnitude: number) {
-  return sign * Math.abs(magnitude);
+  return -Math.abs(magnitude);
 }

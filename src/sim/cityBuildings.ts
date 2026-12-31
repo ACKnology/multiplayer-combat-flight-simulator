@@ -157,17 +157,47 @@ export class CityBuildings {
           // independentes da janela: x máscara, y ciclo acende/apaga,
           // z temperatura de cor, w brilho. Estáveis por prédio+janela.
           vec4 osmWindow(){
-            float col = floor(vFacade.x / 3.2);
-            float row = floor(vFacade.y / 3.1);
-            float fx = fract(vFacade.x / 3.2) * 3.2;
-            float fy = fract(vFacade.y / 3.1) * 3.1;
-            float mask = step(0.85, fx) * step(fx, 2.35) * step(0.95, fy) * step(fy, 2.45);
-            mask *= step(2.2, vFacade.y); // térreo sem janela (loja/embasamento)
+            // cada prédio tem seu ritmo: largura de vão, pé-direito,
+            // tamanho/tipo de janela e densidade próprios (semente) —
+            // nada de janelinha igual em tudo (Chris)
+            float h1 = osmHash12(vec2(vFacade.z * 3.1, 1.7));
+            float h2 = osmHash12(vec2(vFacade.z * 5.3, 8.9));
+            float h3 = osmHash12(vec2(vFacade.z * 7.9, 4.3));
+            float h4 = osmHash12(vec2(vFacade.z * 11.3, 6.1));
+            float colW = mix(2.7, 4.8, h1);          // vão horizontal
+            float rowH = mix(2.8, 3.9, h2);          // pé-direito
+            float style = floor(h3 * 4.0);           // 0 comum,1 fita,2 fenda,3 pares
+            float winW = colW * (style < 0.5 ? mix(0.34, 0.46, h4)
+                        : style < 1.5 ? 0.86
+                        : style < 2.5 ? 0.20 : 0.58);
+            float winH = rowH * (style < 0.5 ? mix(0.38, 0.52, h1)
+                        : style < 1.5 ? 0.30
+                        : style < 2.5 ? 0.68 : 0.44);
+            float col = floor(vFacade.x / colW);
+            float row = floor(vFacade.y / rowH);
+            float fx = fract(vFacade.x / colW) * colW;
+            float fy = fract(vFacade.y / rowH) * rowH;
+            float x0 = (colW - winW) * 0.5;
+            float y0 = (rowH - winH) * 0.58;
+            float mask = step(x0, fx) * step(fx, x0 + winW)
+                       * step(y0, fy) * step(fy, y0 + winH);
+            if (style > 2.5) // pares: montante central largo
+              mask *= 1.0 - step(abs(fx - colW * 0.5), colW * 0.07);
+            mask *= step(2.2, vFacade.y); // térreo sem janela
             vec2 cell = vec2(col + vFacade.z * 37.0, row + vFacade.z * 91.0);
+            // densidade menor: parte dos vãos é parede cega por prédio
+            float skip = mix(0.12, 0.42, h4);
+            mask *= step(skip, osmHash12(cell + vec2(5.0, 11.0)));
             return vec4(mask,
               osmHash12(cell + vec2(17.0, 3.0)),
               osmHash12(cell + vec2(43.0, 29.0)),
               osmHash12(cell + vec2(71.0, 53.0)));
+          }
+          // de longe a fachada é praticamente uniforme: janela diurna
+          // desvanece com a distância, detalhe só de perto (Chris)
+          float osmWinFade(){
+            float d = distance(cameraPosition, vWPos);
+            return 1.0 - smoothstep(320.0, 1500.0, d);
           }`)
         .replace("#include <color_fragment>", `#include <color_fragment>
           {
@@ -178,7 +208,7 @@ export class CityBuildings {
               vec4 win = osmWindow();
               vec3 glass = mix(vec3(0.07, 0.10, 0.14), vec3(0.30, 0.38, 0.44), step(0.82, win.w));
               // à noite o vidro apagado continua escuro (contraste c/ acesas)
-              diffuseColor.rgb = mix(diffuseColor.rgb, glass, win.x * (1.0 - uNight * 0.35));
+              diffuseColor.rgb = mix(diffuseColor.rgb, glass, win.x * (1.0 - uNight * 0.35) * mix(0.10, 1.0, osmWinFade()));
             } else if (kind < 1.5) {
               // teto amostrado/escuro com variação por quadra de 7 m
               float h = osmHash(floor(vWPos.xz / 7.0) + vFacade.z);
@@ -188,13 +218,14 @@ export class CityBuildings {
               // vidro envidraçada com montantes a cada 1,8 m, embasamento
               float mullion = step(fract(vFacade.x / 1.8), 0.07);
               float band = smoothstep(2.6, 3.4, vFacade.y);
-              vec3 glass = mix(vec3(0.10, 0.16, 0.22), vec3(0.38, 0.50, 0.58),
+              vec3 glass = mix(vec3(0.05, 0.10, 0.16), vec3(0.20, 0.32, 0.42),
                                step(0.7, osmHash12(vec2(floor(vFacade.x / 1.8), floor(vFacade.y / 3.1)))));
               diffuseColor.rgb = mix(diffuseColor.rgb * 0.72, diffuseColor.rgb, smoothstep(0.0, 2.6, vFacade.y));
               diffuseColor.rgb = mix(diffuseColor.rgb, glass, band * (1.0 - mullion));
               diffuseColor.rgb *= 1.0 - mullion * band * 0.55;
               // juntas horizontais dos painéis a cada 3,1 m
-              diffuseColor.rgb *= 1.0 - step(fract(vFacade.y / 3.1), 0.045) * 0.18;
+              diffuseColor.rgb *= 1.0 - step(fract(vFacade.y / 3.1), 0.045) * 0.28;
+              diffuseColor.rgb *= 1.0 - step(fract(vFacade.x / 7.2), 0.025) * 0.22;
             } else if (kind > 3.5) {
               // teto de terminal/hangar: claro, costuras a cada 6 m
               float seam = max(step(fract(vWPos.x / 6.0), 0.03), step(fract(vWPos.z / 6.0), 0.03));
@@ -213,7 +244,7 @@ export class CityBuildings {
             // muitos minutos seguidos, fade de ~3 s. Nada de pisca-pisca.
             if ((vFacade.w < 0.5 || (vFacade.w > 2.5 && vFacade.w < 3.5)) && uNight > 0.01) {
               vec4 win = osmWindow();
-              float occupancy = vFacade.w > 2.5 ? 0.85 : mix(0.18, 0.42, osmHash12(vec2(vFacade.z * 13.7, 4.2))); // terminal aceso à noite
+              float occupancy = vFacade.w > 2.5 ? mix(0.12, 0.22, osmHash12(vec2(vFacade.z * 7.1, 9.3))) : mix(0.05, 0.14, osmHash12(vec2(vFacade.z * 13.7, 4.2))); // terminal aceso à noite
               float period = mix(2400.0, 4800.0, win.w); // 40–80 min
               float phase = fract(uTime / period + win.y);
               float fade = 3.0 / period;
@@ -221,12 +252,15 @@ export class CityBuildings {
                         * (1.0 - smoothstep(occupancy - fade, occupancy, phase));
               // temperatura de cor variada: amarela bem quente, amarela
               // menos quente, branca neutra e branca fria
-              vec3 lamp = vec3(1.0, 0.62, 0.30);
-              lamp = mix(lamp, vec3(1.0, 0.78, 0.52), step(0.35, win.z));
-              lamp = mix(lamp, vec3(1.0, 0.92, 0.82), step(0.65, win.z));
-              lamp = mix(lamp, vec3(0.82, 0.90, 1.0), step(0.85, win.z));
+              // maioria branca (neutra/fria), amarela é minoria, com
+              // variação contínua de tonalidade entre elas (Chris)
+              vec3 lamp = vec3(1.0, 0.60, 0.28);
+              lamp = mix(lamp, vec3(1.0, 0.80, 0.55), smoothstep(0.10, 0.24, win.z));
+              lamp = mix(lamp, vec3(1.0, 0.94, 0.86), smoothstep(0.24, 0.45, win.z));
+              lamp = mix(lamp, vec3(0.94, 0.97, 1.0), smoothstep(0.45, 0.72, win.z));
+              lamp = mix(lamp, vec3(0.78, 0.88, 1.0), smoothstep(0.72, 0.95, win.z));
               float bright = mix(0.55, 1.15, win.w);
-              totalEmissiveRadiance += lamp * (win.x * lit * uNight * 1.25 * bright);
+              totalEmissiveRadiance += lamp * (win.x * lit * uNight * 1.25 * bright * mix(0.30, 1.0, osmWinFade()));
             }
           }`);
     };
@@ -236,6 +270,12 @@ export class CityBuildings {
   }
 
   get activeCount() { return this.active.size; }
+  /** prédios do aeroporto detalhado já ativos (terminal/hangares OSM) */
+  get detailActiveCount() {
+    let n = 0;
+    for (const a of this.active.values()) if (a.p.detail) n++;
+    return n;
+  }
   get cellCount() { return this.cells.size; }
 
   setEnabled(on: boolean) {

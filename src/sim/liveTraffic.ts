@@ -23,6 +23,7 @@ import {
   divergenceM, type FollowMode, type RuptureSeverity,
 } from "./adsbRupture";
 import { explosionSize, explosionThreshold, fireIntensity, PART_LABEL } from "./damageModel";
+import { chooseLandingRunway, approachCorrection01, touchdownAlong } from "./adsbLanding";
 import {
   boundingRadius, buildAircraftVolumes, buildHelicopterVolumes, dimsForSpec,
   type VolumePart,
@@ -231,6 +232,9 @@ interface Entry {
   /** aeroporto/pista da sequência sintética no solo */
   gndCtx: GroundCtx | null;
   gndRwy: GroundRunway | null;
+  /** sentido de pouso escolhido pela trajetória (0 = ainda não) */
+  landDirX: number;
+  landDirZ: number;
   /** spec procedural (chave do GLB do catálogo) e escala da identidade */
   specId: string;
   specScale: number;
@@ -478,6 +482,15 @@ export class LiveTraffic {
       }
     }
     return best;
+  }
+
+  /** pista/sentido de pouso pela trajetória entre todos os aeroportos */
+  private landingChoice(e: Entry) {
+    const all = this.groundCtxs.flatMap((ctx) => ctx.runways.map((rwy) => ({ ...rwy, ctx, rwyRef: rwy })));
+    const agl = e.pos.y - (this.nearestCtx(e.pos.x, e.pos.z, 20000)?.ctx.level ?? groundHeight(e.pos.x, e.pos.z));
+    const c = chooseLandingRunway(all, e.pos, e.vel, agl, e.vsT);
+    if (!c) return null;
+    return { ...c, ctx: c.rwy.ctx, rwy: c.rwy.rwyRef };
   }
 
   /**
@@ -1140,7 +1153,7 @@ export class LiveTraffic {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
           vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
-          wasAirborne: !a.onGround, gndCtx: null, gndRwy: null,
+          wasAirborne: !a.onGround, gndCtx: null, gndRwy: null, landDirX: 0, landDirZ: 0,
           specId: identity.proceduralSpec, specScale: scale, glbTried: false,
           rupture: null, ghostLost: false, keepUntil: 0,
         };
@@ -1276,10 +1289,13 @@ export class LiveTraffic {
         // some. Seguir o feed no solo era o bug: gs/track do rollout vêm
         // espaçados/velhos e a extrapolação seguia reta para fora.
         if (a.onGround && e.wasAirborne && gsMs > 12) {
-          const near = this.nearestCtx(w.x, w.z, 900);
+          e.pos.set(w.x, e.pos.y, w.z);
+          e.vel.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+          const choice = this.landingChoice(e);
+          const near = choice ?? this.nearestCtx(w.x, w.z, 900);
           if (near) {
-            e.pos.set(w.x, near.ctx.level + e.model.gearH, w.z);
-            e.vel.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+            if (choice) { e.landDirX = choice.dirX; e.landDirZ = choice.dirZ; }
+            e.pos.y = near.ctx.level + e.model.gearH;
             this.beginGround(e, now, near.ctx, near.rwy);
             continue;
           }
@@ -1352,9 +1368,22 @@ export class LiveTraffic {
     e.gndCtx = ctx; e.gndRwy = rwy;
     e.gndY = ctx.level;
     e.pos.y = e.gndY + e.model.gearH;
-    // sentido de pouso = o do eixo da pista mais próximo do rumo atual
-    const sign = e.vel.x * rwy.ux + e.vel.z * rwy.uz >= 0 ? 1 : -1;
+    // sentido de pouso: o escolhido pela trajetória, senão o do eixo
+    // mais próximo do rumo atual
+    const sign = (e.landDirX || e.landDirZ)
+      ? (e.landDirX * rwy.ux + e.landDirZ * rwy.uz >= 0 ? 1 : -1)
+      : (e.vel.x * rwy.ux + e.vel.z * rwy.uz >= 0 ? 1 : -1);
     const dx = rwy.ux * sign, dz = rwy.uz * sign;
+    if (e.gndSpd > 18) {
+      // toque forçado no eixo, no ponto certo: coordenada poluída não
+      // pousa em prédio/mar/estacionamento nem no final da pista
+      const relX0 = e.pos.x - rwy.cx, relZ0 = e.pos.z - rwy.cz;
+      const along0 = clamp(relX0 * dx + relZ0 * dz, touchdownAlong(rwy.len), rwy.len / 2 - 120);
+      e.pos.x = rwy.cx + dx * along0;
+      e.pos.z = rwy.cz + dz * along0;
+      e.trackRad = Math.atan2(dx, -dz);
+      e.trackT = e.trackRad;
+    }
     e.gndDirX = dx; e.gndDirZ = dz;
     // vetor unitário para o lado do pátio, perpendicular ao sentido de pouso
     const px = -dz, pz = dx; // direita do sentido de pouso
@@ -1895,7 +1924,12 @@ export class LiveTraffic {
           const aligned = near
             ? Math.abs(Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz) > 0.65
             : false;
-          if (!e.data.onGround && near && aglCtx < 900 && e.vel.length() > 30
+          const choice = !e.data.onGround ? this.landingChoice(e) : null;
+          if (choice && aglCtx < 900) {
+            e.phase = "synthetic"; e.phaseT = now;
+            e.gndCtx = choice.ctx; e.gndRwy = choice.rwy;
+            e.landDirX = choice.dirX; e.landDirZ = choice.dirZ;
+          } else if (!e.data.onGround && near && aglCtx < 900 && e.vel.length() > 30
             && (e.vsT < -0.5 || aglCtx < 350 || aligned)) {
             // aproximação a aeroporto do catálogo (ativo ou vizinho):
             // completa o pouso sintético em vez de seguir reto/sumir
@@ -1932,22 +1966,68 @@ export class LiveTraffic {
           ? { ctx: e.gndCtx, rwy: e.gndRwy }
           : this.nearestCtx(e.pos.x, e.pos.z, 12000);
         let level = gy0;
+        let distTouch = 1e9;
         if (near) {
           e.gndCtx = near.ctx; e.gndRwy = near.rwy; level = near.ctx.level;
-          const sign = Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz >= 0 ? 1 : -1;
+          const sign = (e.landDirX || e.landDirZ)
+            ? (e.landDirX * near.rwy.ux + e.landDirZ * near.rwy.uz >= 0 ? 1 : -1)
+            : (Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz >= 0 ? 1 : -1);
           const dx = near.rwy.ux * sign, dz = near.rwy.uz * sign;
+          e.landDirX = dx; e.landDirZ = dz;
           const along = (e.pos.x - near.rwy.cx) * dx + (e.pos.z - near.rwy.cz) * dz;
-          const aimAlong = clamp(along + 900, -near.rwy.len / 2 + 250, near.rwy.len / 2 - 250);
-          const aimX = near.rwy.cx + dx * aimAlong, aimZ = near.rwy.cz + dz * aimAlong;
+          const touch = touchdownAlong(near.rwy.len);
+          distTouch = touch - along;
+          // mira o ponto de toque no eixo (não um ponto qualquer à
+          // frente): corrige lateral e garante toque no lugar certo
+          const aimX = near.rwy.cx + dx * touch, aimZ = near.rwy.cz + dz * touch;
           e.trackT = Math.atan2(aimX - e.pos.x, -(aimZ - e.pos.z));
+          // convergência lateral firme conforme aproxima
+          const px = -dz, pz = dx;
+          const across = (e.pos.x - near.rwy.cx) * px + (e.pos.z - near.rwy.cz) * pz;
+          const k = approachCorrection01(e.pos.y - level, distTouch);
+          const rate = 1 - Math.exp(-dt * (0.3 + 1.8 * k));
+          e.pos.x -= px * across * rate;
+          e.pos.z -= pz * across * rate;
         }
-        const spd = Math.max(48, e.vel.length());
+        const spd = clamp(e.vel.length(), 46, 82);
         e.velT.set(Math.sin(e.trackT) * spd, 0, -Math.cos(e.trackT) * spd);
-        // flare até o nível do platô daquele aeroporto
+        // rampa de 3° ao ponto de toque + flare achatando no fim
         const aglL = e.pos.y - level;
-        e.vsT = aglL < 30 ? -0.6 : clamp(-aglL / 16, -6, -1.2);
+        const glide = distTouch > 220 ? Math.max(0, distTouch) * 0.0524
+          : Math.max(0, distTouch) * 0.028;
+        const wantAgl = e.model.gearH + glide;
+        e.vsT = aglL < 14 ? -0.55
+          : clamp(-spd * 0.0524 + (wantAgl - aglL) * 0.08, -6.5, -0.7);
         e.bank *= Math.max(0, 1 - dt);
         if (aglL <= e.model.gearH + 0.5) this.beginGround(e, now, e.gndCtx ?? undefined, e.gndRwy ?? undefined);
+      }
+      // correção de aproximação com feed vivo: mesmo com coordenada
+      // poluída, converge p/ o eixo e p/ a rampa de 3° do ponto de
+      // toque conforme desce — sem teleporte, cada vez mais firme
+      if (e.phase === "live" && e.wasAirborne && !e.data.onGround) {
+        const choice = this.landingChoice(e);
+        if (choice) {
+          const aglC = e.pos.y - choice.ctx.level;
+          if (aglC < 700 && (e.vsT < 1 || aglC < 260)) {
+            const k = approachCorrection01(aglC, choice.distToTouch);
+            const rate = 1 - Math.exp(-dt * (0.18 + 1.5 * k));
+            // lateral -> eixo
+            const px = -choice.dirZ, pz = choice.dirX;
+            e.pos.x -= px * choice.across * rate;
+            e.pos.z -= pz * choice.across * rate;
+            e.target.x -= px * choice.across * rate;
+            e.target.z -= pz * choice.across * rate;
+            // vertical -> rampa ao ponto de toque (flare achata no fim)
+            const glide = choice.distToTouch > 220
+              ? choice.glideY
+              : Math.max(0, choice.distToTouch) * 0.028;
+            const wantY = choice.ctx.level + e.model.gearH + glide;
+            e.pos.y += (wantY - e.pos.y) * rate * 0.8;
+            e.landDirX = choice.dirX; e.landDirZ = choice.dirZ;
+            e.gndCtx = choice.ctx; e.gndRwy = choice.rwy;
+            e.trackT = Math.atan2(choice.dirX, -choice.dirZ);
+          }
+        }
       }
       const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
       if (synthGround) {

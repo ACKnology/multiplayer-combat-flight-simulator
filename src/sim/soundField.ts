@@ -227,6 +227,22 @@ export function inferEngine01(o: {
   return { eng01: eng, reverse01: 0 };
 }
 
+/**
+ * Envelope do reverso após o toque (Chris: bem alto por 5 a 10 s
+ * depois do pouso e depois para). Sobe com o spool (~1,2 s), segura
+ * forte enquanto a velocidade é alta, e recolhe quando a aeronave
+ * já desacelerou — aeronave grande segura mais tempo. Fora da
+ * janela ou devagar demais, zero (táxi não tem reverso).
+ */
+export function reverseEnvelope(ageSec: number, speedMs: number, large01: number): number {
+  if (ageSec < 0 || speedMs < 17) return 0;
+  const hold = 5 + 5 * clamp01(large01); // 5 s (pequeno) .. 10 s (grande)
+  const spool = smooth01(0.15, 1.35, ageSec);
+  const release = 1 - smooth01(hold, hold + 2.2, ageSec);
+  const speedK = smooth01(17, 34, speedMs);
+  return clamp01(spool * release * (0.35 + 0.65 * speedK));
+}
+
 /** Timbre do impacto por peça/material (Frente 7: onde o tiro pegou). */
 export interface ImpactTimbre {
   material: string;

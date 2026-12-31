@@ -1302,8 +1302,10 @@ export class FlightAudio {
       if (dist > 14000) continue;
       const u = toSrc.clone().divideScalar(dist); // ouvinte → fonte
       const aspect = clamp(-u.dot(e.fwd), -1, 1); // +1 ouvinte na frente do nariz
+      const revPre = e.onGround && !e.propeller ? clamp(e.reverse01 ?? 0, 0, 1) : 0;
       const score = emitterGain({
-        distM: dist, thrustN: e.thrustN, eng01: e.eng01,
+        distM: dist, thrustN: e.thrustN,
+        eng01: Math.max(e.eng01, revPre * 0.97), // reverso = motor alto p/ trás
         afterburner: e.afterburner, propeller: e.propeller, aspect,
         tempC: lis.tempC, rh01: lis.rh01, coneGain: e.coneGain ?? 1,
       });
@@ -1356,7 +1358,8 @@ export class FlightAudio {
       const eng = clamp(e.eng01, 0, 1);
       const dir = directivity(c.aspect, Boolean(e.propeller));
       const groundK = e.onGround ? 0.85 : 1;
-      const vol = clamp(c.score * 2.5, 0, 0.5) * lis.muffle01 * groundK;
+      const revVol = e.onGround && !e.propeller ? clamp(e.reverse01 ?? 0, 0, 1) : 0;
+      const vol = clamp(c.score * 2.5, 0, 0.5 + 0.3 * revVol) * lis.muffle01 * groundK;
       this.sp(voice.out.gain, vol, t, 0.18);
       this.sp(voice.pan.pan, c.pan, t, 0.12);
       this.sp(voice.lp.frequency, clamp(c.cutoff * c.behindK * (lis.muffle01 < 0.8 ? 0.55 : 1), 160, 16000), t, 0.15);
@@ -1380,11 +1383,21 @@ export class FlightAudio {
         this.sp(voice.osc.frequency, (240 + 580 * Math.pow(eng, 0.75)) * c.doppler, t, 0.06);
         this.sp(voice.oscGain.gain, 0.15 * dir.whine * sampleK, t, 0.12);
       }
-      // reverso: sopro agudo p/ frente no rollout (só jato, só no solo)
+      // reverso BEM alto (Chris): sopro p/ frente + corpo grave +
+      // fan subindo junto; quem está na frente do nariz ouve mais
       const rev = e.onGround && !e.propeller ? clamp(e.reverse01 ?? 0, 0, 1) : 0;
-      this.sp(voice.revGain.gain, rev * 0.55, t, 0.18);
-      this.sp(voice.revFilter.frequency, (750 + 650 * rev) * c.doppler, t, 0.12);
-      this.sp(voice.revSrc.playbackRate, c.doppler, t, 0.08);
+      const revFront = 0.78 + 0.5 * Math.max(0, c.aspect);
+      this.sp(voice.revGain.gain, rev * 1.2 * revFront, t, 0.16);
+      this.sp(voice.revFilter.frequency, (680 + 820 * rev) * c.doppler, t, 0.12);
+      this.sp(voice.revSrc.playbackRate, (0.92 + 0.25 * rev) * c.doppler, t, 0.08);
+      if (rev > 0.01) {
+        this.sp(voice.roarGain.gain, (0.52 * dir.roar + rev * 0.55) * sampleK, t, 0.14);
+        this.sp(voice.rumbleGain.gain, (rumbleK + rev * 0.45) * sampleK, t, 0.14);
+        if (!e.propeller) {
+          this.sp(voice.osc.frequency, (240 + 580 * Math.pow(Math.max(eng, rev * 0.92), 0.75)) * c.doppler, t, 0.08);
+          this.sp(voice.oscGain.gain, (0.15 * dir.whine + rev * 0.16) * sampleK, t, 0.12);
+        }
+      }
     }
     this.emitterStats = { active: labels.length, labels: labels.join(", ") };
   }

@@ -366,17 +366,26 @@ export function buildingCapsules(
 
 /** Cor de parede determinística (paleta urbana dessaturada) 0..1 RGB. */
 export function wallColor(id: number, kind: string): [number, number, number] {
+  // paleta urbana variada de verdade (Chris: "tudo azul e cinza, tudo
+  // igual" — branco, creme, areia, terracota, tijolo, sálvia, amarelo
+  // pálido, rosé, marrom, concreto; azul/cinza só um entre muitos)
   const palette: [number, number, number][] = [
-    [0.62, 0.60, 0.56], [0.58, 0.55, 0.50], [0.66, 0.62, 0.55],
-    [0.55, 0.57, 0.60], [0.60, 0.52, 0.45], [0.50, 0.52, 0.55],
-    [0.68, 0.64, 0.58], [0.57, 0.50, 0.44], [0.52, 0.56, 0.58],
-    [0.64, 0.58, 0.50],
+    [0.82, 0.80, 0.76], [0.78, 0.72, 0.60], [0.72, 0.63, 0.50],
+    [0.66, 0.42, 0.32], [0.58, 0.34, 0.28], [0.55, 0.62, 0.52],
+    [0.80, 0.70, 0.48], [0.76, 0.60, 0.54], [0.62, 0.68, 0.70],
+    [0.50, 0.42, 0.34], [0.70, 0.66, 0.60], [0.60, 0.55, 0.48],
+    [0.84, 0.76, 0.64], [0.48, 0.55, 0.48], [0.72, 0.50, 0.38],
+    [0.66, 0.60, 0.68],
   ];
-  if (/transportation|terminal|airport|hangar/.test(kind.toLowerCase()))
-    return [0.76, 0.78, 0.80]; // painéis claros de terminal/hangar
+  if (/transportation|terminal|airport|hangar/.test(kind.toLowerCase())) {
+    const tp: [number, number, number][] = [
+      [0.80, 0.78, 0.72], [0.76, 0.72, 0.64], [0.72, 0.70, 0.66], [0.78, 0.74, 0.68],
+    ];
+    return tp[Math.floor(hash01(id, 7) * tp.length) % tp.length]; // painéis claros variados
+  }
   const glassy = /office|commercial|hotel/.test(kind.toLowerCase()) && hash01(id, 11) < 0.45;
   if (glassy) return [0.32, 0.42, 0.50]; // torre de vidro
   const c = palette[Math.floor(hash01(id, 3) * palette.length) % palette.length];
-  const v = 0.88 + hash01(id, 5) * 0.24;
+  const v = 0.82 + hash01(id, 5) * 0.36;
   return [clamp(c[0] * v, 0, 1), clamp(c[1] * v, 0, 1), clamp(c[2] * v, 0, 1)];
 }
