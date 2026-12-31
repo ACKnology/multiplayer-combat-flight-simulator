@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
+import { applyCurvature } from "./horizonRender";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -464,7 +465,9 @@ export class Terrain {
     detail.repeat.set(size / 70, size / 70);
     detail.colorSpace = THREE.SRGBColorSpace;
     detail.anisotropy = this.anisotropy;
-    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, map: detail, roughness: 1, metalness: 0 }));
+    // curvatura visual (etapa 8): vértices descem d²/2R no shader;
+    // a altura física (height/groundHeight) continua plana
+    const mesh = new THREE.Mesh(geo, applyCurvature(new THREE.MeshStandardMaterial({ vertexColors: true, map: detail, roughness: 1, metalness: 0 })));
     mesh.receiveShadow = true;
     this.group.add(mesh);
   }
@@ -591,7 +594,7 @@ export class Terrain {
     const size = this.frame.tileSize(z);
     const { geo, pending } = this.tileGeometry(o.x, o.z, size, this.segFor(z), z);
     // albedo levemente reduzido: as imagens de satélite já trazem iluminação "assada"
-    const mat = new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 });
+    const mat = applyCurvature(new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 })); // curvatura visual (etapa 8)
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(o.x + size / 2, 0, o.z + size / 2);
     mesh.receiveShadow = z >= 15;

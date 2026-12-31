@@ -49,6 +49,8 @@ import {
   OBSERVER_WX_CHECK_MS, type ObserverFix,
 } from "./atmosphere";
 import { CityBuildings } from "./cityBuildings";
+import { horizonDistanceM } from "./horizonOptics";
+import { applyCurvature } from "./horizonRender";
 import {
   boundingRadius, buildAircraftVolumes, contactKindForVolume, contactKinematics,
   dimsForSpec, partIdsForVolume, rotateVec, sweptContactVolumes, worldToLocal,
@@ -111,6 +113,16 @@ export interface Snapshot {
   /** satélites reais (CelesTrak) ligados + visíveis agora */
   realSatellites: boolean;
   satellitesVisible: number;
+  /** curvatura real do horizonte (etapa 8) + dip/distância atuais */
+  horizonCurvature: boolean;
+  horizonDipDeg: number;
+  horizonDistanceKm: number;
+  /** ótica da precipitação (etapa 8) + intensidades vigentes 0..1 */
+  precipOptics: boolean;
+  opticsPrimary: number;
+  opticsGlory: number;
+  opticsFogbow: number;
+  opticsHalo: number;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -354,6 +366,14 @@ export class FlightEngine {
    *  sombra da Terra/extinção/fase. Busca preguiçosa só à noite/
    *  crepúsculo. Nasce LIGADO nesta branch; desligar = sem busca. */
   realSatellitesOn = true;
+  /** curvatura real do horizonte (Frente 2, fase 5 — etapa 8): render
+   *  curvado d²/2R + horizonte distante; física local plana. Nasce
+   *  LIGADA nesta branch; desligar volta ao plano clássico (A/B). */
+  horizonCurvatureOn = true;
+  /** ótica da precipitação (Frente 2, fase 6 — etapa 8): arco-íris,
+   *  glória, fogbow e halo pela geometria Sol/antissolar e pela
+   *  meteorologia/células. Nasce LIGADA nesta branch. */
+  precipOpticsOn = true;
   private cityBuildings: CityBuildings | null = null;
   private lastOsmRadioAt = 0;
   private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
@@ -374,6 +394,8 @@ export class FlightEngine {
   private extinctionT = 0;
   private lightMatsCache = new WeakMap<THREE.Object3D, { mats: THREE.Material[]; children: number }>();
   private labelExtinction = new WeakMap<THREE.Sprite, number>();
+  /** grupos de aeronave já varridos p/ curvatura (etapa 8) */
+  private curvatureSwept = new WeakMap<THREE.Object3D, number>();
   private heatPass: ShaderPass | null = null;
   private dustAcc = 0;
   private camOrbit = { yaw: 0, pitch: 0.2, distMul: 1, dragging: false, lx: 0, ly: 0 };
@@ -846,6 +868,8 @@ export class FlightEngine {
     this.world.setPhysicalAtmosphere(this.physicalAtmosphereOn);
     this.world.setLivingSky(this.livingSkyOn);
     this.world.setRealSatellites(this.realSatellitesOn);
+    this.world.setHorizonCurvature(this.horizonCurvatureOn);
+    this.world.setPrecipOptics(this.precipOpticsOn);
     this.world.setOceanOffset(this.oceanOffset);
     this.world.setWaterPolygonOffset(this.waterPolygonOffset);
     this.applyWeather();
@@ -1437,6 +1461,19 @@ export class FlightEngine {
     if (this.ready && this.world) this.world.setRealSatellites(on);
   }
 
+  /** Liga/desliga a curvatura do horizonte no mesmo voo (A/B de FPS).
+   *  Desligada: plano clássico exato e far de volta aos 46 km. */
+  setHorizonCurvature(on: boolean) {
+    this.horizonCurvatureOn = on;
+    if (this.ready && this.world) this.world.setHorizonCurvature(on);
+  }
+
+  /** Liga/desliga a ótica da precipitação no mesmo voo (A/B de FPS). */
+  setPrecipOptics(on: boolean) {
+    this.precipOpticsOn = on;
+    if (this.ready && this.world) this.world.setPrecipOptics(on);
+  }
+
   /** Dano a prédio do OSM causado por outro jogador (evento do sync):
    *  aplica no prédio local de mesmo id (ou guarda p/ quando spawnar).
    *  `replay` = histórico recebido ao entrar (sem explosão retroativa). */
@@ -1444,6 +1481,31 @@ export class FlightEngine {
     const id = Number(targetId.replace(/^osm-/, ""));
     if (!Number.isFinite(id)) return;
     this.cityBuildings?.applyRemoteDamage(id, dmg, weapon, replay);
+  }
+
+  /**
+   * Curvatura (etapa 8) nas aeronaves: NPC/multiplayer/ADS-B longe
+   * descem junto com o terreno (a 20 km são ~31 m; a 40 km, ~125 m) em
+   * vez de flutuar sobre o horizonte. A queda é por distância da
+   * câmera, então material compartilhado com a própria aeronave não
+   * muda nada perto. Varredura a 4 Hz com cache por grupo; material
+   * novo (aeronave que acabou de spawnar) entra na próxima passada.
+   */
+  private applyCurvatureToAircraft() {
+    if (!this.world) return;
+    const sweep = (group: THREE.Object3D) => {
+      if (this.curvatureSwept.get(group) === group.children.length) return;
+      this.curvatureSwept.set(group, group.children.length);
+      group.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh && !(o as THREE.Points).isPoints && !(o as THREE.Line).isLine) return;
+        const list = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mat of list as THREE.Material[]) if (mat) applyCurvature(mat);
+      });
+    };
+    for (const pl of this.traffic.planes) sweep(pl.model.group);
+    for (const r of this.remotes.values()) sweep(r.model.group);
+    if (this.live) for (const e of this.live.aircraftGroups()) sweep(e.group);
   }
 
   /** Extinção atmosférica por aeronave (ADS-B/multiplayer/NPC): as luzes
@@ -3738,7 +3800,15 @@ export class FlightEngine {
       this.camera.near = THREE.MathUtils.lerp(this.camera.near, want, 0.35);
       if (this.camera.near > cap) this.camera.near = cap; // teto é duro: nunca clipa o alvo
     }
-    this.camera.far = 46000;
+    // curvatura (etapa 8): o far acompanha o horizonte geométrico da
+    // altitude da câmera (a 10 km ele mora a 357 km) p/ o disco do
+    // horizonte distante aparecer com o mergulho real; no solo e com
+    // a curvatura desligada volta aos 46 km clássicos
+    const altAgl = Math.max(0, this.camera.position.y -
+      groundHeight(this.camera.position.x, this.camera.position.z));
+    this.camera.far = this.horizonCurvatureOn
+      ? Math.min(440000, Math.max(46000, horizonDistanceM(altAgl) * 1.18 + 15000))
+      : 46000;
   }
 
   private updateCamera(dt: number, now: number) {
@@ -3982,7 +4052,11 @@ export class FlightEngine {
       }
     }
     this.extinctionT -= dt;
-    if (this.extinctionT <= 0) { this.extinctionT = 0.25; this.applyAtmosphericExtinction(); }
+    if (this.extinctionT <= 0) {
+      this.extinctionT = 0.25;
+      this.applyAtmosphericExtinction();
+      this.applyCurvatureToAircraft();
+    }
     this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
@@ -4170,6 +4244,14 @@ export class FlightEngine {
       moonPhase: this.world.skyState().moonPhase,
       realSatellites: this.realSatellitesOn,
       satellitesVisible: this.world.skyState().satellitesVisible,
+      horizonCurvature: this.horizonCurvatureOn,
+      horizonDipDeg: this.world.horizonState().dipDeg,
+      horizonDistanceKm: this.world.horizonState().distanceKm,
+      precipOptics: this.precipOpticsOn,
+      opticsPrimary: this.world.horizonState().primary,
+      opticsGlory: this.world.horizonState().glory,
+      opticsFogbow: this.world.horizonState().fogbow,
+      opticsHalo: this.world.horizonState().halo,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),

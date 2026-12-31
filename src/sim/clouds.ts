@@ -6,6 +6,7 @@ import {
   recyclePoint, seededRng, CloudStateBlend, layerFogDensity, cloudCeilingM,
   type CloudKind, type CloudState,
 } from "./cloudModel";
+import { curvatureUniforms } from "./horizonRender";
 
 export interface CloudPuff {
   ox: number; oy: number; oz: number;
@@ -201,6 +202,8 @@ export class CloudField {
     uniforms.opacity = { value: 0.85 };
     uniforms.uSunDir = { value: new THREE.Vector3(0, 1, 0) };
     uniforms.uSunGlow = { value: 0 };
+    uniforms.uCurvatureK = curvatureUniforms.uCurvatureK; // etapa 8
+    uniforms.uCurvatureCamXZ = curvatureUniforms.uCurvatureCamXZ;
     this.uniforms = uniforms;
     const mat = new THREE.ShaderMaterial({
       uniforms,
@@ -211,6 +214,7 @@ export class CloudField {
       vertexShader: /* glsl */ `
         attribute vec3 iPos; attribute vec2 iSize; attribute vec4 iCol; attribute vec2 iMisc;
         uniform vec3 uSunDir; uniform float uSunGlow;
+        uniform float uCurvatureK; uniform vec2 uCurvatureCamXZ;
         varying vec2 vUv; varying vec4 vCol; varying float vFogDepth; varying float vGlow;
         #include <logdepthbuf_pars_vertex>
         void main() {
@@ -218,12 +222,17 @@ export class CloudField {
           vec2 tile = vec2(mod(variant, 2.0), floor(variant / 2.0));
           vUv = (tile + mix(vec2(0.02), vec2(0.98), uv)) / 2.0;
           vCol = iCol;
-          vec4 mvPosition = modelViewMatrix * vec4(iPos, 1.0);
+          // curvatura visual (etapa 8): a nuvem distante desce junto
+          // com o terreno (queda d²/2R pelo XZ), senão flutua no horizonte
+          vec3 puffPos = iPos;
+          vec2 curvD = iPos.xz - uCurvatureCamXZ;
+          puffPos.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
+          vec4 mvPosition = modelViewMatrix * vec4(puffPos, 1.0);
           float c = cos(iMisc.x), s = sin(iMisc.x);
           vec2 p = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
           mvPosition.xy += p * iSize;
           vFogDepth = -mvPosition.z;
-          vec3 toPuff = normalize(iPos - cameraPosition);
+          vec3 toPuff = normalize(puffPos - cameraPosition);
           vGlow = pow(max(dot(toPuff, uSunDir), 0.0), 5.0) * uSunGlow;
           gl_Position = projectionMatrix * mvPosition;
           #include <logdepthbuf_vertex>
@@ -267,6 +276,8 @@ export class CloudField {
     deckUniforms.uSunDir = { value: new THREE.Vector3(0, 1, 0) };
     deckUniforms.uSunGlow = { value: 0 };
     deckUniforms.uFlash = { value: 0 };
+    deckUniforms.uCurvatureK = curvatureUniforms.uCurvatureK; // etapa 8
+    deckUniforms.uCurvatureCamXZ = curvatureUniforms.uCurvatureCamXZ;
     this.deckUniforms = deckUniforms;
     const deckMat = new THREE.ShaderMaterial({
       uniforms: deckUniforms,
@@ -277,10 +288,14 @@ export class CloudField {
       side: THREE.DoubleSide,
       defines: { OCTAVES: quality === "low" ? 3 : quality === "medium" ? 4 : 5 },
       vertexShader: /* glsl */ `
+        uniform float uCurvatureK; uniform vec2 uCurvatureCamXZ;
         varying vec3 vWorld;
         #include <logdepthbuf_pars_vertex>
         void main() {
           vec4 wp = modelMatrix * vec4(position, 1.0);
+          // curvatura visual (etapa 8): o mar de nuvens curva junto
+          vec2 curvD = wp.xz - uCurvatureCamXZ;
+          wp.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
           vWorld = wp.xyz;
           gl_Position = projectionMatrix * viewMatrix * wp;
           #include <logdepthbuf_vertex>
@@ -344,7 +359,7 @@ export class CloudField {
           #include <colorspace_fragment>
         }`,
     });
-    const deckGeo = new THREE.PlaneGeometry(70000, 70000);
+    const deckGeo = new THREE.PlaneGeometry(70000, 70000, 48, 48); // segmentado p/ curvatura (etapa 8)
     deckGeo.rotateX(-Math.PI / 2); // normal +y: frente = vista de cima
     for (let i = 0; i < 2; i++) {
       const m = new THREE.Mesh(deckGeo, deckMat);
@@ -393,6 +408,11 @@ export class CloudField {
   /** Teto das nuvens (m AGL): acima dele o céu abre (ver cloudCeilingM). */
   ceilingM(): number {
     return cloudCeilingM(this.blend.current, this.wx.cloudTopM);
+  }
+
+  /** Base das nuvens baixas/médias (m AGL) — glória/ótica (etapa 8). */
+  baseM(): number {
+    return this.blend.current.baseM;
   }
 
   /** Brilho do sol nas nuvens (volta ao furar o teto da camada). */

@@ -64,6 +64,16 @@ export interface SimOptions {
       Busca preguiçosa só à noite/crepúsculo. Nasce LIGADO nesta
       branch; desligado = sem busca e sem pontos (A/B de FPS). */
   realSatellites: boolean;
+  /** curvatura real do horizonte (Frente 2, fase 5): terreno/oceano/
+      nuvens/prédios descem d²/2R no render (física local plana) e o
+      horizonte distante fecha até ~420 km com o mergulho real da
+      altitude. Nasce LIGADA nesta branch; desligado = plano clássico. */
+  horizonCurvature: boolean;
+  /** ótica da precipitação (Frente 2, fase 6): arco-íris primário/
+      secundário, banda de Alexandre, glória na sombra, fogbow e halo
+      de gelo pela geometria Sol/antissolar + meteorologia/células.
+      Nasce LIGADA nesta branch; desligado = sem domo (A/B de FPS). */
+  precipOptics: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -86,6 +96,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   osmBuildings: true,
   livingSky: true,
   realSatellites: true,
+  horizonCurvature: true,
+  precipOptics: true,
 };
 
 interface Props {
@@ -226,11 +238,15 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         <Toggle on={options.geometryCollision ?? true} onClick={() => set({ geometryCollision: !(options.geometryCollision ?? true) })}
           label="Colisão pela geometria (volumes por peça)" hint="Cada aeronave vira cápsulas por peça (fuselagem, semiasas, estabilizador, deriva, nacelas): estacionar asa sobre asa no pátio ou passar em formação com folga vertical NÃO é colisão; encostar ponta de asa na fuselagem do outro empurra/gira pelo ponto real e quebra a peça que encostou, raspão solta faísca com dano progressivo. Em paz há empurrão sem dano; em guerra o dano vale. Tiro também acerta a peça real (passar entre as asas não acerta). Desligado = esfera clássica, p/ comparar FPS/sensação no mesmo cenário" />
         <Toggle on={options.osmBuildings ?? true} onClick={() => set({ osmBuildings: !(options.osmBuildings ?? true) })}
+          label="Prédios destrutíveis (OSM)" hint={snap ? `Pegadas reais do OpenStreetMap extrudadas ao redor da aeronave em voo baixo (${snap.osmBuildingsActive} ativos agora): fachada com janelas, acesas à noite, sombra do Sol; em altitude somem e o satélite basta. Cada prédio tem saúde própria — canhão avaria (fumaça), míssil/bomba/colisão derrubam p/ entulho, recompõe em 150 s (pausa em guerra) e o dano é evento no multiplayer (todos veem o mesmo entulho). Desligado = mundo atual, p/ comparar FPS no mesmo cenário. Dados © OpenStreetMap contributors (ODbL)` : "Pegadas reais do OpenStreetMap em voo baixo, destrutíveis. Desligado = mundo atual"} />
         <Toggle on={options.livingSky ?? true} onClick={() => set({ livingSky: !(options.livingSky ?? true) })}
           label="Céu vivo (relógio astronômico + Lua física)" hint={snap ? `Sol, Lua, planetas e estrelas calculados p/ a data/hora UTC da simulação e p/ onde você está (aeronave, ADS-B acompanhado ou torre) — voar p/ leste/oeste muda o céu, e mudar a hora nas Opções muda a data junto ao cruzar a meia-noite. Lua de verdade: ${snap.moonPhase.toLowerCase()}, ${snap.moonIllumPct}% iluminada, terminador e luar pela geometria Sol–Terra–Lua, avermelhando baixa pela atmosfera; de dia ela aparece pálida, como na vida real. Desligado = céu clássico ancorado no aeroporto com Lua cheia fictícia oposta ao Sol, p/ comparar FPS no mesmo cenário` : "Sol/Lua/estrelas pela data/hora e posição do observador, Lua com fase e luar reais. Desligado = céu clássico"} />
         <Toggle on={options.realSatellites ?? true} onClick={() => set({ realSatellites: !(options.realSatellites ?? true) })}
           label="Satélites reais (CelesTrak)" hint={snap ? `ISS, estação chinesa, Hubble e dezenas de objetos brilhantes com elementos orbitais públicos do CelesTrak (cache no servidor, busca só à noite/crepúsculo): cruzam o céu no passe real, brilham por distância e fase, esmaecem perto do horizonte e somem ao entrar na sombra da Terra — ${snap.satellitesVisible} visíveis agora. No crepúsculo aparecem os brilhantes primeiro. Desligado = sem busca e sem pontos, p/ comparar FPS no mesmo cenário` : "ISS/estação chinesa/Hubble e objetos brilhantes reais cruzando o céu à noite. Desligado = sem busca"} />
-          label="Prédios destrutíveis (OSM)" hint={snap ? `Pegadas reais do OpenStreetMap extrudadas ao redor da aeronave em voo baixo (${snap.osmBuildingsActive} ativos agora): fachada com janelas, acesas à noite, sombra do Sol; em altitude somem e o satélite basta. Cada prédio tem saúde própria — canhão avaria (fumaça), míssil/bomba/colisão derrubam p/ entulho, recompõe em 150 s (pausa em guerra) e o dano é evento no multiplayer (todos veem o mesmo entulho). Desligado = mundo atual, p/ comparar FPS no mesmo cenário. Dados © OpenStreetMap contributors (ODbL)` : "Pegadas reais do OpenStreetMap em voo baixo, destrutíveis. Desligado = mundo atual"} />
+        <Toggle on={options.horizonCurvature ?? true} onClick={() => set({ horizonCurvature: !(options.horizonCurvature ?? true) })}
+          label="Curvatura real do horizonte" hint={snap ? `A Terra curva no render (a física local continua plana p/ pouso/colisão): terreno, oceano fosco, nuvens e prédios descem com a distância pela fórmula real d²/2R — 50 km caem ~196 m, 100 km ~785 m — e o horizonte distante fecha até ~420 km. Agora ele está a ~${Math.round(snap.horizonDistanceKm)} km, mergulhando ${snap.horizonDipDeg.toFixed(1)}° abaixo da horizontal (suba a 10 km sobre o mar: ~357 km e 3,2°, e compare ligando/desligando na mesma cena). Objetos distantes somem de baixo p/ cima, como na vida real. Desligado = plano clássico, p/ comparar FPS no mesmo cenário` : "Terreno/oceano descem d²/2R e o horizonte mergulha com a altitude. Desligado = plano clássico"} />
+        <Toggle on={options.precipOptics ?? true} onClick={() => set({ precipOptics: !(options.precipOptics ?? true) })}
+          label="Ótica da precipitação (arco-íris/glória/fogbow/halo)" hint={snap ? `Fenômenos pela geometria, sem desenho colado: com chuva na direção oposta ao Sol e Sol baixo atrás nasce o arco primário a 42° do ponto antissolar (violeta dentro, vermelho fora), o secundário invertido a ~51° e a banda escura de Alexandre entre eles — de altitude olhando p/ baixo o círculo fecha inteiro. Acima da nuvem, glória em anéis ao redor da sombra da aeronave; na névoa com Sol baixo, fogbow branco e largo; no cirrus, halo de 22° ao redor do Sol. Agora: arco ${Math.round(snap.opticsPrimary * 100)}% · glória ${Math.round(snap.opticsGlory * 100)}% · fogbow ${Math.round(snap.opticsFogbow * 100)}% · halo ${Math.round(snap.opticsHalo * 100)}%. Desligado = sem domo, p/ comparar FPS no mesmo cenário` : "Arco-íris, glória, fogbow e halo pela geometria Sol/antissolar. Desligado = sem domo"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

@@ -3,6 +3,7 @@ import type { GeoFrame } from "./geo";
 import { groundHeight, type Quality } from "./terrain";
 import type { DamageRegistry, Damageable, WeaponType } from "./damage";
 import { boundingRadius } from "./collisionVolumes";
+import { applyCurvature } from "./horizonRender";
 import type { FX } from "./fx";
 import type { Scars } from "./scars";
 import {
@@ -173,6 +174,7 @@ export class CityBuildings {
             }
           }`);
     };
+    applyCurvature(this.material); // etapa 8: prédio distante desce com o terreno (encadeia a fachada)
     this.group.visible = false;
     c.scene.add(this.group);
   }

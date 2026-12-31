@@ -902,6 +902,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setOsmBuildings(o.osmBuildings ?? true);
     engineRef.current?.setLivingSky(o.livingSky ?? true);
     engineRef.current?.setRealSatellites(o.realSatellites ?? true);
+    engineRef.current?.setHorizonCurvature(o.horizonCurvature ?? true);
+    engineRef.current?.setPrecipOptics(o.precipOptics ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -946,6 +948,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setOsmBuildings(next.osmBuildings ?? true);
       engineRef.current?.setLivingSky(next.livingSky ?? true);
       engineRef.current?.setRealSatellites(next.realSatellites ?? true);
+      engineRef.current?.setHorizonCurvature(next.horizonCurvature ?? true);
+      engineRef.current?.setPrecipOptics(next.precipOptics ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1412,6 +1416,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setOsmBuildings(optionsRef.current.osmBuildings ?? true);
           engineRef.current?.setLivingSky(optionsRef.current.livingSky ?? true);
           engineRef.current?.setRealSatellites(optionsRef.current.realSatellites ?? true);
+          engineRef.current?.setHorizonCurvature(optionsRef.current.horizonCurvature ?? true);
+          engineRef.current?.setPrecipOptics(optionsRef.current.precipOptics ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

@@ -21,6 +21,13 @@ import {
   linkeTurbidity, mieBetaSurface, relativeDensity, skyRadiance, sunColorLut,
   type AtmosphereParams, type Rgb,
 } from "./atmosphere";
+import {
+  applyCurvature, HorizonDisc, PrecipOpticsDome,
+  setCurvature as setCurvatureUniform,
+} from "./horizonRender";
+import {
+  horizonDipDeg, horizonDistanceM, precipOpticsIntensity, rainAhead01,
+} from "./horizonOptics";
 
 export type TimeOfDay = "day" | "sunset" | "night";
 
@@ -135,6 +142,19 @@ export interface World {
    *  propagação Kepler+J2, sombra da Terra e extinção. Busca preguiçosa
    *  só à noite/crepúsculo. Desligado = sem busca e sem pontos. */
   setRealSatellites(on: boolean): void;
+  /** Curvatura real do horizonte (etapa 8): terreno/oceano/nuvens/
+   *  prédios descem d²/2R no render (física local plana) + disco do
+   *  horizonte distante até ~420 km. Desligado = plano clássico. */
+  setHorizonCurvature(on: boolean): void;
+  /** Ótica da precipitação (etapa 8): arco primário/secundário, banda
+   *  de Alexandre, glória, fogbow e halo de gelo como função angular
+   *  da meteorologia/células. Desligado = sem domo (A/B de FPS). */
+  setPrecipOptics(on: boolean): void;
+  /** Estado p/ Opções/snapshot: dip/distância do horizonte e ótica. */
+  horizonState(): {
+    dipDeg: number; distanceKm: number;
+    primary: number; glory: number; fogbow: number; halo: number;
+  };
   /** Posição do observador (aeronave/ADS-B acompanhado/torre): âncora
    *  do céu vivo e dos satélites, como já é da meteorologia (etapa 4). */
   setObserver(lat: number, lon: number, altMslM: number): void;
@@ -373,26 +393,43 @@ export function buildWorld(c: {
   const clouds = new CloudField(quality, wx0);
   scene.add(clouds.mesh);
 
+  // horizonte distante + ótica da precipitação (etapa 8)
+  const horizonDisc = new HorizonDisc();
+  scene.add(horizonDisc.mesh);
+  const opticsDome = new PrecipOpticsDome();
+  scene.add(opticsDome.mesh);
+
   // água
   let waterNormal: THREE.Texture | null = null;
   const waterMats: THREE.MeshStandardMaterial[] = [];
-  const waterMat = (opacity: number, repeat: number) => {
+  // Oceano fosco (etapa 8, revisita o A/B de 27/12): de aeronave o mar
+  // NÃO é espelho de céu — roughness 0,45 + metalness 0 + envMap quase
+  // nulo deixam só a cor profunda da água (a textura de satélite dos
+  // tiles aparece por baixo, opacity 0,42) e o glint do Sol espalhado
+  // pela ondulação do normal map. Lagos mantêm o material clássico.
+  const waterMat = (opacity: number, repeat: number, matte = false) => {
     waterNormal = waterNormal ?? waterNormalTexture();
     waterNormal.repeat.set(repeat, repeat);
-    const m = new THREE.MeshStandardMaterial({
-      color: 0x1d4a63, roughness: 0.07, metalness: 0.1, normalMap: waterNormal,
-      normalScale: new THREE.Vector2(0.35, 0.35), transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
+    const m = applyCurvature(new THREE.MeshStandardMaterial({
+      color: 0x1d4a63,
+      roughness: matte ? 0.45 : 0.07,
+      metalness: matte ? 0 : 0.1,
+      envMapIntensity: matte ? 0.2 : 1,
+      normalMap: waterNormal,
+      normalScale: new THREE.Vector2(matte ? 0.55 : 0.35, matte ? 0.55 : 0.35),
+      transparent: opacity < 1, opacity, depthWrite: opacity >= 1,
       // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
       // mar em rampa a partir de -3 m e terra >= +1,5 m); o offset negativo
       // fazia a água "invadir" praias. Continua disponível nas Opções.
       polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
-    });
+    }));
     waterMats.push(m);
     return m;
   };
   let ocean: THREE.Mesh | null = null;
   if (terrain.mode === "map" && terrain.coastal) {
-    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000).rotateX(-Math.PI / 2), waterMat(0.5, 9000));
+    // segmentado (96×96): a queda por curvatura interpola por vértice
+    ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000, 96, 96).rotateX(-Math.PI / 2), waterMat(0.42, 9000, true));
     ocean.position.y = terrain.seaY + 0.3;
     ocean.renderOrder = 1;
     scene.add(ocean);
@@ -411,7 +448,7 @@ export function buildWorld(c: {
   const drawRunway = (r: RunwayW, level: number) => {
     const m = new THREE.Mesh(
       new THREE.PlaneGeometry(r.len, r.wid).rotateX(-Math.PI / 2),
-      new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 })
+      applyCurvature(new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 }))
     );
     m.position.set(r.cx, level + 0.132, r.cz);
     m.rotation.y = r.rotY;
@@ -434,7 +471,7 @@ export function buildWorld(c: {
   }
   const rotY = Math.atan2(-L.dir.z, L.dir.x);
   const at = (a: number, o: number) => L.apron.clone().addScaledVector(L.dir, a).addScaledVector(L.out, o);
-  const pave = new THREE.MeshStandardMaterial({ color: 0x45484d, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -3 });
+  const pave = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x45484d, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -3 }));
   if (procedural) {
     const apr = new THREE.Mesh(new THREE.PlaneGeometry(560, 170).rotateX(-Math.PI / 2), pave);
     const p = at(30, 55);
@@ -510,7 +547,7 @@ export function buildWorld(c: {
     p.y = Math.max(gy(p.x, p.z), terrain.seaY + 1) + 0.6;
     lights.push({ p, c: W });
   }
-  const lightMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1).multiplyScalar(2.2) });
+  const lightMat = applyCurvature(new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1).multiplyScalar(2.2) }));
   const lmesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.7, 0.4, 0.7), lightMat, lights.length);
   const m4 = new THREE.Matrix4();
   lights.forEach((l, i) => {
@@ -542,7 +579,7 @@ export function buildWorld(c: {
   const papiRed = new THREE.Color(10, 0.5, 0.3), papiWhite = new THREE.Color(10, 10, 9);
 
   // biruta — gira conforme o vento real
-  const sockMat = new THREE.MeshStandardMaterial({ color: 0xff6a10, side: THREE.DoubleSide, emissive: 0x663010, emissiveIntensity: 0 });
+  const sockMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xff6a10, side: THREE.DoubleSide, emissive: 0x663010, emissiveIntensity: 0 }));
   const sockG = new THREE.Group();
   {
     const p = L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, L.active.wid / 2 + 70);
@@ -557,9 +594,9 @@ export function buildWorld(c: {
 
   // ---------------------------------------------------------- edificações destrutíveis
   let towerAlive = true;
-  const rubbleMat = new THREE.MeshStandardMaterial({ color: 0x2a2724, roughness: 1 });
-  const winMat = new THREE.MeshStandardMaterial({ color: 0x1b2836, roughness: 0.1, metalness: 0.85, emissive: 0xffcf8a, emissiveIntensity: 0 });
-  const towerGlass = new THREE.MeshStandardMaterial({ color: 0x23455e, roughness: 0.06, metalness: 0.9, emissive: 0x3a5a70, emissiveIntensity: 0 });
+  const rubbleMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x2a2724, roughness: 1 }));
+  const winMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x1b2836, roughness: 0.1, metalness: 0.85, emissive: 0xffcf8a, emissiveIntensity: 0 }));
+  const towerGlass = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x23455e, roughness: 0.06, metalness: 0.9, emissive: 0x3a5a70, emissiveIntensity: 0 }));
   const UPV = new THREE.Vector3(0, 1, 0);
 
   function building(o: {
@@ -572,7 +609,7 @@ export function buildWorld(c: {
     g.position.set(p.x, y0, p.z);
     g.rotation.y = rotY;
     const base = new THREE.Color(o.color);
-    const mat = new THREE.MeshStandardMaterial({ color: o.color, roughness: 0.78, metalness: 0.18 });
+    const mat = applyCurvature(new THREE.MeshStandardMaterial({ color: o.color, roughness: 0.78, metalness: 0.18 }));
     const box = new THREE.Mesh(new THREE.BoxGeometry(o.w, o.h, o.d), mat);
     box.position.y = o.h / 2;
     g.add(box);
@@ -676,7 +713,7 @@ export function buildWorld(c: {
   building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250 });
 
   // tanques de combustível (explodem em cadeia)
-  const tankMat = new THREE.MeshStandardMaterial({ color: 0xd9d6cc, roughness: 0.45, metalness: 0.5 });
+  const tankMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xd9d6cc, roughness: 0.45, metalness: 0.5 }));
   for (let i = 0; i < 3; i++) {
     const p = at(210 + i * 32, 215);
     const y0 = gy(p.x, p.z);
@@ -760,7 +797,7 @@ export function buildWorld(c: {
   if (procedural) {
     const nB = quality === "low" ? 220 : quality === "medium" ? 360 : 480;
     const geo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-    const city = new THREE.InstancedMesh(geo, new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.15 }), nB);
+    const city = new THREE.InstancedMesh(geo, applyCurvature(new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.15 })), nB);
     city.castShadow = city.receiveShadow = true;
     const base = new THREE.Vector3(L.active.cx, 0, L.active.cz).addScaledVector(L.out, -4600).addScaledVector(L.dir, 1200);
     const palette = [0x8f9aa5, 0x7d8894, 0xa5a89b, 0x6e7a88, 0x99917f, 0xb7b1a3, 0x5d6672];
@@ -814,7 +851,7 @@ export function buildWorld(c: {
     const nT = quality === "low" ? 700 : quality === "medium" ? 1300 : 2000;
     const trees = new THREE.InstancedMesh(
       new THREE.ConeGeometry(1, 1, 7).translate(0, 0.5, 0),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true }),
+      applyCurvature(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true })),
       nT
     );
     trees.castShadow = true;
@@ -878,6 +915,13 @@ export function buildWorld(c: {
   // ---- céu vivo + satélites reais (etapa 7): nascem LIGADOS nesta branch
   let livingSkyOn = true;
   let realSatellitesOn = true;
+  // ---- curvatura do horizonte + ótica da precipitação (etapa 8):
+  // nascem LIGADAS nesta branch; desligar volta ao plano/sem domo
+  let horizonCurvatureOn = true;
+  let precipOpticsOn = true;
+  let opticsRefreshT = 0;
+  const _discBase = new THREE.Color();
+  const _discFog = new THREE.Color();
   // observador = âncora do céu (motor atualiza: aeronave/ADS-B/torre);
   // até a primeira atualização, o aeroporto — mesmo ponto de partida
   // do céu clássico, sem salto na abertura
@@ -1177,6 +1221,26 @@ export function buildWorld(c: {
       realSatellitesOn = on;
       if (on && st.elev < 8) satellites.ensureLoaded();
     },
+    setHorizonCurvature(on: boolean) {
+      horizonCurvatureOn = on;
+      horizonDisc.mesh.visible = on;
+    },
+    setPrecipOptics(on: boolean) {
+      precipOpticsOn = on;
+      if (!on) opticsDome.mesh.visible = false;
+      opticsRefreshT = 0; // recalcula já no próximo quadro
+    },
+    horizonState() {
+      const altAgl = Math.max(0, lastAltitudeMslM - (terrain.coastal ? 0 : ap.elevM));
+      return {
+        dipDeg: horizonDipDeg(altAgl),
+        distanceKm: horizonDistanceM(altAgl) / 1000,
+        primary: opticsDome.intensity.primary,
+        glory: opticsDome.intensity.glory,
+        fogbow: opticsDome.intensity.fogbow,
+        halo: opticsDome.intensity.halo,
+      };
+    },
     setObserver(lat: number, lon: number, altMslM: number) {
       observer = { lat, lon, altM: altMslM };
     },
@@ -1243,6 +1307,51 @@ export function buildWorld(c: {
         nightLights.update(p.x, p.z, performance.now(), renderer.domElement.height / (2 * Math.tan((fov * Math.PI) / 360)));
       }
       clouds.update(dt, t / 1000, (playerPos ?? camera.position).x, (playerPos ?? camera.position).z, wind, camera.position);
+      // ---- etapa 8: curvatura ancorada na câmera + horizonte distante
+      setCurvatureUniform(horizonCurvatureOn, camera.position.x, camera.position.z);
+      horizonDisc.mesh.visible = horizonCurvatureOn;
+      if (horizonCurvatureOn) {
+        const baseY = ocean ? ocean.position.y : terrain.coastal ? terrain.seaY + 0.3 : -15;
+        horizonDisc.update(camera.position.x, camera.position.z, baseY);
+        _discBase.copy(mixC(0x0a1622, terrain.coastal ? 0x1d4a63 : 0x4a5548, st.daylight));
+        _discFog.copy((scene.fog as THREE.FogExp2).color);
+        horizonDisc.setAppearance({
+          base: _discBase,
+          fog: _discFog,
+          sunDir,
+          glint: terrain.coastal ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0,
+          hazeDistM: THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000),
+        });
+        // oceano acompanha a câmera (snap em múltiplos do período da
+        // textura normal, 140000/9000 m × 100, p/ o padrão não nadar):
+        // a borda do plano fica sempre a ~70 km, o disco fecha o resto
+        if (ocean) {
+          const snap = 1555.5556;
+          ocean.position.x = Math.round(camera.position.x / snap) * snap;
+          ocean.position.z = Math.round(camera.position.z / snap) * snap;
+        }
+      }
+      // ---- etapa 8: ótica da precipitação (intensidade a ~4 Hz; o
+      // domo segue a câmera todo quadro p/ o ângulo ser exato)
+      opticsDome.followCamera(camera.position);
+      opticsRefreshT -= dt;
+      if (opticsRefreshT <= 0) {
+        opticsRefreshT = 0.25;
+        const inten = precipOpticsIntensity({
+          sunElevDeg: st.elev,
+          precipMmH: lastWx.precip,
+          rainAhead01: rainAhead01(
+            clouds.weatherCells(), camera.position.x, camera.position.z, sunDir.x, sunDir.z,
+          ),
+          cloudCover01: Math.max(lastWx.cloud, st.over),
+          humidity01: lastWx.humidity / 100,
+          visM: lastWx.visM,
+          cirrus01: lastWx.cloudHigh ?? (lastWx.cloudKind === "cirrus" ? lastWx.cloud : 0),
+          aboveCloud01: aboveK,
+          inCloud01: inCloud,
+        });
+        opticsDome.setState(sunDir, inten, precipOpticsOn);
+      }
       // imersão dentro de nuvens densas / cumulonimbus: visibilidade cai abruptamente
       const fog = scene.fog as THREE.FogExp2;
       if (inCloud > 0.02) {

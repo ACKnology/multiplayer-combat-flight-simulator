@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { loadImage, tileUrls } from "./geo";
 import type { Terrain, Quality } from "./terrain";
+import { curvatureUniforms } from "./horizonRender";
 
 /**
  * Luzes noturnas reais (NASA Black Marble / VIIRS, via GIBS).
@@ -52,16 +53,22 @@ export class NightLights {
     this.terrain = terrain;
     this.maxPts = quality === "low" ? 12000 : quality === "medium" ? 25000 : 40000;
     this.ptMat = new THREE.ShaderMaterial({
-      uniforms: { map: { value: glowSprite() }, opacity: { value: 0 }, scale: { value: 600 } },
+      uniforms: { map: { value: glowSprite() }, opacity: { value: 0 }, scale: { value: 600 }, uCurvatureK: curvatureUniforms.uCurvatureK, uCurvatureCamXZ: curvatureUniforms.uCurvatureCamXZ },
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
       vertexShader: /* glsl */ `
         attribute vec3 color; attribute float size;
         uniform float scale;
+        uniform float uCurvatureK; uniform vec2 uCurvatureCamXZ;
         varying vec3 vCol; varying float vFade;
         #include <logdepthbuf_pars_vertex>
         void main() {
           vCol = color;
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          // curvatura visual (etapa 8): luz da cidade distante desce
+          // junto com o terreno (até 30 km: queda de ~70 m na borda)
+          vec3 ptPos = position;
+          vec2 curvD = position.xz - uCurvatureCamXZ;
+          ptPos.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
+          vec4 mv = modelViewMatrix * vec4(ptPos, 1.0);
           float d = -mv.z;
           vFade = 1.0 - smoothstep(${(PT_RADIUS * 0.7).toFixed(1)}, ${PT_RADIUS.toFixed(1)}, d);
           gl_PointSize = clamp(size * scale / max(d, 1.0), 1.4, 9.0);
