@@ -80,9 +80,132 @@ export function applyCurvature<T extends THREE.Material>(mat: T): T {
   return mat;
 }
 
+
+// ------------------------------------------- degradê do solo p/ o horizonte
+/** O quadrado que o Chris viu a 23 mil pés NÃO era o plano do mar (esse
+ *  já é disco com fade): era a BORDA QUADRADA da área de tiles do
+ *  terreno. Em altitude o fog afina (airlight da camada baixa) e o
+ *  satélite opaco terminava de repente contra o disco do horizonte,
+ *  que usa um piso de haze por visibilidade — duas cores, uma reta.
+ *  Correção: o solo (tiles + procedural) desvanece RADIALMENTE p/ a
+ *  cor EXATA do disco na mesma distância (mesma base, mesmo fog, mesma
+ *  curva, mesmo glint, mesmo tonemap), terminando ANTES da menor
+ *  distância possível até a borda quadrada dos tiles. Não existe
+ *  borda p/ ver: o terreno vira horizonte em degradê, em qualquer
+ *  altitude, com ou sem curvatura (desligada, a base vira a cor do
+ *  fog/fundo e o quadrado some do mesmo jeito). */
+export function groundHorizonFade(distM: number, startM: number, endM: number): number {
+  const t = Math.min(1, Math.max(0, (distM - startM) / Math.max(1, endM - startM)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Faixa do degradê do solo. No mapa, o fim fica a 92% da menor
+ *  distância da aeronave até a borda da área de tiles (anel z10:
+ *  2 tiles z10 = S/512; S encolhe com a latitude, a faixa acompanha),
+ *  com teto de 66 km p/ não lavar o detalhe perto do equador. No
+ *  procedural o plano tem 60 km (borda a 30 km do centro). */
+export function horizonFadeRange(scaleM: number, procedural: boolean): { startM: number; endM: number } {
+  if (procedural) return { startM: 15000, endM: 28500 };
+  const endM = Math.min(66000, Math.max(16000, (scaleM / 512) * 0.92));
+  return { startM: endM * 0.55, endM };
+}
+
+export const horizonFadeUniforms = {
+  uHorizonBase: { value: new THREE.Color(0x1d4a63) },
+  uHorizonFog: { value: new THREE.Color(0xa9c1d9) },
+  uHorizonSunDir: { value: new THREE.Vector3(0, 1, 0) },
+  uHorizonGlint: { value: 0 },
+  uHorizonHazeDist: { value: 65000 },
+  uHorizonFogDensity: { value: 0.00003 },
+  uHorizonCamXZ: { value: new THREE.Vector2(0, 0) },
+  uHorizonFadeStart: { value: 36000 },
+  uHorizonFadeEnd: { value: 66000 },
+};
+
+/** Aparência compartilhada disco+degradê do solo (world.ts chama a
+ *  cada quadro DEPOIS de fechar fog/cor do quadro — mesma cor nos
+ *  dois, sem atraso de um quadro). */
+export function setHorizonFadeAppearance(o: {
+  base: THREE.Color; fog: THREE.Color; sunDir: THREE.Vector3;
+  glint: number; hazeDistM: number; fogDensity: number;
+  camX: number; camZ: number; fadeStartM: number; fadeEndM: number;
+}) {
+  (horizonFadeUniforms.uHorizonBase.value as THREE.Color).copy(o.base);
+  (horizonFadeUniforms.uHorizonFog.value as THREE.Color).copy(o.fog);
+  (horizonFadeUniforms.uHorizonSunDir.value as THREE.Vector3).copy(o.sunDir);
+  horizonFadeUniforms.uHorizonGlint.value = o.glint;
+  horizonFadeUniforms.uHorizonHazeDist.value = Math.max(8000, o.hazeDistM);
+  horizonFadeUniforms.uHorizonFogDensity.value = Math.max(0, o.fogDensity);
+  horizonFadeUniforms.uHorizonCamXZ.value.set(o.camX, o.camZ);
+  horizonFadeUniforms.uHorizonFadeStart.value = o.fadeStartM;
+  horizonFadeUniforms.uHorizonFadeEnd.value = Math.max(o.fadeStartM + 1000, o.fadeEndM);
+}
+
+/** Aplica o degradê radial do solo a um material padrão (tiles do
+ *  terreno, plano procedural, decks). Encadeia onBeforeCompile
+ *  anterior; combine com applyCurvature por fora:
+ *  applyCurvature(applyHorizonFade(mat)). Idempotente. */
+export function applyHorizonFade<T extends THREE.Material>(mat: T): T {
+  if (mat.userData.horizonFadeApplied) return mat;
+  if ((mat as { isShaderMaterial?: boolean }).isShaderMaterial) return mat;
+  if ((mat as { isSpriteMaterial?: boolean }).isSpriteMaterial) return mat;
+  mat.userData.horizonFadeApplied = true;
+  const prev = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey?.bind(mat);
+  mat.onBeforeCompile = (shader, renderer) => {
+    prev?.call(mat, shader, renderer);
+    Object.assign(shader.uniforms, horizonFadeUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vHorizonWorld;")
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+        vHorizonWorld = (modelMatrix *
+          #ifdef USE_INSTANCING
+            instanceMatrix *
+          #endif
+          vec4(transformed, 1.0)).xyz;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>
+        varying vec3 vHorizonWorld;
+        uniform vec3 uHorizonBase;
+        uniform vec3 uHorizonFog;
+        uniform vec3 uHorizonSunDir;
+        uniform float uHorizonGlint;
+        uniform float uHorizonHazeDist;
+        uniform float uHorizonFogDensity;
+        uniform vec2 uHorizonCamXZ;
+        uniform float uHorizonFadeStart;
+        uniform float uHorizonFadeEnd;`)
+      .replace("#include <fog_fragment>", `#include <fog_fragment>
+        {
+          float horizonDist = length(vHorizonWorld.xz - uHorizonCamXZ);
+          float horizonFade = smoothstep(uHorizonFadeStart, uHorizonFadeEnd, horizonDist);
+          if (horizonFade > 0.001) {
+            // cor EXATA do disco do horizonte nesta distância
+            float fogF = 1.0 - exp(-pow(uHorizonFogDensity * horizonDist, 2.0));
+            float haze = max(fogF, 1.0 - exp(-horizonDist / uHorizonHazeDist));
+            vec3 discCol = mix(uHorizonBase, uHorizonFog, clamp(haze, 0.0, 1.0));
+            if (uHorizonGlint > 0.003) {
+              vec3 viewDir = normalize(cameraPosition - vHorizonWorld);
+              vec3 hv = normalize(viewDir + uHorizonSunDir);
+              float spec = pow(max(hv.y, 0.0), 90.0);
+              discCol += vec3(1.0, 0.9, 0.75) * spec * uHorizonGlint * (1.0 - haze);
+            }
+            #ifdef TONE_MAPPING
+              discCol = toneMapping(discCol);
+            #endif
+            discCol = linearToOutputTexel(vec4(discCol, 1.0)).rgb;
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, discCol, horizonFade);
+          }
+        }`);
+  };
+  mat.customProgramCacheKey = () => `horizonte-fade|${prevKey ? prevKey() : ""}`;
+  mat.needsUpdate = true;
+  return mat;
+}
+
 // ------------------------------------------------------- horizonte distante
 /**
- * Disco do horizonte distante: anéis logarítmicos de 3 km a 420 km
+ * Disco do horizonte distante: anéis logarítmicos de 3 km a 900 km
  * centrados na câmera (segue o XZ, altura fixa no nível do mar/solo),
  * curvado pela mesma queda d²/2R. Sem ele, os tiles acabam a ~40 km e
  * o horizonte "real" (357 km a 10 km de altitude) não existe na tela.
@@ -97,9 +220,9 @@ export class HorizonDisc {
 
   constructor() {
     const SEG = 64;
-    const RINGS = 28;
+    const RINGS = 34;
     const R0 = 3000;
-    const R1 = 420000;
+    const R1 = 900000; // além do horizonte geométrico mesmo a 60 mil pés (~483 km): a borda do disco nunca entra na tela
     const pos: number[] = [];
     const idx: number[] = [];
     for (let i = 0; i <= RINGS; i++) {

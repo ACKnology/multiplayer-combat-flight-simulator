@@ -5100,7 +5100,7 @@ export class FlightEngine {
     const altAgl = Math.max(0, this.camera.position.y -
       groundHeight(this.camera.position.x, this.camera.position.z));
     this.camera.far = this.horizonCurvatureOn
-      ? Math.min(440000, Math.max(46000, horizonDistanceM(altAgl) * 1.18 + 15000))
+      ? Math.min(950000, Math.max(46000, horizonDistanceM(altAgl) * 1.18 + 15000)) // disco de 900 km: borda nunca na tela, nem a 60 mil pés
       : 46000;
   }
 

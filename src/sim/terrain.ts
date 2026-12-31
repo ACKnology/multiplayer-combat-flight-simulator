@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 import { DYNAMIC_AIRPORT_RADIUS_M } from "./longFlight";
-import { applyCurvature } from "./horizonRender";
+import { applyCurvature, applyHorizonFade } from "./horizonRender";
 
 export type Quality = "low" | "medium" | "high";
 
@@ -152,10 +152,10 @@ export class Terrain {
       (mesh.material as THREE.Material).dispose();
       this.dynamicDecks.remove(mesh);
     }
-    const deckMat = () => applyCurvature(new THREE.MeshStandardMaterial({
+    const deckMat = () => applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({
       color: 0x3a3d42, roughness: 0.95,
       polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6,
-    }));
+    })));
     for (const a of near) {
       const level = a.elevM - this.elevM;
       for (const r of a.runways) {
@@ -596,7 +596,7 @@ export class Terrain {
     detail.anisotropy = this.anisotropy;
     // curvatura visual (etapa 8): vértices descem d²/2R no shader;
     // a altura física (height/groundHeight) continua plana
-    const mesh = new THREE.Mesh(geo, applyCurvature(new THREE.MeshStandardMaterial({ vertexColors: true, map: detail, roughness: 1, metalness: 0 })));
+    const mesh = new THREE.Mesh(geo, applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({ vertexColors: true, map: detail, roughness: 1, metalness: 0 }))));
     mesh.receiveShadow = true;
     this.group.add(mesh);
   }
@@ -612,13 +612,24 @@ export class Terrain {
     const b = this.blocks(mx, my);
     const out: [number, number, number][] = [];
     for (let x = b.b11x * 2; x < b.b11x * 2 + 4; x++) for (let y = b.b11y * 2; y < b.b11y * 2 + 4; y++) out.push([12, x, y]);
-    for (let x = b.c10x - 1; x <= b.c10x + 1; x++) for (let y = b.c10y - 1; y <= b.c10y + 1; y++) out.push([10, x, y]);
+    for (let x = b.c10x - 2; x <= b.c10x + 2; x++) for (let y = b.c10y - 2; y <= b.c10y + 2; y++) out.push([10, x, y]);
     return out;
   }
 
   private desired(mx: number, my: number) {
     const b = this.blocks(mx, my);
     const out: { z: number; x: number; y: number }[] = [];
+    // anel distante z10 ao redor da área z11: empurra a borda quadrada
+    // dos tiles p/ >= 2 tiles z10 da aeronave em qualquer direção. É o
+    // que dá espaço p/ o degradê radial do solo (applyHorizonFade)
+    // terminar ANTES da borda — sem isso, em altitude (fog ralo) o
+    // quadrado dos tiles aparecia no horizonte (relato do Chris a
+    // 23 mil pés, de novo). O miolo 3x3 z10 já é coberto pelos z11.
+    for (let x = b.c10x - 2; x <= b.c10x + 2; x++)
+      for (let y = b.c10y - 2; y <= b.c10y + 2; y++) {
+        if (x >= b.c10x - 1 && x <= b.c10x + 1 && y >= b.c10y - 1 && y <= b.c10y + 1) continue;
+        out.push({ z: 10, x, y });
+      }
     for (let x = b.c10x * 2 - 2; x <= b.c10x * 2 + 3; x++)
       for (let y = b.c10y * 2 - 2; y <= b.c10y * 2 + 3; y++) {
         if (x >= b.b11x && x <= b.b11x + 1 && y >= b.b11y && y <= b.b11y + 1) continue;
@@ -635,7 +646,7 @@ export class Terrain {
 
   private segFor(z: number) {
     const q = this.quality === "low" ? 0.6 : this.quality === "medium" ? 0.85 : 1;
-    return Math.round((z >= 15 ? 18 : z >= 13 ? 22 : 18) * q);
+    return Math.round((z >= 15 ? 18 : z >= 13 ? 22 : z >= 11 ? 18 : 12) * q);
   }
 
   private elevReady(x0: number, z0: number, size: number, tz: number): boolean {
@@ -723,7 +734,7 @@ export class Terrain {
     const size = this.frame.tileSize(z);
     const { geo, pending } = this.tileGeometry(o.x, o.z, size, this.segFor(z), z);
     // albedo levemente reduzido: as imagens de satélite já trazem iluminação "assada"
-    const mat = applyCurvature(new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 })); // curvatura visual (etapa 8)
+    const mat = applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 }))); // curvatura + degradê p/ o horizonte (sem quadrado dos tiles)
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(o.x + size / 2, 0, o.z + size / 2);
     mesh.receiveShadow = z >= 15;
@@ -757,7 +768,7 @@ export class Terrain {
     for (const t of this.queue) {
       const o = this.frame.tileOrigin(t.z, t.x, t.y), s = this.frame.tileSize(t.z);
       const d = Math.hypot(o.x + s / 2 - px, o.z + s / 2 - pz);
-      t.prio = d / (t.z >= 15 ? 5 : t.z >= 13 ? 1.6 : 1);
+      t.prio = d / (t.z >= 15 ? 5 : t.z >= 13 ? 1.6 : t.z >= 11 ? 1 : 0.55); // anel z10 carrega por último
     }
     this.queue = this.queue.filter((t) => this.tiles.has(t.key) && t.state === "queued").sort((a, b) => a.prio - b.prio);
     for (const [z, x, y] of this.elevTiles(mx, my)) void this.elev.request(z, x, y);

@@ -689,6 +689,72 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     e.controls.update();
   }, []);
 
+
+  /** Enquadra UM elemento da hierarquia girando a câmera p/ o ângulo
+   *  onde ele realmente aparece (pedido do Chris): testa direções
+   *  candidatas com raycast contra o resto do modelo e escolhe a
+   *  vista livre de oclusão, perto da direção atual e com elevação
+   *  boa — em vez de só destacar um objeto escondido atrás da
+   *  fuselagem/asa. Distância pelo raio da caixa e pelo FOV/aspecto. */
+  const frameSelectedObject = useCallback((obj: THREE.Object3D) => {
+    const e = engineRef.current;
+    if (!e?.model) return;
+    if (e.cockpitCam) {
+      e.cockpitCam = null;
+      e.controls.enabled = true;
+      e.persp.fov = 45;
+      e.persp.updateProjectionMatrix();
+      setCockpitView(false);
+    }
+    obj.updateWorldMatrix(true, true);
+    const box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const radius = Math.max(0.05, box.getBoundingSphere(new THREE.Sphere()).radius);
+    const aspect = Math.max(0.4, (e.hostW() || 1) / (e.hostH() || 1));
+    const vFov = THREE.MathUtils.degToRad(e.persp.fov);
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+    const dist = Math.max(radius * 2.2, (radius / Math.sin(Math.min(vFov, hFov) / 2)) * 1.12);
+    const currentDir = e.persp.position.clone().sub(e.controls.target);
+    if (currentDir.lengthSq() < 1e-6) currentDir.set(1, 0.55, 1);
+    currentDir.normalize();
+    const candidates = [
+      currentDir,
+      new THREE.Vector3(1, 0.55, 1), new THREE.Vector3(-1, 0.55, 1),
+      new THREE.Vector3(1, 0.55, -1), new THREE.Vector3(-1, 0.55, -1),
+      new THREE.Vector3(0, 0.35, -1), new THREE.Vector3(0, 0.35, 1),
+      new THREE.Vector3(-1, 0.35, 0), new THREE.Vector3(1, 0.35, 0),
+      new THREE.Vector3(0.35, 1, 0.35), new THREE.Vector3(-0.35, 1, -0.35),
+    ].map((v) => v.normalize());
+    const isInSelected = (o: THREE.Object3D) => {
+      for (let n: THREE.Object3D | null = o; n; n = n.parent) if (n === obj) return true;
+      return false;
+    };
+    const ray = new THREE.Raycaster();
+    let bestDir = candidates[0];
+    let bestScore = -Infinity;
+    for (const dir of candidates) {
+      const origin = center.clone().addScaledVector(dir, dist);
+      ray.set(origin, dir.clone().negate());
+      ray.far = Math.max(0.01, dist - radius * 0.55);
+      const hits = ray.intersectObject(e.model, true).filter((h) => h.object.visible && !isInSelected(h.object));
+      const clear = hits.length === 0;
+      const score = (clear ? 100 : -Math.max(0, dist - radius - (hits[0]?.distance ?? 0)) * 0.01)
+        + dir.dot(currentDir) * 8
+        - Math.abs(dir.y - 0.45) * 10;
+      if (score > bestScore) { bestScore = score; bestDir = dir; }
+    }
+    e.controls.target.copy(center);
+    e.persp.position.copy(center).addScaledVector(bestDir, dist);
+    e.ortho.position.copy(e.persp.position);
+    const hs = radius * 1.35;
+    e.ortho.top = hs; e.ortho.bottom = -hs;
+    e.ortho.left = -hs * aspect; e.ortho.right = hs * aspect;
+    e.ortho.updateProjectionMatrix();
+    e.persp.updateProjectionMatrix();
+    e.controls.update();
+  }, []);
+
   /** Raiz no referencial do arquivo GLB (luzes/articulações são relativas a ela, não ao plano). */
   const glbRootOf = useCallback((model: THREE.Object3D): THREE.Object3D => {
     const orient = model.getObjectByName("__orient");
@@ -1973,7 +2039,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       eyeMesh.position.copy(eyePos);
       tagPick(eyeMesh, { kind: "cockpit" });
       group.add(eyeMesh);
-      const look = new THREE.Vector3(0, 0, -1).applyQuaternion(e.model.getWorldQuaternion(new THREE.Quaternion()));
+      const look = new THREE.Vector3(0, 0, -1)
+        .applyEuler(new THREE.Euler(cockpit.orientation.pitch * Math.PI / 180, cockpit.orientation.yaw * Math.PI / 180, cockpit.orientation.roll * Math.PI / 180, "YXZ"))
+        .applyQuaternion(root.getWorldQuaternion(new THREE.Quaternion()))
+        .normalize(); // setinha acompanha inclinação/guinada do olhar
       const eyeArrow = new THREE.ArrowHelper(look, eyePos.clone(), 1.6, 0x22d3ee, 0.4, 0.22);
       eyeArrow.traverse((o) => { o.renderOrder = 1001; const m = o as THREE.Mesh; if (m.material) (m.material as THREE.Material).depthTest = false; });
       tagPick(eyeArrow, { kind: "cockpit" });
@@ -2062,9 +2131,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       e.highlight.setFromObject(obj);
     }
     setSelNode({ uuid: id, name, kind });
+    frameSelectedObject(obj); // hierarquia: gira/enquadra até o elemento aparecer
   };
   /** Seleciona o nó sem alternar (clique no cenário sempre seleciona). */
-  const selectNodeForce = (obj: THREE.Object3D) => {
+  const selectNodeForce = (obj: THREE.Object3D, frameIt = false) => {
     const e = engineRef.current;
     if (!e) return;
     e.selUuid = obj.uuid;
@@ -2076,6 +2146,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     }
     e.highlight.visible = !e.cockpitCam;
     setSelNode({ uuid: obj.uuid, name: obj.name || `(${obj.type})`, kind: kindOf(obj) });
+    if (frameIt) frameSelectedObject(obj);
   };
 
   /** Rola o painel até o quadrinho do objeto clicado (após trocar de aba). */
@@ -2795,11 +2866,23 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOn(false); }}
           onDrop={(e) => void onDrop(e)}
         >
-          <div className="pointer-events-none absolute bottom-2 left-2 z-10 rounded border border-slate-800 bg-slate-950/80 px-2 py-1 font-mono text-[8px] text-slate-400 backdrop-blur">
-            clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
+          {/* ajuda + coordenadas EMPILHADAS no canto inferior esquerdo:
+              antes as duas caixas eram absolute bottom-2 left-2 e uma
+              ficava por cima da outra, ilegível (relato do Chris) */}
+          <div className="pointer-events-none absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-1rem)] flex-col items-start gap-1.5">
+            <div className="rounded border border-slate-800 bg-slate-950/85 px-2 py-1 font-mono text-[8px] leading-3 text-slate-300 backdrop-blur">
+              clique num objeto (luz, câmera, exaustão, peça) para abrir as opções dele · arrastar orbita
+            </div>
+            {stats && dimM && (
+              <div className="rounded border border-slate-700 bg-slate-950/85 px-2.5 py-1.5 font-mono text-[9px] leading-4 text-slate-200 backdrop-blur">
+                <span className="text-slate-500">CAIXA (m): </span>
+                X {dimM[0]} · Y {dimM[1]} · Z {dimM[2]}
+                <div className="text-slate-400">centro {fmt(stats.center[0] * calib, 2)}, {fmt(stats.center[1] * calib, 2)}, {fmt(stats.center[2] * calib, 2)} · {unitNote}</div>
+              </div>
+            )}
           </div>
           {identifyOn && (
-            <div className="pointer-events-none absolute bottom-8 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-yellow-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
+            <div className="pointer-events-none absolute bottom-28 left-1/2 z-10 max-w-[80%] -translate-x-1/2 rounded border border-yellow-400/60 bg-slate-950/90 px-3 py-1.5 text-center backdrop-blur">
               {identifyInfo ? (<>
                 <div className="font-mono text-[11px] font-bold text-yellow-200">{identifyInfo.name}</div>
                 {identifyInfo.path && identifyInfo.path !== identifyInfo.name && (
@@ -2892,7 +2975,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                       <button
                         className="min-w-0 flex-1 truncate text-left"
                         title={path}
-                        onClick={() => { selectNodeForce(obj); setIsoName(`${obj.name || "elemento"} separado`); setIsoMsg(null); }}
+                        onClick={() => { selectNodeForce(obj, true); setIsoName(`${obj.name || "elemento"} separado`); setIsoMsg(null); }}
                       >
                         <span className={(obj as THREE.Mesh).isMesh ? "text-emerald-300" : "text-slate-300"}>{obj.name || `(${obj.type})`}</span>
                         {separationIdOf(obj) && <span className="ml-1 rounded bg-emerald-500/20 px-1 text-[8px] text-emerald-300">separado</span>}
@@ -3062,15 +3145,6 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
             </div>
             <RotationControl orientation={orientation} onChange={onOrientationChange} />
           </div>
-
-          {/* dimensões */}
-          {stats && dimM && (
-            <div className="absolute bottom-2 left-2 z-10 rounded border border-slate-700 bg-slate-950/85 px-2.5 py-1.5 font-mono text-[9px] leading-4 text-slate-300 backdrop-blur">
-              <span className="text-slate-500">CAIXA (m): </span>
-              X {dimM[0]} · Y {dimM[1]} · Z {dimM[2]}
-              <div className="text-slate-500">centro {fmt(stats.center[0] * calib, 2)}, {fmt(stats.center[1] * calib, 2)}, {fmt(stats.center[2] * calib, 2)} · {unitNote}</div>
-            </div>
-          )}
 
           {/* avisos */}
           {warnings.length > 0 && (
@@ -3475,6 +3549,56 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                         }}
                       />
                     ))}
+                  </div>
+                  {/* direção do olhar: inclinação vertical (cima/baixo) +
+                      guinada, com prévia em tempo real na VISTA COCKPIT
+                      e na setinha ciano do marcador (pedido do Chris) */}
+                  <div className="mt-2 rounded border border-cyan-900/50 bg-slate-950/40 p-2">
+                    <div className="mb-1 flex items-center justify-between text-[8px] font-bold tracking-widest text-cyan-300">
+                      <span>DIREÇÃO DO OLHAR</span>
+                      <button
+                        onClick={() => setCockpit((c) => ({ ...c, orientation: { pitch: 0, yaw: 0, roll: 0 } }))}
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[8px] font-bold text-slate-300 hover:border-cyan-400"
+                        title="Voltar a olhar reto para a frente (inclinação e guinada zeradas)"
+                      >↩ RETO</button>
+                    </div>
+                    {([
+                      ["INCLINAÇÃO VERTICAL °", "pitch", -60, 60, "para onde a câmera olha: positivo = para cima, negativo = para baixo (ex.: -8° enxerga mais painel/pista)"],
+                      ["GUINADA °", "yaw", -90, 90, "direção lateral do olhar: positivo = para a direita, negativo = para a esquerda"],
+                    ] as const).map(([label, key, mn, mx, hint]) => (
+                      <div key={key} className="mb-1 flex items-center gap-2" title={hint}>
+                        <label className="w-32 shrink-0 font-mono text-[8px] text-slate-400" htmlFor={`cockpit-${key}`}>{label}</label>
+                        <span className="font-mono text-[8px] text-slate-600">{key === "pitch" ? "baixo" : "esq."}</span>
+                        <input
+                          id={`cockpit-${key}`}
+                          type="range" min={mn} max={mx} step={0.5}
+                          value={cockpit.orientation[key]}
+                          onChange={(e) => {
+                            const v = Math.max(mn, Math.min(mx, Number(e.target.value) || 0));
+                            setCockpit((c) => ({ ...c, orientation: { ...c.orientation, [key]: v } }));
+                          }}
+                          className="min-w-0 flex-1 accent-cyan-400"
+                          aria-label={label}
+                          data-testid={`cockpit-${key}-range`}
+                        />
+                        <span className="font-mono text-[8px] text-slate-600">{key === "pitch" ? "cima" : "dir."}</span>
+                        <input
+                          type="number" min={mn} max={mx} step={0.5}
+                          value={cockpit.orientation[key]}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            setCockpit((c) => ({ ...c, orientation: { ...c.orientation, [key]: Math.max(mn, Math.min(mx, v)) } }));
+                          }}
+                          className="w-14 rounded border border-cyan-900 bg-slate-950 px-1 py-0.5 text-[9px] text-cyan-100"
+                          aria-label={`${label} (graus)`}
+                          data-testid={`cockpit-${key}-input`}
+                        />
+                      </div>
+                    ))}
+                    <p className="text-[8px] leading-3 text-slate-500">
+                      Prévia em tempo real: ligue a <b className="text-cyan-300">VISTA COCKPIT</b> e arraste a inclinação vendo o painel/pista; fora dela, a setinha ciano do marcador mostra para onde o olhar aponta. Gravado na configuração/catálogo e aplicado no voo.
+                    </p>
                   </div>
                   <div className="mt-1.5 flex items-center gap-2">
                     <label className="flex items-center gap-1 font-mono text-[8px] text-slate-500" title="Campo de visão da câmera do cockpit no voo e na prévia (vazio = padrão 74°)">

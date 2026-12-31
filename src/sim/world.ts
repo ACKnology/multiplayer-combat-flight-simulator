@@ -24,8 +24,8 @@ import {
   type AtmosphereParams, type Rgb,
 } from "./atmosphere";
 import {
-  applyCurvature, HorizonDisc, PrecipOpticsDome,
-  setCurvature as setCurvatureUniform,
+  applyCurvature, HorizonDisc, PrecipOpticsDome, horizonFadeRange,
+  setCurvature as setCurvatureUniform, setHorizonFadeAppearance,
 } from "./horizonRender";
 import {
   horizonDipDeg, horizonDistanceM, precipOpticsIntensity, rainAhead01,
@@ -1694,17 +1694,10 @@ export function buildWorld(c: {
       if (horizonCurvatureOn) {
         const baseY = ocean ? ocean.position.y : terrain.coastal ? terrain.seaY + 0.3 : -15;
         horizonDisc.update(camera.position.x, camera.position.z, baseY);
-        _discBase.copy(mixC(0x0a1622, terrain.coastal ? 0x1d4a63 : 0x4a5548, st.daylight));
-        _discFog.copy((scene.fog as THREE.FogExp2).color);
-        horizonDisc.setAppearance({
-          base: _discBase,
-          fog: _discFog,
-          sunDir,
-          glint: terrain.coastal ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0,
-          hazeDistM: THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000),
-          fogDensity: (scene.fog as THREE.FogExp2).density,
-        });
       }
+      // aparência disco+degradê do solo é fechada DEPOIS do fog do
+      // quadro (abaixo): mesma cor nos dois, sem atraso — era uma das
+      // frestas por onde o quadrado dos tiles aparecia em altitude
       // oceano acompanha a câmera SEMPRE (voo longo: com ou sem
       // curvatura, a borda do plano fica a ~70 km e o disco fecha o
       // resto). Snap em múltiplos de 1024 m: período exato das
@@ -1766,6 +1759,31 @@ export function buildWorld(c: {
         fog.density = st.baseFogDensity * thinK * (1 - aboveK * 0.92);
         fog.color.copy(st.baseFogColor).lerp(clearFogColor, aboveK);
         (scene.background as THREE.Color).copy(fog.color);
+      }
+      // disco do horizonte + degradê radial do solo com o fog FINAL do
+      // quadro: o terreno vira exatamente a cor do disco antes da
+      // borda quadrada dos tiles — nenhum quadrado, em nenhuma
+      // altitude (23 mil pés inclusive), com ou sem curvatura
+      {
+        const glint = horizonCurvatureOn && terrain.coastal
+          ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0;
+        const hazeDistM = THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000);
+        _discBase.copy(mixC(0x0a1622, terrain.coastal ? 0x1d4a63 : 0x4a5548, st.daylight));
+        if (!horizonCurvatureOn) _discBase.copy(fog.color); // sem disco: solo some no fundo/fog
+        _discFog.copy(fog.color);
+        if (horizonCurvatureOn) {
+          horizonDisc.setAppearance({
+            base: _discBase, fog: _discFog, sunDir, glint, hazeDistM,
+            fogDensity: fog.density,
+          });
+        }
+        const range = horizonFadeRange(terrain.frame.S, terrain.mode === "procedural");
+        setHorizonFadeAppearance({
+          base: _discBase, fog: _discFog, sunDir, glint, hazeDistM,
+          fogDensity: fog.density,
+          camX: camera.position.x, camZ: camera.position.z,
+          fadeStartM: range.startM, fadeEndM: range.endM,
+        });
       }
       for (const n of waterNormals) {
         n.offset.x += dt * 0.012;
