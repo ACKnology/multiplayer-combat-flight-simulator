@@ -13,7 +13,7 @@
 // Fora da Vercel (dev local) o hash cai para "dev".
 
 /** Versao semantica atual do simulador. */
-export const APP_VERSION = "2.17.0";
+export const APP_VERSION = "2.17.1";
 
 export interface BuildInfo {
   /** Rotulo curto exibido ao lado do nome, ex.: "v2.2.0 · 722514d · teste". */

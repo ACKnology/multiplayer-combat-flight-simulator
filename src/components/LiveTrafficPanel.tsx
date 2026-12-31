@@ -30,6 +30,7 @@ export default function LiveTrafficPanel({
 }: Props) {
   const live = adsb.status === "live";
   const offline = adsb.status === "offline";
+  const reconnecting = adsb.status === "reconnecting";
 
   return (
     <PanelShell
@@ -40,13 +41,18 @@ export default function LiveTrafficPanel({
       storageKey="adsb"
       defaultPos={{ x: typeof window !== "undefined" ? window.innerWidth - 298 : 960, y: 96 }}
       badge={
-        <span className={`ml-0.5 inline-block h-2 w-2 rounded-full ${live ? "animate-pulse bg-emerald-400" : offline ? "bg-red-500" : "animate-ping bg-amber-400"}`} />
+        <span className={`ml-0.5 inline-block h-2 w-2 rounded-full ${live ? "animate-pulse bg-emerald-400" : offline ? "bg-red-500" : reconnecting ? "animate-pulse bg-amber-400" : "animate-ping bg-amber-400"}`} />
       }
       collapsedHint={<span className="font-mono text-[10px] text-slate-400">{adsb.count}/{adsb.total}</span>}
     >
       <div className="flex items-center justify-between px-3 py-1.5 text-[9px] text-slate-500">
-        {offline ? (
-          <span className="flex items-center gap-1.5 text-red-400"><WifiOff size={11} /> Sem sinal ADS-B — reconectando…</span>
+        {offline || reconnecting ? (
+          <span className={`flex items-center gap-1.5 ${offline ? "text-red-400" : "text-amber-300"}`}>
+            <WifiOff size={11} />
+            Sem sinal ADS-B — reconectando há {adsb.ageSec}s
+            {adsb.retryInSec > 0 ? ` · nova tentativa em ${adsb.retryInSec}s` : ""}
+            {reconnecting ? " · posições extrapoladas" : ""}
+          </span>
         ) : live ? (
           <span className="truncate">fonte <b className="text-amber-300/90">{adsb.source}</b> · há {adsb.ageSec}s · raio 55 km</span>
         ) : (

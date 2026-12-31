@@ -16,6 +16,10 @@ import {
 } from "./collisionVolumes";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
 import type { AdsbTowerContact } from "@/lib/atc/adsbTower";
+import {
+  POLL_OK_MS, backoffDelayMs, correctionRate, extrapolateLimitMs,
+  feedPhase, isNewerSnapshot,
+} from "@/lib/adsbFeed";
 
 export interface LiveFlightInfo {
   hex: string; cs: string; type: string; reg: string; desc: string; squawk: string;
@@ -35,13 +39,16 @@ export interface LiveFollowState {
   info: LiveFlightInfo;
 }
 
-export type LiveStatusKind = "loading" | "live" | "offline";
+export type LiveStatusKind = "loading" | "live" | "reconnecting" | "offline";
 
 export interface LiveInfo {
   on: boolean;
   status: LiveStatusKind;
   source: string;
+  /** idade REAL do último dado fresco (conta durante a queda, não zera) */
   ageSec: number;
+  /** segundos até a próxima tentativa de reconexão (0 = feed vivo) */
+  retryInSec: number;
   count: number; // renderizados
   total: number; // recebidos no raio
   flights: LiveFlightInfo[];
@@ -121,7 +128,6 @@ interface Entry {
 const MAX_MODELS = 36;
 const RENDER_DIST = 48000;
 const LABEL_DIST = 30000;
-const POLL_MS = 3000;
 const FT = 3.28084;
 const clamp = THREE.MathUtils.clamp;
 
@@ -207,9 +213,12 @@ function buildHeli(): LiveModel {
 const emergencyOf = (a: AdsbAircraft) => a.squawk === "7500" || a.squawk === "7600" || a.squawk === "7700";
 
 /**
- * Tráfego aéreo REAL via ADS-B (adsb.fi / OpenSky), no estilo FlightRadar24:
- * posições, altitudes, velocidades e rumos verdadeiros, atualizados a cada 6 s
- * com dead-reckoning entre transmissões. Tecla U liga/desliga.
+ * Tráfego aéreo REAL via ADS-B (adsb.fi / adsb.lol / OpenSky), no estilo
+ * FlightRadar24: posições, altitudes, velocidades e rumos verdadeiros,
+ * com dead-reckoning entre transmissões E durante queda do feed (o tempo
+ * do tráfego nunca congela: snapshot repetido/stale não é reingerido,
+ * reconexão com backoff exponencial + jitter, correção lenta na volta).
+ * Tecla U liga/desliga.
  */
 export class LiveTraffic {
   enabled = true;
@@ -220,6 +229,12 @@ export class LiveTraffic {
   private status: LiveStatusKind = "loading";
   private source = "";
   private lastOk = 0;
+  /** carimbo `t` do último snapshot ingerido (dedupe de cache stale) */
+  private lastDataT = 0;
+  private failStreak = 0;
+  private nextPollAt = 0;
+  private startedAt = performance.now();
+  private downAnnounced = false;
   private total = 0;
   private fetching = false;
   private announced = false;
@@ -288,7 +303,6 @@ export class LiveTraffic {
       for (const e of this.entries.values()) this.maybeUpgradeGlb(e);
     }).catch(() => { /* sem catálogo: tráfego segue procedural */ });
     void this.poll();
-    this.timer = window.setInterval(() => void this.poll(), POLL_MS);
   }
 
   /** aeroporto do catálogo cuja pista está mais perto do ponto (ou null) */
@@ -355,33 +369,89 @@ export class LiveTraffic {
       e.model.group.visible = this.enabled;
       e.label.visible = false;
     }
-    if (this.enabled) void this.poll();
+    if (this.enabled) { this.failStreak = 0; void this.poll(); }
+    else window.clearTimeout(this.timer);
     return this.enabled;
+  }
+
+  /** agenda o próximo poll (timeout em cadeia, não setInterval fixo) */
+  private schedule(delayMs: number) {
+    if (this.disposed || !this.enabled) return;
+    window.clearTimeout(this.timer);
+    this.nextPollAt = performance.now() + delayMs;
+    this.timer = window.setTimeout(() => void this.poll(), delayMs);
+  }
+
+  /** queda do feed: estado visível, idade contando, backoff c/ jitter.
+      As aeronaves NÃO são tocadas aqui — seguem extrapoladas no update(). */
+  private onFeedDown(serverRetryMs: number) {
+    this.failStreak++;
+    this.status = feedPhase(
+      this.lastOk ? performance.now() - this.lastOk : Infinity,
+      this.lastOk > 0, true,
+    );
+    // anuncia só quando a idade passa do limiar "ao vivo" (anti-piscada:
+    // uma falha isolada com dado ainda fresco não vira alarme)
+    if (this.lastOk && !this.downAnnounced && performance.now() - this.lastOk > 15000) {
+      this.downAnnounced = true;
+      this.onEvent("📡 Sem sinal ADS-B — reconectando com espera crescente. O tráfego real segue extrapolado pela última velocidade conhecida; o relógio dele não para.");
+    }
+    const backoff = backoffDelayMs(this.failStreak - 1);
+    this.schedule(Math.max(backoff, Math.min(60000, serverRetryMs || 0)));
   }
 
   private async poll() {
     if (this.fetching || this.disposed || !this.enabled) return;
     this.fetching = true;
     try {
-      const r = await fetch(`/api/adsb?lat=${this.lat.toFixed(4)}&lon=${this.lon.toFixed(4)}&dist=30`);
+      const r = await fetch(
+        `/api/adsb?lat=${this.lat.toFixed(4)}&lon=${this.lon.toFixed(4)}&dist=30`,
+        { signal: AbortSignal.timeout(15000) },
+      );
+      if (!r.ok) throw new Error(`adsb ${r.status}`);
       const j = await r.json();
       if (this.disposed) return;
-      if (j.source === "offline") {
-        if (this.status !== "offline") this.onEvent("📡 ADS-B indisponível no momento — o tráfego IA do aeroporto continua ativo. Nova tentativa em instantes.");
-        this.status = "offline";
-      } else {
-        this.status = "live";
-        this.source = j.source ?? "";
-        this.lastOk = performance.now();
-        this.total = j.total ?? (j.aircraft?.length || 0);
-        this.ingest(j.aircraft ?? []);
-        if (!this.announced) {
-          this.announced = true;
-          this.onEvent(`📡 ADS-B conectado (${this.source}): ${this.total} aeronaves reais num raio de 55 km. Posições ao vivo como no FlightRadar24 — U liga/desliga.`);
+      // Snapshot repetido (cache stale re-servido) ou offline NÃO é dado
+      // novo: reingerir era o bug que congelava o tráfego — o alvo de
+      // cada aeronave voltava p/ a posição antiga a cada poll e a idade
+      // zerava. Aqui ele só conta como "ainda sem sinal".
+      const ageMs = typeof j.ageMs === "number" && Number.isFinite(j.ageMs) ? Math.max(0, j.ageMs) : 0;
+      if (j.source === "offline" || !isNewerSnapshot(this.lastDataT, j.t)) {
+        // mesmo snapshot ainda dentro da janela de cache fresco do
+        // servidor (3,5 s) é só compartilhamento de cache, não queda:
+        // não reingere, mas também não entra em backoff nem anuncia
+        if (j.source !== "offline" && !j.stale && this.lastOk && ageMs <= 8000) {
+          this.status = "live";
+          this.schedule(POLL_OK_MS);
+          return;
         }
+        this.onFeedDown(typeof j.retryAfterMs === "number" ? j.retryAfterMs : 0);
+        return;
+      }
+      const wasDown = this.downAnnounced;
+      this.lastDataT = j.t;
+      this.source = j.source ?? "";
+      // idade honesta: dado obtido há ageMs, não "agora"
+      this.lastOk = performance.now() - ageMs;
+      this.total = j.total ?? (j.aircraft?.length || 0);
+      this.ingest(j.aircraft ?? []);
+      this.status = feedPhase(ageMs, true, false);
+      if (this.status === "live") {
+        this.failStreak = 0;
+        this.downAnnounced = false;
+        if (wasDown) this.onEvent(`📡 ADS-B reconectado (${this.source}): ${this.total} aeronaves reais. Correção das posições extrapoladas é gradual, sem salto.`);
+        this.schedule(POLL_OK_MS);
+      } else {
+        // snapshot novo mas já velho (ex.: 1ª carga vinda do cache):
+        // ingere extrapolado, mas segue em ritmo de reconexão
+        this.onFeedDown(typeof j.retryAfterMs === "number" ? j.retryAfterMs : 0);
+      }
+      if (!this.announced) {
+        this.announced = true;
+        this.onEvent(`📡 ADS-B conectado (${this.source}): ${this.total} aeronaves reais num raio de 55 km. Posições ao vivo como no FlightRadar24 — U liga/desliga.`);
       }
     } catch {
-      if (this.status === "live" && performance.now() - this.lastOk > 20000) this.status = "offline";
+      if (!this.disposed) this.onFeedDown(0);
     } finally {
       this.fetching = false;
     }
@@ -465,7 +535,7 @@ export class LiveTraffic {
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
-          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(60, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
+          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
           wasAirborne: !a.onGround, gndCtx: null, gndRwy: null,
           specId: identity.proceduralSpec, specScale: scale, glbTried: false,
@@ -536,7 +606,7 @@ export class LiveTraffic {
         // lastFix=now a cada poll, então o gatilho de "feed sumiu" (>8 s)
         // nunca disparava e o dead-reckoning extrapolava reto na velocidade
         // de pouso — subindo montanha e indo para o oceano.
-        const seenAge = Math.min(60, Math.max(0, a.seenSec || 0));
+        const seenAge = Math.min(120, Math.max(0, a.seenSec || 0));
         e.lastFix = Math.max(e.lastFix, now - seenAge * 1000);
         e.data = a;
         e.dmg.name = `${a.flight || a.reg || a.hex.toUpperCase()} (TRÁFEGO REAL)`;
@@ -580,7 +650,7 @@ export class LiveTraffic {
         // extrapola até "agora" para o alvo não ficar para trás e saltar.
         // No solo a extrapolação é curta: posição de taxi velha não pode
         // virar uma reta longa para fora do aeroporto.
-        const age = a.onGround ? Math.min(2, seenAge) : Math.min(15, seenAge);
+        const age = a.onGround ? Math.min(2, seenAge) : Math.min(45, seenAge);
         e.target.set(w.x + vel.x * age, altY + (a.onGround ? e.model.gearH : (a.vsFpm / 196.85) * age), w.z + vel.z * age);
         if (e.pos.distanceToSquared(e.target) > 2500 * 2500) e.pos.copy(e.target);
         // inclinação em curva a partir da razão de guinada reportada
@@ -598,9 +668,13 @@ export class LiveTraffic {
         this.maybeUpgradeGlb(e);
       }
     }
-    // remove quem sumiu do feed (pousou fora do raio, transponder desligado…)
+    // remove quem sumiu do feed (pousou fora do raio, transponder
+    // desligado…). Durante queda do feed inteiro o limite no ar é bem
+    // maior: extrapola, não some (ver extrapolateLimitMs).
+    const feedDown = this.status !== "live";
     for (const e of [...this.entries.values()]) {
-      if (!seen.has(e.hex) && e.phase === "live" && now - e.lastFix > 25000) this.release(e);
+      if (!seen.has(e.hex) && e.phase === "live"
+        && now - e.lastFix > extrapolateLimitMs(e.data.onGround, feedDown)) this.release(e);
     }
   }
 
@@ -720,9 +794,15 @@ export class LiveTraffic {
             // no solo sem sequência (taxi/decolagem de quem nunca voou aqui)
             // e sem fix fresco: encerra em vez de extrapolar para fora
             this.release(e); continue;
-          } else if (fixAge > 25000) {
+          } else if (fixAge > extrapolateLimitMs(false, this.status !== "live")) {
+            // sumiu com feed vivo: 25 s. Feed caído: extrapola até 3 min
+            // pela velocidade conhecida — tempo parado, nunca.
             this.release(e); continue;
           }
+          // sem sinal por muito tempo a razão vertical conhecida nivela
+          // aos poucos (ninguém sobe/desce reto por 3 min); a velocidade
+          // horizontal conhecida continua integral no dead-reckoning
+          if (!e.data.onGround && fixAge > 25000) e.vsT *= Math.exp(-dt / 20);
         }
         // live no solo com fix velho: velocidade-alvo morre — nada de
         // dead-reckoning reto para fora do aeroporto
@@ -856,7 +936,12 @@ export class LiveTraffic {
       if (!ground) e.target.y += e.vsMs * dt;
       e.pos.addScaledVector(e.vel, dt);
       if (!ground) e.pos.y += e.vsMs * dt;
-      if (e.phase === "live") e.pos.lerp(e.target, 1 - Math.exp(-0.55 * dt));
+      if (e.phase === "live") {
+        // correção lenta quando o erro é grande (volta do sinal após
+        // extrapolar): converge em ~10–15 s, sem teleporte
+        const rate = correctionRate(e.pos.distanceTo(e.target));
+        e.pos.lerp(e.target, 1 - Math.exp(-rate * dt));
+      }
       else e.target.copy(e.pos);
       const gy = groundHeight(e.pos.x, e.pos.z);
       if (synthGround) e.pos.y = e.gndY + e.model.gearH; // nível plano do aeroporto
@@ -935,13 +1020,14 @@ export class LiveTraffic {
         hex: e.hex,
         cs: e.data.flight || e.data.reg || e.hex.toUpperCase(),
         type: e.data.type || "ADSB",
-        lat: e.data.lat,
-        lon: e.data.lon,
+        // posição extrapolada (não a última reportada): mapa/radar
+        // continuam andando durante a queda do feed
+        ...(() => { const [la, lo] = this.frame.toLatLon(e.pos.x, e.pos.z); return { lat: la, lon: lo }; })(),
         pos: e.pos,
         vel: e.vel,
-        altFt: e.data.onGround ? this.elevM * FT : e.data.altFt,
-        gsKt: e.data.gsKt,
-        trackDeg: e.data.trackDeg,
+        altFt: e.data.onGround ? this.elevM * FT : (e.pos.y + this.elevM) * FT,
+        gsKt: e.vel.length() * 1.94384,
+        trackDeg: ((e.trackRad * 180) / Math.PI + 360) % 360,
         onGround: e.data.onGround,
         // etapa 10: identidade/envergadura/pose p/ esteira e contrail
         // nascerem da aeronave real (massa da spec × escala³, como na colisão)
@@ -953,6 +1039,7 @@ export class LiveTraffic {
   }
 
   private toInfo(e: Entry): LiveFlightInfo {
+    const [lat, lon] = this.frame.toLatLon(e.pos.x, e.pos.z);
     return {
       hex: e.hex,
       cs: e.data.flight || e.data.reg || e.hex.toUpperCase(),
@@ -960,15 +1047,16 @@ export class LiveTraffic {
       reg: e.data.reg,
       desc: e.data.desc,
       squawk: e.data.squawk,
-      altFt: e.data.onGround ? this.elevM * FT : e.data.altFt,
-      gsKt: Math.round(e.data.gsKt),
-      vsFpm: Math.round(e.data.vsFpm),
+      // valores extrapolados ao vivo: painel/mapa não congelam sem sinal
+      altFt: e.data.onGround ? this.elevM * FT : (e.pos.y + this.elevM) * FT,
+      gsKt: Math.round(e.vel.length() * 1.94384),
+      vsFpm: Math.round((e.data.onGround ? 0 : e.vsMs) * 196.85),
       distKm: e.pos.distanceTo(this.playerPos) / 1000,
       onGround: e.data.onGround,
       emergency: emergencyOf(e.data),
-      lat: e.data.lat,
-      lon: e.data.lon,
-      trackDeg: e.data.trackDeg,
+      lat,
+      lon,
+      trackDeg: ((e.trackRad * 180) / Math.PI + 360) % 360,
       identity: e.identity ?? null,
     };
   }
@@ -1036,7 +1124,9 @@ export class LiveTraffic {
       on: this.enabled,
       status: this.status,
       source: this.source,
-      ageSec: this.lastOk ? Math.round((performance.now() - this.lastOk) / 1000) : 0,
+      ageSec: Math.round((performance.now() - (this.lastOk || this.startedAt)) / 1000),
+      retryInSec: this.status === "live" ? 0
+        : Math.max(0, Math.ceil((this.nextPollAt - performance.now()) / 1000)),
       count: this.entries.size,
       total: this.total,
       flights,
@@ -1045,7 +1135,7 @@ export class LiveTraffic {
 
   dispose() {
     this.disposed = true;
-    clearInterval(this.timer);
+    window.clearTimeout(this.timer);
     for (const e of [...this.entries.values()]) this.release(e);
     this.pool.clear();
   }
