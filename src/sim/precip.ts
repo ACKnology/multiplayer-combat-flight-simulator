@@ -3,18 +3,18 @@ import * as THREE from "three";
 /**
  * Precipitação ao redor da câmera.
  *
- * Chuva (refeita a pedido do Chris, 31/12/2026): nada de riscos
- * longos, rápidos e todos paralelos — parecia paralelogramos
- * cruzados no céu e no chão. Agora é um spray de água FINO e
- * DIFUSO, quase uma nuvenzinha fraquinha sem forma definida:
- *  - cada gota cai na sua velocidade terminal realista (6,5–11 m/s,
- *    não 24), com fator de vento, fase de rajada e inclinação
- *    próprios — ângulos e velocidades variam gota a gota;
- *  - o risco é curtíssimo (0,1–1,1 m, conforme a velocidade
- *    relativa) e desvanece da cabeça p/ a cauda, sem forma
- *    geométrica visível;
- *  - alfa baixo, com fade perto da câmera e ao longe;
- *  - uma névoa de gotículas macias por cima dá o corpo difuso.
+ * Chuva (correção final do Chris, 31/12/2026): voltam as GOTAS
+ * de chuva no ambiente, como no início — gotas visíveis caindo ao
+ * redor da câmera. SEM chuva/gotas no para-brisa/vidro do cockpit
+ * (nem por fora, nem dentro) e sem a névoa/spray difuso.
+ *  - cada gota cai na sua velocidade (8–13 m/s), com fator de
+ *    vento, fase de rajada e inclinação próprios — ângulos e
+ *    velocidades variam gota a gota, nada de riscos todos
+ *    paralelos (os paralelogramos que ele rejeitou);
+ *  - risco curto (0,35–1,8 m conforme a velocidade relativa),
+ *    cabeça visível e cauda desvanecendo;
+ *  - na cabine, fade 7–16 m: as gotas só aparecem além do vidro,
+ *    nunca dentro do cockpit.
  * Neve e granizo seguem como partículas.
  */
 export class Precip {
@@ -51,10 +51,10 @@ export class Precip {
       this.rp[i * 3] = (Math.random() - 0.5) * this.box;
       this.rp[i * 3 + 1] = (Math.random() - 0.5) * this.box;
       this.rp[i * 3 + 2] = (Math.random() - 0.5) * this.box;
-      this.rSpeed[i] = 6.5 + Math.random() * 4.5;
+      this.rSpeed[i] = 8 + Math.random() * 5;
       this.rWindF[i] = 0.35 + Math.random() * 0.55;
       this.rPhase[i] = Math.random() * Math.PI * 2;
-      this.rAlpha[i] = 0.25 + Math.random() * 0.75;
+      this.rAlpha[i] = 0.45 + Math.random() * 0.55;
       this.rLenF[i] = 0.5 + Math.random() * 0.9;
     }
     for (let i = 0; i < this.M * 3; i++) this.mp[i] = (Math.random() - 0.5) * this.box;
@@ -176,7 +176,7 @@ export class Precip {
     this.hail = Math.max(0, Math.min(1, hail));
     this.wind.copy(wind);
     this.rain.visible = this.mode === "rain";
-    this.mist.visible = this.mode === "rain";
+    this.mist.visible = false; // sem spray/névoa difusa — só gotas
     this.snow.visible = this.mode === "snow";
     this.hailPts.visible = this.hail >= 0.03;
   }
@@ -209,7 +209,7 @@ export class Precip {
     if (this.hail >= 0.03) this.updateHail(dt, cam);
     if (this.mode === "none") return;
     if (this.mode === "rain") {
-      const n = Math.max(250, Math.floor(this.N * this.intensity));
+      const n = Math.max(400, Math.floor(this.N * this.intensity));
       // rajada lenta e irregular: o ângulo da chuva respira, não é régua
       const gust = 1 + 0.28 * Math.sin(this.t * 0.63) + 0.17 * Math.sin(this.t * 1.71 + 1.3);
       for (let i = 0; i < n; i++) {
@@ -228,7 +228,7 @@ export class Precip {
         // risco curto na direção do movimento relativo, variando por gota
         const rx = vx - camVel.x, ry = -fall - camVel.y, rz = vz - camVel.z;
         const rl = Math.hypot(rx, ry, rz) || 1;
-        const len = Math.min(1.1, Math.max(0.1, rl * 0.014 * this.rLenF[i]));
+        const len = Math.min(1.8, Math.max(0.35, rl * 0.03 * this.rLenF[i]));
         const dx = (rx / rl) * len, dy = (ry / rl) * len, dz = (rz / rl) * len;
         const o = i * 6;
         this.rv[o] = x; this.rv[o + 1] = y; this.rv[o + 2] = z;
@@ -240,24 +240,8 @@ export class Precip {
       g.setDrawRange(0, n * 2);
       (g.attributes.position as THREE.BufferAttribute).needsUpdate = true;
       (g.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
-      this.rainUniforms.uOpacity.value = 0.09 + 0.2 * this.intensity;
+      this.rainUniforms.uOpacity.value = 0.18 + 0.34 * this.intensity;
 
-      // névoa difusa: deriva devagar, quase nuvenzinha fraquinha
-      const mn = Math.max(150, Math.floor(this.M * this.intensity));
-      const marr = (this.mist.geometry.attributes.position as THREE.BufferAttribute).array as Float32Array;
-      for (let i = 0; i < mn; i++) {
-        const [x, y, z] = this.wrap(
-          this.mp[i * 3] + (this.wind.x * 0.45 + Math.sin(this.t * 0.9 + i) * 0.3) * dt,
-          this.mp[i * 3 + 1] - (1.1 + (i % 7) * 0.22) * dt,
-          this.mp[i * 3 + 2] + (this.wind.z * 0.45 + Math.cos(this.t * 0.8 + i * 1.7) * 0.3) * dt,
-          cam,
-        );
-        this.mp[i * 3] = x; this.mp[i * 3 + 1] = y; this.mp[i * 3 + 2] = z;
-        marr[i * 3] = x; marr[i * 3 + 1] = y; marr[i * 3 + 2] = z;
-      }
-      this.mist.geometry.setDrawRange(0, mn);
-      (this.mist.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      this.mistUniforms.uOpacity.value = 0.03 + 0.075 * this.intensity;
     } else {
       const n = Math.max(200, Math.floor(this.S * this.intensity));
       const arr = (this.snow.geometry.attributes.position as THREE.BufferAttribute).array as Float32Array;
