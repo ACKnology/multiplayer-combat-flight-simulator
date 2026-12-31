@@ -136,12 +136,13 @@ export default function AnimationLab(p: Props) {
   const [collapsedTree, setCollapsedTree] = useState<Set<string>>(new Set());
   const patch = (id: string, o: Partial<ArticulationDef>) => {
     // trocar o canal de um elemento da árvore troca o movimento inteiro
-    if (o.channel) {
+    const channel = o.channel;
+    if (channel) {
       const root = treeRootId(p.lab, id);
       const members = new Set(subtreeIds(p.lab, root));
       if (members.size > 1) {
         p.onChange(applyTreeCourse(
-          p.lab.map((d) => (d.id === root ? { ...d, channel: o.channel } : d)), root));
+          p.lab.map((d) => (d.id === root ? { ...d, channel } : d)), root));
         return;
       }
     }
