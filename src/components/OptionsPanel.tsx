@@ -102,6 +102,12 @@ export interface SimOptions {
       frente/trás e absorção por umidade. Nasce LIGADO nesta branch;
       desligado = só a própria aeronave (antes era assim). */
   otherAircraftSound: boolean;
+  /** NPC com física e inteligência (Frente 6): o tráfego do circuito voa
+      pelo MESMO flightModel do jogador, pilotado por piloto automático
+      (circuito, separação, arremetida se pista ocupada, táxi com
+      freio/curvas por física, LOD por distância). Nasce LIGADO nesta
+      branch; desligado = NPC cinemático clássico por waypoints. */
+  npcPhysics: boolean;
   /** som de impacto (Frente 5/7): tiro no casco no cockpit, estalo
       espacializado na outra aeronave, crack do projétil que passa
       perto. Nasce LIGADO nesta branch. */
@@ -142,6 +148,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   wakeTurbulence: true,
   contrail: true,
   otherAircraftSound: true,
+  npcPhysics: true,
   impactSound: true,
   hybridSound: true,
 };
@@ -303,6 +310,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Esteira de condensação (contrail)" hint={snap ? `Risco no céu só quando a física manda: o critério de Schmidt–Appleman (temperatura/pressão/umidade no nível de voo + eficiência do motor) decide se forma — no FL350 forma abaixo de ≈−48 °C, no FL300 normalmente não, com pós-combustão precisa de ar mais frio. Se a camada estiver supersaturada de gelo, o risco persiste, alarga com o cisalhamento e vira cirrus; ar seco = risco curto ou nenhum. Vale p/ você, NPC e ADS-B em cruzeiro (${snap.contrailSegments} trechos vivos). No seu nível agora: ${snap.contrailForms ? `formando (margem ${snap.contrailMarginC.toFixed(1)} °C)` : `sem formar (margem ${snap.contrailMarginC.toFixed(1)} °C)`}, umidade de gelo estimada ${snap.contrailRhIcePct}%${snap.contrailPersistent ? " — camada supersaturada, risco persistente" : ""}. Perfil vertical estimado da meteorologia de superfície (sem sondagem real). Desligado = sem fitas, p/ comparar FPS na mesma cena` : "Contrail por Schmidt–Appleman + supersaturação de gelo. Desligado = sem fitas"} />
         <Toggle on={options.otherAircraftSound ?? true} onClick={() => set({ otherAircraftSound: !(options.otherAircraftSound ?? true) })}
           label="Som das outras aeronaves" hint={snap ? `Quem está perto soa de verdade: pool das aeronaves mais audíveis (NPC do circuito, multiplayer e ADS-B — ${snap.emittersActive} soando agora${snap.emittersLabel ? `: ${snap.emittersLabel}` : ""}) com Doppler de quem passa, distância, direção (escape atrás é rugido, frente é assovio do fan; hélice é pulsação), absorção atmosférica pela umidade (longe perde o agudo primeiro) e cone de Mach. Parado na torre ou no pátio você ouve quem passa, o toque e o chiado de quem pousa, o reverso no rollout e a corrida de quem decola. Desligado = só a sua aeronave, como antes (A/B na mesma cena)` : "NPC/multiplayer/ADS-B próximos soam com Doppler e distância. Desligado = só a sua aeronave"} />
+        <Toggle on={options.npcPhysics ?? true} onClick={() => set({ npcPhysics: !(options.npcPhysics ?? true) })}
+          label="NPC com física e inteligência" hint={snap ? `O tráfego do circuito não salta mais de ponto a ponto: cada NPC voa pelo mesmo modelo físico seu, pilotado por piloto automático que comanda pitch/roll/manete/freio — inércia, vento cruzado (ele craba na final), esteira, trem, dano e som do motor emergem das mesmas contas. Ele voa o circuito retangular na velocidade da categoria, mantém separação de quem vai à frente, desvia de conflito, arremete se a pista estiver ocupada ou a aproximação instável (a torre avisa), e taxia com freio e curvas por física, parando atrás de quem está à frente. LOD por distância (${snap.npcPhysicsLabel}): perto física completa a 240 Hz, longe passo maior sem teleporte ao aproximar. Desligado = NPC cinemático clássico, p/ comparar na mesma cena` : "NPC voa pelo mesmo flightModel, com piloto automático, separação, arremetida e LOD. Desligado = cinemático clássico"} />
         <Toggle on={options.impactSound ?? true} onClick={() => set({ impactSound: !(options.impactSound ?? true) })}
           label="Som de impacto (tiro no casco + crack)" hint="Toda aeronave atingida soa: no seu cockpit, tiro batendo na estrutura por condução pelo casco, com timbre da peça (canopy estilhaça agudo, asa ressoa, fuselagem é baque surdo); de fora, estalos espacializados na outra aeronave, chegando atrasados pela distância. Projétil supersônico passando perto sem acertar faz o crack seco. Desligado = impactos mudos, como antes" />
         <Toggle on={options.hybridSound ?? true} onClick={() => set({ hybridSound: !(options.hybridSound ?? true) })}

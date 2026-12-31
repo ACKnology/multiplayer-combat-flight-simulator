@@ -221,6 +221,11 @@ export interface FlightEnv {
   gearDrag?: number; // CD adicional do trem
   flapDrag?: number;
   damageDrag?: number;
+  /** LOD de física do NPC (Frente 6): taxa dos subpassos internos.
+   *  Ausente = 240 Hz (jogador e NPC perto, clássico exato). NPC longe
+   *  usa 120/60 Hz com passo maior — o mesmo corpo rígido contínuo,
+   *  só a cadência de integração muda (sem teleporte ao aproximar). */
+  substepHz?: number;
 }
 
 export interface FlightEvents {
@@ -435,7 +440,8 @@ export function stepFlight(
     legContact: { nose: false, left: false, right: false },
     topContact: false,
   };
-  const n = Math.max(1, Math.ceil(dt / (1 / 240)));
+  const substepHz = Math.max(30, Math.min(240, env.substepHz ?? 240));
+  const n = Math.max(1, Math.ceil(dt / (1 / substepHz)));
   const h = dt / n;
   const wasContact = contactProbe(st, s, p, inp, env);
   let maxPen = 0, normalSum = 0;
@@ -704,7 +710,11 @@ export function stepFlight(
       }
       const servo = (axis: "x" | "y" | "z", des: number, gain: number, maxAcc: number, eff: number) => {
         const I = p.inertia[axis] * massKg;
-        const acc = clamp(gain * (des - st.omega[axis]), -maxAcc, maxAcc) * fbw * eff;
+        // LOD do NPC: com subpassos mais largos (60/120 Hz) o ganho rígido do
+        // servo de arfagem (120) ficaria numericamente instável; limita a
+        // largura de banda à taxa de integração. Jogador (240 Hz) inalterado.
+        const g = env.substepHz ? Math.min(gain, 0.9 / h) : gain;
+        const acc = clamp(g * (des - st.omega[axis]), -maxAcc, maxAcc) * fbw * eff;
         Tq[axis] += I * acc;
       };
       const elevEff = inp.dmg?.elevEff ?? 1, rudEff = inp.dmg?.rudEff ?? 1;

@@ -143,6 +143,9 @@ export interface Snapshot {
   contrailPersistent: boolean;
   /** som das outras aeronaves (Frente 5) + emissores ativos no pool */
   otherAircraftSound: boolean;
+  /** NPC com física e inteligência (Frente 6) + LOD atual dos NPC */
+  npcPhysics: boolean;
+  npcPhysicsLabel: string;
   emittersActive: number;
   emittersLabel: string;
   /** som de impacto/crack (Frente 5/7) ligado */
@@ -443,6 +446,11 @@ export class FlightEngine {
    *  absorção por umidade; parado na torre ouve quem passa/pousa/decola.
    *  Nasce LIGADO nesta branch; desligado = só a própria aeronave. */
   otherAircraftSoundOn = true;
+  /** NPC com física e inteligência (Frente 6): o tráfego do circuito voa
+   *  pelo MESMO flightModel do jogador, pilotado por piloto automático
+   *  (circuito, separação, arremetida, táxi por física, LOD por
+   *  distância). Nasce LIGADO; desligado = NPC cinemático clássico. */
+  npcPhysicsOn = true;
   /** som de impacto (Frente 5/7): tiro no casco (cockpit), estalo na
    *  outra aeronave e crack do projétil que passa perto. Nasce LIGADO. */
   impactSoundOn = true;
@@ -1630,6 +1638,12 @@ export class FlightEngine {
     if (!on) this.audio?.silenceEmitters();
   }
 
+  /** Liga/desliga a física do NPC do circuito (Frente 6, A/B). */
+  setNpcPhysics(on: boolean) {
+    this.npcPhysicsOn = on;
+    this.traffic?.setPhysics(on);
+  }
+
   /** Liga/desliga som de impacto/crack (Frente 5/7). */
   setImpactSound(on: boolean) {
     this.impactSoundOn = on;
@@ -1702,13 +1716,15 @@ export class FlightEngine {
       for (const p of this.traffic.planes) {
         if (p.state !== "ok") continue;
         const phase = p.wps[p.wpIndex].phase;
-        const flaps01 = phase === "final" || phase === "flare" ? 1
+        const flaps01 = this.npcPhysicsOn ? p.flapsPos
+          : phase === "final" || phase === "flare" ? 1
           : phase === "base" || phase === "downwind" ? 0.5 : 0;
         const agl = p.pos.y - groundHeight(p.pos.x, p.pos.z);
         this.emitWakeFor({
           src: p.id, pos: p.pos, quat: p.quat, speedMs: p.vel.length(),
           spanM: p.spec.span, lengthM: p.spec.length,
-          liftN: (p.spec.mass * 9.81) / Math.max(0.55, Math.cos(p.bank)),
+          liftN: this.npcPhysicsOn && p.liftN > 0 ? p.liftN
+            : (p.spec.mass * 9.81) / Math.max(0.55, Math.cos(p.bank)),
           flaps01, airborne: agl > p.spec.gearHeight + 2,
         });
         this.emitContrailFor({
@@ -1777,9 +1793,9 @@ export class FlightEngine {
     );
 
     // ---- NPC sente a esteira alheia: banco extra + afundamento
-    // (cinemático por ora — Frente 6 troca pelo flightModel; o tranco
-    // visual e o sink já emergem da mesma velocidade induzida)
-    if (this.wakeTurbulenceOn && this.traffic) {
+    // (só no modo cinemático clássico; com a Frente 6 ligada a esteira
+    // entra no flightModel do NPC como velocidade induzida por ponto)
+    if (this.wakeTurbulenceOn && this.traffic && !this.npcPhysicsOn) {
       for (const p of this.traffic.planes) {
         if (p.state !== "ok") continue;
         const agl = p.pos.y - groundHeight(p.pos.x, p.pos.z);
@@ -2074,13 +2090,18 @@ export class FlightEngine {
 
   /** vento de superfície real, com cisalhamento, rajadas e curva com a altura */
   private windAt(agl: number, now: number): THREE.Vector3 {
+    return this.windVectorAt(agl, now, this.windVec);
+  }
+
+  /** Mesmo vento, escrito em `out` (NPC não muta o vetor do jogador). */
+  private windVectorAt(agl: number, now: number, out: THREE.Vector3): THREE.Vector3 {
     const w = this.wx;
     const alt = clamp(agl / 1200, 0, 1);
     const sp = w.windMs * (1 + 0.7 * alt);
     const gustAmp = clamp((w.gustMs - w.windMs) / Math.max(w.windMs, 3), 0, 0.7);
     const g = 1 + gustAmp * (0.5 * Math.sin(now * 0.0011) + 0.3 * Math.sin(now * 0.0037 + 1.3) + 0.2 * Math.sin(now * 0.0091 + 2.1));
     const dir = ((w.windDir + 20 * alt) * Math.PI) / 180;
-    return this.windVec.set(-Math.sin(dir) * sp * g, 0, Math.cos(dir) * sp * g);
+    return out.set(-Math.sin(dir) * sp * g, 0, Math.cos(dir) * sp * g);
   }
 
   // ------------------------------------------------------------ armas e contramedidas
@@ -3869,7 +3890,9 @@ export class FlightEngine {
       for (const p of this.traffic.planes) {
         if (p.state !== "ok") continue;
         const phase = p.wps[p.wpIndex].phase;
-        const { eng01, reverse01 } = phaseEngine01(phase);
+        const { eng01, reverse01 } = this.npcPhysicsOn
+          ? { eng01: p.eng, reverse01: phase === "rollout" && p.vel.length() > 20 ? 0.7 : 0 }
+          : phaseEngine01(phase);
         const prev = this.emitterPrev.get(p.id);
         if (prev && (prev.phase === "flare" || prev.phase === "final") && phase === "rollout") {
           touchdown(p.id, p.pos, clamp(p.spec.mass / 30000, 0.35, 1));
@@ -4635,7 +4658,15 @@ export class FlightEngine {
     this.weapons.update(dt, this.guide(), t, this.playerState());
     const gAgl = this.pos.y - groundHeight(this.pos.x, this.pos.z);
     const onRunway = !this.crashed && gAgl < this.spec.gearHeight + 1 && insideRunway(this.layout, this.pos.x, this.pos.z, 5) === this.layout.active;
-    this.traffic.update(dt, t, { pos: this.pos, onGround: gAgl < this.spec.gearHeight + 1, onRunway });
+    this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, {
+      observer: this.camera.position,
+      windAt: (agl, out) => { this.windVectorAt(agl, t, out); },
+      rhoAt: (posY) => airDensity(posY + this.opts.airport.elevM, this.opts.airport.elevM, this.wx).rho,
+      grip: 1 - 0.4 * clamp(this.wx.precip / 3 + this.wx.snow, 0, 1),
+      wakeSample: this.wakeTurbulenceOn && this.wakeSys
+        ? (pos, selfId) => this.wakeSys.sampleInduced(pos, selfId)
+        : null,
+    });
     this.live.update(dt, t, this.pos, this.labelsOn, this.followHex);
     this.trailGeoT -= dt;
     if (this.trailGeoT <= 0) {
@@ -4917,6 +4948,8 @@ export class FlightEngine {
       contrailRhIcePct: Math.round(this.contrailPlayer.rhIce01 * 100),
       contrailPersistent: this.contrailPlayer.persistent,
       otherAircraftSound: this.otherAircraftSoundOn,
+      npcPhysics: this.npcPhysicsOn,
+      npcPhysicsLabel: this.traffic ? this.traffic.lodLabel() : "",
       emittersActive: this.audio?.emitterStats.active ?? 0,
       emittersLabel: this.audio?.emitterStats.labels ?? "",
       impactSound: this.impactSoundOn,

@@ -1,5 +1,10 @@
 import * as THREE from "three";
-import { byId, type AircraftSpec } from "./aircraft";
+import { byId, computeMassKg, type AircraftSpec } from "./aircraft";
+import { deriveParams, stepFlight, type FlightParams, type FlightState } from "./flightModel";
+import {
+  npcPilotCommand, npcLod, separationAdjustment, NPC_GROUND_PHASES,
+  type NpcPhase, type NpcTrafficInfo,
+} from "./npcPilot";
 import { buildAircraft, makeLabel, type AircraftModel } from "./models";
 import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
@@ -38,9 +43,45 @@ export interface TrafficPlane {
   spin: number;
   dmg: Damageable;
   shedStage: number;
+  // ---- Frente 6: estado físico (mesmo flightModel do jogador) ----
+  /** corpo rígido contínuo; pos/vel/quat acima espelham este estado */
+  phys: FlightState;
+  params: FlightParams;
+  massKg: number;
+  eng: number; // spool atual 0..1
+  throttleCmd: number; // manete comandada pelo piloto (som/emissão)
+  gearPos: number;
+  flapsPos: number;
+  steerAngle: number;
+  alpha: number;
+  liftN: number;
+  contact: boolean;
+  cmdFilt: { pitch: number; roll: number; throttle: number };
+  lodAcc: number;
+  lodTier: string;
+  /** pose do passo anterior p/ interpolar o desenho no LOD médio/longe */
+  prevPos: THREE.Vector3;
+  prevQuat: THREE.Quaternion;
+  /** arremetida: perna de subida virtual a partir de onde arremeteu */
+  goAroundFrom: THREE.Vector3 | null;
+  scrapeT: number;
 }
 
-export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean }
+export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean; vel?: THREE.Vector3 }
+
+/** Ambiente físico que o engine passa ao NPC (mesmo do jogador). */
+export interface TrafficEnv {
+  /** observador p/ LOD (câmera/jogador) */
+  observer: THREE.Vector3;
+  /** vento por altitude AGL, escrito em `out` (sem mutar o do jogador) */
+  windAt: (agl: number, out: THREE.Vector3) => void;
+  /** densidade do ar na altitude do NPC */
+  rhoAt: (posY: number) => number;
+  /** aderência do piso (chuva/neve), igual à do jogador */
+  grip: number;
+  /** velocidade induzida da esteira alheia num ponto (null = sem esteira) */
+  wakeSample: ((pos: THREE.Vector3, selfId: string) => { x: number; y: number; z: number }) | null;
+}
 
 const UP = new THREE.Vector3(0, 1, 0);
 const ZAXIS = new THREE.Vector3(0, 0, 1);
@@ -57,6 +98,8 @@ export class TrafficSystem {
   private queue: { at: number; callsign: string; text: string; kind: "pilot" | "atc" }[] = [];
   private tpl: Record<string, string>;
   private labels = true;
+  /** Frente 6: NPC voa pelo flightModel (ligado) ou cinemático clássico */
+  physicsOn = true;
 
   constructor(
     scene: THREE.Scene, L: Layout, registry: DamageRegistry, fx: FX,
@@ -88,6 +131,19 @@ export class TrafficSystem {
         id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: new THREE.Quaternion(), bank: 0, prevHdg: 0,
         wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
         dmg: null as unknown as Damageable, shedStage: 0,
+        phys: {
+          pos: { x: pos.x, y: pos.y, z: pos.z }, vel: { x: vel.x, y: vel.y, z: vel.z },
+          quat: { x: 0, y: 0, z: 0, w: 1 }, omega: { x: 0, y: 0, z: 0 }, trim: -0.06,
+        },
+        params: deriveParams(spec),
+        // massa com 85% de combustível, sem consumo no circuito (limitação
+        // documentada: o NPC não reabastece nem fica leve com o tempo)
+        massKg: computeMassKg(spec, spec.propeller ? 0.5 : 0.85, { cannon: 0, bomb: 0, missileIR: 0, missileRAD: 0 }).totalKg,
+        eng: 0.18, throttleCmd: 0, gearPos: 1, flapsPos: 0.5, steerAngle: 0,
+        alpha: 0, liftN: 0, contact: GROUND.includes(wp.phase),
+        cmdFilt: { pitch: 0, roll: 0, throttle: 0 }, lodAcc: 0, lodTier: "perto",
+        prevPos: pos.clone(), prevQuat: new THREE.Quaternion(),
+        goAroundFrom: null, scrapeT: 0,
       };
       const volumes = buildAircraftVolumes(dimsForSpec(spec));
       plane.dmg = registry.add({
@@ -116,18 +172,22 @@ export class TrafficSystem {
     const taxi = ts * (L.active.wid / 2 + 110);
     const vR = spec.stallSpeed * 1.35, vC = Math.min(spec.maxSpeed * 0.5, spec.stallSpeed * 2.4), vF = spec.stallSpeed * 1.3;
     const big = spec.id === "b737", small = spec.id === "c172";
-    const pw = small ? 1300 : big ? 2900 : 2000, ph = small ? 300 : big ? 600 : 450;
-    const ext = big ? 3200 : 2200, fin = small ? 2000 : big ? 4500 : 3200;
+    // Frente 6: circuito retangular dimensionado p/ o raio de curva físico
+    // na velocidade da categoria (o diagonal antigo, a 130 m/s no 737,
+    // pedia raio de ~5 km e não fechava com inércia). O modo cinemático
+    // clássico (toggle desligado) voa o mesmo desenho, só sem física.
+    const pw = small ? 1300 : big ? 4600 : 3200, ph = small ? 200 : big ? 600 : 450;
+    const ext = big ? 4600 : 3400, fin = small ? 2000 : big ? 6500 : 5000;
     const roll = Math.min(len * 0.72, 1700);
     return [
       { pos: W(90, taxi, 0), speed: 0, phase: "hold", radius: 16, radio: [["{CS}", "{TWR}, {CS} no ponto de espera da pista {RWY}, pronto para decolagem."], ["TWR", "{CS}, vento {WIND}, pista {RWY}, autorizado alinhar e decolar."]] },
       { pos: W(130, 0, 0), speed: 8, phase: "lineup", radius: 12 },
       { pos: W(len * 0.62, 0, 0), speed: vR, phase: "takeoff", radius: 70 },
       { pos: W(len + ext * 0.6, 0, ph * 0.6), speed: vC, phase: "climb", radius: 200, radio: [["TWR", "{CS}, após a decolagem curva à esquerda, mantenha o circuito de tráfego."]] },
-      { pos: W(len + ext, pw * 0.5, ph), speed: vC, phase: "crosswind", radius: 230 },
-      { pos: W(len + ext * 0.5, pw, ph), speed: vC, phase: "downwind", radius: 250 },
+      { pos: W(len + ext, pw, ph), speed: vC, phase: "crosswind", radius: 230 },
+      { pos: W(len * 0.5, pw, ph), speed: vC, phase: "downwind", radius: 250 },
       { pos: W(-fin * 0.5, pw, ph), speed: vC * 0.9, phase: "downwind", radius: 250, radio: [["{CS}", "{TWR}, {CS} na perna do vento, trem baixado e travado, pouso completo."]] },
-      { pos: W(-fin, pw * 0.55, ph * 0.75), speed: vF * 1.2, phase: "base", radius: 230, radio: [["TWR", "{CS}, pista {RWY}, vento {WIND}, autorizado pouso."]] },
+      { pos: W(-fin, pw, ph * 0.75), speed: vF * 1.2, phase: "base", radius: 230, radio: [["TWR", "{CS}, pista {RWY}, vento {WIND}, autorizado pouso."]] },
       { pos: W(-fin, 0, Math.tan((3 * Math.PI) / 180) * fin + 15), speed: vF, phase: "final", radius: 170 },
       { pos: W(260, 0, 6), speed: vF * 0.95, phase: "flare", radius: 80 },
       { pos: W(roll, 0, 0), speed: 12, phase: "rollout", radius: 55, radio: [["TWR", "{CS}, livre a próxima à direita, chame o Solo {GND}. Bem-vindo."]] },
@@ -225,11 +285,311 @@ export class TrafficSystem {
     p.wpIndex = (p.wpIndex + 1) % p.wps.length;
     const wp = p.wps[p.wpIndex];
     if (wp.phase === "hold") p.holdTimer = 20 + Math.random() * 25;
-    if (wp.phase === "climb") p.goAround = false;
+    if (wp.phase === "climb") { p.goAround = false; p.goAroundFrom = null; }
     if (wp.radio) this.queueRadio(p, wp.radio, now);
   }
 
-  update(dt: number, now: number, player: PlayerCtx) {
+  /** Liga/desliga a física do NPC (Frente 6, A/B nas Opções). Ligar no meio
+   *  do voo sincroniza o corpo rígido da pose cinemática atual — sem
+   *  teleporte; desligar, o cinemático continua de onde o físico parou. */
+  setPhysics(on: boolean) {
+    if (this.physicsOn === on) return;
+    this.physicsOn = on;
+    if (on) for (const p of this.planes) if (p.state === "ok") this.syncPhysics(p);
+  }
+
+  private syncPhysics(p: TrafficPlane) {
+    p.phys.pos = { x: p.pos.x, y: p.pos.y, z: p.pos.z };
+    p.phys.vel = { x: p.vel.x, y: p.vel.y, z: p.vel.z };
+    p.phys.quat = { x: p.quat.x, y: p.quat.y, z: p.quat.z, w: p.quat.w };
+    p.phys.omega = { x: 0, y: 0, z: 0 };
+    p.phys.trim = -0.06;
+    p.prevPos.copy(p.pos);
+    p.prevQuat.copy(p.quat);
+    p.lodAcc = 0;
+    const phase = p.wps[p.wpIndex].phase;
+    p.eng = phase === "takeoff" || phase === "climb" ? 0.9 : phase === "final" || phase === "flare" ? 0.35 : 0.18;
+    p.gearPos = 1;
+    p.flapsPos = phase === "final" || phase === "flare" ? 1 : 0.5;
+    p.cmdFilt = { pitch: 0, roll: 0, throttle: p.eng };
+    p.contact = GROUND.includes(phase);
+  }
+
+  /** Resumo LOD p/ Opções: quantos NPC em cada cadência agora. */
+  lodLabel(): string {
+    const n = { perto: 0, medio: 0, longe: 0 } as Record<string, number>;
+    for (const p of this.planes) if (p.state === "ok") n[p.lodTier] = (n[p.lodTier] ?? 0) + 1;
+    return `${n.perto} perto · ${n.medio} médio · ${n.longe} longe`;
+  }
+
+  private startGoAround(p: TrafficPlane, now: number, lines: [string, string][]) {
+    p.goAround = true;
+    p.goAroundFrom = p.pos.clone();
+    this.queueRadio(p, lines, now);
+    p.wpIndex = p.wps.findIndex((w) => w.phase === "climb");
+  }
+
+  /** Desenho + dano visual, comum ao cinemático e ao físico. */
+  private visual(p: TrafficPlane, dt: number, now: number, dispPos: THREE.Vector3, dispQuat: THREE.Quaternion, onGroundPhase: boolean) {
+    p.model.group.position.copy(dispPos);
+    p.model.group.quaternion.copy(dispQuat);
+    const gy = groundHeight(p.pos.x, p.pos.z) + p.spec.gearHeight;
+    p.model.gear.visible = this.physicsOn
+      ? p.spec.fixedGear || p.gearPos > 0.05
+      : p.spec.fixedGear || p.pos.y - gy < 200 || onGroundPhase;
+    const speed = p.vel.length();
+    if (p.model.prop) p.model.prop.rotation.z += dt * (this.physicsOn ? 8 + p.eng * 55 : 15 + speed * 0.6);
+    if (p.model.propDisc) (p.model.propDisc.material as THREE.MeshBasicMaterial).opacity = speed > 5 ? 0.14 : 0;
+    for (const st of p.model.strobes) st.visible = !onGroundPhase && now % 1200 < 70;
+    for (const b of p.model.beacons) b.visible = now % 1000 < 120;
+    p.dmg.center.copy(p.pos);
+    p.dmg.vel = p.vel;
+    p.dmg.onHit = () => {
+      if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
+      const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
+      if (stage > p.shedStage && p.dmg.hp > 0 && p.state === "ok") {
+        p.shedStage = stage;
+        this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
+        this.fx.dropWreck({
+          obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9),
+          quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
+        });
+      }
+    };
+  }
+
+  /**
+   * Frente 6: um NPC pelo MESMO flightModel do jogador, pilotado pelo
+   * piloto automático puro (npcPilot.ts). Inércia, vento, esteira, trem,
+   * dano e som emergem das mesmas contas — nada aqui impõe velocidade.
+   * LOD por distância ao observador muda só a cadência (perto: todo quadro
+   * a 240 Hz; médio: 20 Hz/120 Hz; longe: 8 Hz/60 Hz, solo ≥120 Hz) e o
+   * desenho interpola entre passos reais, sem teleporte ao aproximar.
+   */
+  private updatePhysical(p: TrafficPlane, dt: number, now: number, player: PlayerCtx, env: TrafficEnv) {
+    const wp = p.wps[p.wpIndex];
+    const phase = wp.phase as NpcPhase;
+    const groundPhase = NPC_GROUND_PHASES.includes(phase);
+    const gy = groundHeight(p.pos.x, p.pos.z);
+    const agl = p.pos.y - gy;
+    const gs = Math.hypot(p.vel.x, p.vel.z);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(p.quat);
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
+    const heading = Math.atan2(fwd.x, -fwd.z);
+    const relThr = p.pos.clone().sub(this.L.thr);
+    const along = relThr.dot(this.L.dir);
+    const lateral = relThr.dot(this.L.right);
+    const distWp = Math.hypot(wp.pos.x - p.pos.x, wp.pos.z - p.pos.z);
+    const prevWp = p.wps[(p.wpIndex + p.wps.length - 1) % p.wps.length];
+    const prevPos = phase === "climb" && p.goAroundFrom ? p.goAroundFrom : prevWp.pos;
+    const abeam = (wp.pos.x - p.pos.x) * (wp.pos.x - prevPos.x) + (wp.pos.z - p.pos.z) * (wp.pos.z - prevPos.z) < 0;
+
+    // ---- torre/separação: arremetida (pista ocupada, tráfego, instável)
+    const others: NpcTrafficInfo[] = this.planes
+      .filter((o) => o !== p && o.state === "ok")
+      .map((o) => ({
+        pos: { x: o.pos.x, y: o.pos.y, z: o.pos.z },
+        vel: { x: o.vel.x, y: o.vel.y, z: o.vel.z },
+        phase: o.wps[o.wpIndex].phase as NpcPhase,
+        onGround: o.contact,
+      }));
+    const sep = separationAdjustment(
+      { pos: { x: p.pos.x, y: p.pos.y, z: p.pos.z }, vel: { x: p.vel.x, y: p.vel.y, z: p.vel.z }, phase, onGround: p.contact, heading },
+      others,
+      { pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z }, vel: player.vel ? { x: player.vel.x, y: player.vel.y, z: player.vel.z } : { x: 0, y: 0, z: 0 }, onGround: player.onGround },
+    );
+    if (phase === "final" && !p.goAround) {
+      if (p.pos.distanceTo(this.L.thr) < 2400 && this.runwayBusy(p, player)) {
+        this.startGoAround(p, now, [["TWR", "{CS}, ARREMETA! Pista ocupada. Suba e mantenha o circuito."], ["{CS}", "Arremetendo, {CS}."]]);
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+      if (sep.goAround) {
+        this.startGoAround(p, now, [["TWR", "{CS}, ARREMETA! Tráfego à frente na final."], ["{CS}", "Arremetendo, {CS}."]]);
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+      const runwayHdg = Math.atan2(this.L.dir.x, -this.L.dir.z);
+      let hErr = heading - runwayHdg;
+      while (hErr > Math.PI) hErr -= Math.PI * 2;
+      while (hErr < -Math.PI) hErr += Math.PI * 2;
+      if (along > -2500 && (Math.abs(lateral) > 320 || Math.abs(hErr) > 0.7)) {
+        this.startGoAround(p, now, [["{CS}", "{TWR}, {CS} arremetendo, aproximação instável."], ["TWR", "{CS}, suba e mantenha o circuito."]]);
+        this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+        return;
+      }
+    }
+
+    // ---- avanço de perna (mesma regra validada no teste puro)
+    let advance = false;
+    if (phase === "hold") {
+      p.holdTimer -= dt;
+      if (p.holdTimer <= 0) {
+        if (this.runwayBusy(p, player) || sep.holdShort) p.holdTimer = 4;
+        else advance = true;
+      }
+    } else if (phase === "lineup") {
+      const runwayHdg = Math.atan2(this.L.dir.x, -this.L.dir.z);
+      let hErr = Math.abs(heading - runwayHdg);
+      if (hErr > Math.PI) hErr = Math.PI * 2 - hErr;
+      advance = Math.abs(lateral) < 18 && hErr < 0.55 && along > 50;
+    } else if (phase === "takeoff") advance = agl > p.spec.gearHeight + 6 || (abeam && distWp < 500);
+    else if (phase === "flare") advance = p.contact && gs > 10;
+    else if (phase === "rollout") advance = gs < 15 && (distWp < wp.radius * 1.8 || abeam);
+    else if (phase === "final") advance = along > -900 && agl < 140;
+    else if (phase === "base") {
+      const turnR = (gs * gs) / (9.81 * Math.tan(0.44));
+      advance = Math.abs(lateral) < turnR * 1.15 || abeam;
+    } else if (phase === "climb" || phase === "crosswind" || phase === "downwind") {
+      advance = distWp < wp.radius || abeam;
+    } else advance = distWp < wp.radius * 1.15;
+    if (advance) {
+      this.advance(p, now);
+      this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+      return;
+    }
+
+    // ---- LOD: cadência do piloto/física por distância ao observador
+    const lod = npcLod(p.pos.distanceTo(env.observer), p.contact || groundPhase);
+    p.lodTier = lod.tier;
+    p.lodAcc += dt;
+    if (lod.periodS > 0 && p.lodAcc < lod.periodS) {
+      const a = Math.min(1, p.lodAcc / lod.periodS);
+      const dispPos = p.prevPos.clone().lerp(p.pos, a);
+      const dispQuat = p.prevQuat.clone().slerp(p.quat, a);
+      this.visual(p, dt, now, dispPos, dispQuat, groundPhase);
+      return;
+    }
+    const stepDt = lod.periodS === 0 ? dt : Math.min(p.lodAcc, 0.25);
+    p.lodAcc = 0;
+    p.prevPos.copy(p.pos);
+    p.prevQuat.copy(p.quat);
+
+    // ---- piloto automático: estado físico + perna → comandos
+    const nextWp = p.wps[(p.wpIndex + 1) % p.wps.length];
+    const wpTarget = wp.pos.clone();
+    if (groundPhase) wpTarget.y = groundHeight(wpTarget.x, wpTarget.z) + p.spec.gearHeight;
+    else if (!["final", "flare", "climb"].includes(phase)) wpTarget.y = Math.max(wpTarget.y, groundHeight(wpTarget.x, wpTarget.z) + 150);
+    const aheadPos = p.pos.clone().addScaledVector(fwd, 800);
+    const cmd = npcPilotCommand(
+      {
+        pos: { x: p.pos.x, y: p.pos.y, z: p.pos.z },
+        vel: { x: p.vel.x, y: p.vel.y, z: p.vel.z },
+        heading,
+        bank: Math.atan2(-right.y, Math.hypot(right.x, right.z)),
+        pitchAtt: Math.asin(Math.max(-1, Math.min(1, fwd.y))),
+        omega: { x: p.phys.omega.x, y: p.phys.omega.y, z: p.phys.omega.z },
+        agl, contact: p.contact, alpha: p.alpha,
+      },
+      p.spec, p.massKg, env.rhoAt(p.pos.y),
+      {
+        phase,
+        wp: { x: wpTarget.x, y: wpTarget.y, z: wpTarget.z },
+        wpSpeed: wp.speed,
+        nextWp: { x: nextWp.pos.x, y: nextWp.pos.y, z: nextWp.pos.z },
+        nextPhase: nextWp.phase as NpcPhase,
+        prevWp: { x: prevPos.x, y: prevPos.y, z: prevPos.z },
+        runwayThr: { x: this.L.thr.x, y: this.L.thr.y, z: this.L.thr.z },
+        runwayDir: { x: this.L.dir.x, y: 0, z: this.L.dir.z },
+        groundY: gy,
+        groundAheadY: groundHeight(aheadPos.x, aheadPos.z),
+        speedOffset: sep.speedOffset, altOffset: sep.altOffset,
+        headingOffset: sep.headingOffset, holdShort: sep.holdShort,
+      },
+    );
+
+    // atuadores com taxa limitada (piloto/servo não teleporta comando)
+    const pitchLim = p.spec.propeller ? 0.35 : 0.8;
+    p.cmdFilt.pitch += Math.max(-pitchLim * stepDt, Math.min(pitchLim * stepDt, cmd.pitch - p.cmdFilt.pitch));
+    p.cmdFilt.roll += Math.max(-1.2 * stepDt, Math.min(1.2 * stepDt, cmd.roll - p.cmdFilt.roll));
+    p.cmdFilt.throttle += Math.max(-0.6 * stepDt, Math.min(1.5 * stepDt, cmd.throttle - p.cmdFilt.throttle));
+    p.throttleCmd = p.cmdFilt.throttle;
+
+    // spool + transições iguais às do jogador
+    const spool = p.spec.propeller ? 2.4 : p.spec.id === "b737" ? (p.cmdFilt.throttle > p.eng ? 0.35 : 0.65) : p.cmdFilt.throttle > p.eng ? 0.85 : 1.4;
+    p.eng += Math.sign(p.cmdFilt.throttle - p.eng) * Math.min(Math.abs(p.cmdFilt.throttle - p.eng), spool * stepDt);
+    p.gearPos += Math.sign((cmd.gearDown ? 1 : 0) - p.gearPos) * Math.min(Math.abs((cmd.gearDown ? 1 : 0) - p.gearPos), stepDt / 3.2);
+    if (p.spec.fixedGear) p.gearPos = 1;
+    p.flapsPos += Math.sign(cmd.flaps - p.flapsPos) * Math.min(Math.abs(cmd.flaps - p.flapsPos), stepDt / 2.4);
+    const steerAuth = Math.max(0.16, Math.min(1, 1.7 / (1 + gs / 7)));
+    const steerTgt = gs > 0.35 ? cmd.steer * steerAuth : cmd.steer;
+    p.steerAngle += Math.max(-2.4 * stepDt, Math.min(2.4 * stepDt, steerTgt - p.steerAngle));
+
+    // ambiente igual ao do jogador: vento por altitude, densidade, grip,
+    // esteira amostrada nos pontos aerodinâmicos (perto/médio)
+    const wind = new THREE.Vector3();
+    env.windAt(Math.max(0, agl), wind);
+    const airspeed = Math.hypot(p.vel.x - wind.x, p.vel.y, p.vel.z - wind.z);
+    const hpFrac = Math.max(0, Math.min(1, p.dmg.hp / Math.max(1, p.dmg.maxHp)));
+    let thrustN = p.spec.thrust * (0.02 + (0.98 * Math.min(p.eng, 0.9)) / 0.9);
+    if (p.spec.propeller) thrustN *= Math.max(0.22, 1 - airspeed / (1.35 * p.spec.maxSpeed));
+    thrustN *= hpFrac < 0.5 ? 0.55 + hpFrac * 0.9 : 1; // motor danificado empurra menos
+    let inducedVel: { wingL: { x: number; y: number; z: number }; wingR: { x: number; y: number; z: number }; tail: { x: number; y: number; z: number }; fin: { x: number; y: number; z: number } } | undefined;
+    if (lod.sampleWake && env.wakeSample && !p.contact) {
+      const off = p.spec.span * 0.3;
+      const tailPos = p.pos.clone().addScaledVector(fwd, -p.spec.length * 0.42);
+      inducedVel = {
+        wingL: env.wakeSample(p.pos.clone().addScaledVector(right, -off), p.id),
+        wingR: env.wakeSample(p.pos.clone().addScaledVector(right, off), p.id),
+        tail: env.wakeSample(tailPos, p.id),
+        fin: env.wakeSample(tailPos.clone().add(new THREE.Vector3(0, p.spec.span * 0.12, 0)), p.id),
+      };
+    }
+    const ev = stepFlight(p.phys, p.spec, p.params, p.massKg, {
+      pitch: p.cmdFilt.pitch, roll: p.cmdFilt.roll, yaw: cmd.yaw, thrustN,
+      flaps: p.flapsPos, spoiler: cmd.spoiler, gearPos: p.gearPos,
+      allAttitudeContact: true,
+      brake: false, brakeForce: cmd.brakeForce, steer: p.steerAngle, grip: env.grip,
+      offroad: false,
+      controlEff: hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
+      arcade: false,
+      dmg: {
+        liftL: 1 - 0.06 * p.shedStage, liftR: 1,
+        elevEff: 1 - 0.15 * p.shedStage, rudEff: 1 - 0.15 * p.shedStage,
+        flapL: 1, flapR: 1,
+      },
+    }, {
+      rho: env.rhoAt(p.pos.y),
+      wind: { x: wind.x, y: wind.y, z: wind.z },
+      groundHeight: (x, z) => groundHeight(x, z),
+      inducedVel,
+      gearDrag: p.spec.fixedGear ? 0 : 0.02 * p.gearPos,
+      flapDrag: p.flapsPos * 0.018,
+      damageDrag: (hpFrac < 0.5 ? 0.012 : 0) + p.shedStage * 0.006,
+      substepHz: lod.substepHz,
+    }, stepDt);
+
+    p.pos.set(p.phys.pos.x, p.phys.pos.y, p.phys.pos.z);
+    p.vel.set(p.phys.vel.x, p.phys.vel.y, p.phys.vel.z);
+    p.quat.set(p.phys.quat.x, p.phys.quat.y, p.phys.quat.z, p.phys.quat.w);
+    p.bank = Math.atan2(-right.y, Math.hypot(right.x, right.z));
+    p.alpha = ev.alpha;
+    p.liftN = ev.liftN;
+    p.contact = ev.contact;
+
+    // toque duro / raspagem: dano físico igual ao jogador
+    if (ev.touchdown && ev.touchdown.vy < -6) {
+      p.dmg.hp -= (-ev.touchdown.vy - 6) * p.dmg.maxHp * 0.04;
+      this.fx.puff(p.pos, [0.2, 0.18, 0.16], 0.8, 4, 12, 3);
+      if (ev.touchdown.vy < -13 || (ev.touchdown.kind === "top" && ev.touchdown.speed > 25)) {
+        p.dmg.hp = 0;
+        p.dmg.alive = false;
+        this.shotDown(p);
+        return;
+      }
+      this.queueRadio(p, [["{CS}", "{TWR}, {CS} no solo, toque firme. Solicito inspeção no pátio."]], now);
+    }
+    if (ev.scrapeSpeed > 8) {
+      p.scrapeT += stepDt;
+      p.dmg.hp -= stepDt * p.dmg.maxHp * 0.02;
+      if (p.scrapeT > 0.4) { p.scrapeT = 0; this.fx.puff(p.pos, [0.25, 0.2, 0.15], 0.6, 3, 8, 2); }
+      if (p.dmg.hp <= 0) { p.dmg.alive = false; this.shotDown(p); return; }
+    }
+
+    this.visual(p, dt, now, p.pos, p.quat, groundPhase);
+  }
+
+  update(dt: number, now: number, player: PlayerCtx, env?: TrafficEnv) {
     for (let i = this.queue.length - 1; i >= 0; i--) {
       if (now >= this.queue[i].at) {
         const r = this.queue.splice(i, 1)[0];
@@ -252,10 +612,14 @@ export class TrafficSystem {
           p.dmg.hp = p.dmg.maxHp;
           p.shedStage = 0;
           p.bank = 0;
+          p.goAround = false;
+          p.goAroundFrom = null;
+          this.syncPhysics(p);
         }
         continue;
       }
       if (p.state === "falling") continue; // queda/rastro/impacto a cargo do FX (dropWreck)
+      if (this.physicsOn && env) { this.updatePhysical(p, dt, now, player, env); continue; }
 
       const wp = p.wps[p.wpIndex];
       const onGroundPhase = GROUND.includes(wp.phase);
@@ -300,29 +664,7 @@ export class TrafficSystem {
       }
       if (onGroundPhase && wp.phase !== "takeoff") p.pos.y = gy;
       this.orient(p, dt);
-      p.model.group.position.copy(p.pos);
-      p.model.group.quaternion.copy(p.quat);
-      p.model.gear.visible = p.spec.fixedGear || p.pos.y - gy < 200 || onGroundPhase;
-      const speed = p.vel.length();
-      if (p.model.prop) p.model.prop.rotation.z += dt * (15 + speed * 0.6);
-      if (p.model.propDisc) (p.model.propDisc.material as THREE.MeshBasicMaterial).opacity = speed > 5 ? 0.14 : 0;
-      for (const s of p.model.strobes) s.visible = !onGroundPhase && now % 1200 < 70;
-      for (const b of p.model.beacons) b.visible = now % 1000 < 120;
-      p.dmg.center.copy(p.pos);
-      p.dmg.vel = p.vel;
-      p.dmg.onHit = () => {
-        if (p.dmg.hp < p.dmg.maxHp * 0.5) this.fx.puff(p.pos, [0.15, 0.14, 0.13], 0.7, 3, 10, 2.5);
-        // acerto de arma arranca peça do NPC (fragmento caindo, sem fogo)
-        const stage = p.dmg.hp < p.dmg.maxHp * 0.3 ? 2 : p.dmg.hp < p.dmg.maxHp * 0.6 ? 1 : 0;
-        if (stage > p.shedStage && p.dmg.hp > 0 && p.state === "ok") {
-          p.shedStage = stage;
-          this.fx.breakBurst(p.pos.clone(), p.spec.span, p.vel);
-          this.fx.dropWreck({
-            obj: null, pos: p.pos.clone(), vel: p.vel.clone().multiplyScalar(0.9),
-            quat: p.quat.clone(), span: p.spec.span * 0.24, quiet: true,
-          });
-        }
-      };
+      this.visual(p, dt, now, p.pos, p.quat, onGroundPhase);
     }
   }
 
