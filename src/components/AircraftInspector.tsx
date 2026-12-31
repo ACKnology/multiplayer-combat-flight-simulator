@@ -23,7 +23,7 @@ import {
 } from "@/lib/aircraft/glbImport";
 import {
   X, Play, Square, RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Crosshair, Boxes, Wrench,
-  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen, RotateCw, GripVertical,
+  Upload, Download, Trash2, Eye, EyeOff, Camera, Lightbulb, Grid3x3, SunMedium, Film, Gauge, FolderOpen, RotateCw, GripVertical, Undo2, Redo2,
 } from "lucide-react";
 import {
   ArticulationEngine, suggestArticulations, loadLabSession, saveLabSession, toArticulationState,
@@ -469,8 +469,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [isoRestName, setIsoRestName] = useState("");
   /** nome digitado p/ renomear o nó selecionado (qualquer nó desta janela) */
   const [renameSelName, setRenameSelName] = useState("");
-  /** renomear direto na hierarquia (duplo clique): caixinha inline ✓/X */
-  const [inlineRename, setInlineRename] = useState<{ uuid: string; value: string } | null>(null);
+  /** renomear direto na hierarquia: caixinha inline já preenchida com o
+   *  nome atual, cursor no fim (sem selecionar tudo); clicar fora salva
+   *  se mudou e não faz nada se não mudou; Enter confirma, Esc cancela.
+   *  Sem botões ✓/X (Chris). */
+  const [inlineRename, setInlineRename] = useState<{ uuid: string; value: string; original: string } | null>(null);
+  const inlineRenameRef = useRef<{ uuid: string; value: string; original: string } | null>(null);
   const [isoSearch, setIsoSearch] = useState("");
   /** meshes marcados p/ separar juntos num mesmo nó novo */
   const [isoChecked, setIsoChecked] = useState<Set<string>>(new Set());
@@ -3224,6 +3228,38 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     bumpIso();
   };
 
+  /**
+   * Desfazer/refazer globais (setinhas estilo Word no topo + Ctrl+Z /
+   * Ctrl+Y / Ctrl+Shift+Z): primeiro as operações pendentes da vista
+   * isolada; sem pendente, anda no HISTÓRICO persistente (banco/local)
+   * — desfaz inclusive renomear já salvo por acidente. Restaurar cria
+   * nova entrada, o histórico nunca é apagado.
+   */
+  const undoTop = () => {
+    if (isoRef.current?.ops.length) { undoIso(); return; }
+    const t = histEntries[histPointer + 1];
+    if (t && !histBusy) void restoreHistoryEntry(t, histPointer + 2);
+  };
+  const redoTop = () => {
+    if (isoRef.current?.redoStack.length) { redoIso(); return; }
+    const t = histEntries[histPointer - 1];
+    if (t && !histBusy) void restoreHistoryEntry(t, histPointer);
+  };
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+      const target = ev.target as HTMLElement | null;
+      // dentro de campo de texto, Ctrl+Z é o desfazer do próprio texto
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+      const k = ev.key.toLowerCase();
+      if (k === "z" && !ev.shiftKey) { ev.preventDefault(); undoTop(); }
+      else if (k === "y" || (k === "z" && ev.shiftKey)) { ev.preventDefault(); redoTop(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [histEntries, histPointer, histBusy]);
+
   /** Reagrupar uma separação salva (pendente até salvar; cancelar restaura). */
   const stageRegroup = (def: SeparationDef) => {
     const e = engineRef.current;
@@ -3373,18 +3409,22 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   /** Clicar de novo no nome já selecionado (igual renomear arquivo no Windows): abre a caixinha inline ali mesmo. */
   const startInlineRename = (uuid: string, name: string) => {
     if (!name || name.startsWith("__")) return;
-    setInlineRename({ uuid, value: name });
+    const editing = { uuid, value: name, original: name };
+    inlineRenameRef.current = editing;
+    setInlineRename(editing);
   };
 
-  /** ✓ da caixinha inline: renomeia E SALVA na hora (sessão + histórico no banco). */
+  /** Clicar fora / Enter: se mudou, renomeia E SALVA na hora (sessão +
+   *  histórico no banco); se não mudou, não faz nada. Esc cancela. */
   const confirmInlineRename = () => {
     const e = engineRef.current;
-    const editing = inlineRename;
+    const editing = inlineRenameRef.current;
+    inlineRenameRef.current = null;
     setInlineRename(null);
     if (!e?.model || !editing) return;
     const obj = e.scene.getObjectByProperty("uuid", editing.uuid);
     const clean = editing.value.trim();
-    if (!obj || !clean || clean === obj.name) return;
+    if (!obj || !clean || clean === editing.original || clean === obj.name) return;
     const oldName = obj.name;
     const hadIso = Boolean(isoRef.current);
     if (!hadIso) {
@@ -3407,36 +3447,41 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     }
   };
 
-  /** Caixinha inline de renomear: texto + ✓ verde (salva) + X (cancela). */
+  /** Caixinha inline de renomear: já preenchida, cursor no fim, sem
+   *  selecionar tudo e sem botões — clicar fora salva se mudou. */
   const renderInlineRename = (uuid: string) => (
     <span className="flex min-w-0 flex-1 items-center gap-1" onClick={(ev) => ev.stopPropagation()} onDoubleClick={(ev) => ev.stopPropagation()}>
       <input
         autoFocus
         value={inlineRename?.value ?? ""}
-        onChange={(ev) => setInlineRename({ uuid, value: ev.target.value })}
-        onFocus={(ev) => ev.target.select()}
+        onChange={(ev) => {
+          const next = { uuid, value: ev.target.value, original: inlineRename?.original ?? ev.target.value };
+          inlineRenameRef.current = next;
+          setInlineRename(next);
+        }}
+        onFocus={(ev) => {
+          // cursor no FIM do nome atual, sem selecionar tudo: digitar
+          // acrescenta/edita, não apaga o nome inteiro (Chris)
+          const el = ev.currentTarget;
+          requestAnimationFrame(() => {
+            const end = el.value.length;
+            try { el.setSelectionRange(end, end); } catch { /* noop */ }
+          });
+        }}
+        onBlur={() => confirmInlineRename()}
         onKeyDown={(ev) => {
           if (ev.key === "Enter") { ev.preventDefault(); confirmInlineRename(); }
-          else if (ev.key === "Escape") { ev.preventDefault(); setInlineRename(null); }
+          else if (ev.key === "Escape") {
+            ev.preventDefault();
+            inlineRenameRef.current = null;
+            setInlineRename(null);
+          }
         }}
         className="min-w-0 flex-1 rounded border border-emerald-500/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-emerald-400"
-        aria-label="Novo nome do nó"
+        aria-label="Editar nome do nó"
+        title="Edite o nome: clicar fora ou Enter salva (se mudou); Esc cancela sem alterar"
         data-testid="hierarchy-rename-input"
       />
-      <button
-        onClick={confirmInlineRename}
-        className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] font-black leading-none text-white hover:bg-emerald-500"
-        title="Salvar o nome novo (grava no histórico/banco; Enter também confirma)"
-        aria-label="Salvar nome novo"
-        data-testid="hierarchy-rename-confirm"
-      >✓</button>
-      <button
-        onClick={() => setInlineRename(null)}
-        className="shrink-0 rounded border border-slate-600 px-1.5 py-0.5 text-[11px] font-black leading-none text-slate-300 hover:border-red-400 hover:text-red-300"
-        title="Cancelar sem alterar (Esc também cancela)"
-        aria-label="Cancelar renomear"
-        data-testid="hierarchy-rename-cancel"
-      >✕</button>
     </span>
   );
 
@@ -3559,6 +3604,33 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               {fmt(stats.triangles)} tri · {fmt(stats.vertices)} verts · {stats.materials} mat.
             </span>
           )}
+          {/* setinhas estilo Word: trás = desfazer, frente = refazer */}
+          <span className="ml-1 flex shrink-0 items-center gap-1">
+            <button
+              onClick={undoTop}
+              disabled={histBusy || (!isoOps.length && histPointer + 1 >= histEntries.length)}
+              className="flex items-center gap-1 rounded border border-slate-600 px-2 py-1 text-[9px] font-black tracking-wider text-slate-200 transition enabled:hover:border-amber-400 enabled:hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-35"
+              title={isoOps.length
+                ? "Desfazer a última operação pendente (Ctrl+Z)"
+                : histEntries[histPointer + 1]
+                  ? `Desfazer: voltar ao ponto anterior do histórico — ${histEntries[histPointer + 1].description} (Ctrl+Z)`
+                  : "Nada para desfazer (Ctrl+Z)"}
+              aria-label="Desfazer"
+              data-testid="inspector-undo"
+            ><Undo2 size={13} /> DESFAZER</button>
+            <button
+              onClick={redoTop}
+              disabled={histBusy || (!isoRedo.length && histPointer <= 0)}
+              className="flex items-center gap-1 rounded border border-slate-600 px-2 py-1 text-[9px] font-black tracking-wider text-slate-200 transition enabled:hover:border-amber-400 enabled:hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-35"
+              title={isoRedo.length
+                ? "Refazer a operação desfeita (Ctrl+Y ou Ctrl+Shift+Z)"
+                : histPointer > 0 && histEntries[histPointer - 1]
+                  ? `Refazer: avançar de novo no histórico — ${histEntries[histPointer - 1].description} (Ctrl+Y)`
+                  : "Nada para refazer (Ctrl+Y ou Ctrl+Shift+Z)"}
+              aria-label="Refazer"
+              data-testid="inspector-redo"
+            ><Redo2 size={13} /> REFAZER</button>
+          </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <button
@@ -4401,7 +4473,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
                 <div className="rounded border border-slate-800 bg-slate-900/40 p-1">
                   {tree.length ? tree.map((n) => renderTree(n)) : <div className="p-2 text-[9px] text-slate-500">Nada carregado.</div>}
-                  {tree.length > 0 && <div className="px-1 pb-0.5 pt-1 text-[8px] text-slate-500">Renomear: selecione o nó e clique de novo no nome (igual arquivo no Windows) — ✓ verde salva no histórico, X cancela.</div>}
+                  {tree.length > 0 && <div className="px-1 pb-0.5 pt-1 text-[8px] text-slate-500">Renomear: selecione o nó e clique de novo no nome (igual arquivo no Windows) — a caixinha abre preenchida, cursor no fim; clicar fora ou Enter salva se mudou, Esc cancela. Ctrl+Z desfaz.</div>}
                 </div>
                 <div className="mt-3 text-[10px] font-bold tracking-widest text-slate-400">GEOMETRIA</div>
                 <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 rounded border border-slate-800 bg-slate-900/40 p-2 font-mono text-[9px] text-slate-300">
