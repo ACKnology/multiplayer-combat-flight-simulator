@@ -1,7 +1,7 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
-import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2 } from "lucide-react";
+import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2, Info } from "lucide-react";
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import type { OceanMode } from "@/sim/ocean";
 
@@ -209,12 +209,18 @@ interface Props {
   onScale: (n: number) => void;
 }
 
+/** descrições das opções ligadas/desligadas pelo ícone (i) no título
+    (Chris, 31/12/2026): desligado, o texto some da lista e o detalhe
+    aparece só no tooltip ao passar o mouse sobre o item */
+const ShowHintsContext = createContext(true);
+
 function Toggle({ on, onClick, label, hint }: { on: boolean; onClick: () => void; label: string; hint?: string }) {
+  const showHints = useContext(ShowHintsContext);
   return (
-    <button onClick={onClick} className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-left transition hover:border-slate-500">
+    <button onClick={onClick} title={!showHints && hint ? hint : undefined} className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-left transition hover:border-slate-500">
       <span className="min-w-0">
         <span className="block text-[11px] font-bold tracking-wide text-slate-200">{label}</span>
-        {hint && <span className="block text-[9px] leading-3 text-slate-500">{hint}</span>}
+        {showHints && hint && <span className="block text-[9px] leading-3 text-slate-500">{hint}</span>}
       </span>
       <span className={`relative h-5 w-9 shrink-0 rounded-full transition ${on ? "bg-emerald-500" : "bg-slate-700"}`}>
         <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${on ? "left-[18px]" : "left-0.5"}`} />
@@ -246,6 +252,17 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       return { w: 660, h: 0 };
     }
   });
+  /** descrições visíveis (ícone i no título); preferência gravada */
+  const [showHints, setShowHints] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    try { return localStorage.getItem("sbvs-options-show-hints") !== "0"; } catch { return true; }
+  });
+  const toggleHints = () => {
+    setShowHints((v) => {
+      try { localStorage.setItem("sbvs-options-show-hints", v ? "0" : "1"); } catch { /* storage bloqueado */ }
+      return !v;
+    });
+  };
   const resizeDrag = useRef<{ sx: number; sy: number; w: number; h: number; sign: number } | null>(null);
   useEffect(() => {
     if (!open || !snap) return;
@@ -267,6 +284,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       onOpenDrawer={() => setRolled(false)}
     >
       {(api) => (
+      <ShowHintsContext.Provider value={showHints}>
       <>
       <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
         <span className="flex items-center gap-1.5 font-display text-[11px] font-bold tracking-[0.2em] text-amber-300">
@@ -277,6 +295,11 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           <Settings size={14} /> OPÇÕES
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-0.5">
+          <button onClick={toggleHints} aria-pressed={showHints}
+            title={showHints ? "Descrições ligadas — clique p/ esconder (detalhe fica no tooltip de cada item)" : "Descrições desligadas — detalhe no tooltip de cada item; clique p/ mostrar"}
+            className={`rounded p-1 transition hover:bg-slate-800 ${showHints ? "text-sky-300 hover:text-sky-200" : "text-slate-600 hover:text-slate-300"}`}>
+            <Info size={14} />
+          </button>
           <button onClick={api.toggleDock} title={api.docked ? "Destacar da lateral e flutuar" : "Encaixar como gavetinha na lateral"}
             className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100">
             {api.docked ? <PictureInPicture2 size={14} /> : <PanelLeft size={14} />}
@@ -335,37 +358,37 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         </div>
 
         {/* brilho das luzes das aeronaves */}
-        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+        <div title={!showHints ? "Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual." : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Lightbulb size={11} /> BRILHO DAS LUZES DAS AERONAVES</span>
             <span className="font-mono text-[10px] text-amber-300">{Math.round((options.lightBrightness ?? 1) * 100)}%</span>
           </div>
           <input type="range" min={0.1} max={2} step={0.05} value={options.lightBrightness ?? 1} onChange={(e) => set({ lightBrightness: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Brilho das luzes das aeronaves" />
-          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual.</p>
+          {showHints && <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Navegação, beacon, strobe e pouso/táxi — sua aeronave (procedural ou GLB) e as outras (NPCs). 100% é o brilho forte atual.</p>}
         </div>
 
         {/* tempo de flyby */}
-        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+        <div title={!showHints ? "A câmera fica à frente a velocidade × esse tempo: vê a aeronave vir por esse tempo e espera ir pelo mesmo tempo antes de reposicionar." : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
             <span className="text-[10px] font-bold tracking-widest text-slate-400">TEMPO DE FLYBY (CÂMERA DE PASSAGEM)</span>
             <span className="font-mono text-[10px] text-amber-300">{(options.flybySeconds ?? 3).toFixed(1)} s</span>
           </div>
           <input type="range" min={2} max={10} step={0.5} value={options.flybySeconds ?? 3} onChange={(e) => set({ flybySeconds: Number(e.target.value) })} className="w-full accent-amber-400" aria-label="Tempo de flyby em segundos" />
-          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">A câmera fica à frente a velocidade × esse tempo: vê a aeronave vir por esse tempo e espera ir pelo mesmo tempo antes de reposicionar.</p>
+          {showHints && <p className="mt-1 text-[9px] leading-3.5 text-slate-500">A câmera fica à frente a velocidade × esse tempo: vê a aeronave vir por esse tempo e espera ir pelo mesmo tempo antes de reposicionar.</p>}
         </div>
 
         {/* nível do oceano */}
-        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+        <div title={!showHints ? "Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar." : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> NÍVEL DO OCEANO</span>
             <span className="font-mono text-[10px] text-amber-300">{options.oceanOffset.toFixed(1)} m</span>
           </div>
           <input type="range" min={-100} max={100} step={0.1} value={options.oceanOffset} onChange={(e) => set({ oceanOffset: Number(e.target.value) })} className="w-full accent-sky-400" aria-label="Nível do oceano" />
-          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>
+          {showHints && <p className="mt-1 text-[9px] leading-3.5 text-slate-500">Altura do plano do mar em relação ao nível zero. Diminua se parecer alagado; aumente se a água voltar a piscar.</p>}
         </div>
 
         {/* oceano A/B: realista / fosco / espelho / sem plano */}
-        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+        <div title={!showHints ? "REALISTA: mar fosco, cor pela costa, espuma na praia, glint espalhado. FOSCO: plano uniforme. ESPELHO: placa polida clássica. SATÉLITE: sem plano, água da textura. Compare o FPS na mesma cena." : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> OCEANO (A/B)</span>
             <span className="font-mono text-[10px] text-amber-300">{snap ? `${snap.fps} FPS` : ""}</span>
@@ -383,7 +406,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
               </button>
             ))}
           </div>
-          <p className="mt-1 text-[9px] leading-3.5 text-slate-500">
+          {showHints && <p className="mt-1 text-[9px] leading-3.5 text-slate-500">
             {(options.oceanMode ?? "realista") === "realista"
               ? "Novo padrão: mar fosco visto de aeronave — sem reflexo de céu olhando p/ baixo (só de raspão, perto do horizonte), cor/alfa pela distância da costa (raso claro mostrando a areia, fundo escuro), espuma fina na linha da praia e brilho do Sol espalhado pelas ondulações. Troque p/ FOSCO/ESPELHO/SATÉLITE sem mover a câmera e compare o FPS acima na mesma cena."
               : (options.oceanMode ?? "realista") === "fosco"
@@ -391,7 +414,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
                 : (options.oceanMode ?? "realista") === "espelho"
                   ? "Clássico pré-etapa 8 (roughness 0,07): a placa polida que refletia o céu — referência do problema. Compare com REALISTA na mesma cena."
                   : "Sem plano do mar: a água é a própria textura de satélite dos tiles, com a cor real do lugar (o horizonte distante continua fechando o fundo). Deve ser o modo mais leve — confira o FPS."}
-          </p>
+          </p>}
         </div>
 
         <Toggle on={options.shapePhysics ?? true} onClick={() => set({ shapePhysics: !(options.shapePhysics ?? true) })}
@@ -483,19 +506,19 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
                 <Smartphone size={12} /> ACELERÔMETRO
               </button>
             </div>
-            <p className="text-[9px] leading-3.5 text-slate-500">
+            {showHints && <p className="text-[9px] leading-3.5 text-slate-500">
               {options.controlMode === "tilt"
                 ? "Inclinação do aparelho controla a aeronave (iOS pede permissão ao ativar)."
                 : "Manche tridimensional no canto inferior: arraste para comandar arfagem e rolagem."}
-            </p>
+            </p>}
           </>
         )}
 
-        <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2 text-[9px] leading-4 text-slate-500">
+        {showHints && <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-2 text-[9px] leading-4 text-slate-500">
           <span className="flex items-center gap-1 font-bold text-slate-400"><Sparkles size={10} /> Dica</span>
           O manche virtual envia exatamente os mesmos comandos do teclado (setas ↑↓←→), sem interferir na câmera.
           No desktop, tudo continua funcionando pelas teclas.
-        </div>
+        </div>}
       </div>
       </RollUp>
       {/* alça de redimensionar: arrastar o canto ajusta largura/altura */}
@@ -540,6 +563,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         </div>
       )}
       </>
+      </ShowHintsContext.Provider>
       )}
     </DrawerPanel>
   );
