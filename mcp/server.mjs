@@ -1,13 +1,19 @@
 #!/usr/bin/env node
 // MCP do simulador de voo — sem dependências (Node >= 18).
-// Transporte MCP: stdio (JSON-RPC). Ponte com o navegador: HTTP com
-// token (SIM_MCP_TOKEN), bind em 127.0.0.1 por padrão ou no endereço
-// da tailnet (SIM_MCP_HOST=100.x.y.z) p/ a Joy alcançar via Tailscale
-// sem expor na internet. Ver mcp/README.md.
+// Transporte MCP: stdio (JSON-RPC). DUAS opções de ponte:
+// 1) RELAY NA NUVEM (sem programa no PC do piloto, sem Tailscale):
+//    SIM_MCP_RELAY_URL=https://sbvs-teste.vercel.app SIM_MCP_TOKEN=...
+//    — este servidor conecta para fora no relay; o navegador também.
+//    (Cliente MCP com suporte a remoto pode pular este arquivo e
+//    conectar direto em <site>/api/mcp com Authorization: Bearer.)
+// 2) PONTE LOCAL/TAILSCALE: HTTP com token (SIM_MCP_TOKEN), bind em
+//    127.0.0.1 por padrão ou no endereço da tailnet
+//    (SIM_MCP_HOST=100.x.y.z). Ver mcp/README.md.
 import http from "node:http";
 import readline from "node:readline";
 import crypto from "node:crypto";
 
+const RELAY_URL = (process.env.SIM_MCP_RELAY_URL || (process.env.SIM_MCP_MODE === "relay" ? "https://sbvs-teste.vercel.app" : "")).replace(/\/$/, "");
 const HOST = process.env.SIM_MCP_HOST || "127.0.0.1";
 const PORT = Number(process.env.SIM_MCP_PORT || 8790);
 // Segurança (Tailscale): bind só em loopback ou endereço da tailnet
@@ -19,12 +25,12 @@ const isTailnet = (() => {
   if (m) return Number(m[1]) === 100 && Number(m[2]) >= 64 && Number(m[2]) <= 127;
   return HOST.toLowerCase().startsWith("fd7a:115c:a1e0:");
 })();
-if (!isLoopback && !isTailnet) {
+if (!RELAY_URL && !isLoopback && !isTailnet) {
   console.error(`[sim-mcp] SIM_MCP_HOST=${HOST} recusado: use 127.0.0.1 (local) ou o IP da tailnet (100.x.y.z). Nada de internet pública.`);
   process.exit(1);
 }
-if (!isLoopback && (!process.env.SIM_MCP_TOKEN || process.env.SIM_MCP_TOKEN.length < 16)) {
-  console.error("[sim-mcp] fora do loopback o token é obrigatório: defina SIM_MCP_TOKEN com 16+ caracteres.");
+if ((RELAY_URL || !isLoopback) && (!process.env.SIM_MCP_TOKEN || process.env.SIM_MCP_TOKEN.length < 16)) {
+  console.error("[sim-mcp] no relay/fora do loopback o token é obrigatório: defina SIM_MCP_TOKEN com 16+ caracteres (o mesmo do hangar).");
   process.exit(1);
 }
 const TOKEN = process.env.SIM_MCP_TOKEN || crypto.randomBytes(12).toString("hex");
@@ -63,10 +69,36 @@ const server = http.createServer((req, res) => {
     res.writeHead(404); res.end("{}");
   });
 });
-server.listen(PORT, HOST, () =>
-  console.error(`[sim-mcp] ponte em http://${HOST}:${PORT} — no hangar do simulador, ligue o MCP e cole o mesmo token (SIM_MCP_TOKEN) e este endereco.`));
+if (RELAY_URL) {
+  console.error(`[sim-mcp] modo RELAY em ${RELAY_URL} — no hangar, ligue o MCP em RELAY NA NUVEM com o mesmo token e entre no voo. Nenhum programa no PC do piloto.`);
+} else {
+  server.listen(PORT, HOST, () =>
+    console.error(`[sim-mcp] ponte em http://${HOST}:${PORT} — no hangar do simulador, ligue o MCP e cole o mesmo token (SIM_MCP_TOKEN) e este endereco.`));
+}
 
-function command(action, args = {}, timeoutMs = 8000) {
+async function relayPost(op, extra = {}) {
+  const r = await fetch(`${RELAY_URL}/api/mcp-relay`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-sim-token": TOKEN },
+    body: JSON.stringify({ op, ...extra }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `relay respondeu ${r.status}`);
+  return data;
+}
+
+async function command(action, args = {}, timeoutMs = 10000) {
+  if (RELAY_URL) {
+    const id = crypto.randomUUID();
+    await relayPost("client-command", { id, action, args });
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ack = await relayPost("client-ack", { id });
+      if (ack.found) return ack.result;
+      await new Promise((res) => setTimeout(res, 200));
+    }
+    throw new Error("timeout aguardando o simulador (aba aberta, MCP relay ligado e voo ao vivo?)");
+  }
   if (Date.now() - lastSeen > 10000)
     return Promise.reject(new Error("simulador não conectado: ligue o MCP no hangar (mesmo token/endereco da ponte) e entre no voo"));
   const id = crypto.randomUUID();

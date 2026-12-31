@@ -10,17 +10,59 @@ rádio, autorizações, comando do tráfego). Propósito: uma IA atuar como
 **piloto automático e navegador** do voo — ou qualquer outro papel,
 como um **controlador de tráfego aéreo** externo.
 
-## Como conectar (ex.: a Joy pilotando a aeronave do Chris)
+## As duas opções
+
+### Opção 1 — RELAY NA NUVEM (padrão: sem programa local, sem Tailscale)
+
+Por que não é "a própria página" sendo o servidor MCP? Porque o
+navegador não escuta conexões de entrada — nenhum cliente MCP alcança
+uma aba. Mas ele pode conectar **para fora**: navegador e cliente MCP
+conectam no relay deste site (Vercel + Postgres já existentes) e
+comandos/telemetria passam pela fila. Para o Chris: **nada para rodar
+no PC**.
+
+1. No **hangar**, ligue **MCP — CONTROLE EXTERNO**, deixe
+   **RELAY NA NUVEM**, clique **GERAR** no token e passe o token a
+   quem vai conectar (trate como senha). Entre no voo; a aba precisa
+   ficar aberta.
+2. Quem conecta aponta o cliente MCP remoto para
+   `https://sbvs-teste.vercel.app/api/mcp` com
+   `Authorization: Bearer <token>` — ou, se o cliente só fala stdio,
+   roda este servidor em modo relay (em qualquer máquina, não no PC
+   do Chris):
+
+```json
+{
+  "mcpServers": {
+    "simulador-voo": {
+      "command": "node",
+      "args": ["mcp/server.mjs"],
+      "env": {
+        "SIM_MCP_RELAY_URL": "https://sbvs-teste.vercel.app",
+        "SIM_MCP_TOKEN": "token-gerado-no-hangar"
+      }
+    }
+  }
+}
+```
+
+Limites do relay: latência de ida e volta ~0,5–1,5 s (fila + polling
+do navegador) — ótimo para piloto automático/ATC, manche direto fica
+lento; sem a aba aberta/no voo, não há quem responda; o token é a
+única credencial (só o SHA-256 dele é gravado no servidor).
+
+### Opção 2 — PONTE LOCAL / TAILSCALE (manche mais rápido)
 
 1. No computador do Chris, na pasta do projeto:
    `SIM_MCP_TOKEN=escolha-um-token npm run mcp`
    (sem token definido, o servidor gera um e mostra no terminal).
-2. No **hangar** do simulador, ligue **MCP — CONTROLE EXTERNO**, cole
-   o mesmo token (ou gere um lá e use o mesmo na ponte) e confira o
-   endereço da ponte (`http://127.0.0.1:8790` no próprio PC). O status
-   mostra conectado/não conectado; a configuração fica salva. Entrar no
-   voo liga a ponte. (Legado: abrir uma vez com `?mcp=TOKEN` também
-   grava a mesma configuração.) Sem o repositório, rode a ponte pelo
+2. No **hangar** do simulador, ligue **MCP — CONTROLE EXTERNO**,
+   escolha **PONTE LOCAL / TAILSCALE**, cole o mesmo token (ou gere um
+   lá e use o mesmo na ponte) e confira o endereço da ponte
+   (`http://127.0.0.1:8790` no próprio PC). O status mostra
+   conectado/não conectado; a configuração fica salva. Entrar no voo
+   liga a ponte. (Legado: abrir uma vez com `?mcp=TOKEN` também grava
+   a mesma configuração.) Sem o repositório, rode a ponte pelo
    executável avulso **`sbvs-mcp-bridge.exe`** (pacote mínimo).
 3. Configure o cliente MCP (a Joy, Muse, etc.) para rodar o servidor:
 
@@ -45,9 +87,11 @@ como um **controlador de tráfego aéreo** externo.
 
 ## Segurança
 
-- Ponte só em `127.0.0.1:8790` (nada exposto na rede) e só com o token;
-  com o MCP desligado no hangar (ou sem token) o navegador nem tenta
-  conectar. A página não inicia o servidor local sozinha.
+- Relay: token de 16+ caracteres obrigatório, só o SHA-256 dele vira
+  "sala" no banco; fila/presença efêmeras (TTL de 2 min).
+- Ponte local só em `127.0.0.1:8790` (nada exposto na rede) e só com o
+  token; com o MCP desligado no hangar (ou sem token) o navegador nem
+  tenta conectar. A página não inicia o servidor local sozinha.
 - Quem tem o token tem controle total, inclusive armas: trate como senha.
 
 ## Joy alcançando o MCP via Tailscale (rede do Chris)

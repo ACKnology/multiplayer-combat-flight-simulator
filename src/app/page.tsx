@@ -107,10 +107,12 @@ function AirportThumb({ ap }: { ap: Airport }) {
 // Habilitação/configuração do MCP sem depender de ?mcp=TOKEN na URL:
 // ligar/desligar, token (campo + gerador), endereço da ponte, status e
 // instruções curtas. Persiste em localStorage (ver lib/mcpBridge.ts).
-// A página não inicia o servidor local sozinha: a ponte roda fora
-// (sbvs-mcp-bridge.exe / Node no PC do Chris, ou Joy via Tailscale).
+// DUAS opções: relay na nuvem deste site (padrão — sem programa
+// local, sem Tailscale; o navegador conecta para fora e o cliente MCP
+// conecta em /api/mcp com o token) ou ponte local/Tailscale
+// (sbvs-mcp-bridge.exe / Node, latência menor no manche).
 function McpHangarPanel() {
-  const [cfg, setCfg] = useState<McpConfig>({ enabled: false, token: "", url: MCP_DEFAULT_URL });
+  const [cfg, setCfg] = useState<McpConfig>({ enabled: false, token: "", url: MCP_DEFAULT_URL, mode: "relay" });
   const [showToken, setShowToken] = useState(false);
   const [probe, setProbe] = useState<McpProbe | null>(null);
   const [checking, setChecking] = useState(false);
@@ -135,17 +137,17 @@ function McpHangarPanel() {
     const t = setTimeout(() => { void check(); }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cfg.enabled, cfg.token, cfg.url]);
-  const urlOk = normalizeMcpUrl(cfg.url) !== null;
+  }, [cfg.enabled, cfg.token, cfg.url, cfg.mode]);
+  const urlOk = cfg.mode === "relay" || normalizeMcpUrl(cfg.url) !== null;
   const status = !cfg.enabled
     ? { dot: "bg-slate-600", text: "desligado", cls: "text-slate-500" }
     : checking
       ? { dot: "bg-amber-400 animate-pulse", text: "testando a ponte…", cls: "text-amber-300" }
       : probe?.status === "connected"
-        ? { dot: "bg-emerald-400", text: probe.simulatorConnected ? "conectado (voo ao vivo)" : "ponte conectada — entra no voo p/ ligar", cls: "text-emerald-300" }
+        ? { dot: "bg-emerald-400", text: probe.simulatorConnected ? "conectado (voo ao vivo)" : cfg.mode === "relay" ? "relay pronto — entra no voo p/ ligar" : "ponte conectada — entra no voo p/ ligar", cls: "text-emerald-300" }
         : probe?.status === "unauthorized"
-          ? { dot: "bg-red-400", text: "ponte respondeu, token recusado", cls: "text-red-300" }
-          : { dot: "bg-red-400", text: "não conectado (ponte fora do ar?)", cls: "text-red-300" };
+          ? { dot: "bg-red-400", text: cfg.mode === "relay" ? "token curto demais p/ o relay (16+ caracteres)" : "ponte respondeu, token recusado", cls: "text-red-300" }
+          : { dot: "bg-red-400", text: cfg.mode === "relay" ? "relay não respondeu" : "não conectado (ponte fora do ar?)", cls: "text-red-300" };
   return (
     <div className={`mt-3 rounded border px-3 py-2.5 transition ${cfg.enabled ? "border-violet-500/60 bg-violet-500/10" : "border-slate-700 bg-slate-900"}`}>
       <button onClick={() => update({ enabled: !cfg.enabled })} className="flex w-full items-center justify-between">
@@ -167,6 +169,16 @@ function McpHangarPanel() {
       </div>
       {cfg.enabled && (
         <div className="mt-2 space-y-2">
+          <div className="grid grid-cols-2 gap-1.5">
+            <button onClick={() => update({ mode: "relay" })} className={`rounded border px-2 py-1.5 text-left transition ${cfg.mode === "relay" ? "border-violet-500 bg-violet-500/20" : "border-slate-700 bg-slate-950 hover:border-slate-500"}`}>
+              <span className="block text-[10px] font-bold text-slate-200">RELAY NA NUVEM</span>
+              <span className="block text-[9px] leading-3 text-slate-500">sem programa local, sem Tailscale</span>
+            </button>
+            <button onClick={() => update({ mode: "local" })} className={`rounded border px-2 py-1.5 text-left transition ${cfg.mode === "local" ? "border-violet-500 bg-violet-500/20" : "border-slate-700 bg-slate-950 hover:border-slate-500"}`}>
+              <span className="block text-[10px] font-bold text-slate-200">PONTE LOCAL / TAILSCALE</span>
+              <span className="block text-[9px] leading-3 text-slate-500">sbvs-mcp-bridge.exe, manche mais rápido</span>
+            </button>
+          </div>
           <label className="block">
             <span className="text-[9px] font-bold tracking-widest text-slate-500">TOKEN (MESMO DA PONTE — TRATE COMO SENHA)</span>
             <span className="mt-1 flex gap-1.5">
@@ -192,10 +204,10 @@ function McpHangarPanel() {
               </button>
             </span>
             {cfg.token.length > 0 && cfg.token.length < 16 && (
-              <span className="mt-1 block text-[9px] text-amber-400">Token curto: fora do seu PC (Tailscale) a ponte exige 16+ caracteres.</span>
+              <span className="mt-1 block text-[9px] text-amber-400">Token curto: o relay (e a ponte via Tailscale) exige 16+ caracteres — use o GERAR.</span>
             )}
           </label>
-          <label className="block">
+          {cfg.mode === "local" && (<label className="block">
             <span className="text-[9px] font-bold tracking-widest text-slate-500">ENDEREÇO DA PONTE</span>
             <input
               type="text"
@@ -205,12 +217,20 @@ function McpHangarPanel() {
               className={`mt-1 w-full rounded border bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-violet-500 ${urlOk ? "border-slate-700" : "border-red-700"}`}
             />
             {!urlOk && <span className="mt-1 block text-[9px] text-red-400">Endereço recusado: só https ou http local/Tailscale (nada de internet pública).</span>}
-          </label>
-          <p className="text-[9px] leading-3.5 text-slate-500">
-            A página não liga o servidor sozinha: rode a ponte fora dela — <b className="text-slate-400">sbvs-mcp-bridge.exe</b> no seu PC
-            (ou a Joy via Tailscale) — com o <b className="text-slate-400">mesmo token</b> e o endereço acima. Ligado aqui, vale já no voo
-            que você iniciar; quem conecta pelo MCP lê tudo e pode pilotar/comandar o tráfego.
-          </p>
+          </label>)}
+          {cfg.mode === "relay" ? (
+            <p className="text-[9px] leading-3.5 text-slate-500">
+              <b className="text-slate-400">Nenhum programa no seu PC:</b> o navegador conecta para fora no relay deste site e quem
+              for pilotar/comandar conecta o cliente MCP em <b className="text-slate-400 font-mono">/api/mcp</b> deste mesmo endereço,
+              com este token (Authorization: Bearer). Ligado aqui, vale já no voo que você iniciar; a aba precisa ficar aberta.
+            </p>
+          ) : (
+            <p className="text-[9px] leading-3.5 text-slate-500">
+              A página não liga o servidor sozinha: rode a ponte fora dela — <b className="text-slate-400">sbvs-mcp-bridge.exe</b> no seu PC
+              (ou a Joy via Tailscale) — com o <b className="text-slate-400">mesmo token</b> e o endereço acima. Ligado aqui, vale já no voo
+              que você iniciar; quem conecta pelo MCP lê tudo e pode pilotar/comandar o tráfego.
+            </p>
+          )}
         </div>
       )}
     </div>

@@ -152,3 +152,29 @@ export const customAircraft = pgTable("custom_aircraft", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
+
+/**
+ * Relay MCP na nuvem (sem programa local): o navegador do piloto e o
+ * cliente MCP conectam PARA FORA neste backend; comandos/telemetria
+ * passam pela fila. A "sala" é o SHA-256 do token do hangar — o token
+ * em si nunca é gravado. Linhas são efêmeras (presença + fila com TTL).
+ */
+export const mcpRelayRooms = pgTable("mcp_relay_rooms", {
+  room: text("room").primaryKey(),
+  simulatorSeenAt: timestamp("simulator_seen_at"),
+  clientSeenAt: timestamp("client_seen_at"),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const mcpRelayQueue = pgTable(
+  "mcp_relay_queue",
+  {
+    id: text("id").primaryKey(),
+    room: text("room").notNull(),
+    /** cmd = cliente MCP -> simulador; ack = simulador -> cliente MCP */
+    direction: text("direction").notNull(),
+    payload: jsonb("payload").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("mcp_relay_queue_room_idx").on(t.room, t.direction, t.createdAt)],
+);
