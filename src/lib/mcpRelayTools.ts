@@ -15,7 +15,7 @@ export interface McpToolDef {
 }
 
 const pick = (o: Record<string, any> | undefined, keys: string[]) =>
-  Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
+  Object.fromEntries(keys.filter((k) => o !== undefined && k in o).map((k) => [k, o?.[k]]));
 const cmd = (action: string) => (args: Record<string, unknown>) => [{ action, args }];
 const read = (fromState: (s: Record<string, any>) => unknown): Pick<McpToolDef, "commands" | "fromState"> => ({
   commands: () => [{ action: "__state", args: {} }],
