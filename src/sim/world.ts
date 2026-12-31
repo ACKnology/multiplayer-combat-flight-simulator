@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { pullOffset } from "../lib/depthMode";
 import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M, type Airport } from "./airports";
 import type { GeoFrame } from "./geo";
@@ -487,7 +488,7 @@ export function buildWorld(c: {
       // sem polygonOffset por padrão: a separação agora é geométrica (fundo do
       // mar em rampa a partir de -3 m e terra >= +1,5 m); o offset negativo
       // fazia a água "invadir" praias. Continua disponível nas Opções.
-      polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+      polygonOffset: false, polygonOffsetFactor: pullOffset(4), polygonOffsetUnits: pullOffset(4),
     });
     if (edgeFade) {
       // alfa some em degradê radial longo antes da borda do disco do
@@ -566,7 +567,7 @@ export function buildWorld(c: {
       metalness: prm.metalness,
       envMapIntensity: prm.envMapIntensity,
       transparent: true, opacity: 1, depthWrite: false,
-      polygonOffset: false, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+      polygonOffset: false, polygonOffsetFactor: pullOffset(4), polygonOffsetUnits: pullOffset(4),
     });
     m.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, oceanUniforms);
@@ -725,7 +726,7 @@ export function buildWorld(c: {
   const drawRunway = (r: RunwayW, level: number) => {
     const m = new THREE.Mesh(
       new THREE.PlaneGeometry(r.len, r.wid).rotateX(-Math.PI / 2),
-      applyCurvature(new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 }))
+      applyCurvature(new THREE.MeshStandardMaterial({ map: runwayTexture(r.len, r.wid, r.leId, r.heId), roughness: 0.9, polygonOffset: true, polygonOffsetFactor: pullOffset(2), polygonOffsetUnits: pullOffset(6) }))
     );
     m.position.set(r.cx, level + 0.132, r.cz);
     m.rotation.y = r.rotY;
@@ -748,7 +749,7 @@ export function buildWorld(c: {
   }
   const rotY = Math.atan2(-L.dir.z, L.dir.x);
   const at = (a: number, o: number) => L.apron.clone().addScaledVector(L.dir, a).addScaledVector(L.out, o);
-  const pave = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x45484d, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -3 }));
+  const pave = applyCurvature(new THREE.MeshStandardMaterial({ color: 0x45484d, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: pullOffset(1), polygonOffsetUnits: pullOffset(3) }));
   if (procedural) {
     const apr = new THREE.Mesh(new THREE.PlaneGeometry(560, 170).rotateX(-Math.PI / 2), pave);
     const p = at(30, 55);
@@ -773,14 +774,17 @@ export function buildWorld(c: {
 
   // ---------------------------------------------------------- luzes de pista
   const lights: { p: THREE.Vector3; c: THREE.Color }[] = [];
-  const W = new THREE.Color(1, 0.95, 0.82), Y = new THREE.Color(1, 0.78, 0.28), G = new THREE.Color(0.25, 1, 0.45), Rd = new THREE.Color(1, 0.12, 0.08);
+  const W = new THREE.Color(1, 0.95, 0.82), G = new THREE.Color(0.25, 1, 0.45), Rd = new THREE.Color(1, 0.12, 0.08);
+  // luzes que delimitam a pista: azul quase roxo, quase ultravioleta —
+  // o azul característico da luz de aeroporto no chão (Chris, 31/12/2026)
+  const BV = new THREE.Color(0.36, 0.20, 1.65);
   for (const r of L.runways) {
     const isActive = r === L.active;
     const n = Math.floor(r.len / 60);
     for (let i = 0; i <= n; i++) {
       const a = -r.len / 2 + (i * r.len) / n;
       const fromThr = isActive ? (L.activeIdent === r.leId ? a + r.len / 2 : r.len / 2 - a) : 0;
-      const col = isActive && fromThr > r.len - 600 ? Y : W;
+      const col = BV; void fromThr;
       for (const sd of [-1, 1]) {
         const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
         lights.push({ p: new THREE.Vector3(x, 0.45, z), c: col });
@@ -801,7 +805,7 @@ export function buildWorld(c: {
         const a = -r.len / 2 + (i * r.len) / n;
         for (const sd of [-1, 1]) {
           const x = r.cx + r.ux * a - r.uz * sd * (r.wid / 2 + 1.5), z = r.cz + r.uz * a + r.ux * sd * (r.wid / 2 + 1.5);
-          lights.push({ p: new THREE.Vector3(x, nb.level + 0.45, z), c: W });
+          lights.push({ p: new THREE.Vector3(x, nb.level + 0.45, z), c: BV });
         }
       }
       for (const end of [-1, 1]) {
@@ -825,7 +829,8 @@ export function buildWorld(c: {
     lights.push({ p, c: W });
   }
   const lightMat = applyCurvature(new THREE.MeshBasicMaterial({ color: new THREE.Color(1, 1, 1).multiplyScalar(2.2) }));
-  const lmesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.7, 0.4, 0.7), lightMat, lights.length);
+  const lmesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.34, 10, 8), lightMat, lights.length);
+  lmesh.visible = false; // luz de aeroporto só acende à noite (Chris)
   const m4 = new THREE.Matrix4();
   lights.forEach((l, i) => {
     m4.makeTranslation(l.p.x, l.p.y, l.p.z);
@@ -859,7 +864,16 @@ export function buildWorld(c: {
   const sockMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xff6a10, side: THREE.DoubleSide, emissive: 0x663010, emissiveIntensity: 0 }));
   const sockG = new THREE.Group();
   {
-    const p = L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, L.active.wid / 2 + 70);
+    // fora da pista (Chris): lado oposto ao pátio primeiro; se cair em
+    // outra pista do aeroporto, tenta o outro lado / mais longe
+    const clearOfRunways = (q: THREE.Vector3) => L.runways.every((r) => {
+      const dx = q.x - r.cx, dz = q.z - r.cz;
+      const a = dx * r.ux + dz * r.uz, lat = -dx * r.uz + dz * r.ux;
+      return Math.abs(a) > r.len / 2 + 40 || Math.abs(lat) > r.wid / 2 + 40;
+    });
+    const p = [-(L.active.wid / 2 + 90), L.active.wid / 2 + 90, -(L.active.wid / 2 + 170), L.active.wid / 2 + 170]
+      .map((off) => L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, off))
+      .find(clearOfRunways) ?? L.thr.clone().addScaledVector(L.dir, 350).addScaledVector(L.right, -(L.active.wid / 2 + 90));
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.2, 9, 8), new THREE.MeshStandardMaterial({ color: 0xdddddd }));
     pole.position.set(p.x, 4.5, p.z);
     const sock = new THREE.Mesh(new THREE.ConeGeometry(1.1, 4.5, 12, 1, true).rotateZ(-Math.PI / 2), sockMat);
@@ -1446,7 +1460,9 @@ export function buildWorld(c: {
     if (physicalOn) refreshPhysical();
     else { skyDome.setPhysicalAtmosphere(null); nightSky.setPhysicalAtmosphere(null); }
     moon.position.copy(moonDir).multiplyScalar(28000);
-    lightMat.color.setScalar(THREE.MathUtils.lerp(2.2, 9, dark));
+    // só à noite: de dia apagadas, acendem no crepúsculo (dark sobe)
+    lmesh.visible = dark > 0.03;
+    lightMat.color.setScalar(THREE.MathUtils.lerp(0, 9, Math.min(1, dark * 1.6)));
     winMat.emissiveIntensity = dark * 0.9;
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
@@ -1703,7 +1719,7 @@ export function buildWorld(c: {
       sockG.rotation.z = -THREE.MathUtils.clamp(1 - ws / 7, 0, 1) * 1.1;
       const phase = (t % 500) / 500;
       const k = Math.floor(phase * (rabbit.length + 6));
-      rabbit.forEach((s, i) => (s.visible = i === k));
+      rabbit.forEach((s, i) => (s.visible = st.dark > 0.03 && i === k));
       towerBeacon.visible = Math.sin(t * 0.004) > 0;
       const rel = eye.clone().sub(L.papi);
       const along = -rel.dot(L.dir);

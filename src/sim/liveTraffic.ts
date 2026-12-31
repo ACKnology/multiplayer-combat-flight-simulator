@@ -59,6 +59,8 @@ export interface LiveFlightInfo {
   severity?: RuptureSeverity;
   /** sinal real perdido: fantasma sumiu, cópia rompida continua */
   ghostLost?: boolean;
+  /** marcado p/ permanecer (janela de tráfego): nunca expira */
+  pinned?: boolean;
 }
 
 export interface LiveFollowState {
@@ -237,6 +239,9 @@ interface Entry {
   rupture: RuptureCopy | null;
   /** fantasma sem sinal (feed sumiu depois da ruptura): cópia continua */
   ghostLost: boolean;
+  /** permanência pós-acompanhamento (ms performance.now): até aqui o
+      voo NÃO some mesmo sem sinal; 0 = sem permanência extra */
+  keepUntil: number;
 }
 
 const MAX_MODELS = 36;
@@ -354,6 +359,10 @@ export class LiveTraffic {
   private announced = false;
   private playerPos = new THREE.Vector3();
   private followHex: string | null = null;
+  /** voos marcados na janela de tráfego p/ permanecer: nunca expiram */
+  private pinnedHexes = new Set<string>();
+  /** permanência após parar de acompanhar (Opções; padrão 3 min) */
+  keepAfterFollowMs = 180000;
   private disposed = false;
   /** aeroportos do catálogo no raio (ativo + vizinhos com pista procedural) */
   private groundCtxs: GroundCtx[] = [];
@@ -717,6 +726,26 @@ export class LiveTraffic {
   /** Checkbox de acompanhamento: simulado avariado × fantasma real. */
   setFollowMode(mode: FollowMode) { this.followMode = mode; }
 
+  /** Tempo que o voo continua existindo depois de parar de acompanhar
+      (Opções, padrão 3 min). Acompanhado ou marcado: nunca some. */
+  setKeepAfterFollowMs(ms: number) {
+    this.keepAfterFollowMs = Math.max(0, Math.min(3600000, Number.isFinite(ms) ? ms : 180000));
+  }
+
+  /** Marca/desmarca voo p/ permanecer (janela de tráfego real). */
+  setPinned(hex: string, on: boolean) {
+    if (on) this.pinnedHexes.add(hex); else this.pinnedHexes.delete(hex);
+  }
+  isPinned(hex: string) { return this.pinnedHexes.has(hex); }
+
+  /** Voo protegido de expiração: acompanhado, marcado ou dentro da
+      permanência pós-acompanhamento. Sinal pode sumir: ele extrapola
+      e continua existindo/mostrado; quando o sinal volta, reacquire
+      com correção gradual (mesma entrada, sem recriar). */
+  private isKept(e: Entry, now: number) {
+    return e.hex === this.followHex || this.pinnedHexes.has(e.hex) || now < e.keepUntil;
+  }
+
   /** Resumo p/ Opções: cópias rompidas vivas e a pior delas. */
   ruptureLabel(): string {
     const ruptured = [...this.entries.values()].filter((e) => e.rupture && e.rupture.phase !== "dead");
@@ -1078,7 +1107,7 @@ export class LiveTraffic {
           let far: Entry | null = null;
           let fd = 0;
           for (const x of this.entries.values()) {
-            if (x.hex === this.followHex || x.rupture) continue; // cópia rompida nunca é despejada
+            if (x.hex === this.followHex || x.rupture || this.isKept(x, now)) continue; // acompanhado/marcado/rompida nunca é despejado
             const d = x.pos.distanceToSquared(this.playerPos);
             if (d > fd) { fd = d; far = x; }
           }
@@ -1113,7 +1142,7 @@ export class LiveTraffic {
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
           wasAirborne: !a.onGround, gndCtx: null, gndRwy: null,
           specId: identity.proceduralSpec, specScale: scale, glbTried: false,
-          rupture: null, ghostLost: false,
+          rupture: null, ghostLost: false, keepUntil: 0,
         };
         dmg.onHit = (amount, at, w, part) => { const ent = this.entries.get(a.hex); if (ent) this.onAdsbHit(ent, amount, at, w, part); };
         dmg.onDestroyed = (w, at) => {
@@ -1282,7 +1311,7 @@ export class LiveTraffic {
     // maior: extrapola, não some (ver extrapolateLimitMs).
     const feedDown = this.status !== "live";
     for (const e of [...this.entries.values()]) {
-      if (!seen.has(e.hex) && e.phase === "live"
+      if (!seen.has(e.hex) && e.phase === "live" && !this.isKept(e, now)
         && now - e.lastFix > extrapolateLimitMs(e.data.onGround, feedDown)) this.releaseOrGhostLost(e);
     }
   }
@@ -1812,7 +1841,16 @@ export class LiveTraffic {
 
   update(dt: number, now: number, playerPos: THREE.Vector3, labelsOn: boolean, followHex: string | null = null, env?: LiveEnv) {
     this.playerPos.copy(playerPos);
-    this.followHex = followHex;
+    if (followHex !== this.followHex) {
+      // parou de acompanhar (ou trocou): o voo anterior continua
+      // existindo pelo tempo das Opções (padrão 3 min) e só depois
+      // pode desaparecer — a não ser que esteja marcado p/ permanecer
+      const prev = this.followHex ? this.entries.get(this.followHex) : null;
+      if (prev && !this.pinnedHexes.has(prev.hex)) {
+        prev.keepUntil = Math.max(prev.keepUntil, now + this.keepAfterFollowMs);
+      }
+      this.followHex = followHex;
+    }
     if (env) this.lastEnv = env;
     if (!this.enabled) return;
     // rádio da ruptura (Mayday → torre → tráfego → atirador), em fila
@@ -1865,11 +1903,11 @@ export class LiveTraffic {
             e.gndCtx = near.ctx; e.gndRwy = near.rwy;
           } else if (e.data.onGround && e.wasAirborne && e.vel.length() > 5) {
             this.beginGround(e, now);
-          } else if (e.data.onGround && fixAge > 20000) {
+          } else if (e.data.onGround && fixAge > 20000 && !this.isKept(e, now)) {
             // no solo sem sequência (taxi/decolagem de quem nunca voou aqui)
             // e sem fix fresco: encerra em vez de extrapolar para fora
             this.releaseOrGhostLost(e); continue;
-          } else if (fixAge > extrapolateLimitMs(false, this.status !== "live")) {
+          } else if (fixAge > extrapolateLimitMs(false, this.status !== "live") && !this.isKept(e, now)) {
             // sumiu com feed vivo: 25 s. Feed caído: extrapola até 3 min
             // pela velocidade conhecida — tempo parado, nunca.
             this.releaseOrGhostLost(e); continue;
@@ -1887,7 +1925,7 @@ export class LiveTraffic {
         }
       }
       if (e.phase === "synthetic") {
-        if (now - e.phaseT > 180000) { this.releaseOrGhostLost(e); continue; }
+        if (now - e.phaseT > 180000 && !this.isKept(e, now)) { this.releaseOrGhostLost(e); continue; }
         // mira um ponto do eixo da pista (do aeroporto certo) à frente:
         // alinha o rumo E corrige o deslocamento lateral
         const near = e.gndCtx && e.gndRwy
@@ -1989,7 +2027,7 @@ export class LiveTraffic {
         } else {
           // estacionado: para de vez e some após ~35 s (pousou, acabou ali)
           e.gndSpd = Math.max(0, e.gndSpd - 3 * dt);
-          if (now - e.phaseT > 35000) { this.releaseOrGhostLost(e); continue; }
+          if (now - e.phaseT > 35000 && !this.isKept(e, now)) { this.releaseOrGhostLost(e); continue; }
         }
         e.vel.set(Math.sin(e.trackRad) * e.gndSpd, 0, -Math.cos(e.trackRad) * e.gndSpd);
         e.velT.copy(e.vel);
@@ -2025,7 +2063,7 @@ export class LiveTraffic {
       else if (e.pos.y < gy + e.model.gearH) e.pos.y = gy + e.model.gearH;
 
       const dist = e.pos.distanceTo(playerPos);
-      const vis = dist < RENDER_DIST || e.hex === followHex;
+      const vis = dist < RENDER_DIST || e.hex === followHex || this.isKept(e, now);
       e.model.group.visible = vis;
       // rompida: quem é alvo/registro é a cópia, nunca o fantasma
       if (!e.rupture) e.dmg.alive = vis;
@@ -2173,6 +2211,7 @@ export class LiveTraffic {
       destIdent: r ? r.destIdent : undefined,
       severity: r ? r.severity : undefined,
       ghostLost: e.ghostLost,
+      pinned: this.pinnedHexes.has(e.hex),
     };
   }
 
@@ -2246,10 +2285,14 @@ export class LiveTraffic {
   }
 
   info(): LiveInfo {
+    const now = performance.now();
     const flights: LiveFlightInfo[] = [...this.entries.values()]
-      .map((e) => this.toInfo(e))
-      .sort((a, b) => Number(b.emergency) - Number(a.emergency) || a.distKm - b.distKm)
-      .slice(0, 10);
+      // acompanhado/marcado/permanente nunca sai da janela, mesmo longe
+      .sort((a, b) => Number(this.isKept(b, now)) - Number(this.isKept(a, now))
+        || Number(emergencyOf(b.data)) - Number(emergencyOf(a.data))
+        || a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos))
+      .slice(0, 10)
+      .map((e) => this.toInfo(e));
     return {
       on: this.enabled,
       status: this.status,

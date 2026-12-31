@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { pullOffset } from "../lib/depthMode";
 import type { AircraftSpec } from "./aircraft";
 
 /**
@@ -574,7 +575,7 @@ class Builder {
       });
     const mat = new THREE.MeshBasicMaterial({
       map: regTexture(text), transparent: true, side: THREE.DoubleSide, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6, opacity: 0.92,
+      polygonOffset: true, polygonOffsetFactor: pullOffset(6), polygonOffsetUnits: pullOffset(6), opacity: 0.92,
     });
     const tips = this.m.wingtips;
     const rayAt = (origin: THREE.Vector3, dir: THREE.Vector3) => {

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { pullOffset } from "../lib/depthMode";
 import { groundHeight, isWater, type Quality } from "./terrain";
 import { terrainGradient, slopeSlideAccel } from "./flightModel";
 import type { Scars } from "./scars";
@@ -398,7 +399,7 @@ export class FX {
     scene.add(this.fire.mesh, this.smoke.mesh);
     this.decalMat = new THREE.MeshBasicMaterial({
       map: craterTexture(), transparent: true, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+      polygonOffset: true, polygonOffsetFactor: pullOffset(4), polygonOffsetUnits: pullOffset(4),
     });
     this.maxDecals = lo ? 30 : 70;
     // pool fixo de luzes (evita recompilar shaders)
@@ -960,7 +961,7 @@ export function attachHole(
       new THREE.MeshBasicMaterial({
         map: holeTexture(), transparent: true, depthWrite: false,
         side: THREE.DoubleSide, polygonOffset: true,
-        polygonOffsetFactor: -6, polygonOffsetUnits: -12,
+        polygonOffsetFactor: pullOffset(6), polygonOffsetUnits: pullOffset(12),
       }),
     );
     mesh.name = "__hole";

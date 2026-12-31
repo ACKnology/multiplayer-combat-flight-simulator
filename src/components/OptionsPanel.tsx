@@ -7,10 +7,10 @@ import type { OceanMode } from "@/sim/ocean";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
-  /** recolhimento automático do menu superior (como antigamente):
-      com a gavetinha por clique DESABILITADA, o menu recolhe sozinho e
-      reaparece ao aproximar o mouse do topo; a abinha MENU continua
-      presente p/ abrir/fechar (fixar) por clique. Padrão desligado. */
+  /** aparecimento/recolhimento automático do menu superior: com a
+      gavetinha por clique DESABILITADA, os botões só aparecem com o
+      puxador MENU aberto E o mouse perto do topo/menu — puxador fechado,
+      não aparecem nem com o automático habilitado. Padrão desligado. */
   autoRetractToolbar?: boolean;
   showVirtualControls: boolean;
   invertHands: boolean;
@@ -134,6 +134,10 @@ export interface SimOptions {
       do fantasma translúcido do voo real. Em paz, protegido. Nasce
       LIGADA; desligada = tráfego real clássico (hp agregado). */
   adsbRupture: boolean;
+  /** minutos que um voo ADS-B continua existindo após parar de acompanhar
+      (Chris, 31/12/2026). Acompanhado ou marcado p/ permanecer nunca some.
+      Padrão 3. */
+  adsbKeepMinutes?: number;
   /** danos ambientais (Frente 9): granizo/turbulência CB/gelo/raio/
       wind shear localizados na célula, cobrando por peça. Nasce
       LIGADO; desligado = clima só visual/clássico p/ A/B. */
@@ -190,6 +194,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   impactSound: true,
   localizedDamage: true,
   adsbRupture: true,
+  adsbKeepMinutes: 3,
   envDamage: true,
   longFlight: true,
   hybridSound: true,
@@ -457,6 +462,16 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Dano localizado completo (por peça)" hint={snap ? `O tiro pega onde pega: leme, profundor, semiasas/flaps, fuselagem, motor, tanque, trem e canopy têm saúde contínua própria — tiro no leme tira a guinada aos poucos (você compensa com o que restou ou perde o eixo pela física), asa furada rola p/ o lado avariado e vaza combustível em fita do furo até o tanque esvaziar, motor furado perde empuxo e solta óleo, fogo localizado se espalha p/ as peças vizinhas se houver combustível, estrutura enfraquecida cede se você puxar G, e rádio/hidráulica/trem falham conforme a peça. Furo fica marcado onde pegou e a peça só desprende no fim da saúde. Explosão é só o fim da cadeia (tanque em chamas ou velocidade × combustível no impacto) — hp zerado por tiros cai despedaçando. Vale p/ você, NPC (piloto automático compensa e declara Mayday p/ pouso forçado) e multiplayer (a peça vai no evento). Sua aeronave agora: ${snap.damageSummary}. Desligado = estágios clássicos de hp (55%/30% arrancam peça da lista fixa), p/ comparar na mesma cena` : "Saúde contínua por peça, fogo/vazamento/sistemas. Desligado = estágios clássicos"} />
         <Toggle on={options.adsbRupture ?? true} onClick={() => set({ adsbRupture: !(options.adsbRupture ?? true) })}
           label="Ruptura ADS-B (Mayday + fantasma)" hint={snap ? `Tráfego real intacto segue o dado ADS-B suavizado. Se for atingido EM GUERRA (em paz é protegido: a torre cobra quem atirou), a cópia local assume a física pelo mesmo modelo seu + piloto automático, com o dano localizado da peça que pegou, e DIVERGE do voo real — que continua como fantasma translúcido onde o avião de verdade está. O piloto declara Mayday (Pan-Pan se leve e estabilizado) pedindo direção, a torre libera a pista do aeroporto adequado mais próximo (sem motor, o alcançável no planeio), o tráfego do circuito abre caminho e quem atirou é cobrado na frequência. Dano leve estabiliza e pousa sem pressa; tanque/motor/fogo seguem o dano, explosão só no fim da cadeia. Se o sinal real sumir/voltar, só o fantasma some/reacende — a cópia nunca teleporta. Ao acompanhar um voo rompido, o checkbox no cartão alterna entre simulado avariado e fantasma real. Agora: ${snap.adsbRuptureLabel}. Desligado = tráfego real clássico (hp agregado, some ao zerar), p/ comparar na mesma cena` : "Atingido em guerra vira cópia com física + Mayday; voo real vira fantasma. Em paz, protegido. Desligado = clássico"} />
+        <div className="rounded border border-slate-800 bg-slate-900/50 px-2.5 py-2">
+          <div className="flex items-center justify-between text-[11px] font-bold text-slate-200">
+            <span>Permanência do voo ADS-B após acompanhar</span>
+            <span className="font-mono text-amber-300">{options.adsbKeepMinutes ?? 3} min</span>
+          </div>
+          <input type="range" min={0} max={30} step={1} value={options.adsbKeepMinutes ?? 3}
+            onChange={(e) => set({ adsbKeepMinutes: Number(e.target.value) })}
+            className="w-full accent-amber-400" aria-label="Minutos de permanência do voo ADS-B após parar de acompanhar" />
+          <div className="text-[10px] leading-snug text-slate-500">Voo acompanhado nunca some (sem sinal, a posição é extrapolada). Ao parar de acompanhar, ele continua existindo por este tempo; marcado PERMANECER na janela de tráfego real, fica até desmarcar.</div>
+        </div>
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}
           label="Danos ambientais (granizo · CB · gelo · raio · wind shear)" hint={snap ? `O perigo mora onde a célula está (a mesma do radar WX/cortina): dentro do núcleo de granizo, bordos de ataque, canopy e superfícies apanham por peça — intensidade × velocidade² × exposição, desacelerar e sair salva. Turbulência de CB cobra estresse estrutural crescente com a velocidade (reduza p/ penetração). Em nuvem úmida perto do nível de congelamento o gelo acumula nos bordos: sustentação cai, arrasto e velocidade de estol sobem até sair da nuvem, descer p/ ar quente ou ligar o anti-gelo (F6). Raio derruba rádio/sistemas por um tempo, sem explodir ninguém. Célula convectiva perto do solo gera outflow + downdraft: wind shear/microburst na final como vento de verdade — arremeta. Vale p/ você, NPC do circuito e cópia ADS-B rompida. Clima real usa o perfil Open-Meteo (freezing level, CAPE/LI/CIN, níveis de pressão); sem perfil, estimativa por lapse rate declarada. Agora em você: ${snap.envSummary}. Desligado = clima só visual, p/ comparar na mesma cena` : "Granizo/CB/gelo/raio/wind shear localizados na célula, por peça. Desligado = clima só visual"} />
         <Toggle on={options.longFlight ?? true} onClick={() => set({ longFlight: !(options.longFlight ?? true) })}
@@ -476,7 +491,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
           label="Menu superior em gavetinha" hint="Recolhe o menu de botões; abre/fecha só clicando na linguetinha MENU no topo (sem abrir ao aproximar o mouse)" />
         <Toggle on={options.autoRetractToolbar ?? false} onClick={() => set({ autoRetractToolbar: !(options.autoRetractToolbar ?? false) })}
-          label="Recolhimento automático do menu superior" hint="Como antigamente: com a gavetinha acima desabilitada, o menu recolhe sozinho e reaparece ao aproximar o mouse do topo, recolhendo de novo ao afastar. A abinha MENU continua no topo: clicar nela fixa o menu aberto (clicar de novo solta). Com a gavetinha habilitada, vale só o clique na abinha" />
+          label="Recolhimento automático do menu superior" hint="Com a gavetinha acima desabilitada: clique no puxador MENU p/ descer a barra; com o puxador aberto, ela aparece ao aproximar o mouse do topo e recolhe ao afastar. Puxador fechado, os botões não aparecem nem com o automático habilitado. Com a gavetinha habilitada, vale só o clique no puxador" />
         <Toggle on={options.drawerTabNames ?? false} onClick={() => set({ drawerTabNames: !(options.drawerTabNames ?? false) })}
           label="Nomes nas abinhas das gavetinhas" hint="Desligado (padrão): na lateral fica só o puxadorzinho e o nome da gaveta aparece ao passar o mouse. Ligado: nome escrito na aba fechada. Gaveta aberta nunca mostra nome na aba — só o puxador com a setinha p/ recolher" />
 

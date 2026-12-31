@@ -4,7 +4,7 @@ import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
 import PanelShell from "./PanelShell";
 import {
   SatelliteDish, Plane, TrendingUp, TrendingDown, Minus, TriangleAlert, WifiOff, CircleParking,
-  Headphones, Video, ArrowRight,
+  Headphones, Video, ArrowRight, Pin,
 } from "lucide-react";
 
 const fmt = (n: number) => n.toLocaleString("pt-BR", { maximumFractionDigits: 0 });
@@ -20,13 +20,14 @@ interface Props {
   onSelect?: (hex: string) => void;
   onListenAtc?: (hex: string) => void;
   onFollow3d?: (hex: string) => void;
+  onTogglePin?: (hex: string, on: boolean) => void;
   selectedHex?: string | null;
   followHex?: string | null;
   routeInfo?: FlightRouteInfo | null;
 }
 
 export default function LiveTrafficPanel({
-  adsb, onSelect, onListenAtc, onFollow3d, selectedHex, followHex, routeInfo,
+  adsb, onSelect, onListenAtc, onFollow3d, onTogglePin, selectedHex, followHex, routeInfo,
 }: Props) {
   const live = adsb.status === "live";
   const offline = adsb.status === "offline";
@@ -94,7 +95,7 @@ export default function LiveTrafficPanel({
                     <Plane size={12} className={`shrink-0 ${isFol ? "text-sky-300" : "text-amber-300"}`} />
                   )}
                   <span className={`truncate font-display text-[13px] font-bold tracking-wide ${f.emergency ? "text-red-300" : "text-slate-100"}`}>{f.cs}</span>
-                  <span className="shrink-0 rounded bg-slate-800 px-1 py-px font-mono text-[8px] text-slate-400">{f.type}</span>
+                  <span className="shrink-0 rounded bg-slate-800 px-1 py-px font-mono text-[8px] text-slate-400">{f.type}</span>{f.pinned && <Pin size={10} className="shrink-0 text-amber-300" />}
                 </span>
                 <span className="shrink-0 font-mono text-[10px] text-amber-200">
                   {f.onGround ? "SOLO" : f.altFt >= 18000 ? `FL${Math.round(f.altFt / 100)}` : `${fmt(f.altFt)} ft`}
@@ -136,6 +137,17 @@ export default function LiveTrafficPanel({
                         }`}
                       >
                         <Video size={11} /> {isFol ? "VOLTAR (ESC)" : "ACOMPANHAR 3D"}
+                      </button>
+                    )}
+                    {onTogglePin && (
+                      <button
+                        onClick={() => onTogglePin(f.hex, !f.pinned)}
+                        title={f.pinned ? "Desmarcar: volta a poder desaparecer" : "Marcar p/ permanecer: nunca some"}
+                        className={`flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[9px] font-bold transition ${
+                          f.pinned ? "bg-amber-400 text-slate-950 hover:bg-amber-300" : "bg-amber-900/70 text-amber-200 hover:bg-amber-800"
+                        }`}
+                      >
+                        <Pin size={11} /> {f.pinned ? "MARCADO ✓" : "PERMANECER"}
                       </button>
                     )}
                     {onListenAtc && (

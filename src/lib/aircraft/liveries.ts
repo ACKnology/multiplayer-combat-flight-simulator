@@ -1,6 +1,7 @@
 // LiveryManager — troca de pinturas (livery) sem recarregar a geometria.
 // Aplica: substituição de texturas, de materiais e decalcos de matrícula sob demanda.
 import * as THREE from "three";
+import { pullOffset } from "../depthMode";
 import type { LiveryConfig } from "./types";
 
 export interface LiveryAsset {
@@ -100,7 +101,7 @@ function decalMesh(text: string, w: number, h: number): THREE.Mesh {
   tex.anisotropy = 8;
   const mesh = new THREE.Mesh(
     new THREE.PlaneGeometry(w, h),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 })
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: pullOffset(2), polygonOffsetUnits: pullOffset(4) })
   );
   mesh.renderOrder = 1;
   return mesh;

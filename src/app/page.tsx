@@ -921,6 +921,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setImpactSound(o.impactSound ?? true);
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
+    engineRef.current?.setAdsbKeepMinutes(o.adsbKeepMinutes ?? 3);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
@@ -981,6 +982,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setImpactSound(next.impactSound ?? true);
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
+      engineRef.current?.setAdsbKeepMinutes(next.adsbKeepMinutes ?? 3);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
       engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
@@ -1516,6 +1518,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
+          engineRef.current?.setAdsbKeepMinutes(optionsRef.current.adsbKeepMinutes ?? 3);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
           engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
@@ -1721,15 +1724,31 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   // menu superior, três modos (Chris, 31/12/2026):
-  // 1) gavetinha (autoHideToolbar): sem hover — só a linguetinha clicável;
-  // 2) recolhimento automático (autoRetractToolbar, gavetinha desligada):
-  //    como antigamente, aproxima o mouse do topo e ele aparece, afasta
-  //    e recolhe sozinho — agora COM a abinha também (clique fixa aberto);
-  // 3) nenhum dos dois: menu sempre visível.
+  // 1) gavetinha (autoHideToolbar): sem hover — só o puxador clicável;
+  // 2) aparecimento/recolhimento automático (autoRetractToolbar, gavetinha
+  //    desligada): os botões SÓ aparecem com o puxador ABERTO e o mouse
+  //    perto do topo/menu (regra do Chris: puxador fechado, os botões não
+  //    aparecem nem com o automático habilitado — hover sozinho não abre);
+  //    clicar no puxador desce a barra, afastar o mouse recolhe, aproximar
+  //    do topo mostra de novo enquanto o puxador seguir aberto;
+  // 3) nenhum dos dois: menu sempre visível (opção preservada).
   const toolbarAutoRetract = !options.autoHideToolbar && (options.autoRetractToolbar ?? false);
-  const toolbarShown = options.autoHideToolbar || toolbarAutoRetract
-    ? toolbarOpen || (toolbarAutoRetract && toolbarHover)
-    : true;
+  const toolbarShown = options.autoHideToolbar
+    ? toolbarOpen
+    : toolbarAutoRetract
+      ? toolbarOpen && toolbarHover
+      : true;
+  const toggleToolbarOpen = useCallback(() => {
+    const next = !toolbarOpen;
+    // abrir pelo clique já desce a barra (inclusive no toque, sem hover);
+    // fechar cancela qualquer hover pendente p/ não reaparecer sozinha
+    if (toolbarHoverTimer.current !== null) {
+      window.clearTimeout(toolbarHoverTimer.current);
+      toolbarHoverTimer.current = null;
+    }
+    setToolbarHover(next);
+    setToolbarOpen(next);
+  }, [toolbarOpen]);
   useEffect(() => {
     // trocar de modo solta a fixação: gavetinha/automático começam
     // recolhidos; sem nenhum, o menu fica sempre à mostra
@@ -1781,7 +1800,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     speak({ id: 0, callsign: `TORRE ${ap.atcName.toUpperCase()}`, channel: "tower", kind: "atc", text: `${config.callsign}, Torre ${ap.atcName}, teste de voz. Vento ${windFor(config.runway)}, pista ${config.runway}, autorizado decolar.` });
   };
 
-  const topBtn = (active: boolean) => `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1.5 text-[10px] font-bold tracking-widest transition ${active ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-950/80 text-slate-300 hover:border-emerald-500 hover:text-emerald-300"}`;
+  // botões sobre a caixa fumê: ativado = verde-claro cheio c/ texto escuro
+  // (legível contra céu claro); desativado = fumê escuro c/ texto claro
+  const topBtn = (active: boolean) => `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 py-1.5 text-[10px] font-bold tracking-widest shadow-sm transition ${active ? "border-emerald-200 bg-emerald-300 text-emerald-950 hover:bg-emerald-200" : "border-slate-500/60 bg-slate-900/70 text-slate-100 hover:border-emerald-300 hover:text-emerald-200"}`;
 
   return (
     <div className="fixed inset-0 overflow-hidden bg-slate-950">
@@ -1857,6 +1878,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onSelect={onSelectFlight}
           onListenAtc={options.liveAtc ? (h) => void onListenAtc(h) : undefined}
           onFollow3d={onFollow3d}
+          onTogglePin={(hex, on) => engineRef.current?.setAdsbPinned(hex, on)}
           selectedHex={selectedHex}
           followHex={snap.followHex}
           routeInfo={routeInfo}
@@ -1899,31 +1921,34 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       )}
       {toolbarVisible && (options.autoHideToolbar || toolbarAutoRetract) && (
         <button
-          onClick={() => setToolbarOpen((v) => !v)}
+          onClick={toggleToolbarOpen}
           onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
           onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
           title={toolbarAutoRetract
-            ? (toolbarOpen ? "Soltar o menu superior (volta a recolher sozinho)" : "Fixar o menu superior aberto")
+            ? (toolbarOpen ? "Fechar o puxador (o menu não aparece mais ao aproximar o mouse)" : "Abrir o puxador (desce o menu; depois ele aparece/recolhe sozinho)")
             : (toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior")}
-          aria-label={toolbarShown ? "Recolher o menu superior" : "Abrir o menu superior"}
-          aria-expanded={toolbarShown}
+          aria-label={toolbarOpen ? "Recolher o menu superior" : "Abrir o menu superior"}
+          aria-expanded={toolbarOpen}
           data-testid="toolbar-tab-btn"
-          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest backdrop-blur transition ${toolbarShown ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-950/85 text-slate-300 hover:border-emerald-500 hover:text-emerald-300"}`}
+          className={`absolute left-1/2 top-0 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-b-lg border border-t-0 px-3 py-1 text-[10px] font-bold tracking-widest shadow-md backdrop-blur-md transition ${toolbarOpen ? "border-emerald-200 bg-emerald-300 text-emerald-950 hover:bg-emerald-200" : "border-slate-500/60 bg-slate-950/75 text-slate-100 hover:border-emerald-300 hover:text-emerald-200"}`}
         >
-          MENU {toolbarShown ? "▴" : "▾"}
+          MENU {toolbarOpen ? "▴" : "▾"}
         </button>
       )}
       {toolbarVisible ? (
       <div
         onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
         onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
-        className={`absolute left-1/2 top-2 z-40 flex w-max max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 transition-transform duration-300 ${
-          !toolbarShown ? "pointer-events-none -translate-y-[130%] opacity-0" : "translate-y-0 opacity-100"
+        data-testid="toolbar-bar"
+        className={`absolute inset-x-0 top-0 z-40 flex flex-wrap items-center justify-center gap-1.5 border-b border-slate-500/40 bg-slate-950/65 px-3 pb-2 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl backdrop-saturate-150 transition-[transform,opacity] duration-300 ease-out ${
+          options.autoHideToolbar || toolbarAutoRetract ? "pt-7" : "pt-2"
+        } ${
+          !toolbarShown ? "pointer-events-none -translate-y-full opacity-0" : "translate-y-0 opacity-100"
         }`}
         aria-hidden={!toolbarShown || undefined}
       >
         <button onClick={onExit} className={`${topBtn(false)} hover:!border-red-500 hover:!text-red-400`}><LogOut size={12} /> HANGAR</button>
-        <div className="shrink-0 whitespace-nowrap rounded border border-slate-700 bg-slate-950/80 px-3 py-1.5 font-display text-[11px] font-bold tracking-widest text-amber-300">
+        <div className="shrink-0 whitespace-nowrap rounded border border-slate-500/60 bg-slate-900/70 px-3 py-1.5 font-display text-[11px] font-bold tracking-widest text-amber-200 shadow-sm">
           {config.callsign} <span className="text-slate-500">·</span> {ap.icao} RWY {config.runway}
         </div>
         <button onClick={() => setPanelHidden((v) => !v)} className={topBtn(!panelHidden)} title="Mostrar/ocultar painel (P)">
@@ -1976,7 +2001,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onClick={toggleToolbar}
           title="Mostrar barra de botões (tecla \\)"
           aria-label="Mostrar barra de botões"
-          className="absolute left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded border border-slate-700 bg-slate-950/85 px-3 py-1.5 text-[10px] font-bold tracking-widest text-slate-400 backdrop-blur transition hover:border-emerald-500 hover:text-emerald-300"
+          className="absolute left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded border border-slate-500/60 bg-slate-950/75 px-3 py-1.5 text-[10px] font-bold tracking-widest text-slate-100 shadow-md backdrop-blur-md transition hover:border-emerald-300 hover:text-emerald-200"
         >
           <EyeOff size={12} /> MOSTRAR BARRA (*)
         </button>

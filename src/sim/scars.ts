@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { pullOffset } from "../lib/depthMode";
 import { groundHeight, type Quality } from "./terrain";
 import type { RecoveryClock } from "./recovery";
 
@@ -111,7 +112,7 @@ class DecalLayer {
   constructor(readonly max: number, tex: THREE.Texture, order: number) {
     const mat = new THREE.MeshBasicMaterial({
       map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: true,
-      polygonOffset: true, polygonOffsetFactor: -4 - order, polygonOffsetUnits: -8 - order * 2,
+      polygonOffset: true, polygonOffsetFactor: pullOffset(4 + order), polygonOffsetUnits: pullOffset(8 + order * 2),
     });
     this.mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), mat, max);
     this.mesh.count = 0;

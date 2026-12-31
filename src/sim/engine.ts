@@ -8,6 +8,7 @@ import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKi
 import { applyLightBrightness, beaconOnAt, buildAircraft, gearGatedLightOn, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, type AircraftLightKind, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { DEFAULT_OCEAN_MODE, sanitizeOceanMode, type OceanMode } from "./ocean";
+import { setPolygonOffsetSign } from "../lib/depthMode";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
 import { GeoFrame, normalizeLon, type MapProvider } from "./geo";
 import { renderShiftFor, shouldReanchor, greatCircleM, longFlightSummary } from "./longFlight";
@@ -508,6 +509,9 @@ export class FlightEngine {
       divergindo do fantasma translúcido que segue o feed. Em paz o
       tráfego real é protegido. Nasce LIGADA; desligada = clássico. */
   adsbRuptureOn = true;
+  /** permanência do voo ADS-B após parar de acompanhar (min, Opções) */
+  adsbKeepMinutes = 3;
+  private adsbPinned = new Set<string>();
   /** danos ambientais (Frente 9): granizo/turbulência CB/gelo/raio/
       wind shear localizados na célula, cobrando por peça. Nasce
       LIGADO; desligado = clima só visual/clássico p/ A/B. */
@@ -708,7 +712,20 @@ export class FlightEngine {
     const q = opts.quality;
     let logDepth = false;
     try { logDepth = Boolean(JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.logDepthBuffer); } catch { /* storage bloqueado */ }
-    this.renderer = new THREE.WebGLRenderer({ antialias: q !== "low", powerPreference: "high-performance", logarithmicDepthBuffer: logDepth });
+    // Flickering do oceano (z-fighting plano×terreno a km de distância
+    // com near de cabine): reverse-Z é a solução dos simuladores/mapas
+    // modernos — precisão de profundidade quase uniforme até o
+    // horizonte SEM o custo do log depth (que escreve gl_FragDepth e
+    // mata o early-Z). Sem EXT_clip_control o three volta sozinho ao
+    // clássico. Log depth continua como opção explícita (A/B).
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: q !== "low", powerPreference: "high-performance",
+      logarithmicDepthBuffer: logDepth,
+      reversedDepthBuffer: !logDepth,
+    });
+    // sinal do polygonOffset segue o modo REAL de profundidade
+    // (reverse-Z inverte; sem EXT_clip_control o three cai p/ clássico)
+    setPolygonOffsetSign(Boolean((this.renderer.capabilities as { reversedDepthBuffer?: boolean }).reversedDepthBuffer));
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, q === "high" ? 2 : q === "medium" ? 1.5 : 1));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = q !== "low";
@@ -1031,6 +1048,8 @@ export class FlightEngine {
     this.live.localizedDamageOn = this.localizedDamageOn;
     this.live.envDamageOn = this.envDamageOn;
     this.live.setFollowMode(this.followMode);
+    this.live.setKeepAfterFollowMs(this.adsbKeepMinutes * 60000);
+    for (const hex of this.adsbPinned) this.live.setPinned(hex, true);
     this.registry.remoteHit = (owner, dmg, w, part) => {
       // a peça viaja no weapon ("bullet:fin") — sem migração de banco
       this.opts.onRemoteHit(owner, dmg, this.localizedDamageOn ? encodeHitWeapon(w, part) : w);
@@ -1803,6 +1822,18 @@ export class FlightEngine {
   setAdsbRupture(on: boolean) {
     this.adsbRuptureOn = on;
     this.live?.setRuptureOn(on);
+  }
+
+  /** Permanência (min) do voo depois de parar de acompanhar. */
+  setAdsbKeepMinutes(min: number) {
+    this.adsbKeepMinutes = Math.max(0, Math.min(60, Number.isFinite(min) ? min : 3));
+    this.live?.setKeepAfterFollowMs(this.adsbKeepMinutes * 60000);
+  }
+
+  /** Marca voo p/ permanecer (janela de tráfego): nunca expira. */
+  setAdsbPinned(hex: string, on: boolean) {
+    if (on) this.adsbPinned.add(hex); else this.adsbPinned.delete(hex);
+    this.live?.setPinned(hex, on);
   }
 
   /** Liga/desliga os danos ambientais (Frente 9, A/B). Desligado, o
@@ -5301,7 +5332,10 @@ export class FlightEngine {
     }
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB, this.simMs);
-    this.terrain.update(this.pos.x, this.pos.z, t);
+    // tiles SEMPRE sob quem está sendo assistido (aeronave própria ou
+    // voo ADS-B acompanhado viajando p/ outro estado): o streaming
+    // segue o observador, sem limite final sem solo/mapa embaixo
+    this.terrain.update(followPos.x, followPos.z, t);
     this.world.updateShadow(this.pos);
     this.updateHeatHaze(t);
 
