@@ -18,6 +18,10 @@ import {
 import { PART_LABEL } from "./damageModel";
 import { explosionSize, explosionThreshold, fireIntensity } from "./damageModel";
 import { boundingRadius, buildAircraftVolumes, dimsForSpec } from "./collisionVolumes";
+import {
+  createEnvDamage, resetEnvDamage, stepEnvDamage, NO_HAZARD,
+  type EnvHazard, type EnvDamageState, type EnvStepEvent,
+} from "./envDamage";
 
 type Phase = "hold" | "lineup" | "takeoff" | "climb" | "crosswind" | "downwind" | "base" | "final" | "flare" | "rollout" | "exit" | "taxiback";
 
@@ -73,6 +77,9 @@ export interface TrafficPlane {
   scrapeT: number;
   // ---- Frente 7: dano localizado (saúde contínua por peça) ----
   partDmg: PartDamageState;
+  /** Frente 9: gelo/rádio/exposição ambiental do NPC */
+  envState: EnvDamageState;
+  envFx: EnvStepEvent | null;
   holes: HolePool;
   fuelFrac: number;
   gForce: number;
@@ -94,6 +101,8 @@ export interface TrafficEnv {
   grip: number;
   /** velocidade induzida da esteira alheia num ponto (null = sem esteira) */
   wakeSample: ((pos: THREE.Vector3, selfId: string) => { x: number; y: number; z: number }) | null;
+  /** perigo ambiental localizado num ponto (Frente 9); null = desligado */
+  hazardAt: ((pos: THREE.Vector3) => EnvHazard) | null;
 }
 
 const UP = new THREE.Vector3(0, 1, 0);
@@ -115,6 +124,8 @@ export class TrafficSystem {
   physicsOn = true;
   /** Frente 7: dano localizado por peça (ligado) ou estágios clássicos */
   localizedDamageOn = true;
+  /** Frente 9: danos ambientais localizados (granizo/CB/gelo/raio/shear) */
+  envDamageOn = true;
 
   constructor(
     scene: THREE.Scene, L: Layout, registry: DamageRegistry, fx: FX,
@@ -159,7 +170,8 @@ export class TrafficSystem {
         cmdFilt: { pitch: 0, roll: 0, throttle: 0 }, lodAcc: 0, lodTier: "perto",
         prevPos: pos.clone(), prevQuat: new THREE.Quaternion(),
         goAroundFrom: null, scrapeT: 0,
-        partDmg: createPartDamage(), holes: makeHolePool(),
+        partDmg: createPartDamage(), envState: createEnvDamage(idx * 13 + 3),
+        envFx: null, holes: makeHolePool(),
         fuelFrac: spec.propeller ? 0.5 : 0.85, gForce: 1, fxAcc: 0,
         emergencyAnnounced: false,
       };
@@ -475,7 +487,9 @@ export class TrafficSystem {
    *  fita de combustível do furo, óleo do motor, fumaça/fogo na peça */
   private stepNpcDamage(p: TrafficPlane, dt: number) {
     const ev = stepPartDamage(p.partDmg, dt, {
-      fuelFrac: p.fuelFrac, gForce: p.gForce, gLimit: p.spec.gLimit,
+      fuelFrac: p.fuelFrac,
+      gForce: p.gForce + (this.envDamageOn ? (p.envFx?.gustG ?? 0) : 0),
+      gLimit: p.spec.gLimit,
       airspeed: p.vel.length(),
     });
     p.fuelFrac = Math.max(0, p.fuelFrac - ev.fuelLeakFrac);
@@ -694,6 +708,31 @@ export class TrafficSystem {
     } else {
       thrustN *= hpFrac < 0.5 ? 0.55 + hpFrac * 0.9 : 1; // motor danificado empurra menos
     }
+    // danos ambientais (Frente 9): o NPC amostra a MESMA célula —
+    // granizo cobra por peça, gelo degrada a aero, shear vira vento.
+    // Tripulação liga o anti-gelo ao perceber formação (gerenciável).
+    {
+      const hz = this.envDamageOn && env.hazardAt ? env.hazardAt(p.pos) : { ...NO_HAZARD, tempC: 20 };
+      const antiIce = p.envState.ice01 > 0.12 || hz.icing01 > 0.3;
+      p.envFx = stepEnvDamage(p.envState, p.partDmg, hz, stepDt, {
+        airspeedMs: airspeed, stallSpeedMs: p.spec.stallSpeed,
+        antiIce, onGround: p.contact,
+      });
+      if (this.envDamageOn && p.envFx.hpDrainFrac > 0) {
+        p.dmg.hp -= p.envFx.hpDrainFrac * p.dmg.maxHp;
+        if (p.dmg.hp <= 0 && p.dmg.alive) { p.dmg.alive = false; this.shotDown(p); return; }
+      }
+      for (const det of p.envFx.detached) this.detachNpcPart(p, det);
+      for (const w of p.envFx.warnings) {
+        if (w === "hail") this.queueRadio(p, [["{CS}", "{TWR}, {CS} no granizo! Saindo da célula."]], now);
+        else if (w === "shear") this.queueRadio(p, [["{CS}", "{TWR}, {CS} wind shear na final!"]], now);
+        else if (w === "iceSevere") this.queueRadio(p, [["{CS}", "{TWR}, {CS} com gelo severo, anti-gelo ligado, descendo p/ ar quente."]], now);
+        else if (w === "lightning") this.queueRadio(p, [["{CS}", "{TWR}, {CS} atingido por raio, rádio instável."]], now);
+      }
+      if (hz.shear01 > 0.02) {
+        wind.x += hz.shearWind.x; wind.y += hz.shearWind.y; wind.z += hz.shearWind.z;
+      }
+    }
     let inducedVel: { wingL: { x: number; y: number; z: number }; wingR: { x: number; y: number; z: number }; tail: { x: number; y: number; z: number }; fin: { x: number; y: number; z: number } } | undefined;
     if (lod.sampleWake && env.wakeSample && !p.contact) {
       const off = p.spec.span * 0.3;
@@ -711,8 +750,8 @@ export class TrafficSystem {
       allAttitudeContact: true,
       brake: false, brakeForce: cmd.brakeForce, steer: p.steerAngle, grip: env.grip,
       offroad: false,
-      controlEff: this.localizedDamageOn ? controlFactor(p.partDmg)
-        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
+      controlEff: (this.localizedDamageOn ? controlFactor(p.partDmg)
+        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1) * (p.envFx?.controlFactorMul ?? 1),
       arcade: false,
       // eficiência interpolada pela saúde de cada peça: o piloto
       // automático compensa com a autoridade restante ou perde o eixo
@@ -728,8 +767,10 @@ export class TrafficSystem {
       inducedVel,
       gearDrag: p.spec.fixedGear ? 0 : 0.02 * p.gearPos,
       flapDrag: p.flapsPos * 0.018,
-      damageDrag: this.localizedDamageOn ? aeroFromHealth(p.partDmg).dragAdd
-        : (hpFrac < 0.5 ? 0.012 : 0) + p.shedStage * 0.006,
+      liftFactor: p.envFx?.liftFactor ?? 1,
+      icing01: p.envState.ice01,
+      damageDrag: (this.localizedDamageOn ? aeroFromHealth(p.partDmg).dragAdd
+        : (hpFrac < 0.5 ? 0.012 : 0) + p.shedStage * 0.006) + (p.envFx?.dragAdd ?? 0),
       substepHz: lod.substepHz,
     }, stepDt);
 
@@ -787,6 +828,8 @@ export class TrafficSystem {
           p.dmg.hp = p.dmg.maxHp;
           p.shedStage = 0;
           resetPartDamage(p.partDmg);
+          resetEnvDamage(p.envState);
+          p.envFx = null;
           clearHoles(p.holes);
           p.fuelFrac = p.spec.propeller ? 0.5 : 0.85;
           p.emergencyAnnounced = false;

@@ -315,6 +315,11 @@ function Warnings({ snap }: { snap: Snapshot }) {
   else if (snap.threat?.kind === "radar") w.push({ txt: `MÍSSIL RADAR — CHAFF (X) · ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ff3a2a" });
   else if (snap.threat?.kind === "lock") w.push({ txt: `RWR: ${snap.threat.by} ILUMINANDO — ${(snap.threat.dist / 1000).toFixed(1)} km`, color: "#ffb02a" });
   if (snap.inCloud > 0.25 && snap.inCB) w.push({ txt: "CUMULONIMBUS — TURBULÊNCIA SEVERA", color: "#fb7185" });
+  if (snap.envDamage && snap.hail01 > 0.25) w.push({ txt: "GRANIZO — SAIA DA CÉLULA", color: "#e0f2fe" });
+  if (snap.envDamage && snap.shear01 > 0.42 && !snap.onGround) w.push({ txt: "WIND SHEAR — ARREMETA", color: "#ff4a3a" });
+  if (snap.envDamage && snap.icePct > 45) w.push({ txt: `GELO SEVERO ${snap.icePct}% — ANTI-GELO (F6)`, color: "#7dd3fc" });
+  else if (snap.envDamage && snap.icePct > 12) w.push({ txt: `GELO ${snap.icePct}%${snap.antiIce ? " · ANTI-GELO ON" : " — F6"}`, color: "#bae6fd" });
+  if (snap.radioOut) w.push({ txt: "RÁDIO FORA (RAIO)", color: "#facc15" });
   else if (snap.inCloud > 0.45) w.push({ txt: "VOO POR INSTRUMENTOS (IMC — EM NUVEM)", color: "#7dd3fc" });
   if (snap.brake && snap.onGround) w.push({ txt: "FREIO ESTACIONÁRIO", color: "#ffd23c" });
   if (snap.gearLegsOn && !snap.onGround) {

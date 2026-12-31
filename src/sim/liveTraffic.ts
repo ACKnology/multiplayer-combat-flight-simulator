@@ -27,6 +27,10 @@ import {
   boundingRadius, buildAircraftVolumes, buildHelicopterVolumes, dimsForSpec,
   type VolumePart,
 } from "./collisionVolumes";
+import {
+  createEnvDamage, stepEnvDamage, NO_HAZARD,
+  type EnvHazard, type EnvDamageState, type EnvStepEvent,
+} from "./envDamage";
 import type { AdsbAircraft } from "@/app/api/adsb/route";
 import type { AdsbTowerContact } from "@/lib/atc/adsbTower";
 import {
@@ -124,6 +128,8 @@ export interface LiveEnv {
   rhoAt: (posY: number) => number;
   grip: number;
   wakeSample: ((pos: THREE.Vector3, selfId: string) => { x: number; y: number; z: number }) | null;
+  /** perigo ambiental localizado num ponto (Frente 9); null = desligado */
+  hazardAt: ((pos: THREE.Vector3) => EnvHazard) | null;
 }
 
 type RupturePhase = "stabilize" | "divert" | "hold" | "base" | "final" | "flare" | "rollout" | "exit" | "stopped" | "dead";
@@ -159,6 +165,9 @@ interface RuptureCopy {
   prevPos: THREE.Vector3;
   prevQuat: THREE.Quaternion;
   partDmg: PartDamageState;
+  /** Frente 9: gelo/rádio/exposição ambiental da cópia */
+  envState: EnvDamageState;
+  envFx: EnvStepEvent | null;
   holes: HolePool;
   fxAcc: number;
   scrapeT: number;
@@ -357,6 +366,8 @@ export class LiveTraffic {
   ruptureOn = true;
   /** dano localizado ligado (sincronizado pelo engine, Frente 7) */
   localizedDamageOn = true;
+  /** Frente 9: danos ambientais localizados na cópia rompida */
+  envDamageOn = true;
   /** checkbox de acompanhamento: simulado avariado × fantasma real */
   followMode: FollowMode = "simulated";
   private hooks: LiveTrafficHooks | null = null;
@@ -843,7 +854,8 @@ export class LiveTraffic {
       steerAngle: 0, alpha: 0, liftN: 0, contact: onGround, gForce: 1,
       cmdFilt: { pitch: 0, roll: 0, throttle: onGround ? 0.25 : 0.62 },
       lodAcc: 0, prevPos: pos.clone(), prevQuat: quat.clone(),
-      partDmg, holes: makeHolePool(), fxAcc: 0, scrapeT: 0,
+      partDmg, envState: createEnvDamage(29), envFx: null,
+      holes: makeHolePool(), fxAcc: 0, scrapeT: 0,
       phase: onGround ? "stopped" : "stabilize",
       phaseT: performance.now(), startedAt: performance.now(),
       severity,
@@ -1336,7 +1348,9 @@ export class LiveTraffic {
     const r = e.rupture;
     if (!r || !this.localizedDamageOn || r.phase === "dead") return;
     const ev = stepPartDamage(r.partDmg, dt, {
-      fuelFrac: r.fuelFrac, gForce: r.gForce, gLimit: r.spec.gLimit,
+      fuelFrac: r.fuelFrac,
+      gForce: r.gForce + (this.envDamageOn ? (r.envFx?.gustG ?? 0) : 0),
+      gLimit: r.spec.gLimit,
       airspeed: r.vel.length(),
     });
     r.fuelFrac = Math.max(0, r.fuelFrac - ev.fuelLeakFrac);
@@ -1661,6 +1675,31 @@ export class LiveTraffic {
           `MAYDAY — ${this.callsignOf(e)} sem combustível, motor apagou. Planeando p/ ${r.destCtx.icao}.`, "pilot");
       }
     }
+    // danos ambientais (Frente 9): a cópia rompida atravessa o mesmo
+    // tempo que o jogador — granizo/gelo/shear cobram nela também;
+    // tripulação com anti-gelo ao perceber formação
+    {
+      const hz = this.envDamageOn && env.hazardAt ? env.hazardAt(r.pos) : { ...NO_HAZARD, tempC: 20 };
+      const antiIce = r.envState.ice01 > 0.12 || hz.icing01 > 0.3;
+      r.envFx = stepEnvDamage(r.envState, r.partDmg, hz, stepDt, {
+        airspeedMs: airspeed, stallSpeedMs: spec.stallSpeed,
+        antiIce, onGround: r.contact,
+      });
+      if (this.envDamageOn && r.envFx.hpDrainFrac > 0) {
+        e.dmg.hp -= r.envFx.hpDrainFrac * e.dmg.maxHp;
+        if (e.dmg.hp <= 0) { this.destroyRupture(e, r.pos.clone(), r.partDmg.exploded); return; }
+      }
+      for (const det of r.envFx.detached) this.detachRupturePart(e, det);
+      for (const w of r.envFx.warnings) {
+        if (w === "hail") this.hooks?.onRadio(this.callsignOf(e), `MAYDAY — ${this.callsignOf(e)} no granizo durante a emergência!`, "pilot");
+        else if (w === "shear") this.hooks?.onRadio(this.callsignOf(e), `${this.callsignOf(e)} wind shear na final da alternativa!`, "pilot");
+        else if (w === "iceSevere") this.hooks?.onRadio(this.callsignOf(e), `MAYDAY — ${this.callsignOf(e)} com gelo severo, anti-gelo ligado.`, "pilot");
+        else if (w === "lightning") this.hooks?.onRadio(this.callsignOf(e), `${this.callsignOf(e)} atingido por raio, rádio instável.`, "pilot");
+      }
+      if (hz.shear01 > 0.02) {
+        wind.x += hz.shearWind.x; wind.y += hz.shearWind.y; wind.z += hz.shearWind.z;
+      }
+    }
     let inducedVel: { wingL: { x: number; y: number; z: number }; wingR: { x: number; y: number; z: number }; tail: { x: number; y: number; z: number }; fin: { x: number; y: number; z: number } } | undefined;
     if (lod.sampleWake && env.wakeSample && !r.contact) {
       const off = spec.span * 0.3;
@@ -1682,7 +1721,7 @@ export class LiveTraffic {
       allAttitudeContact: true,
       brake: false, brakeForce: cmd.brakeForce, steer: r.steerAngle, grip: env.grip,
       offroad: Math.abs(lateral) > r.destRwy.wid / 2 + 20 || along < -100 || along > r.destRwy.len + 100,
-      controlEff: this.localizedDamageOn ? controlFactor(r.partDmg) : 1,
+      controlEff: (this.localizedDamageOn ? controlFactor(r.partDmg) : 1) * (r.envFx?.controlFactorMul ?? 1),
       arcade: false,
       dmg: aero,
     }, {
@@ -1692,7 +1731,9 @@ export class LiveTraffic {
       inducedVel,
       gearDrag: spec.fixedGear ? 0 : 0.02 * r.gearPos,
       flapDrag: r.flapsPos * 0.018,
-      damageDrag: aero.dragAdd,
+      liftFactor: r.envFx?.liftFactor ?? 1,
+      icing01: r.envState.ice01,
+      damageDrag: aero.dragAdd + (r.envFx?.dragAdd ?? 0),
       substepHz: lod.substepHz,
     }, stepDt);
 
@@ -1749,6 +1790,7 @@ export class LiveTraffic {
       rhoAt: () => 1.1,
       grip: 1,
       wakeSample: null,
+      hazardAt: null,
     };
     for (const e of [...this.entries.values()]) {
       // cópia rompida voa pela física, independente do feed/fantasma

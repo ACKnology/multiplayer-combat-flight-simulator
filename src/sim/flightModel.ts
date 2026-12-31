@@ -217,6 +217,10 @@ export interface FlightEnv {
    *  autoridade que tem. Ausente = sem esteira (clássico exato). */
   inducedVel?: { wingL: Vec3; wingR: Vec3; tail: Vec3; fin: Vec3 };
   liftFactor?: number; // gelo em CB etc. (multiplica CL da asa)
+  /** gelo acumulado nos bordos 0..1 (Frente 9): além do liftFactor,
+      o ângulo de estol cai — a asa com gelo estola mais cedo e a
+      velocidade de estol sobe. Ausente = sem gelo (clássico exato). */
+  icing01?: number;
   waveDrag?: number; // CD adicional (onda de choque)
   gearDrag?: number; // CD adicional do trem
   flapDrag?: number;
@@ -488,7 +492,8 @@ export function stepFlight(
     // autoridade dos comandos: acima de qAuth a deflexão é limitada
     // (fly-by-wire / força no manche) para o torque não explodir com q.
     const auth = clamp(p.qAuth / Math.max(q, p.qAuth), 0.45, 1) * inp.controlEff * (inp.arcade ? 1.25 : 1);
-    const aStall = s.aStall * (1 + 0.08 * inp.flaps) * (inp.arcade ? 1.35 : 1);
+    const iceK = clamp(env.icing01 ?? 0, 0, 1);
+    const aStall = s.aStall * (1 + 0.08 * inp.flaps) * (inp.arcade ? 1.35 : 1) * (1 - 0.35 * iceK);
     const clmax = p.clmax * (1 + 0.28 * inp.flaps) * (inp.arcade ? 1.15 : 1);
     const a0 = p.a0 - 0.042 * inp.flaps;
     const aWing = clmax / Math.max(0.12, aStall - a0);

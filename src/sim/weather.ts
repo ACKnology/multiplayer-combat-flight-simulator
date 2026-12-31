@@ -1,5 +1,7 @@
 // Meteorologia, relógio e posição solar — módulo puro (sem three.js), usado no cliente e no servidor.
 
+import type { WxProfileLevel } from "./envDamage";
+
 export interface Weather {
   tempC: number;
   pressureHpa: number; // QNH aproximado (pressão ao nível do mar)
@@ -25,6 +27,14 @@ export interface Weather {
   turbulence?: number;
   cloudKind?: "none" | "cumulus" | "stratus" | "cirrus" | "cb" | "mixed";
   cloudTopM?: number;
+  /** perfil vertical real (Open-Meteo, Frente 9): nível de
+      congelamento (m MSL), CAPE/LI/CIN e níveis de pressão.
+      Ausentes = estimativa documentada no envDamage (lapse rate). */
+  freezingLevelM?: number;
+  capeJkg?: number;
+  liftedIndex?: number;
+  convectiveInhibition?: number;
+  profile?: WxProfileLevel[];
   summary: string;
   source: "live" | "offline" | "simulated";
   observed: string;

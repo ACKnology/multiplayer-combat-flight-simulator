@@ -913,6 +913,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setImpactSound(o.impactSound ?? true);
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
+    engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -969,6 +970,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setImpactSound(next.impactSound ?? true);
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
+      engineRef.current?.setEnvDamage(next.envDamage ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -1447,6 +1449,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
+          engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
@@ -1900,7 +1903,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["- / = / 0", "Relógio −1h / +1h / hora real"], ["K", "Velocidade do relógio 1× · 60× · 600×"],
-              ["ENTER", "Renascer após queda"], ["H", "Esta ajuda"],
+              ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],

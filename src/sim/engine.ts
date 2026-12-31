@@ -71,6 +71,11 @@ import {
   HEALTH_LABEL, type PartDamageState, type HealthPartId,
 } from "./partDamage";
 import type { VolumePart } from "./collisionVolumes";
+import {
+  createEnvDamage, resetEnvDamage, envHazardAt, stepEnvDamage,
+  envSummary, NO_HAZARD, type EnvHazard, type EnvDamageState, type EnvStepEvent,
+} from "./envDamage";
+import type { WxCell } from "./wxField";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -164,6 +169,14 @@ export interface Snapshot {
   /** ruptura ADS-B (Frente 8) + cópias rompidas agora */
   adsbRupture: boolean;
   adsbRuptureLabel: string;
+  /** danos ambientais (Frente 9) + estado local agora */
+  envDamage: boolean;
+  envSummary: string;
+  icePct: number;
+  antiIce: boolean;
+  hail01: number;
+  shear01: number;
+  radioOut: boolean;
   /** checkbox de acompanhamento: simulado avariado × fantasma real */
   followMode: FollowMode;
   /** som híbrido (amostras por regime + procedural) + estado do banco */
@@ -480,6 +493,12 @@ export class FlightEngine {
       divergindo do fantasma translúcido que segue o feed. Em paz o
       tráfego real é protegido. Nasce LIGADA; desligada = clássico. */
   adsbRuptureOn = true;
+  /** danos ambientais (Frente 9): granizo/turbulência CB/gelo/raio/
+      wind shear localizados na célula, cobrando por peça. Nasce
+      LIGADO; desligado = clima só visual/clássico p/ A/B. */
+  envDamageOn = true;
+  /** anti-gelo do jogador (F6): corta formação e derrete o gelo */
+  antiIceOn = false;
   followMode: FollowMode = "simulated";
   /** som híbrido (Frente 5): amostras reais em loop por regime com
    *  crossfade/pitch + procedural por cima. Sem amostras de licença
@@ -505,6 +524,12 @@ export class FlightEngine {
   private npcWakeOff = new Map<string, number>();
   private localPrecipT = 0;
   private localPrecip: LocalPrecip = { intensity01: 0, rateMmH: 0, kind: "rain", hail01: 0, turb01: 0, inCurtain: false };
+  /** Frente 9: perigo ambiental amostrado (10 Hz) + estado do jogador */
+  private envHazard: EnvHazard = NO_HAZARD;
+  private envState: EnvDamageState = createEnvDamage(7);
+  private envFx: EnvStepEvent | null = null;
+  private envCellsCache: WxCell[] = [];
+  private envDeckCache: { coverage: number; alpha: number; baseM: number; topM: number } | undefined;
   private cityBuildings: CityBuildings | null = null;
   private lastOsmRadioAt = 0;
   private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
@@ -940,9 +965,11 @@ export class FlightEngine {
       // rádio perdido (Frente 7): o jogador não ouve o tráfego — só os
       // avisos do próprio cockpit (SISTEMA) continuam
       if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
+      if (this.envDamageOn && this.envState.radioOutT > 0) return; // raio derrubou o rádio
       this.opts.onRadio(c, t, k);
     });
     this.traffic.localizedDamageOn = this.localizedDamageOn;
+    this.traffic.envDamageOn = this.envDamageOn;
     this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout, {
       isWarDeclared: () => this.warDeclared,
       playerCallsign: () => this.opts.callsign,
@@ -950,6 +977,7 @@ export class FlightEngine {
       onRadio: (c, t, k) => {
         // rádio perdido (Frente 7): Mayday alheio também some do fone
         if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
+        if (this.envDamageOn && this.envState.radioOutT > 0) return;
         this.opts.onRadio(c, t, k);
       },
       onEmergencyYield: (destIcao, cs) => {
@@ -959,6 +987,7 @@ export class FlightEngine {
     });
     this.live.ruptureOn = this.adsbRuptureOn;
     this.live.localizedDamageOn = this.localizedDamageOn;
+    this.live.envDamageOn = this.envDamageOn;
     this.live.setFollowMode(this.followMode);
     this.registry.remoteHit = (owner, dmg, w, part) => {
       // a peça viaja no weapon ("bullet:fin") — sem migração de banco
@@ -1201,6 +1230,7 @@ export class FlightEngine {
       case "Digit3": if (this.spec.loadout.missileIR) this.weapon = "missileIR"; break;
       case "Digit4": if (this.spec.loadout.missileRAD) this.weapon = "missileRAD"; break;
       case "KeyN": this.toggleSpeedBrake(); break;
+      case "F6": e.preventDefault(); this.toggleAntiIce(); break;
       case "KeyO":
         this.setMouseMode(!this.mouseMode);
         break;
@@ -1717,6 +1747,23 @@ export class FlightEngine {
   setAdsbRupture(on: boolean) {
     this.adsbRuptureOn = on;
     this.live?.setRuptureOn(on);
+  }
+
+  /** Liga/desliga os danos ambientais (Frente 9, A/B). Desligado, o
+      gelo acumulado derrete e nenhum dano novo entra. */
+  setEnvDamage(on: boolean) {
+    this.envDamageOn = on;
+    if (this.traffic) this.traffic.envDamageOn = on;
+    if (this.live) this.live.envDamageOn = on;
+  }
+
+  /** Anti-gelo (F6): bordos aquecidos — corta a formação e derrete. */
+  toggleAntiIce() {
+    this.antiIceOn = !this.antiIceOn;
+    this.opts.onRadio("SISTEMA", this.antiIceOn
+      ? "♨ Anti-gelo LIGADO (F6 desliga) — bordos de ataque aquecidos: formação cortada e gelo acumulado derretendo."
+      : "Anti-gelo DESLIGADO (F6 liga) — em nuvem úmida perto do nível de congelamento o gelo volta a acumular.",
+      "system");
   }
 
   /** Checkbox ao acompanhar voo rompido: simulado avariado × fantasma. */
@@ -2567,6 +2614,8 @@ export class FlightEngine {
     this.detachedNodes = [];
     this.lostParts.clear();
     resetPartDamage(this.partDmg);
+    resetEnvDamage(this.envState);
+    this.envFx = null;
     clearHoles(this.holes);
     this.leakAnnounced = false;
     resetGearLegs(this.gearLegs, true);
@@ -3228,14 +3277,59 @@ export class FlightEngine {
     this.localPrecipT -= dt;
     if (this.localPrecipT <= 0) {
       this.localPrecipT = 0.1; // ~10 Hz basta p/ borda da cortina
+      this.envCellsCache = this.world.clouds.fieldCells();
+      this.envDeckCache = this.world.clouds.deckParams();
       this.localPrecip = this.cloudShadowRainOn
         ? localPrecipAt(
-            this.world.clouds.fieldCells(),
+            this.envCellsCache,
             this.world.clouds.precipInput(wind.x, wind.z),
             this.pos.x, this.pos.y, this.pos.z,
-            this.world.clouds.deckParams(),
+            this.envDeckCache,
           )
         : { intensity01: 0, rateMmH: 0, kind: "rain", hail01: 0, turb01: 0, inCurtain: false };
+      // perigo ambiental LOCALIZADO (Frente 9): mesma célula do radar/
+      // cortina — fora dela não há granizo/gelo de nuvem
+      this.envHazard = this.envDamageOn
+        ? envHazardAt(this.envCellsCache, this.wx, this.pos, {
+            elevM: this.opts.airport.elevM, windX: wind.x, windZ: wind.z,
+            deck: this.envDeckCache,
+            cloudOverride: { density: cloudSample.density, isCB: cloudSample.isCB },
+          })
+        : { ...NO_HAZARD, tempC: 20 };
+    }
+    // passo contínuo do dano ambiental (granizo por peça, estresse CB,
+    // gelo, raio, shear) — exposição cobra por tempo dentro da célula
+    {
+      const evEnv = stepEnvDamage(this.envState, this.partDmg, this.envHazard, dt, {
+        airspeedMs: V, stallSpeedMs: s.stallSpeed,
+        antiIce: this.antiIceOn, onGround: contactNow,
+      });
+      this.envFx = evEnv;
+      if (this.envDamageOn && evEnv.hpDrainFrac > 0) {
+        this.hp -= evEnv.hpDrainFrac * this.hpMax;
+        this.lastHit = performance.now();
+      }
+      for (const det of evEnv.detached) this.detachPart(det, "dano ambiental (granizo/turbulência)");
+      if (evEnv.lightningStrike) {
+        this.flash = Math.max(this.flash, 1.2);
+        this.initAudio();
+        this.audio?.thunder(120, 0.05);
+        this.opts.onRadio("SISTEMA", "⚡ RAIO NA AERONAVE! Rádio e sistemas fora por alguns segundos — voe a aeronave, o rádio volta.", "system");
+      }
+      for (const w of evEnv.warnings) {
+        if (w === "hail") this.opts.onRadio("SISTEMA", "🧊 GRANIZO! Bordos de ataque e canopy apanhando — desacelere e saia da célula (o dano cresce com a velocidade²).", "system");
+        else if (w === "icing") this.opts.onRadio("SISTEMA", `❄ GELO FORMANDO (${Math.round(this.envHazard.tempC)} °C em nuvem úmida) — ligue o anti-gelo (F6), desça p/ ar quente ou saia da nuvem.`, "system");
+        else if (w === "iceSevere") this.opts.onRadio("SISTEMA", `❄ GELO SEVERO (${Math.round(this.envState.ice01 * 100)}%) — sustentação caindo, arrasto e velocidade de estol subindo! Anti-gelo (F6) e ar quente, já.`, "system");
+        else if (w === "cb") this.opts.onRadio("SISTEMA", "⛈ DENTRO DE CUMULONIMBUS — turbulência severa cobrando da estrutura. Reduza p/ velocidade de penetração e saia da célula.", "system");
+        else if (w === "shear") this.opts.onRadio("SISTEMA", "⚠ WIND SHEAR / MICROBURST perto do solo — ganho de proa seguido de perda e downdraft. Arremeta se estiver na final!", "system");
+        else if (w === "radioBack") this.opts.onRadio("SISTEMA", "📻 Rádio de volta após o raio.", "system");
+      }
+      if (this.envDamageOn && this.hp <= 0 && evEnv.hpDrainFrac > 0 && !this.crashed) {
+        if (contactNow || isWater(this.pos.x, this.pos.z)) {
+          this.crashWreck("dano ambiental (granizo/estrutura)", null, isWater(this.pos.x, this.pos.z), 0.6);
+        } else this.crash("estrutura cedendo ao tempo severo", null, undefined, false);
+        return;
+      }
     }
     // raios/trovão: sistema único no loop (flash nas nuvens + atraso dist/343)
 
@@ -3301,6 +3395,7 @@ export class FlightEngine {
     const cloudTurb = Math.max(
       cloudSample.turb * (cloudSample.isCB ? 2.6 : 0.9),
       this.localPrecip.turb01 * 1.7, // dentro da cortina sacode junto
+      this.envDamageOn ? this.envHazard.turb01 * 2.2 : 0, // CB localizado
     );
     const turbK = Math.max(wxTurb, cloudTurb) * (contactNow ? 0.12 : 1);
     const extraAccel = { x: 0, y: 0, z: 0 };
@@ -3365,6 +3460,10 @@ export class FlightEngine {
       this.wakeInducedMs *= decay;
       this.wakeBuffet *= Math.exp(-dt / 0.25);
     }
+    // wind shear/microburst: outflow + downdraft da célula como vento
+    const windEff = this.envDamageOn && this.envHazard.shear01 > 0.02
+      ? { x: wind.x + this.envHazard.shearWind.x, y: wind.y + this.envHazard.shearWind.y, z: wind.z + this.envHazard.shearWind.z }
+      : { x: wind.x, y: wind.y, z: wind.z };
     const ev = stepFlight(flight, s, this.flightParams, m, {
       pitch: this.ctl.pitch, roll: this.ctl.roll, yaw: this.ctl.yaw,
       thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
@@ -3372,22 +3471,25 @@ export class FlightEngine {
       allAttitudeContact: this.gearLegsOn,
       brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, trimPilot: this.trimPilot, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
-      controlEff: this.localizedDamageOn ? controlFactor(this.partDmg)
-        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1,
+      controlEff: (this.localizedDamageOn ? controlFactor(this.partDmg)
+        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1) * (this.envFx?.controlFactorMul ?? 1),
       arcade,
       // eficiência interpolada pela saúde de cada peça (Frente 7)
       dmg: this.localizedDamageOn ? aeroFromHealth(this.partDmg) : aeroDamage(this.lostParts),
     }, {
-      rho, wind: { x: wind.x, y: wind.y, z: wind.z },
+      rho, wind: windEff,
       groundHeight: (x, z) => groundHeight(x, z),
       extraAccel,
       inducedVel: this.wakeTurbulenceOn && !contactNow ? this.wakeInduced : undefined,
-      liftFactor: cloudSample.isCB && cloudSample.density > 0.4 ? 1 - 0.12 * cloudSample.density : 1,
+      liftFactor: (cloudSample.isCB && cloudSample.density > 0.4 ? 1 - 0.12 * cloudSample.density : 1)
+        * (this.envFx?.liftFactor ?? 1),
+      icing01: this.envState.ice01,
       waveDrag: wave,
       gearDrag: s.fixedGear ? 0 : 0.02 * this.gearPos,
       flapDrag: flaps * 0.018,
-      damageDrag: this.localizedDamageOn ? aeroFromHealth(this.partDmg).dragAdd
-        : (hpFrac < 0.5 ? 0.012 : 0) + aeroDamage(this.lostParts).dragAdd,
+      damageDrag: (this.localizedDamageOn ? aeroFromHealth(this.partDmg).dragAdd
+        : (hpFrac < 0.5 ? 0.012 : 0) + aeroDamage(this.lostParts).dragAdd)
+        + (this.envFx?.dragAdd ?? 0),
     }, dt);
     this.pos.set(flight.pos.x, flight.pos.y, flight.pos.z);
     this.vel.set(flight.vel.x, flight.vel.y, flight.vel.z);
@@ -3401,7 +3503,9 @@ export class FlightEngine {
     // cede sob G, explosão só no fim da cadeia do tanque
     if (this.localizedDamageOn && !this.crashed) {
       const dev = stepPartDamage(this.partDmg, dt, {
-        fuelFrac: this.fuel, gForce: this.gForce, gLimit: s.gLimit, airspeed: V,
+        fuelFrac: this.fuel,
+        gForce: this.gForce + (this.envDamageOn ? (this.envFx?.gustG ?? 0) : 0),
+        gLimit: s.gLimit, airspeed: V,
       });
       if (dev.fuelLeakFrac > 0) this.fuel = Math.max(0, this.fuel - dev.fuelLeakFrac);
       if (dev.hpDrainFrac > 0) this.hp -= dev.hpDrainFrac * this.hpMax;
@@ -3474,7 +3578,8 @@ export class FlightEngine {
       }
     }
     this.gForce = ev.gForce;
-    this.stallFlag = !touching && (ev.stalled || (alpha > s.aStall * 0.92 && V > Math.max(8, s.stallSpeed * 0.35) && V < s.stallSpeed * Math.sqrt(m / s.mass) * 1.4)); // sem estol parado no solo/táxi lento
+    const iceStallK = 1 - 0.35 * this.envState.ice01;
+    this.stallFlag = !touching && (ev.stalled || (alpha > s.aStall * 0.92 * iceStallK && V > Math.max(8, s.stallSpeed * 0.35) && V < s.stallSpeed * (this.envFx?.stallSpeedFactor ?? 1) * Math.sqrt(m / s.mass) * 1.4)); // sem estol parado no solo/táxi lento
     if (!arcade && !touching && this.gForce > s.gLimit * 1.2) {
       this.applyDamage((this.gForce - s.gLimit * 1.2) * 6 * dt, null, "falha estrutural por excesso de G");
       if (this.crashed) return;
@@ -4937,6 +5042,11 @@ export class FlightEngine {
       wakeSample: this.wakeTurbulenceOn && this.wakeSys
         ? (pos: THREE.Vector3, selfId: string) => this.wakeSys.sampleInduced(pos, selfId)
         : null,
+      hazardAt: this.envDamageOn
+        ? (pos: THREE.Vector3) => envHazardAt(this.envCellsCache, this.wx, pos, {
+            elevM: this.opts.airport.elevM, deck: this.envDeckCache,
+          })
+        : null,
     };
     this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, trafficEnv);
     // cópia ADS-B rompida voa no MESMO ambiente (vento/densidade/esteira)
@@ -5114,7 +5224,7 @@ export class FlightEngine {
     const w = this.wx;
     const trueAltFt = (this.pos.y + elev) * FT;
     const marks = speedMarksKt({
-      stallSpeedMs: this.spec.stallSpeed, massKg: this.currentMassKg, refMassKg: this.spec.mass,
+      stallSpeedMs: this.spec.stallSpeed * (this.envFx?.stallSpeedFactor ?? 1), massKg: this.currentMassKg, refMassKg: this.spec.mass,
       flaps: this.flaps, gearDown: this.gearDown(), gForce: this.onGroundNow ? 1 : this.gForce,
       maxSpeedMs: this.spec.maxSpeed, sigma: atm.sigma,
     });
@@ -5232,6 +5342,13 @@ export class FlightEngine {
       damageSummary: damageSummary(this.partDmg),
       adsbRupture: this.adsbRuptureOn,
       adsbRuptureLabel: this.live ? this.live.ruptureLabel() : "",
+      envDamage: this.envDamageOn,
+      envSummary: envSummary(this.envHazard, this.envState, this.antiIceOn),
+      icePct: Math.round(this.envState.ice01 * 100),
+      antiIce: this.antiIceOn,
+      hail01: this.envHazard.hail01,
+      shear01: this.envHazard.shear01,
+      radioOut: this.envState.radioOutT > 0,
       followMode: this.followMode,
       hybridSound: this.hybridSoundOn,
       sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",

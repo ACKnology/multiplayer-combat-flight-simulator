@@ -1,5 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_WX, describeWx, type Weather } from "@/sim/weather";
+import type { WxProfileLevel } from "@/sim/envDamage";
+
+// Frente 9 (danos ambientais): perfil vertical Open-Meteo — nível de
+// congelamento, CAPE/LI/CIN e níveis de pressão (temp/umidade/nuvem/
+// vento/altura geopotencial). Campo ausente na resposta = fica
+// undefined e o cliente usa a estimativa documentada (lapse rate),
+// nunca um número inventado aqui.
+const LEVELS = [1000, 925, 850, 700, 600, 500, 400, 300];
+const hourlyVars = [
+  "visibility", "freezing_level_height", "cape", "lifted_index",
+  "convective_inhibition",
+  ...LEVELS.flatMap((hpa) => [
+    `temperature_${hpa}hPa`, `relative_humidity_${hpa}hPa`,
+    `cloud_cover_${hpa}hPa`, `wind_speed_${hpa}hPa`,
+    `wind_direction_${hpa}hPa`, `geopotential_height_${hpa}hPa`,
+  ]),
+].join(",");
+const optNum = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
 
 export const dynamic = "force-dynamic";
 
@@ -21,7 +40,7 @@ export async function GET(req: NextRequest) {
     const url =
       `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
       `&current=temperature_2m,relative_humidity_2m,precipitation,rain,showers,snowfall,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day` +
-      `&hourly=visibility&wind_speed_unit=ms&timezone=GMT&forecast_days=1`;
+      `&hourly=${hourlyVars}&wind_speed_unit=ms&timezone=GMT&forecast_days=1`;
     const r = await fetch(url, { signal: AbortSignal.timeout(8000), cache: "no-store" });
     if (!r.ok) throw new Error(`open-meteo ${r.status}`);
     const j = await r.json();
@@ -44,6 +63,24 @@ export async function GET(req: NextRequest) {
     if (code === 45 || code === 48) vis = Math.min(vis, 500);
     else if (precip > 4) vis = Math.min(vis, 5000);
 
+    // perfil da hora corrente (mesmo idx da visibilidade); nível sem
+    // altura/temperatura é descartado, perfil curto demais é omitido
+    const hourly = (j.hourly ?? {}) as Record<string, unknown>;
+    const at = (name: string) => (idx >= 0 && Array.isArray(hourly[name])
+      ? optNum((hourly[name] as unknown[])[idx]) : undefined);
+    const profile: WxProfileLevel[] = [];
+    for (const hpa of LEVELS) {
+      const heightM = at(`geopotential_height_${hpa}hPa`);
+      const tempC = at(`temperature_${hpa}hPa`);
+      if (heightM === undefined || tempC === undefined) continue;
+      profile.push({
+        pressureHpa: hpa, heightM, tempC,
+        rh01: Math.min(1, Math.max(0, (at(`relative_humidity_${hpa}hPa`) ?? 50) / 100)),
+        cloud01: Math.min(1, Math.max(0, (at(`cloud_cover_${hpa}hPa`) ?? 0) / 100)),
+        windMs: at(`wind_speed_${hpa}hPa`) ?? 0,
+        windDir: at(`wind_direction_${hpa}hPa`) ?? 0,
+      });
+    }
     const wind = num(c.wind_speed_10m, 3);
     const wx: Weather = {
       tempC: num(c.temperature_2m, 22),
@@ -55,6 +92,11 @@ export async function GET(req: NextRequest) {
       gustMs: Math.max(wind, num(c.wind_gusts_10m, wind)),
       visM: vis,
       thunder: code >= 95,
+      freezingLevelM: at("freezing_level_height"),
+      capeJkg: at("cape"),
+      liftedIndex: at("lifted_index"),
+      convectiveInhibition: at("convective_inhibition"),
+      profile: profile.length >= 3 ? profile : undefined,
       summary: describeWx(code, cloud),
       source: "live",
       observed: typeof c.time === "string" ? `${c.time}Z` : "",
