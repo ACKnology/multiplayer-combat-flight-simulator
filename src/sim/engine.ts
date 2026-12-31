@@ -84,7 +84,8 @@ import {
 import type { VolumePart } from "./collisionVolumes";
 import {
   createEnvDamage, resetEnvDamage, envHazardAt, stepEnvDamage,
-  envSummary, NO_HAZARD, type EnvHazard, type EnvDamageState, type EnvStepEvent,
+  envSummary, regionalTurbFactor, groundTurbFactor,
+  NO_HAZARD, type EnvHazard, type EnvDamageState, type EnvStepEvent,
 } from "./envDamage";
 import type { WxCell } from "./wxField";
 
@@ -3737,15 +3738,23 @@ export class FlightEngine {
     const onRunwayNow = !!insideRunway(this.layout, this.pos.x, this.pos.z, 12);
     const onFieldNow = this.terrain.flatWeight(this.pos.x, this.pos.z) > 0.9;
     const grip = 1 - 0.4 * clamp(this.wx.precip / 3 + this.wx.snow, 0, 1);
-    // turbulência atmosférica + nuvens densas/CB como aceleração extra
-    const wxTurb = (clamp(this.wx.gustMs / 25, 0, 1) * (this.wx.thunder ? 1.8 : 1) + (this.wx.turbulence ?? 0) * 0.9) * (agl < 2500 ? 1 : 0.4);
+    // turbulência atmosférica + nuvens densas/CB como aceleração extra.
+    // Regional (preset/METAR) decai com a altitude até ~zero acima das
+    // nuvens — sem piso eterno a 35–40 mil pés em céu azul; o termo
+    // localizado da célula já decai com distância/altura da célula.
+    // No solo parada = zero: estacionada não treme.
+    const wxTurb = (clamp(this.wx.gustMs / 25, 0, 1) * (this.wx.thunder ? 1.8 : 1) + (this.wx.turbulence ?? 0) * 0.9) * regionalTurbFactor(agl);
     const cloudTurb = Math.max(
       cloudSample.turb * (cloudSample.isCB ? 2.6 : 0.9),
       this.localPrecip.turb01 * 1.7, // dentro da cortina sacode junto
       this.envDamageOn ? this.envHazard.turb01 * 2.2 : 0, // CB localizado
     );
-    const turbK = Math.max(wxTurb, cloudTurb) * (contactNow ? 0.12 : 1);
-    this.turbLevel += (clamp(turbK, 0, 2) - this.turbLevel) * Math.min(1, 2.5 * dt);
+    const turbK = Math.max(wxTurb, cloudTurb) *
+      groundTurbFactor(contactNow, Math.hypot(this.vel.x, this.vel.z));
+    // sobe suave, desce rápido: saiu da célula/subiu, o sacolejo acaba
+    const turbTarget = clamp(turbK, 0, 2);
+    this.turbLevel += (turbTarget - this.turbLevel) *
+      Math.min(1, (turbTarget < this.turbLevel ? 4.5 : 2.5) * dt);
     const extraAccel = { x: 0, y: 0, z: 0 };
     if (turbK > 0.02) {
       this.turb.x += (Math.sin(now * 0.0037) * 5 + Math.cos(now * 0.011) * 3 - this.turb.x) * Math.min(1, 3 * dt);
@@ -5405,9 +5414,11 @@ export class FlightEngine {
     // Ruído senoidal filtrado (nada de jitter aleatório por quadro).
     if (this.cameraMode !== "tower" && this.cameraMode !== "flyby") {
       const hit = Math.max(0, 1 - (now - this.lastHit) / 450);
+      // no solo não há sacudida de turbulência (parada = zero)
+      const airShake = this.onGroundNow ? 0 : 1;
       const level = clamp(
-        hit * 0.55 + this.turbLevel * (this.inCB ? 0.62 : 0.45)
-        + this.inCloud * 0.12 + this.overspeedSt.warning * 0.3 + this.wakeBuffet * 0.45,
+        hit * 0.55 + airShake * (this.turbLevel * (this.inCB ? 0.62 : 0.45)
+        + this.inCloud * 0.12 + this.overspeedSt.warning * 0.3 + this.wakeBuffet * 0.45),
         0, 1.25,
       );
       if (level > 0.01) {

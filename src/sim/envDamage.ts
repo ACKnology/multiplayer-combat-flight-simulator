@@ -49,6 +49,44 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+/**
+ * Decaimento vertical da turbulência REGIONAL (preset/METAR): ela
+ * mora na camada limite e na convecção baixa — cheia até ~900 m AGL
+ * e caindo exponencialmente acima. A 35–40 mil pés em céu azul o
+ * fator é ~0 (antes era um piso eterno de 40% do preset: sacudia
+ * para sempre acima das nuvens). Dentro/perto de célula quem manda
+ * é o termo localizado (cloudTurb/envHazard), que já decai com a
+ * distância horizontal e vertical da célula.
+ */
+export function regionalTurbFactor(aglM: number): number {
+  if (!Number.isFinite(aglM) || aglM <= 900) return 1;
+  return Math.exp(-(aglM - 900) / 1600);
+}
+
+/**
+ * Fator de turbulência com contato no solo: parada = ZERO (aeronave
+ * estacionada não treme, nem em preset de tempestade); rolando,
+ * cresce suave e pequeno com a velocidade no solo — o tranco de
+ * verdade volta ao sair do chão.
+ */
+export function groundTurbFactor(contact: boolean, groundSpeedMs: number): number {
+  if (!contact) return 1;
+  return 0.15 * smooth(3, 30, Math.max(0, groundSpeedMs || 0));
+}
+
+/**
+ * Taxa de estresse estrutural de CB (perda de saúde/s da asa antes
+ * do fator de velocidade): núcleo cobra de forma perceptível numa
+ * travessia de dezenas de segundos, borda/topo quase nada — sem
+ * morte instantânea. Antes: limiar 0,55 com quadrado × 0,03 era
+ * desprezível fora do núcleo perfeito.
+ */
+export function cbStressRate(turb01: number, cb01: number): number {
+  const intensity = Math.max(clamp01(turb01), clamp01(cb01) * 0.95);
+  const excess = Math.max(0, intensity - 0.4);
+  return Math.pow(excess, 1.5) * 0.025;
+}
+
 /** Um nível do perfil vertical (Open-Meteo, níveis de pressão). */
 export interface WxProfileLevel {
   pressureHpa: number;
@@ -441,12 +479,12 @@ export function stepEnvDamage(
   // crescente com a velocidade: reduzir p/ penetração preserva.
   if (hz.cb01 > 0.15 || hz.turb01 > 0.5) {
     st.cbExposureS += dt;
-    ev.gustG = Math.max(0, hz.turb01 - 0.35) * 3.2 *
+    ev.gustG = Math.max(0, hz.turb01 - 0.35) * 3.6 *
       clamp(o.airspeedMs / Math.max(30, o.stallSpeedMs * 2.2), 0.4, 1.8);
-    const severe = Math.max(0, hz.turb01 - 0.55);
-    if (severe > 0 && !o.onGround) {
+    const stress = cbStressRate(hz.turb01, hz.cb01);
+    if (stress > 0 && !o.onGround) {
       const speedK = clamp((o.airspeedMs / Math.max(35, o.stallSpeedMs * 2)) ** 2, 0.25, 2.5);
-      const k = severe * severe * 0.03 * speedK * dt;
+      const k = stress * speedK * dt;
       hurt("wingL", k); hurt("wingR", k);
       hurt("elevator", k * 0.7); hurt("rudder", k * 0.7);
       hurt("fuselage", k * 0.4);
