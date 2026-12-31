@@ -5022,13 +5022,15 @@ export class FlightEngine {
 
     const s = this.spec;
     const fwd = this.forward(), up = this.up();
-    // Colidiu/explodiu: câmera afasta em zoom-out suave (~2,6x a distância
-    // em ~2 s) p/ ver a explosão/destroço de longe, centrada no ponto do
-    // impacto; ao renascer, volta gradualmente ao enquadramento normal.
+    // Colidiu/explodiu: câmera afasta em zoom-out rápido, de uma vez, até ~500 m do
+    // ponto do impacto, p/ ver a explosão de longe — de perto a bola de
+    // fogo enche a tela, pesa no fill-rate e o display fica lento.
+    // Ao renascer, volta gradualmente ao enquadramento normal.
     const crashZoomTgt = this.crashed ? 1 : 0;
-    this.crashZoomK += (crashZoomTgt - this.crashZoomK) * (1 - Math.exp(-dt / 0.85));
+    this.crashZoomK += (crashZoomTgt - this.crashZoomK) * (1 - Math.exp(-dt / 0.16)); // rápido, de uma vez
     if (Math.abs(this.crashZoomK - crashZoomTgt) < 0.001) this.crashZoomK = crashZoomTgt;
-    const crashDistMul = 1 + 1.6 * this.crashZoomK;
+    const crashK = this.crashZoomK * this.crashZoomK * (3 - 2 * this.crashZoomK);
+    const crashDist = (base: number) => base + (Math.max(base, 500) - base) * crashK;
     if (this.cameraMode !== "cockpit") {
       const decay = Math.exp(-7 * dt);
       this.head.yaw *= decay;
@@ -5036,7 +5038,7 @@ export class FlightEngine {
       this.head.lean *= decay;
     }
     if (this.cameraMode === "chase") {
-      const dist = (s.length * 1.55 + 10) * this.camOrbit.distMul * crashDistMul;
+      const dist = crashDist((s.length * 1.55 + 10) * this.camOrbit.distMul);
       const offset = new THREE.Vector3(0, 0, 1)
         .applyAxisAngle(new THREE.Vector3(1, 0, 0), -this.camOrbit.pitch)
         .applyAxisAngle(UP, this.camOrbit.yaw)
@@ -5088,7 +5090,7 @@ export class FlightEngine {
       if (this.crashZoomK > 0.01) {
         // Explodiu na vista cockpit: o olho sai da cabine e afasta p/
         // enxergar a explosão de fora, sem corte seco.
-        const dist = (s.length * 1.55 + 10) * crashDistMul;
+        const dist = crashDist(s.length * 1.55 + 10);
         const ext = this.pos.clone().addScaledVector(fwd, -dist)
           .add(new THREE.Vector3(0, dist * 0.35, 0));
         const gy = groundHeight(ext.x, ext.z) + 1.5;
@@ -5118,7 +5120,7 @@ export class FlightEngine {
       this.camera.fov = clamp(2400 / Math.max(40, this.flybyPos.distanceTo(this.pos)), 12, 60);
     } else {
       if (!this.camOrbit.dragging) this.camOrbit.yaw += dt * 0.14;
-      const r = (s.length * 2.4 + 10) * this.camOrbit.distMul * crashDistMul;
+      const r = crashDist((s.length * 2.4 + 10) * this.camOrbit.distMul);
       const cp = Math.cos(this.camOrbit.pitch), sp = Math.sin(this.camOrbit.pitch);
       const target = new THREE.Vector3(
         this.pos.x + Math.sin(this.camOrbit.yaw) * cp * r,
