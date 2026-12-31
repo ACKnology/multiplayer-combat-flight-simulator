@@ -1961,7 +1961,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   // botões sobre a caixa fumê: ativado = verde-claro cheio c/ texto escuro
   // (legível contra céu claro); desativado = fumê escuro c/ texto claro
-  const topBtn = (active: boolean) => `flex min-h-[40px] shrink-0 touch-manipulation items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-[11px] font-bold tracking-wide shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_10px_rgba(0,0,0,0.25)] backdrop-blur-md transition active:scale-[0.97] ${active ? "border-emerald-100/80 bg-emerald-300/90 text-emerald-950 hover:bg-emerald-200" : "border-white/20 bg-white/10 text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.8)] hover:border-emerald-200/70 hover:bg-white/20 hover:text-emerald-100"}`;
+  const topBtn = (active: boolean) => `flex min-h-[40px] shrink-0 touch-manipulation items-center gap-1.5 whitespace-nowrap rounded-xl border px-2 py-2 text-[10px] font-bold tracking-wide sm:px-3 sm:text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_10px_rgba(0,0,0,0.25)] backdrop-blur-md transition active:scale-[0.97] ${active ? "border-emerald-100/80 bg-emerald-300/90 text-emerald-950 hover:bg-emerald-200" : "border-white/20 bg-white/10 text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.8)] hover:border-emerald-200/70 hover:bg-white/20 hover:text-emerald-100"}`;
 
   return (
     <div className="fixed inset-0 overflow-hidden bg-slate-950">
@@ -1970,9 +1970,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       {!ready && (
         <div className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-slate-950">
           <div className="radar-loader mb-5 h-16 w-16 rounded-full border-2 border-emerald-500/30" />
-          <div className="font-display text-xl font-bold tracking-[0.3em] text-emerald-300">{ap.flag} {ap.icao} — {ap.city.toUpperCase()}</div>
-          <div className="mt-1 text-xs text-slate-500">{spec.name} · pista {config.runway} · {MAP_PROVIDERS.find((p) => p.id === config.mapProvider)?.name}</div>
-          <div className="mt-5 h-1.5 w-80 overflow-hidden rounded-full bg-slate-800">
+          <div className="px-4 text-center font-display text-base font-bold tracking-[0.18em] text-emerald-300 sm:text-xl sm:tracking-[0.3em]">{ap.flag} {ap.icao} — {ap.city.toUpperCase()}</div>
+          <div className="mt-1 max-w-[92vw] px-2 text-center text-xs text-slate-500">{spec.name} · pista {config.runway} · {MAP_PROVIDERS.find((p) => p.id === config.mapProvider)?.name}</div>
+          <div className="mt-5 h-1.5 w-[min(320px,86vw)] overflow-hidden rounded-full bg-slate-800">
             <div className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-400 transition-all duration-300" style={{ width: `${Math.round(loading.pct * 100)}%` }} />
           </div>
           <div className="mt-2 font-mono text-[11px] text-slate-400">{loading.text}</div>
@@ -1982,9 +1982,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
       {paused && (
         <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-slate-950/55 backdrop-blur-[2px]">
-          <div className="rounded-xl border-2 border-amber-400/70 bg-slate-950/90 px-12 py-8 text-center shadow-2xl">
+          <div className="mx-3 max-w-[94vw] rounded-xl border-2 border-amber-400/70 bg-slate-950/90 px-6 py-8 text-center shadow-2xl sm:px-12">
             <Pause size={40} className="mx-auto text-amber-300" />
-            <div className="mt-2 font-display text-4xl font-black tracking-[0.3em] text-amber-300">PAUSADO</div>
+            <div className="mt-2 font-display text-2xl font-black tracking-[0.2em] text-amber-300 sm:text-4xl sm:tracking-[0.3em]">PAUSADO</div>
             <div className="mt-1 font-mono text-xs text-slate-400">Simulação congelada · tecla Pause ou botão RETOMAR</div>
           </div>
         </div>
@@ -2099,7 +2099,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onMouseEnter={toolbarAutoRetract ? toolbarHoverIn : undefined}
         onMouseLeave={toolbarAutoRetract ? toolbarHoverOut : undefined}
         data-testid="toolbar-bar"
-        className={`absolute inset-x-2 top-2 z-40 mx-auto flex max-w-[1180px] flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/20 bg-slate-950/30 px-2.5 pb-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_18px_44px_rgba(0,0,0,0.38)] ring-1 ring-black/10 backdrop-blur-2xl backdrop-saturate-150 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+        className={`absolute inset-x-2 top-2 z-40 mx-auto flex max-h-[calc(100dvh-16px)] max-w-[1180px] flex-wrap items-center justify-center gap-1.5 overflow-y-auto overscroll-contain rounded-2xl border border-white/20 bg-slate-950/30 px-2.5 pb-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_18px_44px_rgba(0,0,0,0.38)] ring-1 ring-black/10 backdrop-blur-2xl backdrop-saturate-150 transition-[transform,opacity] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
           options.autoHideToolbar || toolbarAutoRetract ? "pt-9" : "pt-2.5"
         } ${
           !toolbarShown ? "pointer-events-none -translate-y-[calc(100%+1.25rem)] opacity-0" : "translate-y-0 opacity-100"
@@ -2221,19 +2221,19 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
 
       {auxOpen && (
-        <div className="absolute right-2 top-14 z-40 max-h-[calc(100vh-80px)] w-[520px] max-w-[94vw] overflow-y-auto rounded-xl bg-slate-950/95 p-2 shadow-2xl backdrop-blur">
+        <div className="absolute inset-x-2 top-14 z-40 max-h-[calc(100dvh-72px)] overflow-y-auto overscroll-contain rounded-xl bg-slate-950/95 p-2 shadow-2xl backdrop-blur sm:left-auto sm:right-2 sm:w-[520px] sm:max-w-[94vw]">
           <AuxHostPanel compact onClose={() => setAuxOpen(false)} />
         </div>
       )}
 
       {windowsVisible && showHelp && (
-        <div className="absolute left-1/2 top-14 z-30 flex max-h-[calc(100vh-96px)] w-[600px] max-w-[94vw] -translate-x-1/2 flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-950/95 shadow-2xl backdrop-blur">
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5 [scrollbar-gutter:stable]">
+        <div className="absolute left-1/2 top-14 z-30 flex max-h-[calc(100dvh-72px)] w-[600px] max-w-[94vw] -translate-x-1/2 flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-950/95 shadow-2xl backdrop-blur">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 [scrollbar-gutter:stable] sm:px-5 sm:py-5">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="font-display text-sm font-bold tracking-[0.25em] text-amber-300">CARTÃO DE CONTROLES</h3>
             <button onClick={() => setShowHelp(false)} className="text-slate-500 hover:text-slate-200"><X size={16} /></button>
           </div>
-          <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-slate-300">
+          <div className="grid grid-cols-1 gap-x-6 gap-y-1.5 text-[11px] text-slate-300 sm:grid-cols-2">
             {([
               ["↑ / ↓", "Profundor (como no avião): ↓ sobe · ↑ desce"], ["← / →", "Rolar esquerda / direita"],
               ["Q / E · < / >", "Leme independente (guinada)"], ["* (asterisco)", "Declarar guerra / cessar-fogo — em paz os SAMs não atiram"],

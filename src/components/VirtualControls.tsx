@@ -78,11 +78,39 @@ function loadPositions(): PosMap {
   }
 }
 
-function clampPos(p: Pos): Pos {
+/**
+ * Responsivo (Chris, 31/12/2026): posição salva numa tela larga é trazida
+ * para dentro da tela atual pelo TAMANHO REAL de cada controle (manche,
+ * manete, PTT, gavetas abertas) — nada fica cortado/fora em celular
+ * retrato ou paisagem, nem ao girar/redimensionar.
+ */
+function elementSize(id: string, warOpen = false, cfgOpen = false): { w: number; h: number } {
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  switch (id) {
+    case "stick": {
+      const s = Math.max(124, Math.min(0.38 * Math.min(vw, vh), 184));
+      return { w: s + 8, h: s + 52 };
+    }
+    case "throttle":
+      return { w: 76, h: Math.max(150, Math.min(0.42 * vh, 220)) + 72 };
+    case "ptt":
+      return { w: 76, h: 118 };
+    case "war":
+      return { w: Math.min(180, vw - 8), h: warOpen ? 252 : 44 };
+    case "cfg":
+      return { w: Math.min(204, vw - 8), h: cfgOpen ? 348 : 44 };
+    default:
+      return { w: 64, h: 64 };
+  }
+}
+
+function clampPos(p: Pos, id?: string, warOpen = false, cfgOpen = false): Pos {
   if (typeof window === "undefined") return p;
+  const size = id ? elementSize(id, warOpen, cfgOpen) : { w: 56, h: 56 };
   return {
-    x: clamp(p.x, 0, Math.max(0, window.innerWidth - 56)),
-    y: clamp(p.y, 0, Math.max(0, window.innerHeight - 56)),
+    x: clamp(p.x, 0, Math.max(0, window.innerWidth - size.w)),
+    y: clamp(p.y, 0, Math.max(0, window.innerHeight - Math.min(size.h, window.innerHeight - 8))),
   };
 }
 
@@ -94,7 +122,8 @@ function useDragHandle(
   id: string,
   positions: PosMap,
   setPositions: (fn: (p: PosMap) => PosMap) => void,
-  onTap?: () => void
+  onTap?: () => void,
+  openState?: { warOpen: boolean; cfgOpen: boolean }
 ) {
   const drag = useRef<{ pid: number; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
 
@@ -113,7 +142,7 @@ function useDragHandle(
     if (Math.hypot(dx, dy) > 7) d.moved = true;
     if (!d.moved) return;
     stop(e);
-    setPositions((p) => ({ ...p, [id]: clampPos({ x: d.ox + dx, y: d.oy + dy }) }));
+    setPositions((p) => ({ ...p, [id]: clampPos({ x: d.ox + dx, y: d.oy + dy }, id, openState?.warOpen, openState?.cfgOpen) }));
   };
   const end = (e: React.PointerEvent) => {
     const d = drag.current;
@@ -502,7 +531,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
         cfg: { x: left ? w - 128 : 10, y: h * 0.2 },
       };
       const next: PosMap = {};
-      for (const k of Object.keys(defaults)) next[k] = clampPos(saved[k] ?? defaults[k]);
+      for (const k of Object.keys(defaults)) next[k] = clampPos(saved[k] ?? defaults[k], k);
       return next;
     });
   }, [open, settings.invertSides]);
@@ -556,11 +585,33 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
     };
   }, [settings.mode, settings.show, open, engineRef]);
 
+  // girar o celular / redimensionar / abrir gaveta: tudo volta p/ dentro
+  useEffect(() => {
+    if (!open) return;
+    const reclamp = () =>
+      setPositionsState((prev) => {
+        let changed = false;
+        const next: PosMap = { ...prev };
+        for (const k of Object.keys(next)) {
+          const c = clampPos(next[k], k, warOpen, cfgOpen);
+          if (c.x !== next[k].x || c.y !== next[k].y) { next[k] = c; changed = true; }
+        }
+        return changed ? next : prev;
+      });
+    reclamp();
+    window.addEventListener("resize", reclamp);
+    window.addEventListener("orientationchange", reclamp);
+    return () => {
+      window.removeEventListener("resize", reclamp);
+      window.removeEventListener("orientationchange", reclamp);
+    };
+  }, [open, warOpen, cfgOpen]);
+
   const stickDrag = useDragHandle("stick", positions, setPositions);
   const throttleDrag = useDragHandle("throttle", positions, setPositions);
   const pttDrag = useDragHandle("ptt", positions, setPositions);
-  const warDrag = useDragHandle("war", positions, setPositions, () => setWarOpen((v) => !v));
-  const cfgDrag = useDragHandle("cfg", positions, setPositions, () => setCfgOpen((v) => !v));
+  const warDrag = useDragHandle("war", positions, setPositions, () => setWarOpen((v) => !v), { warOpen, cfgOpen });
+  const cfgDrag = useDragHandle("cfg", positions, setPositions, () => setCfgOpen((v) => !v), { warOpen, cfgOpen });
 
   if (!settings.show) return null;
 
@@ -598,7 +649,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
           {/* ===== trilho de armas na borda (só seleciona, nunca atira) ===== */}
           {weapons.length > 0 && (
             <div
-              className={`pointer-events-auto absolute top-1/2 flex -translate-y-1/2 flex-col gap-1.5 ${
+              className={`pointer-events-auto absolute top-1/2 flex max-h-[calc(100dvh-12px)] -translate-y-1/2 flex-col gap-1.5 overflow-y-auto overscroll-contain py-1 ${
                 settings.invertSides ? "left-1.5" : "right-1.5"
               }`}
               style={{ touchAction: "none" }}
@@ -711,7 +762,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
               <Swords size={14} /> GUERRA
             </div>
             {warOpen && (
-              <div className="mt-1.5 flex w-[172px] flex-col gap-1.5 rounded-2xl border border-white/15 bg-slate-950/35 p-1.5 backdrop-blur-md">
+              <div className="mt-1.5 flex max-h-[calc(100dvh-70px)] w-[172px] max-w-[calc(100vw-12px)] flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-2xl border border-white/15 bg-slate-950/35 p-1.5 backdrop-blur-md">
                 {/* FOGO: único botão que atira (canhão contínuo; míssil/bomba 1 por toque) */}
                 <button
                   onPointerDown={(e) => {
@@ -777,7 +828,7 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
               <SlidersHorizontal size={14} /> AERONAVE
             </div>
             {cfgOpen && (
-              <div className="mt-1.5 flex w-[196px] flex-col gap-1.5 rounded-2xl border border-white/15 bg-slate-950/35 p-1.5 backdrop-blur-md">
+              <div className="mt-1.5 flex max-h-[calc(100dvh-70px)] w-[196px] max-w-[calc(100vw-12px)] flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-2xl border border-white/15 bg-slate-950/35 p-1.5 backdrop-blur-md">
                 <div className="flex gap-1.5">
                   <DrawerButton
                     label="FLAP"

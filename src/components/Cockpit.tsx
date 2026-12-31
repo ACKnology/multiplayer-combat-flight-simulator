@@ -17,7 +17,7 @@
  *   export GunsightHUD({ snap, spec })
  * Logo, src/app/page.tsx não precisa de nenhuma alteração.
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { Snapshot } from "@/sim/engine";
 import type { AircraftSpec } from "@/sim/aircraft";
 import { WEAPON_LABEL } from "@/sim/aircraft";
@@ -519,7 +519,7 @@ export function GunsightHUD({ snap, spec }: { snap: Snapshot; spec: AircraftSpec
   });
   return (
     <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-      <svg width="460" height="370" viewBox="0 0 460 370" style={{ filter: "drop-shadow(0 0 3px rgba(90,255,138,0.45))" }}>
+      <svg width="460" height="370" viewBox="0 0 460 370" className="h-auto max-h-[72dvh] w-[min(460px,96vw)]" style={{ filter: "drop-shadow(0 0 3px rgba(90,255,138,0.45))" }}>
         {/* fita de proa */}
         <g fontFamily="monospace" fill={green}>
           {tapeTicks.map(({ off, deg, x }) => (
@@ -616,9 +616,9 @@ function Warnings({ snap }: { snap: Snapshot }) {
   if (!snap.towerAlive) w.push({ txt: "TORRE DESTRUÍDA — SEM ATC", color: "#ff9a3c" });
   if (w.length === 0) return null;
   return (
-    <div className="pointer-events-none absolute left-1/2 top-[16%] z-20 flex -translate-x-1/2 flex-col items-center gap-1.5">
+    <div className="pointer-events-none absolute left-1/2 top-[16%] z-20 flex w-max max-w-[96vw] -translate-x-1/2 flex-col items-center gap-1.5">
       {w.map((x) => (
-        <div key={x.txt} className="animate-pulse rounded-[4px] border-2 px-4 py-1 font-mono text-sm font-black tracking-[0.14em]"
+        <div key={x.txt} className="max-w-full animate-pulse rounded-[4px] border-2 px-3 py-1 text-center font-mono text-[11px] font-black tracking-[0.1em] sm:px-4 sm:text-sm sm:tracking-[0.14em]"
           style={{
             borderColor: x.color, color: x.color,
             background: "linear-gradient(180deg,rgba(24,10,8,0.88),rgba(12,6,5,0.88))",
@@ -634,13 +634,13 @@ function Warnings({ snap }: { snap: Snapshot }) {
 /* ============================ faixa compacta ============================ */
 function CompactStrip({ snap, spec }: { snap: Snapshot; spec: AircraftSpec }) {
   const item = (label: string, value: string, warn = false) => (
-    <div className="flex flex-col items-center px-3">
+    <div className="flex flex-col items-center px-1.5 sm:px-3">
       <span className={`${placardCls} text-[7.5px]`} style={{ color: M.placardDim }}>{label}</span>
       <span className={`font-mono text-sm font-bold ${warn ? "text-red-400" : "text-emerald-300"}`}>{value}</span>
     </div>
   );
   return (
-    <div className="pointer-events-none absolute bottom-14 left-1/2 z-10 flex -translate-x-1/2 items-center divide-x divide-white/10 rounded-md px-1 py-1.5 backdrop-blur-sm"
+    <div className="pointer-events-none absolute bottom-14 left-1/2 z-10 flex max-w-[98vw] -translate-x-1/2 flex-wrap items-center justify-center gap-y-1 rounded-md px-1 py-1.5 backdrop-blur-sm"
       style={{ background: M.panel, boxShadow: `inset 0 1px 0 rgba(255,255,255,.12), 0 6px 18px rgba(0,0,0,.55), 0 0 0 1px ${M.panelEdge}` }}>
       {item("IAS", `${fmt(snap.ias)} kt`, snap.stall)}
       {item("MACH", snap.mach.toFixed(2), snap.mach >= 1)}
@@ -768,14 +768,48 @@ function PanelFrame({ snap, spec, armed, children }: {
   snap: Snapshot; spec: AircraftSpec; armed: boolean; children: React.ReactNode;
 }) {
   const caution = snap.stall || snap.engineFire || snap.fuelPct < 15 || snap.overspeed;
+  // responsivo (Chris, 31/12/2026): o painel inteiro se reagrupa/encolhe
+  // para caber na tela — celular retrato/paisagem inclusive — sem cortar
+  // instrumento nem exigir rolagem horizontal. Em tela larga, escala 1.
+  const frameRef = useRef<HTMLDivElement>(null);
+  const [fit, setFit] = useState<{ scale: number; h: number }>({ scale: 1, h: 0 });
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = frameRef.current;
+      if (!el) return;
+      const natW = el.scrollWidth;
+      const natH = el.scrollHeight;
+      if (!natW || !natH) return;
+      const scale = Math.min(
+        1,
+        (window.innerWidth - 8) / natW,
+        (window.innerHeight * 0.58) / natH,
+      );
+      setFit((prev) =>
+        Math.abs(prev.scale - scale) < 0.001 && Math.abs(prev.h - natH * scale) < 1
+          ? prev
+          : { scale, h: natH * scale },
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    window.addEventListener("orientationchange", measure);
+    return () => {
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("orientationchange", measure);
+    };
+  }, [armed, spec.panel]);
   return (
-    <div className="relative max-w-[98vw] overflow-x-auto rounded-t-[14px]"
+    <div style={{ height: fit.h || undefined }} className="flex items-end justify-center">
+    <div ref={frameRef} className="relative shrink-0 rounded-t-[14px]"
       style={{
         background: M.panel,
+        transform: `scale(${fit.scale})`,
+        transformOrigin: "bottom center",
         boxShadow: `0 -14px 44px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.14), inset 0 0 0 1px ${M.panelEdge}`,
       }}>
       {/* glareshield + anunciadores */}
-      <div className="relative flex items-center justify-between gap-3 px-4 pb-1.5 pt-2"
+      <div className="relative flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 pb-1.5 pt-2 sm:px-4"
         style={{ background: M.glareshield, boxShadow: "inset 0 -1px 0 rgba(255,255,255,.06), 0 3px 8px rgba(0,0,0,.5)" }}>
         <div className="flex items-center gap-2">
           <span className={`${placardCls} text-[9px]`} style={{ color: M.placard }}>{spec.short}</span>
@@ -783,7 +817,7 @@ function PanelFrame({ snap, spec, armed, children }: {
             {snap.callsign} · CAM {snap.camera.toUpperCase()}
           </span>
         </div>
-        <div className="flex items-end gap-1.5">
+        <div className="flex flex-wrap items-end gap-1.5">
           <Lamp on={caution} label="CAUTION" color={M.amber} icon={<TriangleAlert size={11} />} />
           <Lamp on={snap.stall} label="ESTOL" color="#ff3a2a" />
           <Lamp on={snap.fuelPct < 15} label="COMB" color={M.amber} />
@@ -809,6 +843,7 @@ function PanelFrame({ snap, spec, armed, children }: {
         <Screw className="bottom-1.5 right-1.5" />
         {children}
       </div>
+    </div>
     </div>
   );
 }
@@ -875,7 +910,7 @@ export default function Cockpit({
       {snap.brakeProg > 0.02 && snap.onGround && (
         <div className="pointer-events-none absolute left-1/2 top-[26%] z-20 flex -translate-x-1/2 items-center gap-2 rounded bg-slate-950/70 px-3 py-1.5">
           <span className="text-[10px] font-bold tracking-widest text-amber-300">FREIO {Math.round(snap.brakeProg * 100)}%</span>
-          <div className="h-2 w-36 overflow-hidden rounded bg-slate-800">
+          <div className="h-2 w-20 overflow-hidden rounded bg-slate-800 sm:w-36">
             <div className="h-full bg-amber-400 transition-[width] duration-100" style={{ width: `${snap.brakeProg * 100}%` }} />
           </div>
         </div>
@@ -910,7 +945,7 @@ export default function Cockpit({
           </div>
           <div className="absolute left-1/2 top-1/2 h-3 w-3 rounded-full border-2 border-sky-300 bg-sky-300/30"
             style={{ transform: `translate(calc(-50% + ${snap.mouse.x * 20}vh), calc(-50% + ${snap.mouse.y * 20}vh))` }} />
-          <div className="absolute left-1/2 top-[66%] -translate-x-1/2 rounded bg-slate-950/70 px-2 py-0.5 font-mono text-[9px] tracking-wider text-sky-300">
+          <div className="absolute left-1/2 top-[66%] max-w-[96vw] -translate-x-1/2 rounded bg-slate-950/70 px-2 py-0.5 text-center font-mono text-[9px] tracking-wider text-sky-300">
             MOUSE · {snap.mouse.y < -0.05 ? "↑" : snap.mouse.y > 0.05 ? "↓" : "·"}{Math.abs(Math.round(snap.mouse.y * 100))}% PROF · {Math.round(snap.mouse.x * 100)}% AIL · RODA=POTÊNCIA
           </div>
         </div>
@@ -918,7 +953,7 @@ export default function Cockpit({
 
       {/* faixa de armamento (somente militares) */}
       {armed && (
-        <div className={`pointer-events-none absolute ${panelHidden ? "bottom-3" : "bottom-[252px]"} left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-md px-3 py-1.5 font-mono text-[10px] text-emerald-300`}
+        <div className={`pointer-events-none absolute ${panelHidden ? "bottom-3" : "bottom-[min(252px,60dvh)]"} left-1/2 z-20 flex max-w-[98vw] -translate-x-1/2 flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5 font-mono text-[10px] text-emerald-300 sm:px-3`}
           style={{ background: "linear-gradient(180deg,rgba(10,20,14,.92),rgba(4,12,8,.92))", boxShadow: "inset 0 1px 0 rgba(255,255,255,.08), 0 4px 14px rgba(0,0,0,.5), 0 0 0 1px #1a2a20" }}>
           {(["cannon", "bomb", "missileIR", "missileRAD"] as const).map((w, i) => (
             <div key={w} className={`flex items-center gap-1 rounded px-2 py-0.5 ${snap.weapon === w ? "bg-emerald-400/20 text-emerald-200 ring-1 ring-emerald-400" : "opacity-60"}`}>
@@ -1051,7 +1086,7 @@ export default function Cockpit({
 
       {/* crash: tarja vermelha logo acima do dashboard (centro livre) */}
       {snap.crashed && (
-        <div className={`pointer-events-none absolute ${panelHidden ? "bottom-16" : armed ? "bottom-[296px]" : "bottom-[256px]"} left-1/2 z-30 flex max-w-[94vw] -translate-x-1/2 items-center gap-3 rounded-md border border-red-500/80 bg-red-950/75 px-4 py-2 shadow-2xl backdrop-blur-sm`}>
+        <div className={`pointer-events-none absolute ${panelHidden ? "bottom-16" : armed ? "bottom-[min(296px,70dvh)]" : "bottom-[min(256px,64dvh)]"} left-1/2 z-30 flex max-w-[96vw] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1.5 rounded-md border border-red-500/80 bg-red-950/75 px-3 py-2 text-center shadow-2xl backdrop-blur-sm sm:px-4`}>
           <TriangleAlert size={20} className="shrink-0 text-red-400" />
           <div className="min-w-0">
             <div className="font-display text-base font-black tracking-widest text-red-400">AERONAVE PERDIDA</div>

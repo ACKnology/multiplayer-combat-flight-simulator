@@ -154,7 +154,7 @@ export default function AuxHostPanel({ compact = false, onClose }: { compact?: b
         </button>
       ) : (
         <div className="mt-2 space-y-2">
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             {qr ? (
               <div className="h-28 w-28 shrink-0 overflow-hidden rounded bg-white p-1"
                 dangerouslySetInnerHTML={{ __html: qr }} />

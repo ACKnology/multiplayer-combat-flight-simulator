@@ -153,6 +153,25 @@ export function moveTabY(state: DrawerState, y: number, viewportHeight: number):
   return { ...state, y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 44)) };
 }
 
+/**
+ * Responsivo (Chris, 31/12/2026): posição salva numa tela larga não pode
+ * ficar fora de uma tela estreita (celular/rotação/resize). Traz a gaveta
+ * para dentro: flutuante presa à largura efetiva do painel; encaixada,
+ * a altura é presa para a linguetinha continuar alcançável.
+ */
+export function clampDrawerToViewport(
+  state: DrawerState,
+  width: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): DrawerState {
+  const effW = Math.min(width, Math.max(160, viewportWidth - 8));
+  const y = Math.min(Math.max(2, state.y), Math.max(2, viewportHeight - 64));
+  if (state.dock) return { ...state, y };
+  const x = Math.min(Math.max(2, state.x), Math.max(2, viewportWidth - effW - 2));
+  return { ...state, x, y };
+}
+
 /** saneamento do estado persistido (localStorage pode vir de versão antiga) */
 export function sanitizeDrawer(raw: unknown, fallback: DrawerState): DrawerState {
   if (!raw || typeof raw !== "object") return fallback;

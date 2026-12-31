@@ -272,7 +272,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
         <div className="relative">
           <canvas
             ref={canvasRef}
-            style={{ width: "100%", height: geo.h, display: "block", cursor: panRef.current.active ? "grabbing" : "grab", touchAction: "none" }}
+            style={{ width: "100%", height: `min(${geo.h}px, calc(100dvh - 150px))`, display: "block", cursor: panRef.current.active ? "grabbing" : "grab", touchAction: "none" }}
             onPointerDown={onCanvasDown}
             onPointerMove={onCanvasMove}
             onPointerUp={onCanvasUp}

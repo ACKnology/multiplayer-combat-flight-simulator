@@ -170,7 +170,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       )}
       <canvas
         ref={canvasRef}
-        style={{ width: "100%", height: geo.size, display: "block" }}
+        style={{ width: "min(100%, calc(100dvh - 150px))", height: "auto", aspectRatio: "1 / 1", display: "block", marginInline: "auto" }}
         onWheel={(e) => setRangeIdx((i) => Math.max(0, Math.min(RANGES.length - 1, i + (e.deltaY > 0 ? 1 : -1))))}
       />
       <div onPointerDown={dragSize} title="Arraste para redimensionar" className="absolute bottom-0 right-0 flex h-5 w-5 cursor-nwse-resize items-end justify-end p-0.5 text-emerald-600 hover:text-emerald-300">

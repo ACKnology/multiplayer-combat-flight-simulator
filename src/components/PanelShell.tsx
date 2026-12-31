@@ -149,7 +149,7 @@ export default function PanelShell({
             </span>
           </div>
           <RollUp rolled={!shown}>
-            <div className="max-h-[calc(100vh-220px)] overflow-y-auto">{children}</div>
+            <div className="max-h-[calc(100dvh-150px)] overflow-y-auto overscroll-contain">{children}</div>
           </RollUp>
         </>
       )}

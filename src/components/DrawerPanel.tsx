@@ -6,7 +6,7 @@ import {
   RadioTower, SatelliteDish, Settings, Trophy,
 } from "lucide-react";
 import {
-  clampFloatPos, drawerKeyAction, floatState, moveTabY, releaseDrag, sanitizeDrawer,
+  clampDrawerToViewport, clampFloatPos, drawerKeyAction, floatState, moveTabY, releaseDrag, sanitizeDrawer,
   shouldUndock, snapSide, toggleDrawer, TAB_WIDTH,
   type DrawerSide, type DrawerState,
 } from "@/lib/drawer";
@@ -315,6 +315,28 @@ export default function DrawerPanel({
   // abinha (recolhe pelo botãozinho no cantinho da própria janela)
   const showTabName = tabNames && !state.drawerOpen;
 
+  // responsivo: acompanha o tamanho da tela (rotação/resize/celular) e
+  // traz posição salva fora da tela atual para dentro, sem perder o estado
+  const [vp, setVp] = useState(() => ({
+    w: typeof window !== "undefined" ? window.innerWidth : 1280,
+    h: typeof window !== "undefined" ? window.innerHeight : 800,
+  }));
+  useEffect(() => {
+    const onResize = () => setVp({ w: window.innerWidth, h: window.innerHeight });
+    onResize();
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+  }, []);
+  useEffect(() => {
+    if (dragPos) return;
+    const clamped = clampDrawerToViewport(state, width, vp.w, vp.h);
+    if (clamped.x !== state.x || clamped.y !== state.y) setState(clamped);
+  }, [state, width, vp, dragPos, setState]);
+
   const docked = state.dock !== null;
   const closed = docked && !state.drawerOpen && !dragPos;
 
@@ -427,7 +449,7 @@ export default function DrawerPanel({
         ref={box}
         style={{
           ...posStyle,
-          width: `min(${width}px, 94vw)`,
+          width: `min(${width}px, calc(100vw - 8px))`,
           zIndex,
           transform: closed ? `translateX(${state.dock === "left" ? "-100%" : "100%"})` : undefined,
           transition: dragPos ? "none" : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)",
@@ -490,8 +512,12 @@ export default function DrawerPanel({
           </button>
         )}
         <div
-          className={`overflow-hidden ${snapHint ? "ring-2 ring-emerald-400/80" : ""} ${className}`}
-          style={closed ? { pointerEvents: "none" } : undefined}
+          className={`overflow-x-hidden overflow-y-auto overscroll-contain ${snapHint ? "ring-2 ring-emerald-400/80" : ""} ${className}`}
+          style={{
+            ...(closed ? { pointerEvents: "none" as const } : {}),
+            // nunca mais alto que a tela: o excesso rola dentro da janela
+            maxHeight: `calc(100dvh - ${Math.max(8, Math.min(state.y, vp.h - 64))}px - 8px)`,
+          }}
           aria-hidden={closed || undefined}
         >
           {typeof children === "function" ? children(api) : children}

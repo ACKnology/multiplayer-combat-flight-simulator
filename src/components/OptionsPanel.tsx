@@ -335,7 +335,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       </div>
 
       <RollUp rolled={rolled}>
-      <div className="space-y-2.5 overflow-y-auto p-3" style={{ maxHeight: panelSize.h > 0 ? `${panelSize.h}px` : "78vh" }}>
+      <div className="space-y-2.5 overflow-y-auto overscroll-contain p-3" style={{ maxHeight: panelSize.h > 0 ? `min(${panelSize.h}px, calc(100dvh - 120px))` : "min(78dvh, calc(100dvh - 120px))" }}>
         {/* hora da simulação */}
         <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
           <div className="mb-1 flex items-center justify-between">
@@ -418,7 +418,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400"><Waves size={11} /> OCEANO (A/B)</span>
             <span className="font-mono text-[10px] text-amber-300">{snap ? `${snap.fps} FPS` : ""}</span>
           </div>
-          <div className="grid grid-cols-4 gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5 min-[560px]:grid-cols-4">
             {([
               ["realista", "REALISTA"],
               ["fosco", "FOSCO"],
