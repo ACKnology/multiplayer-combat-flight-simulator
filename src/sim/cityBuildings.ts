@@ -186,12 +186,12 @@ export class CityBuildings {
           {
             // Só algumas janelas acesas (ninguém dorme, não): ocupação
             // varia por prédio e cada janela acende/apaga num ciclo bem
-            // lento e aleatório — período de 25 a 50 min, acesa por
+            // lento e aleatório — período de 40 a 80 min, acesa por
             // muitos minutos seguidos, fade de ~3 s. Nada de pisca-pisca.
             if (vFacade.w < 0.5 && uNight > 0.01) {
               vec4 win = osmWindow();
               float occupancy = mix(0.18, 0.42, osmHash12(vec2(vFacade.z * 13.7, 4.2)));
-              float period = mix(1500.0, 3000.0, win.w); // 25–50 min
+              float period = mix(2400.0, 4800.0, win.w); // 40–80 min
               float phase = fract(uTime / period + win.y);
               float fade = 3.0 / period;
               float lit = smoothstep(0.0, fade, phase)
