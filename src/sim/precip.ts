@@ -44,6 +44,7 @@ export class Precip {
   intensity = 0;
   private wind = new THREE.Vector3();
   private rainUniforms: Record<string, THREE.IUniform>;
+  private mistUniforms: Record<string, THREE.IUniform>;
 
   constructor(scene: THREE.Scene) {
     for (let i = 0; i < this.N; i++) {
@@ -66,6 +67,9 @@ export class Precip {
     this.rainUniforms = {
       uColor: { value: new THREE.Color(0.78, 0.85, 0.92) },
       uOpacity: { value: 0.2 },
+      // fade perto da câmera: fora 1,2–6 m; na cabine 7–16 m, p/
+      // nenhuma gota do ambiente aparecer dentro do cockpit
+      uNearFade: { value: new THREE.Vector2(1.2, 6.0) },
     };
     const rainMat = new THREE.ShaderMaterial({
       uniforms: this.rainUniforms,
@@ -83,12 +87,12 @@ export class Precip {
           #include <logdepthbuf_vertex>
         }`,
       fragmentShader: /* glsl */ `
-        uniform vec3 uColor; uniform float uOpacity;
+        uniform vec3 uColor; uniform float uOpacity; uniform vec2 uNearFade;
         varying float vA; varying float vDist;
         #include <logdepthbuf_pars_fragment>
         void main() {
           #include <logdepthbuf_fragment>
-          float fade = smoothstep(1.2, 6.0, vDist) * (1.0 - smoothstep(34.0, 58.0, vDist));
+          float fade = smoothstep(uNearFade.x, uNearFade.y, vDist) * (1.0 - smoothstep(34.0, 58.0, vDist));
           float a = vA * uOpacity * fade;
           if (a < 0.003) discard;
           gl_FragColor = vec4(uColor, a);
@@ -114,9 +118,39 @@ export class Precip {
     // névoa difusa de gotículas — o "corpo" da chuva, sem forma definida
     const mg = new THREE.BufferGeometry();
     mg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(this.M * 3), 3).setUsage(THREE.DynamicDrawUsage));
-    this.mist = new THREE.Points(mg, new THREE.PointsMaterial({
-      color: 0xc9d6e2, size: 0.85, map: softTex, transparent: true, opacity: 0.05,
-      depthWrite: false, fog: false, sizeAttenuation: true,
+    this.mistUniforms = {
+      uMap: { value: softTex },
+      uOpacity: { value: 0.05 },
+      uNearFade: { value: new THREE.Vector2(1.2, 6.0) },
+    };
+    this.mist = new THREE.Points(mg, new THREE.ShaderMaterial({
+      uniforms: this.mistUniforms,
+      transparent: true,
+      depthWrite: false,
+      vertexShader: /* glsl */ `
+        varying float vDist;
+        #include <logdepthbuf_pars_vertex>
+        void main() {
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vDist = -mvPosition.z;
+          gl_PointSize = clamp(360.0 / max(vDist, 1.0), 1.0, 54.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <logdepthbuf_vertex>
+        }`,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap; uniform float uOpacity; uniform vec2 uNearFade;
+        varying float vDist;
+        #include <logdepthbuf_pars_fragment>
+        void main() {
+          #include <logdepthbuf_fragment>
+          float fade = smoothstep(uNearFade.x, uNearFade.y, vDist)
+            * (1.0 - smoothstep(34.0, 58.0, vDist));
+          float a = texture2D(uMap, gl_PointCoord).a * uOpacity * fade;
+          if (a < 0.003) discard;
+          gl_FragColor = vec4(vec3(0.79, 0.84, 0.89), a);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
     }));
     this.mist.frustumCulled = false;
     this.mist.visible = false;
@@ -160,8 +194,17 @@ export class Precip {
     return [x, y, z];
   }
 
-  update(dt: number, cam: THREE.Vector3, camVel: THREE.Vector3) {
+  update(
+    dt: number, cam: THREE.Vector3, camVel: THREE.Vector3,
+    opts: { insideCockpit?: boolean } = {},
+  ) {
     this.t += dt;
+    // Correção do Chris: gotas do ambiente continuam existindo, mas
+    // na cabine elas só aparecem além do para-brisa (fade 7–16 m) —
+    // nunca dentro do cockpit. Fora da cabine, fade curto normal.
+    const near = opts.insideCockpit ? [7.0, 16.0] : [1.2, 6.0];
+    (this.rainUniforms.uNearFade.value as THREE.Vector2).set(near[0], near[1]);
+    (this.mistUniforms.uNearFade.value as THREE.Vector2).set(near[0], near[1]);
     if (this.mode === "none" && this.hail < 0.03) return;
     if (this.hail >= 0.03) this.updateHail(dt, cam);
     if (this.mode === "none") return;
@@ -214,7 +257,7 @@ export class Precip {
       }
       this.mist.geometry.setDrawRange(0, mn);
       (this.mist.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      (this.mist.material as THREE.PointsMaterial).opacity = 0.03 + 0.075 * this.intensity;
+      this.mistUniforms.uOpacity.value = 0.03 + 0.075 * this.intensity;
     } else {
       const n = Math.max(200, Math.floor(this.S * this.intensity));
       const arr = (this.snow.geometry.attributes.position as THREE.BufferAttribute).array as Float32Array;

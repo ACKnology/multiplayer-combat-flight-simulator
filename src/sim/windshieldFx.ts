@@ -1,5 +1,7 @@
 // Chuva no para-brisa (visual): gotas NO VIDRO, do lado de fora —
 // não chuva dentro da cabine (correção do Chris, 31/12/2026).
+// Restaurado após remoção indevida: as gotas continuam existindo,
+// só dentro do desenho do para-brisa e acima do painel.
 //
 // O efeito é um quad em clip-space só na visão de cabine, mas as
 // gotas existem apenas dentro do desenho do para-brisa: uma máscara
@@ -49,10 +51,10 @@ float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); 
 float glassMask(vec2 uv){
   vec2 p = uv - uHead;
   float qx = (p.x - 0.5) * uAspect;          // x corrigido pelo aspecto
-  float halfW = mix(0.80, 0.60, smoothstep(0.10, 1.0, p.y));
+  float halfW = mix(0.72, 0.54, smoothstep(0.16, 1.0, p.y));
   float side = 1.0 - smoothstep(halfW - 0.045, halfW, abs(qx));
-  float yBot = 0.13 + 0.10 * pow(min(abs(qx) / 0.80, 1.0), 2.0);
-  float yTop = 0.985 - 0.11 * pow(min(abs(qx) / 0.80, 1.0), 2.5);
+  float yBot = 0.21 + 0.08 * pow(min(abs(qx) / 0.72, 1.0), 2.0);
+  float yTop = 0.965 - 0.10 * pow(min(abs(qx) / 0.72, 1.0), 2.5);
   float vert = smoothstep(yBot - 0.012, yBot + 0.035, p.y) *
                (1.0 - smoothstep(yTop - 0.035, yTop + 0.012, p.y));
   return side * vert;
@@ -116,10 +118,10 @@ void main(){
   a += staticLayer(uv, 84.0, 137.0, uWet * 0.60) * 0.18;
   a *= mask * uWet;
   // véu de vidro molhado: só dentro do desenho do para-brisa
-  float veil = mask * uWet * 0.045;
+  float veil = mask * uWet * 0.025;
   // vedação/borracha na borda do vidro: faixa escura onde a máscara cai
-  float seal = mask * (1.0 - smoothstep(0.55, 0.98, mask)) * 0.55;
-  float alpha = clamp(a.x * 0.42 + a.y * 0.50 + veil + seal, 0.0, 1.0);
+  float seal = mask * (1.0 - smoothstep(0.55, 0.98, mask)) * 0.38;
+  float alpha = clamp(a.x * 0.32 + a.y * 0.40 + veil + seal, 0.0, 1.0);
   if (alpha < 0.004) discard;
   // cor de gota sobre vidro: corpo azul-acinzentado translúcido que
   // refrata a cena, brilho claro só no pontinho especular
@@ -183,8 +185,8 @@ export class WindshieldRainFx {
     // o para-brisa é fixo na aeronave: olhar p/ esquerda desloca o
     // desenho do vidro p/ a direita da tela, olhar p/ cima o abaixa
     (this.uniforms.uHead.value as THREE.Vector2).set(
-      (o.headYaw ?? 0) * 0.34,
-      -(o.headPitch ?? 0) * 0.42,
+      (o.headYaw ?? 0) * 0.24,
+      -(o.headPitch ?? 0) * 0.30,
     );
   }
 }
