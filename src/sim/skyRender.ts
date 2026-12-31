@@ -1,5 +1,6 @@
 // Renderização do céu noturno realista (three.js): estrelas do catálogo real
 // + fundo procedural discreto + planetas, num único ShaderMaterial de Points.
+// Etapa 7: + camada de satélites reais (SatelliteLayer, no fim do arquivo).
 //
 // Eficiência: as posições ficam guardadas em coordenadas EQUATORIAIS (fixas);
 // a rotação para o céu local (data/hora + lat/lon) é um único uniform mat3
@@ -18,6 +19,10 @@ import {
 } from "./sky";
 import type { Quality } from "./terrain";
 import type { Rgb } from "./atmosphere";
+import {
+  curateSatellites, parseTle, satelliteBrightness, satelliteView,
+  type TleElements,
+} from "./satellites";
 
 const RADIUS = 30000;
 const BACKGROUND_COUNT: Record<Quality, number> = { low: 1400, medium: 3000, high: 5200 };
@@ -406,5 +411,244 @@ export class SkyDome {
     (this.material.uniforms.uZenith.value as THREE.Vector3).set(v.zenith[0], v.zenith[1], v.zenith[2]);
     (this.material.uniforms.uHorizon.value as THREE.Vector3).set(v.horizon[0], v.horizon[1], v.horizon[2]);
     (this.material.uniforms.uSunDisc.value as THREE.Vector3).set(v.sunDisc[0], v.sunDisc[1], v.sunDisc[2]);
+  }
+}
+
+// ------------------------------------------------- satélites reais (etapa 7)
+//
+// Pontos aditivos (mesmo espírito das estrelas) nas direções calculadas
+// por satellites.ts a partir dos TLE do CelesTrak (rota /api/satellites,
+// cache no servidor). Propagação a 2 Hz de tempo de SIMULAÇÃO com
+// interpolação por quadro (140 objetos: custo desprezível); em
+// aceleração alta (600×) o estado é recalculado no máximo a 10 Hz
+// reais. Busca preguiçosa: só quando o mundo pede (noite/crepúsculo +
+// toggle ligado), refetch a cada 3 h reais. Sem rede = camada vazia,
+// simulador igual.
+
+const SAT_RADIUS = 29500;
+const SAT_MAX = 160;
+const SAT_STEP_MS = 500; // propagação a 2 Hz de tempo simulado
+const SAT_REFETCH_MS = 3 * 60 * 60 * 1000;
+
+const SAT_VERT = /* glsl */ `
+attribute float aAlpha;
+attribute float aSize;
+attribute vec3 aColor;
+uniform float uScale;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vColor = aColor;
+  vAlpha = aAlpha;
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = aSize * uScale;
+}
+`;
+
+const SAT_FRAG = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d2 = dot(p, p) * 4.0;
+  if (d2 > 1.0) discard;
+  float falloff = exp(-d2 * 2.6) + 0.25 * exp(-d2 * 9.0);
+  gl_FragColor = vec4(vColor * falloff * vAlpha, 1.0);
+}
+`;
+
+interface SatState {
+  tMs: number;
+  dir: Float32Array; // 3 por objeto (unitário, mundo x leste/y cima/z sul)
+  alpha: Float32Array;
+  size: Float32Array;
+  color: Float32Array; // 3 por objeto (extinção RGB já aplicada)
+}
+
+export class SatelliteLayer {
+  readonly points: THREE.Points;
+  /** objetos com brilho visível no estado atual (p/ Opções/snapshot) */
+  visibleCount = 0;
+  loadedCount = 0;
+  private els: TleElements[] = [];
+  private loading = false;
+  private lastFetchRealMs = 0;
+  private geo: THREE.BufferGeometry;
+  private posAttr: THREE.BufferAttribute;
+  private alphaAttr: THREE.BufferAttribute;
+  private sizeAttr: THREE.BufferAttribute;
+  private colorAttr: THREE.BufferAttribute;
+  private prev: SatState | null = null;
+  private next: SatState | null = null;
+  private lastPropRealMs = 0;
+  // ambiente vigente (atualizado pelo mundo a cada setEnvironment)
+  private obsLat = 0;
+  private obsLon = 0;
+  private obsAltM = 0;
+  private dark01 = 1;
+  private cloud01 = 0;
+  private celTau: Rgb | null = null;
+
+  constructor() {
+    this.geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(new Float32Array(SAT_MAX * 3), 3);
+    this.alphaAttr = new THREE.BufferAttribute(new Float32Array(SAT_MAX), 1);
+    this.sizeAttr = new THREE.BufferAttribute(new Float32Array(SAT_MAX), 1);
+    this.colorAttr = new THREE.BufferAttribute(new Float32Array(SAT_MAX * 3), 3);
+    this.geo.setAttribute("position", this.posAttr);
+    this.geo.setAttribute("aAlpha", this.alphaAttr);
+    this.geo.setAttribute("aSize", this.sizeAttr);
+    this.geo.setAttribute("aColor", this.colorAttr);
+    this.geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: SAT_VERT,
+      fragmentShader: SAT_FRAG,
+      uniforms: { uScale: { value: Math.min(2, window.devicePixelRatio || 1) } },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.points = new THREE.Points(this.geo, mat);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = -1;
+    this.points.visible = false;
+  }
+
+  /** Ambiente p/ visibilidade: observador, escuridão, nuvens e τ
+   *  vertical RGB da atmosfera física (null = sem extinção calculada,
+   *  cai p/ um esmaecimento simples perto do horizonte). */
+  setEnvironment(o: {
+    lat: number; lon: number; altM: number;
+    dark01: number; cloud01: number; celTau: Rgb | null;
+  }) {
+    this.obsLat = o.lat; this.obsLon = o.lon; this.obsAltM = o.altM;
+    this.dark01 = o.dark01; this.cloud01 = o.cloud01; this.celTau = o.celTau;
+  }
+
+  /** Busca os TLE na rota própria (preguiçosa; ver cabeçalho). Falha de
+   *  rede mantém o que houver (ou nada) e tenta de novo no próximo
+   *  crepúsculo — nunca quebra o simulador. */
+  ensureLoaded() {
+    const now = Date.now();
+    if (this.loading) return;
+    if (this.els.length > 0 && now - this.lastFetchRealMs < SAT_REFETCH_MS) return;
+    if (this.els.length === 0 && now - this.lastFetchRealMs < 60000) return; // anti-martelo
+    this.loading = true;
+    this.lastFetchRealMs = now;
+    fetch("/api/satellites")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((body: { objects?: { name: string; line1: string; line2: string }[] }) => {
+        const text = (body.objects ?? [])
+          .map((o) => `${o.name}\n${o.line1}\n${o.line2}`)
+          .join("\n");
+        const els = curateSatellites(parseTle(text), SAT_MAX);
+        if (els.length > 0) {
+          this.els = els;
+          this.loadedCount = els.length;
+          this.prev = null;
+          this.next = null;
+        }
+      })
+      .catch(() => { /* sem rede/sem dados: camada vazia, sim igual */ })
+      .finally(() => { this.loading = false; });
+  }
+
+  private propagateState(tMs: number): SatState {
+    const n = this.els.length;
+    const st: SatState = {
+      tMs,
+      dir: new Float32Array(n * 3),
+      alpha: new Float32Array(n),
+      size: new Float32Array(n),
+      color: new Float32Array(n * 3),
+    };
+    let visible = 0;
+    for (let i = 0; i < n; i++) {
+      const v = satelliteView(this.els[i], tMs, this.obsLat, this.obsLon, this.obsAltM);
+      st.dir.set(v.vec, i * 3);
+      let alpha = satelliteBrightness({
+        mag: v.mag, altDeg: v.altDeg, sunlight: v.sunlight,
+        dark01: this.dark01, cloudCover01: this.cloud01,
+        observerAltM: this.obsAltM,
+      });
+      // extinção atmosférica do caminho (etapa 4): mesma massa de ar do
+      // shader das estrelas; satélite baixo avermelha e esmaece
+      const sinAlt = Math.max(0.008, v.vec[1]);
+      const m = Math.min(30, Math.max(1, 1.04 / (sinAlt + 0.04)));
+      let r = 1, g = 0.98, b = 0.94;
+      if (this.celTau) {
+        r = Math.exp(-this.celTau[0] * m);
+        g = Math.exp(-this.celTau[1] * m);
+        b = Math.exp(-this.celTau[2] * m);
+        alpha *= Math.max(r, g, b);
+      } else {
+        alpha *= 0.25 + 0.75 * Math.min(1, sinAlt / 0.3);
+      }
+      st.alpha[i] = alpha * 1.6; // ganho HDR pré-tonemapping, como estrelas
+      st.size[i] = Math.max(1.4, Math.min(5.2, 5.4 - 0.55 * v.mag));
+      st.color.set([r, g, b], i * 3);
+      if (alpha > 0.03) visible++;
+    }
+    this.visibleCount = visible;
+    return st;
+  }
+
+  /**
+   * Por quadro: interpola entre os dois estados propagados (2 Hz de
+   * tempo simulado). Salto de relógio (mudar hora, 600×) recalcula na
+   * hora, no máximo a 10 Hz reais.
+   */
+  update(simMs: number, enabled: boolean) {
+    if (!enabled || this.els.length === 0) {
+      this.points.visible = false;
+      if (!enabled) this.visibleCount = 0;
+      return;
+    }
+    const realNow = performance.now();
+    const stale = !this.prev || !this.next ||
+      simMs < this.prev.tMs - 1000 || simMs > this.next.tMs + 2000;
+    if (stale) {
+      if (this.prev && realNow - this.lastPropRealMs < 100) {
+        // aceleração alta: segura o último estado até o próximo cálculo
+      } else {
+        this.prev = this.propagateState(simMs);
+        this.next = this.propagateState(simMs + SAT_STEP_MS);
+        this.lastPropRealMs = realNow;
+      }
+    } else if (this.prev && this.next && simMs >= this.next.tMs) {
+      this.prev = this.next;
+      this.next = this.propagateState(this.next.tMs + SAT_STEP_MS);
+      this.lastPropRealMs = realNow;
+    }
+    if (!this.prev || !this.next) return;
+    const span = Math.max(1, this.next.tMs - this.prev.tMs);
+    const k = Math.max(0, Math.min(1, (simMs - this.prev.tMs) / span));
+    const n = this.els.length;
+    const pos = this.posAttr.array as Float32Array;
+    const alpha = this.alphaAttr.array as Float32Array;
+    const size = this.sizeAttr.array as Float32Array;
+    const color = this.colorAttr.array as Float32Array;
+    for (let i = 0; i < n; i++) {
+      let x = this.prev.dir[i * 3] + (this.next.dir[i * 3] - this.prev.dir[i * 3]) * k;
+      let y = this.prev.dir[i * 3 + 1] + (this.next.dir[i * 3 + 1] - this.prev.dir[i * 3 + 1]) * k;
+      let z = this.prev.dir[i * 3 + 2] + (this.next.dir[i * 3 + 2] - this.prev.dir[i * 3 + 2]) * k;
+      const l = Math.hypot(x, y, z) || 1;
+      x /= l; y /= l; z /= l;
+      pos[i * 3] = x * SAT_RADIUS;
+      pos[i * 3 + 1] = y * SAT_RADIUS;
+      pos[i * 3 + 2] = z * SAT_RADIUS;
+      alpha[i] = this.prev.alpha[i] + (this.next.alpha[i] - this.prev.alpha[i]) * k;
+      size[i] = this.prev.size[i] + (this.next.size[i] - this.prev.size[i]) * k;
+      color[i * 3] = this.prev.color[i * 3] + (this.next.color[i * 3] - this.prev.color[i * 3]) * k;
+      color[i * 3 + 1] = this.prev.color[i * 3 + 1] + (this.next.color[i * 3 + 1] - this.prev.color[i * 3 + 1]) * k;
+      color[i * 3 + 2] = this.prev.color[i * 3 + 2] + (this.next.color[i * 3 + 2] - this.prev.color[i * 3 + 2]) * k;
+    }
+    this.geo.setDrawRange(0, n);
+    this.posAttr.needsUpdate = true;
+    this.alphaAttr.needsUpdate = true;
+    this.sizeAttr.needsUpdate = true;
+    this.colorAttr.needsUpdate = true;
+    this.points.visible = true;
   }
 }

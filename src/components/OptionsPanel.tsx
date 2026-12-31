@@ -51,6 +51,19 @@ export interface SimOptions {
       saúde/entulho próprios, dano como evento no multiplayer. Nasce
       LIGADO nesta branch; desligado = mundo atual exato (A/B de FPS). */
   osmBuildings: boolean;
+  /** céu vivo (Frente 2, fases 2–3): relógio astronômico (data/hora UTC
+      da simulação) + posição do observador como âncora única de Sol,
+      Lua, planetas e estrelas, e Lua física (posição com paralaxe,
+      fase/terminador desenhados pela geometria, luar por fase/altura,
+      extinção avermelhando a Lua baixa). Nasce LIGADO nesta branch;
+      desligado = céu clássico (aeroporto + Lua cheia fictícia). */
+  livingSky: boolean;
+  /** satélites reais (Frente 2, fase 4): TLE públicos do CelesTrak via
+      rota própria com cache no servidor, propagação Kepler+J2 própria,
+      brilho por distância/fase/extinção, some na sombra da Terra.
+      Busca preguiçosa só à noite/crepúsculo. Nasce LIGADO nesta
+      branch; desligado = sem busca e sem pontos (A/B de FPS). */
+  realSatellites: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -71,6 +84,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   physicalAtmosphere: true,
   geometryCollision: true,
   osmBuildings: true,
+  livingSky: true,
+  realSatellites: true,
 };
 
 interface Props {
@@ -211,6 +226,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         <Toggle on={options.geometryCollision ?? true} onClick={() => set({ geometryCollision: !(options.geometryCollision ?? true) })}
           label="Colisão pela geometria (volumes por peça)" hint="Cada aeronave vira cápsulas por peça (fuselagem, semiasas, estabilizador, deriva, nacelas): estacionar asa sobre asa no pátio ou passar em formação com folga vertical NÃO é colisão; encostar ponta de asa na fuselagem do outro empurra/gira pelo ponto real e quebra a peça que encostou, raspão solta faísca com dano progressivo. Em paz há empurrão sem dano; em guerra o dano vale. Tiro também acerta a peça real (passar entre as asas não acerta). Desligado = esfera clássica, p/ comparar FPS/sensação no mesmo cenário" />
         <Toggle on={options.osmBuildings ?? true} onClick={() => set({ osmBuildings: !(options.osmBuildings ?? true) })}
+        <Toggle on={options.livingSky ?? true} onClick={() => set({ livingSky: !(options.livingSky ?? true) })}
+          label="Céu vivo (relógio astronômico + Lua física)" hint={snap ? `Sol, Lua, planetas e estrelas calculados p/ a data/hora UTC da simulação e p/ onde você está (aeronave, ADS-B acompanhado ou torre) — voar p/ leste/oeste muda o céu, e mudar a hora nas Opções muda a data junto ao cruzar a meia-noite. Lua de verdade: ${snap.moonPhase.toLowerCase()}, ${snap.moonIllumPct}% iluminada, terminador e luar pela geometria Sol–Terra–Lua, avermelhando baixa pela atmosfera; de dia ela aparece pálida, como na vida real. Desligado = céu clássico ancorado no aeroporto com Lua cheia fictícia oposta ao Sol, p/ comparar FPS no mesmo cenário` : "Sol/Lua/estrelas pela data/hora e posição do observador, Lua com fase e luar reais. Desligado = céu clássico"} />
+        <Toggle on={options.realSatellites ?? true} onClick={() => set({ realSatellites: !(options.realSatellites ?? true) })}
+          label="Satélites reais (CelesTrak)" hint={snap ? `ISS, estação chinesa, Hubble e dezenas de objetos brilhantes com elementos orbitais públicos do CelesTrak (cache no servidor, busca só à noite/crepúsculo): cruzam o céu no passe real, brilham por distância e fase, esmaecem perto do horizonte e somem ao entrar na sombra da Terra — ${snap.satellitesVisible} visíveis agora. No crepúsculo aparecem os brilhantes primeiro. Desligado = sem busca e sem pontos, p/ comparar FPS no mesmo cenário` : "ISS/estação chinesa/Hubble e objetos brilhantes reais cruzando o céu à noite. Desligado = sem busca"} />
           label="Prédios destrutíveis (OSM)" hint={snap ? `Pegadas reais do OpenStreetMap extrudadas ao redor da aeronave em voo baixo (${snap.osmBuildingsActive} ativos agora): fachada com janelas, acesas à noite, sombra do Sol; em altitude somem e o satélite basta. Cada prédio tem saúde própria — canhão avaria (fumaça), míssil/bomba/colisão derrubam p/ entulho, recompõe em 150 s (pausa em guerra) e o dano é evento no multiplayer (todos veem o mesmo entulho). Desligado = mundo atual, p/ comparar FPS no mesmo cenário. Dados © OpenStreetMap contributors (ODbL)` : "Pegadas reais do OpenStreetMap em voo baixo, destrutíveis. Desligado = mundo atual"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />

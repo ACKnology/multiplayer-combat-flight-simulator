@@ -12,7 +12,10 @@ import { byId } from "./aircraft";
 import { buildAircraft } from "./models";
 import type { Scars } from "./scars";
 import { solarPosition, sunVec, type Weather } from "./weather";
-import { NightSky, SkyDome } from "./skyRender";
+import { NightSky, SatelliteLayer, SkyDome } from "./skyRender";
+import {
+  moonBrightLimbAngle, moonlightFactor, moonPhaseName, moonPosition, sunPosition,
+} from "./astro";
 import {
   atmosphereParamsFromWeather, celestialTransmittance, fogExp2Density,
   linkeTurbidity, mieBetaSurface, relativeDensity, skyRadiance, sunColorLut,
@@ -122,6 +125,21 @@ export interface World {
   /** Atmosfera física (etapa 4): Sol/céu/airlight/extinção calculados;
    *  desligado volta exatamente ao céu/fog clássicos (A/B de FPS). */
   setPhysicalAtmosphere(on: boolean): void;
+  /** Céu vivo (etapa 7): relógio astronômico (UTC da simulação) +
+   *  observador como âncora única de Sol/Lua/planetas/estrelas e Lua
+   *  física (posição/fase/terminador/luar). Desligado volta ao céu
+   *  clássico exato (ancorado no aeroporto, Lua cheia fictícia oposta
+   *  ao Sol) p/ A/B. */
+  setLivingSky(on: boolean): void;
+  /** Satélites reais (etapa 7): TLE do CelesTrak via /api/satellites,
+   *  propagação Kepler+J2, sombra da Terra e extinção. Busca preguiçosa
+   *  só à noite/crepúsculo. Desligado = sem busca e sem pontos. */
+  setRealSatellites(on: boolean): void;
+  /** Posição do observador (aeronave/ADS-B acompanhado/torre): âncora
+   *  do céu vivo e dos satélites, como já é da meteorologia (etapa 4). */
+  setObserver(lat: number, lon: number, altMslM: number): void;
+  /** Estado do céu p/ Opções/snapshot: fase da Lua e satélites visíveis. */
+  skyState(): { moonIllum: number; moonAltDeg: number; moonPhase: string; satellitesVisible: number; satellitesLoaded: number };
   /** Estado p/ extinção de aeronaves/luzes no motor (params + altitude do observador). */
   atmosphereState(): { on: boolean; params: AtmosphereParams; observerAltMslM: number };
   /** Ajusta a altura do plano do oceano acima de seaY (metros). */
@@ -131,7 +149,7 @@ export interface World {
    *  shadow map — elimina o "crawling" (sombras que tremulam no solo a cada fração
    *  de texel de movimento), segunda fonte real do flickering. */
   updateShadow(anchor: THREE.Vector3): void;
-  update(dt: number, t: number, camera: THREE.Camera, eye: THREE.Vector3, wind: THREE.Vector3, playerPos?: THREE.Vector3, inCloud?: number, isCB?: boolean): void;
+  update(dt: number, t: number, camera: THREE.Camera, eye: THREE.Vector3, wind: THREE.Vector3, playerPos?: THREE.Vector3, inCloud?: number, isCB?: boolean, simMs?: number): void;
 }
 
 // ---------------------------------------------------------------- texturas
@@ -280,22 +298,75 @@ export function buildWorld(c: {
   const nightGroup = new THREE.Group();
   const nightSky = new NightSky(quality);
   nightGroup.add(nightSky.points, nightSky.planetPoints);
-  const moonMat = (() => {
-    const cv = document.createElement("canvas");
-    cv.width = cv.height = 128;
-    const cx = cv.getContext("2d")!;
-    const gr = cx.createRadialGradient(64, 64, 20, 64, 64, 64);
-    gr.addColorStop(0, "rgba(255,250,235,1)");
-    gr.addColorStop(0.45, "rgba(240,236,220,1)");
-    gr.addColorStop(0.5, "rgba(200,210,255,0.35)");
-    gr.addColorStop(1, "rgba(160,180,255,0)");
-    cx.fillStyle = gr;
-    cx.fillRect(0, 0, 128, 128);
-    return new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), fog: false, color: new THREE.Color(2.4, 2.4, 2.4), transparent: true, opacity: 0, depthWrite: false });
-  })();
+  // Lua (etapa 7): disco desenhado em canvas pela FASE — terminador é a
+  // elipse da geometria Sol–Terra–Lua (semicírculo do limbo claro +
+  // semielipse do terminador, raio x = R·|2k−1|); o sprite gira p/ o
+  // limbo claro apontar p/ o Sol (moonBrightLimbAngle), então crescente
+  // no hemisfério sul deita ao contrário do norte sem caso especial.
+  // illum=null desenha a Lua cheia clássica (céu clássico, A/B exato).
+  // Redesenha só quando a fração iluminada muda de verdade.
+  const moonCanvas = document.createElement("canvas");
+  moonCanvas.width = moonCanvas.height = 256;
+  const moonTex = new THREE.CanvasTexture(moonCanvas);
+  let moonDrawnIllum = -2; // -1 = clássica; 0..1 = fase física
+  function drawMoonDisc(illum: number | null) {
+    const key = illum === null ? -1 : illum;
+    if (Math.abs(key - moonDrawnIllum) < 0.003) return;
+    moonDrawnIllum = key;
+    const cx = moonCanvas.getContext("2d")!;
+    const C = 128, R = 76;
+    cx.clearRect(0, 0, 256, 256);
+    // halo atmosférico suave, proporcional à luz da fase
+    const haloK = illum === null ? 1 : 0.25 + 0.75 * illum;
+    const halo = cx.createRadialGradient(C, C, R * 0.8, C, C, 128);
+    halo.addColorStop(0, `rgba(205,215,245,${0.34 * haloK})`);
+    halo.addColorStop(0.55, `rgba(170,190,235,${0.13 * haloK})`);
+    halo.addColorStop(1, "rgba(160,180,255,0)");
+    cx.fillStyle = halo;
+    cx.fillRect(0, 0, 256, 256);
+    // lado escuro: luz da Terra (earthshine) bem fraca, só p/ ler o disco
+    cx.beginPath();
+    cx.arc(C, C, R, 0, Math.PI * 2);
+    cx.fillStyle = "rgba(150,168,200,0.14)";
+    cx.fill();
+    // lado iluminado: limbo claro p/ +x do canvas (sprite gira p/ o Sol)
+    const k = illum === null ? 1 : Math.max(0, Math.min(1, illum));
+    const rx = R * Math.abs(2 * k - 1);
+    cx.beginPath();
+    cx.arc(C, C, R, -Math.PI / 2, Math.PI / 2, false); // semicírculo direito
+    // terminador de volta: gibosa (k>½) bulge p/ a esquerda, crescente
+    // (k<½) p/ a direita; k=½ é a reta do quarto, k=0/1 fecham o disco
+    cx.ellipse(C, C, rx, R, 0, Math.PI / 2, k > 0.5 ? Math.PI * 1.5 : -Math.PI / 2, k <= 0.5);
+    cx.closePath();
+    const grad = cx.createRadialGradient(C + R * 0.35, C - R * 0.2, R * 0.15, C, C, R * 1.05);
+    grad.addColorStop(0, "rgba(255,252,240,1)");
+    grad.addColorStop(0.7, "rgba(242,240,228,1)");
+    grad.addColorStop(1, "rgba(214,218,228,1)");
+    cx.fillStyle = grad;
+    cx.fill();
+    // mares lunares discretos, recortados pelo terminador
+    cx.save();
+    cx.clip();
+    cx.fillStyle = "rgba(120,128,145,0.16)";
+    for (const [mx, my, mr] of [[-18, -22, 26], [22, -34, 18], [8, 14, 30], [-34, 22, 15], [38, 26, 13]] as const) {
+      cx.beginPath();
+      cx.ellipse(C + mx, C + my, mr, mr * 0.78, 0.4, 0, Math.PI * 2);
+      cx.fill();
+    }
+    cx.restore();
+    moonTex.needsUpdate = true;
+  }
+  drawMoonDisc(null);
+  const moonMat = new THREE.SpriteMaterial({
+    map: moonTex, fog: false, color: new THREE.Color(2.4, 2.4, 2.4),
+    transparent: true, opacity: 0, depthWrite: false,
+  });
   const moon = new THREE.Sprite(moonMat);
   moon.scale.setScalar(1400);
   nightGroup.add(moon);
+  // satélites reais (etapa 7): pontos propagados dos TLE do CelesTrak
+  const satellites = new SatelliteLayer();
+  nightGroup.add(satellites.points);
   scene.add(nightGroup);
 
   // nuvens dinâmicas em múltiplas camadas + cumulonimbus
@@ -804,6 +875,14 @@ export function buildWorld(c: {
   let lastAltitudeMslM = ap.elevM;
   let lastParams: AtmosphereParams = atmosphereParamsFromWeather(wx0);
   let classicBaseSunI = 0, classicClearSunI = 0, sunIsMoon = false;
+  // ---- céu vivo + satélites reais (etapa 7): nascem LIGADOS nesta branch
+  let livingSkyOn = true;
+  let realSatellitesOn = true;
+  // observador = âncora do céu (motor atualiza: aeronave/ADS-B/torre);
+  // até a primeira atualização, o aeroporto — mesmo ponto de partida
+  // do céu clássico, sem salto na abertura
+  let observer = { lat: ap.lat, lon: ap.lon, altM: ap.elevM };
+  let skyInfo = { moonIllum: 1, moonAltDeg: 40, moonPhase: "Lua cheia" };
   let physRefreshT = 0, physRefreshAlt = -1e9;
   const _sunNorm = new THREE.Color();
   /** Recalcula céu/Sol/airlight do modelo na altitude atual do observador
@@ -848,12 +927,43 @@ export function buildWorld(c: {
   function setEnvironment(date: Date, wx: Weather) {
     lastDate = date;
     lastWx = wx;
-    const sp = solarPosition(date, ap.lat, ap.lon);
-    const elev = sp.elev;
-    const sv = sunVec(elev, sp.az);
-    sunDir.set(sv[0], sv[1], sv[2]);
-    const mv = sunVec(THREE.MathUtils.clamp(38 + Math.max(0, -elev) * 0.25, 20, 62), sp.az + 180);
-    moonDir.set(mv[0], mv[1], mv[2]);
+    // céu vivo (etapa 7): Sol e Lua calculados p/ o OBSERVADOR na data/
+    // hora UTC da simulação (relógio único: mudar a hora muda a data
+    // junto, fase e passes acompanham). Desligado: clássico exato —
+    // Sol ancorado no aeroporto e Lua cheia fictícia oposta ao Sol.
+    const obs = livingSkyOn ? observer : { lat: ap.lat, lon: ap.lon, altM: ap.elevM };
+    let elev: number;
+    let moonAltDeg: number;
+    let moonIllum = 1;
+    if (livingSkyOn) {
+      const ms = date.getTime();
+      const sunSt = sunPosition(ms, obs.lat, obs.lon, obs.altM);
+      elev = sunSt.altDeg; // geométrica manda em dia/noite, como antes
+      sunDir.set(sunSt.vec[0], sunSt.vec[1], sunSt.vec[2]); // disco com refração
+      const moonSt = moonPosition(ms, obs.lat, obs.lon, obs.altM);
+      moonDir.set(moonSt.vec[0], moonSt.vec[1], moonSt.vec[2]);
+      moonAltDeg = moonSt.altDeg;
+      moonIllum = moonSt.illum;
+      skyInfo = {
+        moonIllum, moonAltDeg,
+        moonPhase: moonPhaseName(moonSt.elongationDeg),
+      };
+      drawMoonDisc(moonIllum);
+      moonMat.rotation = moonBrightLimbAngle(
+        [moonDir.x, moonDir.y, moonDir.z], [sunDir.x, sunDir.y, sunDir.z],
+      );
+    } else {
+      const sp = solarPosition(date, ap.lat, ap.lon);
+      elev = sp.elev;
+      const sv = sunVec(elev, sp.az);
+      sunDir.set(sv[0], sv[1], sv[2]);
+      moonAltDeg = THREE.MathUtils.clamp(38 + Math.max(0, -elev) * 0.25, 20, 62);
+      const mv = sunVec(moonAltDeg, sp.az + 180);
+      moonDir.set(mv[0], mv[1], mv[2]);
+      skyInfo = { moonIllum: 1, moonAltDeg, moonPhase: "Lua cheia" };
+      drawMoonDisc(null);
+      moonMat.rotation = 0;
+    }
     const daylight = smooth(-6, 6, elev);
     const dark = 1 - smooth(-9, 2, elev);
     const warm = (1 - smooth(2, 28, elev)) * smooth(-5, 3, elev);
@@ -881,8 +991,13 @@ export function buildWorld(c: {
     // luz direcional: Sol ou Lua
     const sunClearI = 2.1 * smooth(-1, 14, elev);
     const sunI = sunClearI * (1 - 0.82 * over);
-    const moonI = 0.5 * dark * (1 - 0.5 * over);
-    clearSunI = Math.max(sunClearI, 0.5 * dark) * (0.55 + 0.45 * glare);
+    // luar físico: fase × altura (Lua nova/baixa não ilumina; cheia alta
+    // ilumina como o clássico). Clássico: 0,5·dark fixo, como antes.
+    const moonClearI = livingSkyOn
+      ? 0.55 * dark * moonlightFactor(moonIllum, moonAltDeg)
+      : 0.5 * dark;
+    const moonI = moonClearI * (1 - 0.5 * over);
+    clearSunI = Math.max(sunClearI, moonClearI) * (0.55 + 0.45 * glare);
     sunIsMoon = sunI < moonI;
     classicClearSunI = clearSunI;
     if (sunI >= moonI) {
@@ -954,23 +1069,48 @@ export function buildWorld(c: {
     clouds.setAppearance(cloudTintC, 0.58 + 0.38 * Math.max(wx.cloud, over), lightDir, baseSunGlow);
 
     // noite: estrelas/planetas reais (posição pela data/hora e lat/lon do
-    // aeroporto; cobertura de nuvens esconde proporcionalmente, overcast
-    // zera — integração item 12 via NightSky.setCloudCover), lua, luzes
+    // OBSERVADOR no céu vivo, do aeroporto no clássico; cobertura de
+    // nuvens esconde proporcionalmente, overcast zera), lua, luzes
     lastCloudCover = Math.max(wx.cloud, over);
-    nightSky.setEnvironment(date, ap.lat, ap.lon, dark, lastCloudCover);
+    nightSky.setEnvironment(date, obs.lat, obs.lon, dark, lastCloudCover);
     skyDome.setEnvironment(sunDir, dark, elev, lastCloudCover);
     // sempre visível: em altitude alta as brilhantes aparecem mesmo de dia
-    // (o shader decide pela magnitude limite); a Lua segue só à noite
+    // (o shader decide pela magnitude limite)
     nightGroup.visible = true;
-    baseMoonOpacity = dark * (1 - 0.75 * over);
-    clearMoonOpacity = dark;
+    if (livingSkyOn) {
+      // Lua física também de dia (pálida) e no crepúsculo; some abaixo do
+      // horizonte e na fase nova sobra só o earthshine do desenho
+      const moonVis = (1 - 0.55 * daylight) *
+        (0.10 + 0.90 * Math.pow(moonIllum, 0.65)) *
+        smooth(-2, 2, moonAltDeg);
+      baseMoonOpacity = moonVis * (1 - 0.75 * over);
+      clearMoonOpacity = moonVis;
+    } else {
+      baseMoonOpacity = dark * (1 - 0.75 * over);
+      clearMoonOpacity = dark;
+    }
     if (physicalOn) {
-      // Lua esmaece pela transmitância da coluna na direção dela
-      const mt = celestialTransmittance(moonDir.y, lastAltitudeMslM, lastParams)[1];
-      baseMoonOpacity *= mt;
-      clearMoonOpacity *= mt;
+      // Lua esmaece E avermelha pela transmitância da coluna na direção
+      // dela (extinção da etapa 4, por canal — Lua baixa fica laranja)
+      const mt = celestialTransmittance(moonDir.y, lastAltitudeMslM, lastParams);
+      baseMoonOpacity *= mt[1];
+      clearMoonOpacity *= mt[1];
+      moonMat.color.setRGB(2.4 * mt[0], 2.4 * mt[1], 2.4 * mt[2]);
+    } else {
+      moonMat.color.setRGB(2.4, 2.4, 2.4);
     }
     moonMat.opacity = baseMoonOpacity;
+    // satélites reais: ambiente p/ visibilidade/extinção + busca
+    // preguiçosa só no crepúsculo/noite (de dia não gasta rede)
+    const celSat = physicalOn ? celestialTransmittance(1, lastAltitudeMslM, lastParams) : null;
+    satellites.setEnvironment({
+      lat: obs.lat, lon: obs.lon, altM: obs.altM,
+      dark01: dark, cloud01: lastCloudCover,
+      celTau: celSat
+        ? [-Math.log(Math.max(1e-4, celSat[0])), -Math.log(Math.max(1e-4, celSat[1])), -Math.log(Math.max(1e-4, celSat[2]))]
+        : null,
+    });
+    if (realSatellitesOn && elev < 8) satellites.ensureLoaded();
     // reaplica o fator acima-do-teto vigente sobre os valores recém-
     // calculados (senão o domo cinza volta a cada recálculo de ambiente)
     // e invalida o cache p/ o próximo update conferir com a câmera atual
@@ -1026,6 +1166,27 @@ export function buildWorld(c: {
       lastOver = -1;
       setEnvironment(lastDate, lastWx); // recalcula tudo: desligado = clássico exato
     },
+    setLivingSky(on: boolean) {
+      if (on === livingSkyOn) return;
+      livingSkyOn = on;
+      lastElev = 999;
+      lastOver = -1;
+      setEnvironment(lastDate, lastWx); // desligado = céu clássico exato
+    },
+    setRealSatellites(on: boolean) {
+      realSatellitesOn = on;
+      if (on && st.elev < 8) satellites.ensureLoaded();
+    },
+    setObserver(lat: number, lon: number, altMslM: number) {
+      observer = { lat, lon, altM: altMslM };
+    },
+    skyState() {
+      return {
+        ...skyInfo,
+        satellitesVisible: satellites.visibleCount,
+        satellitesLoaded: satellites.loadedCount,
+      };
+    },
     atmosphereState() {
       return { on: physicalOn, params: lastParams, observerAltMslM: lastAltitudeMslM };
     },
@@ -1046,11 +1207,13 @@ export function buildWorld(c: {
       sun.position.copy(_shC).addScaledVector(d, 3000);
       sun.updateMatrixWorld();
     },
-    update(dt, t, camera, eye, wind, playerPos, inCloud = 0, isCB = false) {
+    update(dt, t, camera, eye, wind, playerPos, inCloud = 0, isCB = false, simMs?: number) {
       skyDome.mesh.position.copy(camera.position);
       overDome.position.copy(camera.position);
       nightGroup.position.copy(camera.position);
       nightSky.update(t / 1000); // relógio da cintilação das estrelas
+      // satélites reais: interpolação por quadro entre propagações a 2 Hz
+      satellites.update(simMs ?? lastDate.getTime(), realSatellitesOn);
       // altitude da câmera: degradê do céu + magnitude limite das estrelas;
       // dentro de nuvem (inCloud) a cobertura efetiva fecha o céu
       const altitudeM = ap.elevM + camera.position.y;

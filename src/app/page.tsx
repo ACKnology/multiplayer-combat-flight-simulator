@@ -900,6 +900,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setPhysicalAtmosphere(o.physicalAtmosphere ?? true);
     engineRef.current?.setGeometryCollision(o.geometryCollision ?? true);
     engineRef.current?.setOsmBuildings(o.osmBuildings ?? true);
+    engineRef.current?.setLivingSky(o.livingSky ?? true);
+    engineRef.current?.setRealSatellites(o.realSatellites ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -942,6 +944,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setPhysicalAtmosphere(next.physicalAtmosphere ?? true);
       engineRef.current?.setGeometryCollision(next.geometryCollision ?? true);
       engineRef.current?.setOsmBuildings(next.osmBuildings ?? true);
+      engineRef.current?.setLivingSky(next.livingSky ?? true);
+      engineRef.current?.setRealSatellites(next.realSatellites ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1406,6 +1410,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setPhysicalAtmosphere(optionsRef.current.physicalAtmosphere ?? true);
           engineRef.current?.setGeometryCollision(optionsRef.current.geometryCollision ?? true);
           engineRef.current?.setOsmBuildings(optionsRef.current.osmBuildings ?? true);
+          engineRef.current?.setLivingSky(optionsRef.current.livingSky ?? true);
+          engineRef.current?.setRealSatellites(optionsRef.current.realSatellites ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

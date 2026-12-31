@@ -104,6 +104,13 @@ export interface Snapshot {
   /** prédios destrutíveis do OpenStreetMap ligados + ativos no LOD */
   osmBuildings: boolean;
   osmBuildingsActive: number;
+  /** céu vivo (relógio astronômico + Lua física) ligado + fase atual */
+  livingSky: boolean;
+  moonIllumPct: number;
+  moonPhase: string;
+  /** satélites reais (CelesTrak) ligados + visíveis agora */
+  realSatellites: boolean;
+  satellitesVisible: number;
   shapeGeo: { source: string; cgStationPct: number; wingArea: number; tailArea: number; wingArmM: number; tailArmM: number; thrustYM: number } | null;
   invert: boolean;
   rudderCoupled: boolean;
@@ -336,6 +343,17 @@ export class FlightEngine {
    *  desligar volta ao mundo atual exato (A/B de FPS). Só em modo mapa
    *  (procedural já tem a cidade própria). */
   osmBuildingsOn = true;
+  /** céu vivo (Frente 2, fases 2–3 — etapa 7): relógio astronômico UTC
+   *  + observador como âncora de Sol/Lua/planetas/estrelas e Lua física
+   *  (posição/fase/terminador/luar). Nasce LIGADO nesta branch de
+   *  teste; desligar volta ao céu clássico exato (aeroporto + Lua
+   *  cheia fictícia) p/ A/B de FPS. */
+  livingSkyOn = true;
+  /** satélites reais (Frente 2, fase 4 — etapa 7): TLE do CelesTrak via
+   *  /api/satellites (cache no servidor), propagação Kepler+J2 própria,
+   *  sombra da Terra/extinção/fase. Busca preguiçosa só à noite/
+   *  crepúsculo. Nasce LIGADO nesta branch; desligar = sem busca. */
+  realSatellitesOn = true;
   private cityBuildings: CityBuildings | null = null;
   private lastOsmRadioAt = 0;
   private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
@@ -826,6 +844,8 @@ export class FlightEngine {
     this.glare = this.opts.glare ?? 0.5;
     this.world.setGlare(0.15 + 1.7 * this.glare);
     this.world.setPhysicalAtmosphere(this.physicalAtmosphereOn);
+    this.world.setLivingSky(this.livingSkyOn);
+    this.world.setRealSatellites(this.realSatellitesOn);
     this.world.setOceanOffset(this.oceanOffset);
     this.world.setWaterPolygonOffset(this.waterPolygonOffset);
     this.applyWeather();
@@ -1400,6 +1420,21 @@ export class FlightEngine {
   setOsmBuildings(on: boolean) {
     this.osmBuildingsOn = on;
     this.cityBuildings?.setEnabled(on);
+  }
+
+  /** Liga/desliga o céu vivo no mesmo voo (A/B de FPS). Desligado:
+   *  céu clássico exato ancorado no aeroporto, Lua cheia fictícia. */
+  setLivingSky(on: boolean) {
+    this.livingSkyOn = on;
+    if (this.ready && this.world) this.world.setLivingSky(on);
+    this.envDirty = true;
+  }
+
+  /** Liga/desliga os satélites reais no mesmo voo (A/B de FPS).
+   *  Desligado: sem busca de TLE e sem pontos no céu. */
+  setRealSatellites(on: boolean) {
+    this.realSatellitesOn = on;
+    if (this.ready && this.world) this.world.setRealSatellites(on);
   }
 
   /** Dano a prédio do OSM causado por outro jogador (evento do sync):
@@ -3873,6 +3908,12 @@ export class FlightEngine {
     if (this.envDirty || this.envT > (this.timeScale > 1 ? 0.4 : 3)) {
       this.envT = 0;
       this.envDirty = false;
+      // céu vivo/satélites ancorados no OBSERVADOR (mesma âncora da
+      // meteorologia da etapa 4): ADS-B acompanhado, torre ou aeronave
+      const followedObs = this.followHex ? this.live?.getFollowView(this.followHex)?.pos : null;
+      const obsPos = followedObs ?? (this.cameraMode === "tower" ? this.camera.position : this.pos);
+      const [obsLat, obsLon] = this.frame.toLatLon(obsPos.x, obsPos.z);
+      this.world.setObserver(obsLat, obsLon, this.opts.airport.elevM + obsPos.y);
       this.world.setEnvironment(new Date(this.simMs), this.wx);
       this.hemiBase = this.world.hemi.intensity;
       this.applyWeather0();
@@ -3945,7 +3986,7 @@ export class FlightEngine {
     this.applyPrecipAltitude();
     this.precip.update(dt, this.camera.position, this.camVel);
     const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
-    this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB);
+    this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB, this.simMs);
     this.terrain.update(this.pos.x, this.pos.z, t);
     this.world.updateShadow(this.pos);
     this.updateHeatHaze(t);
@@ -4124,6 +4165,11 @@ export class FlightEngine {
       geometryCollision: this.geometryCollisionOn,
       osmBuildings: this.osmBuildingsOn,
       osmBuildingsActive: this.cityBuildings?.activeCount ?? 0,
+      livingSky: this.livingSkyOn,
+      moonIllumPct: Math.round(this.world.skyState().moonIllum * 100),
+      moonPhase: this.world.skyState().moonPhase,
+      realSatellites: this.realSatellitesOn,
+      satellitesVisible: this.world.skyState().satellitesVisible,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
