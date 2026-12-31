@@ -400,9 +400,12 @@ export function shouldRefetchObserverWeather(
   return haversineM(last.lat, last.lon, lat, lon) >= OBSERVER_WX_MIN_MOVE_M;
 }
 
-/** Célula geográfica do cache (~0,25° ≈ 25 km, casa com o limiar de busca). */
+/** Célula geográfica do cache (~0,25° ≈ 25 km, casa com o limiar de busca).
+ *  Longitude normalizada: +179,9 e -179,9 são células vizinhas do mesmo
+ *  Pacífico, não pontas opostas do cache. */
 export function weatherCellKey(lat: number, lon: number): string {
-  return `${Math.round(lat / 0.25)},${Math.round(lon / 0.25)}`;
+  const nLon = ((lon + 180) % 360 + 360) % 360 - 180;
+  return `${Math.round(lat / 0.25)},${Math.round(nLon / 0.25)}`;
 }
 
 /**

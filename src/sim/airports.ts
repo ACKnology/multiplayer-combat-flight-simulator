@@ -207,12 +207,30 @@ export const AIRPORTS: Airport[] = [
     military: false, terminalSide: 1, traffic: [["b737", "AIR NZ 615"], ["c172", "ZK-QTN"], ["a10", "HAWG 21"]],
     blurb: "Alpes do Sul, Lago Wakatipu e o cenário de O Senhor dos Anéis. Curvas em vales cercados por montanhas.",
   }),
+  // Destino do voo longo (v2.23.0): cabeceiras/dimensões da base aberta
+  // OurAirports (mesma fonte do resto do catálogo). Como destino, ganha
+  // platô achatado + pista desenhada ao entrar no raio dinâmico, sem
+  // precisar nascer nele; como partida, é um aeroporto completo do hangar.
+  ap({
+    icao: "RJTT", iata: "HND", name: "Haneda – Tokyo International", city: "Tóquio", country: "Japão", flag: "🇯🇵",
+    lat: 35.549678, lon: 139.786958, elevFt: 35,
+    runways: [
+      rw("16L", "34R", 11024, 200, 35.565897, 139.78655, 35.53969, 139.805142),
+      rw("16R", "34L", 9843, 200, 35.560452, 139.768734, 35.536591, 139.785672),
+      rw("04", "22", 8202, 200, 35.549015, 139.761274, 35.567459, 139.777114),
+      rw("05", "23", 8202, 200, 35.524001, 139.803469, 35.540598, 139.822125),
+    ],
+    active: "34L", atcName: "Haneda", appName: "Controle Tóquio",
+    freqs: { twr: "—", gnd: "—", app: "—", atis: "—" },
+    military: false, terminalSide: 1, traffic: [["b737", "ANA 105"], ["c172", "JA01"], ["f16", "EAGLE 11"]],
+    blurb: "O aeroporto central de Tóquio, sobre a baía: quatro pistas (16L/34R de 3.360 m) e a cidade logo ao norte. Destino natural do voo longo cruzando o Pacífico.",
+  }),
 ];
 
 export const TZ: Record<string, string> = {
   SBGR: "America/Sao_Paulo", SBSP: "America/Sao_Paulo", SBRJ: "America/Sao_Paulo", SBGL: "America/Sao_Paulo",
   SBBR: "America/Sao_Paulo", SBYS: "America/Sao_Paulo", SBFL: "America/Sao_Paulo", SBKP: "America/Sao_Paulo",
-  SBEG: "America/Manaus", KLSV: "America/Los_Angeles", KSFO: "America/Los_Angeles", LOWI: "Europe/Vienna",
+  SBEG: "America/Manaus", RJTT: "Asia/Tokyo", KLSV: "America/Los_Angeles", KSFO: "America/Los_Angeles", LOWI: "Europe/Vienna",
   LPMA: "Atlantic/Madeira", TNCM: "America/Lower_Princes", NZQN: "Pacific/Auckland",
 };
 export const tzOf = (a: Airport) => TZ[a.icao] ?? "UTC";

@@ -239,10 +239,10 @@ export class CloudField {
           vCol = iCol;
           // curvatura visual (etapa 8): a nuvem distante desce junto
           // com o terreno (queda d²/2R pelo XZ), senão flutua no horizonte
-          vec3 puffPos = iPos;
-          vec2 curvD = iPos.xz - uCurvatureCamXZ;
+          vec3 puffPos = (modelMatrix * vec4(iPos, 1.0)).xyz;
+          vec2 curvD = puffPos.xz - uCurvatureCamXZ;
           puffPos.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
-          vec4 mvPosition = modelViewMatrix * vec4(puffPos, 1.0);
+          vec4 mvPosition = viewMatrix * vec4(puffPos, 1.0);
           float c = cos(iMisc.x), s = sin(iMisc.x);
           vec2 p = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
           mvPosition.xy += p * iSize;

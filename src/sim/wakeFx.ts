@@ -115,7 +115,7 @@ class SegmentRibbon {
         #include <logdepthbuf_pars_vertex>
         void main(){
           vA = aAlpha; vE = aEdge;
-          vec3 p = position;
+          vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
           vec2 d = p.xz - uCurvatureCamXZ;
           p.y -= uCurvatureK * dot(d, d) / ${(2 * EARTH_RADIUS_M).toFixed(1)};
           gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);

@@ -112,7 +112,7 @@ export class CloudShadowRain {
         #include <logdepthbuf_pars_vertex>
         void main() {
           vUv = aUv; vData = aData;
-          vec3 p = position;
+          vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
           vec2 curvD = p.xz - uCurvatureCamXZ;
           p.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
           vDist = length(p - cameraPosition);
@@ -185,7 +185,7 @@ export class CloudShadowRain {
           vec2 dir = vec2(cos(iShear.z), sin(iShear.z));
           vec2 xz = iCenter.xz + dir * (position.x * iSize.x)
                   + iShear.xy * position.y; // topo na base, pé arrastado
-          vec3 p = vec3(xz.x, iCenter.y + position.y * iSize.y, xz.y);
+          vec3 p = (modelMatrix * vec4(xz.x, iCenter.y + position.y * iSize.y, xz.y, 1.0)).xyz;
           vec2 curvD = p.xz - uCurvatureCamXZ;
           p.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
           vWorld = p;

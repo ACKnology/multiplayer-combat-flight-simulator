@@ -914,6 +914,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
+    engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
@@ -971,6 +972,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
+      engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
@@ -1450,6 +1452,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
+          engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),

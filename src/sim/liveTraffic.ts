@@ -358,6 +358,10 @@ export class LiveTraffic {
   /** aeroportos do catálogo no raio (ativo + vizinhos com pista procedural) */
   private groundCtxs: GroundCtx[] = [];
   private activeIcao = "";
+  /** centro do último conjunto de contextos de solo (voo longo: o
+   *  destino também ganha contexto ao se aproximar) */
+  private groundCtxLat = 0;
+  private groundCtxLon = 0;
   /** GLBs ativos do catálogo por spec (b737/c172/caças), p/ tráfego próximo */
   private glbRefs = new Map<string, ImportedModelRef>();
   private glbCount = 0;
@@ -388,39 +392,11 @@ export class LiveTraffic {
     hooks?: LiveTrafficHooks
   ) {
     this.hooks = hooks ?? null;
-    // Contexto de solo de TODOS os aeroportos do catálogo no raio das pistas
-    // procedurais — pouso em vizinho (ex.: Congonhas visto de Guarulhos)
-    // também freia, sai da pista e taxia até o pátio daquele aeroporto.
-    for (const ap of AIRPORTS) {
-      const c = frame.toWorld(ap.lat, ap.lon);
-      const isActive = Math.abs(ap.lat - lat) < 0.01 && Math.abs(ap.lon - lon) < 0.01;
-      if (isActive) this.activeIcao = ap.icao;
-      if (!isActive && Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
-      const runways: GroundRunway[] = ap.runways.map((r) => {
-        const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
-        const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
-        return { cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC, len: Math.max(lenC, r.lengthM), wid: r.widthM, leId: r.le.ident, heId: r.he.ident };
-      });
-      const act = ap.runways.findIndex((r) => r.le.ident === ap.active || r.he.ident === ap.active);
-      const ar = runways[Math.max(0, act)];
-      const fromHe = ap.runways[Math.max(0, act)]?.he.ident === ap.active;
-      const dirx = fromHe ? -ar.ux : ar.ux, dirz = fromHe ? -ar.uz : ar.uz;
-      // out = direita do sentido ativo × lado do terminal (lado físico fixo)
-      const outX = -dirz * ap.terminalSide, outZ = dirx * ap.terminalSide;
-      const ctx: GroundCtx = {
-        icao: ap.icao, level: ap.elevM - elevM, runways,
-        apronX: ar.cx + outX * (ar.wid / 2 + 300), apronZ: ar.cz + outZ * (ar.wid / 2 + 300),
-        outX, outZ,
-      };
-      if (isActive && layout) {
-        // aeroporto ativo: usa o pátio real já posicionado no mundo
-        ctx.level = 0;
-        ctx.apronX = layout.apron.x; ctx.apronZ = layout.apron.z;
-        ctx.outX = layout.out.x; ctx.outZ = layout.out.z;
-        ctx.runways = layout.runways.map((r) => ({ cx: r.cx, cz: r.cz, ux: r.ux, uz: r.uz, len: r.len, wid: r.wid, leId: r.leId, heId: r.heId }));
-      }
-      this.groundCtxs.push(ctx);
-    }
+    const active = AIRPORTS.find(
+      (a) => Math.abs(a.lat - lat) < 0.01 && Math.abs(a.lon - lon) < 0.01,
+    );
+    this.activeIcao = active?.icao ?? "";
+    this.buildGroundCtxs(lat, lon);
     // GLBs do catálogo (os mesmos do jogador: b737, c172, f16, a10, su35,
     // fa18 quando enviados/ativos) para o tráfego ADS-B próximo
     void loadCatalog().then((cat) => {
@@ -432,6 +408,51 @@ export class LiveTraffic {
       for (const e of this.entries.values()) this.maybeUpgradeGlb(e);
     }).catch(() => { /* sem catálogo: tráfego segue procedural */ });
     void this.poll();
+  }
+
+  /**
+   * Contexto de solo dos aeroportos do catálogo no raio das pistas
+   * procedurais ao redor do observador (+ o de partida, sempre) — pouso
+   * em vizinho/destino (Congonhas visto de Guarulhos, Haneda no fim do
+   * voo longo) também freia, sai da pista e taxia até o pátio de lá.
+   * Reconstruído quando o observador se afasta do último centro.
+   */
+  private buildGroundCtxs(lat: number, lon: number) {
+    this.groundCtxLat = lat;
+    this.groundCtxLon = lon;
+    const obs = this.frame.toWorld(lat, lon);
+    const ctxs: GroundCtx[] = [];
+    for (const ap of AIRPORTS) {
+      const c = this.frame.toWorld(ap.lat, ap.lon);
+      const isActive = ap.icao === this.activeIcao;
+      const nearObserver = Math.hypot(c.x - obs.x, c.z - obs.z) <= NEARBY_AIRPORT_RADIUS_M;
+      if (!isActive && !nearObserver) continue;
+      const runways: GroundRunway[] = ap.runways.map((r) => {
+        const p = this.frame.toWorld(r.le.lat, r.le.lon), q = this.frame.toWorld(r.he.lat, r.he.lon);
+        const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
+        return { cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC, len: Math.max(lenC, r.lengthM), wid: r.widthM, leId: r.le.ident, heId: r.he.ident };
+      });
+      const act = ap.runways.findIndex((r) => r.le.ident === ap.active || r.he.ident === ap.active);
+      const ar = runways[Math.max(0, act)];
+      const fromHe = ap.runways[Math.max(0, act)]?.he.ident === ap.active;
+      const dirx = fromHe ? -ar.ux : ar.ux, dirz = fromHe ? -ar.uz : ar.uz;
+      // out = direita do sentido ativo × lado do terminal (lado físico fixo)
+      const outX = -dirz * ap.terminalSide, outZ = dirx * ap.terminalSide;
+      const ctx: GroundCtx = {
+        icao: ap.icao, level: ap.elevM - this.elevM, runways,
+        apronX: ar.cx + outX * (ar.wid / 2 + 300), apronZ: ar.cz + outZ * (ar.wid / 2 + 300),
+        outX, outZ,
+      };
+      if (isActive && this.layout) {
+        // aeroporto ativo: usa o pátio real já posicionado no mundo
+        ctx.level = 0;
+        ctx.apronX = this.layout.apron.x; ctx.apronZ = this.layout.apron.z;
+        ctx.outX = this.layout.out.x; ctx.outZ = this.layout.out.z;
+        ctx.runways = this.layout.runways.map((r) => ({ cx: r.cx, cz: r.cz, ux: r.ux, uz: r.uz, len: r.len, wid: r.wid, leId: r.leId, heId: r.heId }));
+      }
+      ctxs.push(ctx);
+    }
+    this.groundCtxs = ctxs;
   }
 
   /** aeroporto do catálogo cuja pista está mais perto do ponto (ou null) */
@@ -531,6 +552,23 @@ export class LiveTraffic {
     }
     const backoff = backoffDelayMs(this.failStreak - 1);
     this.schedule(Math.max(backoff, Math.min(60000, serverRetryMs || 0)));
+  }
+
+  /**
+   * Centro da busca ADS-B segue o observador (voo longo): sem isto o
+   * tráfego real ficava ancorado no aeroporto de partida p/ sempre e o
+   * destino/Pacífico voavam vazios. Chamado pelo motor junto da âncora
+   * de meteorologia/céu; só muda o centro do próximo poll.
+   */
+  setObserver(lat: number, lon: number) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    this.lat = Math.max(-85, Math.min(85, lat));
+    this.lon = ((lon + 180) % 360 + 360) % 360 - 180;
+    // destino do voo longo ganha contexto de solo (pista/pátio) também
+    const dLat = (this.lat - this.groundCtxLat) * 111_320;
+    const dLon = (((this.lon - this.groundCtxLon + 540) % 360) - 180) *
+      111_320 * Math.cos((this.lat * Math.PI) / 180);
+    if (Math.hypot(dLat, dLon) > 100_000) this.buildGroundCtxs(this.lat, this.lon);
   }
 
   private async poll() {

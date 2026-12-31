@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, MapData } from "@/sim/engine";
-import { loadImage, merc, tileUrls } from "@/sim/geo";
+import { loadImage, merc, mercDeltaX, normalizeLon, tileUrls } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
   Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X,
@@ -165,7 +165,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
     const nmy = Math.min(0.99, Math.max(0.01, my - dy / scale));
     const n = Math.PI - 2 * Math.PI * nmy;
     const lat = (Math.atan(Math.sinh(n)) * 180) / Math.PI;
-    const lon = nmx * 360 - 180;
+    const lon = normalizeLon(nmx * 360 - 180);
     const c = { lat, lon };
     centerRef.current = c;
     setCenter(c);
@@ -306,7 +306,9 @@ function drawMap(
 
   const toScreen = (lat: number, lon: number): [number, number] => {
     const [mx, my] = merc(lat, lon);
-    return [W / 2 + (mx * n * tilePx - cPxX), H / 2 + (my * n * tilePx - cPxY)];
+    // delta pelo caminho curto: do outro lado do antimeridiano o ponto
+    // continua ao lado do centro, não pula p/ a borda oposta do mapa
+    return [W / 2 + mercDeltaX(mx, cmx) * n * tilePx, H / 2 + (my * n * tilePx - cPxY)];
   };
 
   // tiles de mapa reais (Satélite Esri ou Ruas OSM)

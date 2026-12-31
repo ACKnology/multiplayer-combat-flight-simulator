@@ -438,7 +438,11 @@ export function buildWorld(c: {
     return m;
   };
   let ocean: THREE.Mesh | null = null;
-  if (terrain.mode === "map" && terrain.coastal) {
+  // voo longo: o plano do mar existe em todo modo mapa, não só com partida
+  // costeira — quem decola do interior e cruza o Pacífico também precisa
+  // dele (segue a câmera). Sobre terra ele fica abaixo do terreno visual
+  // (terra >= +1,5 m MSL, plano em seaY), então não alaga o interior.
+  if (terrain.mode === "map") {
     // segmentado (96×96): a queda por curvatura interpola por vértice
     ocean = new THREE.Mesh(new THREE.PlaneGeometry(140000, 140000, 96, 96).rotateX(-Math.PI / 2), waterMat(0.42, 9000, true));
     ocean.position.y = terrain.seaY + 0.3;

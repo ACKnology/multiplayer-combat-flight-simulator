@@ -65,10 +65,10 @@ export class NightLights {
           vCol = color;
           // curvatura visual (etapa 8): luz da cidade distante desce
           // junto com o terreno (até 30 km: queda de ~70 m na borda)
-          vec3 ptPos = position;
-          vec2 curvD = position.xz - uCurvatureCamXZ;
+          vec3 ptPos = (modelMatrix * vec4(position, 1.0)).xyz;
+          vec2 curvD = ptPos.xz - uCurvatureCamXZ;
           ptPos.y -= uCurvatureK * dot(curvD, curvD) / 12742000.0;
-          vec4 mv = modelViewMatrix * vec4(ptPos, 1.0);
+          vec4 mv = viewMatrix * vec4(ptPos, 1.0);
           float d = -mv.z;
           vFade = 1.0 - smoothstep(${(PT_RADIUS * 0.7).toFixed(1)}, ${PT_RADIUS.toFixed(1)}, d);
           gl_PointSize = clamp(size * scale / max(d, 1.0), 1.4, 9.0);

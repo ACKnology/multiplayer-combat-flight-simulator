@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
+import { DYNAMIC_AIRPORT_RADIUS_M } from "./longFlight";
 import { applyCurvature } from "./horizonRender";
 
 export type Quality = "low" | "medium" | "high";
@@ -64,7 +65,9 @@ export class Terrain {
   readonly elev = new ElevationCache();
   readonly frame: GeoFrame;
   readonly elevM: number;
-  readonly zones: FlatZone[];
+  /** platôs achatados ativos: aeroporto de partida + catálogo próximo
+   *  (dinâmico, voo longo: o destino ganha platô ao se aproximar) */
+  zones: FlatZone[] = [];
   readonly provider: MapProvider;
   readonly quality: Quality;
   lakes: { x: number; z: number; r: number }[] = [];
@@ -90,11 +93,27 @@ export class Terrain {
   private maskCz = 0;
   private maskVersion = -1;
   private maskAt = 0;
+  // voo longo: platôs/pistas desenhadas dos aeroportos do catálogo perto
+  // da aeronave (destino utilizável), reconstruídos ao mudar o conjunto
+  // ou ao reancorar o GeoFrame (a escala ao redor muda)
+  private baseZones: FlatZone[] = [];
+  private dynamicZones: FlatZone[] = [];
+  private dynamicDecks = new THREE.Group();
+  private dynamicKey = "";
+  private dynamicCx = Infinity;
+  private dynamicCz = Infinity;
+  /** aeroportos que já nascem com deck estático do world.ts (vizinhos da
+   *  partida) + o principal: o dinâmico não duplica o pavimento deles */
+  private staticDeckIcaos = new Set<string>();
 
   constructor(o: { frame: GeoFrame; elevM: number; zones: FlatZone[]; provider: MapProvider; quality: Quality; anisotropy: number }) {
     this.frame = o.frame;
     this.elevM = o.elevM;
-    this.zones = [...o.zones, ...nearbyFlatZones(o.frame, o.elevM)];
+    this.baseZones = [...o.zones];
+    for (const a of AIRPORTS) {
+      const c = o.frame.toWorld(a.lat, a.lon);
+      if (Math.hypot(c.x, c.z) <= NEARBY_AIRPORT_RADIUS_M) this.staticDeckIcaos.add(a.icao);
+    }
     this.provider = o.provider;
     this.quality = o.quality;
     this.anisotropy = o.anisotropy;
@@ -103,6 +122,99 @@ export class Terrain {
     this.placeholder = new THREE.DataTexture(new Uint8Array([92, 106, 80, 255]), 1, 1);
     this.placeholder.colorSpace = THREE.SRGBColorSpace;
     this.placeholder.needsUpdate = true;
+    this.group.add(this.dynamicDecks);
+    this.refreshDynamicAirports(0, 0, true);
+  }
+
+  /**
+   * Aeroportos do catálogo dentro do raio dinâmico da aeronave ganham
+   * platô achatado no nível real deles + pista desenhada sobre a imagem
+   * (destino do voo longo pousável de verdade, não só o aeroporto de
+   * partida e vizinhos). Fora do raio, somem. Reconstrói só quando o
+   * conjunto muda ou em force (reancoragem do GeoFrame muda a escala).
+   */
+  refreshDynamicAirports(px: number, pz: number, force = false) {
+    if (!force && Math.hypot(px - this.dynamicCx, pz - this.dynamicCz) < 20000) return;
+    this.dynamicCx = px;
+    this.dynamicCz = pz;
+    const near = AIRPORTS.filter((a) => {
+      const c = this.frame.toWorld(a.lat, a.lon);
+      return Math.hypot(c.x - px, c.z - pz) <= DYNAMIC_AIRPORT_RADIUS_M;
+    });
+    const key = near.map((a) => a.icao).join(",");
+    if (!force && key === this.dynamicKey) return;
+    this.dynamicKey = key;
+    const zones: FlatZone[] = [];
+    // limpa decks anteriores
+    for (const m of [...this.dynamicDecks.children]) {
+      const mesh = m as THREE.Mesh;
+      mesh.geometry.dispose();
+      (mesh.material as THREE.Material).dispose();
+      this.dynamicDecks.remove(mesh);
+    }
+    const deckMat = () => applyCurvature(new THREE.MeshStandardMaterial({
+      color: 0x3a3d42, roughness: 0.95,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6,
+    }));
+    for (const a of near) {
+      const level = a.elevM - this.elevM;
+      for (const r of a.runways) {
+        const p0 = this.frame.toWorld(r.le.lat, r.le.lon);
+        const q0 = this.frame.toWorld(r.he.lat, r.he.lon);
+        const dx = q0.x - p0.x, dz = q0.z - p0.z;
+        const lenC = Math.hypot(dx, dz) || 1;
+        const len = Math.max(lenC, r.lengthM);
+        const cx = (p0.x + q0.x) / 2, cz = (p0.z + q0.z) / 2;
+        const ux = dx / lenC, uz = dz / lenC;
+        zones.push({
+          cx, cz, ux, uz,
+          halfLen: len / 2 + 200, halfWid: r.widthM / 2 + 240, level,
+        });
+        if (this.staticDeckIcaos.has(a.icao)) continue; // deck estático já existe
+        const deck = new THREE.Mesh(
+          new THREE.PlaneGeometry(len, r.widthM).rotateX(-Math.PI / 2), deckMat(),
+        );
+        deck.position.set(cx, level + DECK_LEVEL + 0.012, cz);
+        deck.rotation.y = Math.atan2(-uz, ux);
+        deck.receiveShadow = true;
+        deck.renderOrder = 1;
+        this.dynamicDecks.add(deck);
+      }
+    }
+    this.dynamicZones = zones;
+    this.zones = [...this.baseZones, ...this.dynamicZones];
+  }
+
+  /**
+   * GeoFrame reancorado (escala nova ao redor) ou resetado (respawn):
+   * tiles/máscara/platôs dinâmicos foram construídos com a escala antiga
+   * e são refeitos no lugar; o cache de elevação (chave com wrap) fica.
+   * Nenhuma coordenada de mundo muda — só o mapeamento geográfico.
+   */
+  onFrameReanchored(px: number, pz: number) {
+    // preserva mesh/material/textura de cada tile (sem pop p/ placeholder
+    // nem re-download): só a posição/tamanho e a malha de relevo mudam
+    // com a escala nova; o sync seguinte ajusta o conjunto desejado
+    for (const t of this.tiles.values()) {
+      const o = this.frame.tileOrigin(t.z, t.x, t.y);
+      const size = this.frame.tileSize(t.z);
+      const { geo, pending } = this.tileGeometry(o.x, o.z, size, this.segFor(t.z), t.z);
+      t.mesh.geometry.dispose();
+      t.mesh.geometry = geo;
+      t.mesh.position.set(o.x + size / 2, 0, o.z + size / 2);
+      t.mesh.updateMatrix();
+      t.pendingElev = pending;
+    }
+    this.centerKey = "";
+    this.mask = null;
+    this.shoreDist = null;
+    this.maskVersion = -1;
+    this.lastElevVersion = -1;
+    this.refreshDynamicAirports(px, pz, true);
+    if (this.mode === "map") {
+      this.sync(px, pz);
+      this.refreshOceanMask(px, pz, performance.now(), true);
+    }
   }
 
   // ------------------------------------------------------------ amostragem
@@ -666,6 +778,7 @@ export class Terrain {
 
   /** chamado a cada quadro; trabalho pesado limitado a 1x/s */
   update(px: number, pz: number, now: number) {
+    this.refreshDynamicAirports(px, pz);
     if (this.mode !== "map" || now - this.lastUpdate < 1000) return;
     this.lastUpdate = now;
     this.sync(px, pz);
@@ -696,39 +809,14 @@ export class Terrain {
       t.tex?.dispose();
     }
     this.tiles.clear();
+    for (const m of [...this.dynamicDecks.children]) {
+      const mesh = m as THREE.Mesh;
+      mesh.geometry.dispose();
+      (mesh.material as THREE.Material).dispose();
+    }
     this.group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) m.geometry.dispose();
     });
   }
-}
-
-/**
- * Platôs achatados das pistas dos aeroportos vizinhos do catálogo (até
- * NEARBY_AIRPORT_RADIUS_M do principal), no nível real de cada um em relação
- * ao principal — assim dá para pousar neles, não só no escolhido no hangar.
- * O principal é identificado pela origem do frame + elevação.
- */
-function nearbyFlatZones(frame: GeoFrame, elevM: number): FlatZone[] {
-  const main = AIRPORTS.find(
-    (a) => Math.abs(a.lat - frame.lat0) < 0.01 && Math.abs(a.lon - frame.lon0) < 0.01 && Math.abs(a.elevM - elevM) < 2
-  );
-  if (!main) return [];
-  const zones: FlatZone[] = [];
-  for (const a of AIRPORTS) {
-    if (a.icao === main.icao) continue;
-    const c = frame.toWorld(a.lat, a.lon);
-    if (Math.hypot(c.x, c.z) > NEARBY_AIRPORT_RADIUS_M) continue;
-    const level = a.elevM - elevM;
-    for (const r of a.runways) {
-      const p = frame.toWorld(r.le.lat, r.le.lon), q = frame.toWorld(r.he.lat, r.he.lon);
-      const dx = q.x - p.x, dz = q.z - p.z, lenC = Math.hypot(dx, dz) || 1;
-      const len = Math.max(lenC, r.lengthM);
-      zones.push({
-        cx: (p.x + q.x) / 2, cz: (p.z + q.z) / 2, ux: dx / lenC, uz: dz / lenC,
-        halfLen: len / 2 + 200, halfWid: r.widthM / 2 + 240, level,
-      });
-    }
-  }
-  return zones;
 }
