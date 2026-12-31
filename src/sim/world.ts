@@ -5,6 +5,7 @@ import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M, type Airport } from "./airports";
 import type { GeoFrame } from "./geo";
 import { groundHeight, type FlatZone, type Terrain, type Quality } from "./terrain";
 import { NightLights } from "./nightLights";
+import { apronFloodlights } from "./apronFloodlights";
 import type { DamageRegistry, Damageable, Team } from "./damage";
 import { type FX } from "./fx";
 import { CloudField } from "./clouds";
@@ -1082,6 +1083,78 @@ export function buildWorld(c: {
   building({ name: "HANGAR 2", a: 325, o: 115, w: 70, h: 14, d: 60, color: 0x6b7a6e, hp: 520, points: -300, arch: true, fallback: fb });
   building({ name: "CORPO DE BOMBEIROS", a: -250, o: 110, w: 40, h: 9, d: 26, color: 0xb04a3a, hp: 260, points: -250, fallback: fb });
 
+  // Refletores altos do pátio (Chris): quatro mastros sobre o saguão,
+  // apontados para o PÁTIO (nunca p/ a pista — não ofuscar pouso),
+  // acesos à noite: SpotLight real + cone volumétrico suave + poça
+  // de luz no concreto. Sem sombra (performance); intensidade segue
+  // o `dark` em setEnvironment, como as demais luzes do aeroporto.
+  const floodSpots: THREE.SpotLight[] = [];
+  const floodLampMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0, 0, 0) });
+  const floodConeMat = new THREE.MeshBasicMaterial({
+    color: 0xffe6b8, transparent: true, opacity: 0, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+  });
+  const floodPoolMat = new THREE.MeshBasicMaterial({
+    color: 0xffdfae, transparent: true, opacity: 0, depthWrite: false,
+    blending: THREE.AdditiveBlending, fog: false,
+  });
+  {
+    const mastMat = new THREE.MeshStandardMaterial({ color: 0x3a4046, roughness: 0.6, metalness: 0.6 });
+    for (const f of apronFloodlights()) {
+      const hp = at(f.head.a, f.head.o);
+      const y0 = gy(hp.x, hp.z);
+      const headPos = new THREE.Vector3(hp.x, y0 + f.head.h, hp.z);
+      const tp = at(f.target.a, f.target.o);
+      const targetPos = new THREE.Vector3(tp.x, gy(tp.x, tp.z) + 0.2, tp.z);
+      // mastro do teto do saguão até a cabeça
+      const mastH = f.mastM + 2;
+      const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.34, mastH, 8), mastMat);
+      mast.position.set(hp.x, headPos.y - mastH / 2, hp.z);
+      mast.castShadow = true;
+      scene.add(mast);
+      // cabeça com três lâmpadas voltadas p/ o pátio
+      const headG = new THREE.Group();
+      headG.position.copy(headPos);
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.5, 0.5), mastMat);
+      headG.add(bar);
+      for (let i = -1; i <= 1; i++) {
+        const lamp = new THREE.Mesh(new THREE.CircleGeometry(0.42, 14), floodLampMat);
+        lamp.position.set(i * 1.15, -0.1, 0.3);
+        headG.add(lamp);
+        const hood = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.8, 0.55), mastMat);
+        hood.position.set(i * 1.15, 0, 0);
+        headG.add(hood);
+      }
+      headG.lookAt(targetPos);
+      scene.add(headG);
+      const spot = new THREE.SpotLight(0xffe2b0, 0, 520, f.angleRad, 0.65, 1.55);
+      spot.position.copy(headPos);
+      spot.target.position.copy(targetPos);
+      scene.add(spot, spot.target);
+      floodSpots.push(spot);
+      // cone volumétrico: ápice na cabeça, base na poça do pátio
+      const dist = headPos.distanceTo(targetPos);
+      const radius = Math.tan(f.angleRad) * dist;
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(radius, dist, 28, 1, true),
+        floodConeMat,
+      );
+      cone.position.copy(headPos).lerp(targetPos, 0.5);
+      cone.quaternion.setFromUnitVectors(
+        new THREE.Vector3(0, 1, 0),
+        headPos.clone().sub(targetPos).normalize(),
+      );
+      cone.renderOrder = 6;
+      scene.add(cone);
+      const pool = new THREE.Mesh(new THREE.CircleGeometry(radius * 0.92, 36).rotateX(-Math.PI / 2), floodPoolMat);
+      pool.position.set(targetPos.x, targetPos.y + 0.06, targetPos.z);
+      pool.rotation.y = rotY;
+      pool.scale.set(1, 1, 0.82);
+      pool.renderOrder = 2;
+      scene.add(pool);
+    }
+  }
+
   // tanques de combustível (explodem em cadeia)
   const tankMat = applyCurvature(new THREE.MeshStandardMaterial({ color: 0xd9d6cc, roughness: 0.45, metalness: 0.5 }));
   for (let i = 0; i < 3; i++) {
@@ -1567,6 +1640,11 @@ export function buildWorld(c: {
     towerGlass.emissiveIntensity = dark * 0.6;
     sockMat.emissiveIntensity = dark * 0.6;
     nightLights?.setDark(dark * (1 - 0.35 * over));
+    // refletores do pátio: acendem no crepúsculo, cheios à noite
+    for (const spot of floodSpots) spot.intensity = dark * 9500;
+    floodLampMat.color.setRGB(dark * 9, dark * 7.6, dark * 5.2);
+    floodConeMat.opacity = dark * 0.045;
+    floodPoolMat.opacity = dark * 0.16;
     for (const m of waterMats) m.color.copy(mixC(0x08141f, 0x1d4a63, daylight));
     scars.setBrightness(0.3 + 0.7 * daylight);
 
