@@ -37,6 +37,7 @@ import MapView from "@/components/MapView";
 import AdsbFollowOverlay from "@/components/AdsbFollowOverlay";
 import VirtualControls from "@/components/VirtualControls";
 import OptionsPanel, { DEFAULT_OPTIONS, type SimOptions } from "@/components/OptionsPanel";
+import { toggleDrawerWindow } from "@/components/DrawerPanel";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
 import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
 import { RadioCommunicationManager } from "@/lib/radio/RadioCommunicationManager";
@@ -1924,16 +1925,18 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   }, []);
 
   // atalhos de interface: R Radar · M Mapa · T Tags/rótulos · L luz do cockpit (motor) · J Rádio · Y Live ATC · Enter chat
+  // R/M/J/Y alternam pelo estado VISÍVEL da gaveta (toggleDrawerWindow):
+  // gaveta fechada a tecla abre; aberta, fecha de volta p/ a lingueta
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "KeyH") setShowHelp((v) => !v);
       if (e.code === "KeyP") setPanelHidden((v) => !v);
-      if (e.code === "KeyR") setRadarOpen((v) => !v);
-      if (e.code === "KeyM") setMapOpen((v) => !v);
-      if (e.code === "KeyJ") setRadioOpen((v) => !v);
-      if (e.code === "KeyY" && optionsRef.current.liveAtc) setAtcOpen((v) => !v);
+      if (e.code === "KeyR") toggleDrawerWindow("radar", radarOpen, setRadarOpen);
+      if (e.code === "KeyM") toggleDrawerWindow("map", mapOpen, setMapOpen);
+      if (e.code === "KeyJ") toggleDrawerWindow("panel:radio", radioOpen, setRadioOpen);
+      if (e.code === "KeyY" && optionsRef.current.liveAtc) toggleDrawerWindow("panel:liveatc", atcOpen, setAtcOpen);
       if (e.code === "KeyT") {
         const on = !(labelsRef.current.labels3d || labelsRef.current.labelsRadar || labelsRef.current.labelsMap);
         setLabels3d(on);
@@ -1949,7 +1952,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen]);
+  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen, radarOpen, mapOpen, radioOpen, atcOpen]);
 
   const testVoice = () => {
     window.speechSynthesis?.cancel();
@@ -2125,12 +2128,16 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         <button onClick={resetWindows} className={topBtn(false)} title="Restaurar posições e estado original das janelas (tecla End)">
           <RotateCcw size={12} /> RESET
         </button>
-        <button onClick={() => setRadarOpen((v) => !v)} className={topBtn(radarOpen)} title="Janela do Radar + Radar Meteorológico (R)"><Radar size={12} /> RADAR (R)</button>
-        <button onClick={() => setMapOpen((v) => !v)} className={topBtn(mapOpen)} title="Janela do Mapa Real: Satélite / Ruas (M)"><MapIcon size={12} /> MAPA (M)</button>
+        <button onClick={() => toggleDrawerWindow("radar", radarOpen, setRadarOpen)} className={topBtn(radarOpen)} title="Janela do Radar + Radar Meteorológico (R)"><Radar size={12} /> RADAR (R)</button>
+        <button onClick={() => toggleDrawerWindow("map", mapOpen, setMapOpen)} className={topBtn(mapOpen)} title="Janela do Mapa Real: Satélite / Ruas (M)"><MapIcon size={12} /> MAPA (M)</button>
         <button
           onClick={() => {
-            if (!snap?.adsb?.on) engineRef.current?.toggleLiveTraffic();
-            setAdsbPanelOpen((v) => !v);
+            if (!snap?.adsb?.on) {
+              engineRef.current?.toggleLiveTraffic();
+              toggleDrawerWindow("panel:adsb", false, setAdsbPanelOpen);
+            } else {
+              toggleDrawerWindow("panel:adsb", adsbPanelOpen, setAdsbPanelOpen);
+            }
           }}
           className={topBtn(!!snap?.adsb?.on && adsbPanelOpen)}
           title="Tráfego aéreo real via ADS-B, como no FlightRadar24 (U)"
@@ -2138,16 +2145,16 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           <SatelliteDish size={12} /> ADS-B (U){snap?.adsb?.on && snap.adsb.status === "live" ? ` · ${snap.adsb.count}` : ""}
         </button>
         {options.liveAtc && (
-          <button onClick={() => setAtcOpen((v) => !v)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
+          <button onClick={() => toggleDrawerWindow("panel:liveatc", atcOpen, setAtcOpen)} className={topBtn(atcOpen)} title="ATC ao vivo do aeroporto (Broadcastify) — Y">
             <Headphones size={12} /> LIVE ATC (Y)
           </button>
         )}
-        <button onClick={() => setRadioOpen((v) => !v)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
+        <button onClick={() => toggleDrawerWindow("panel:radio", radioOpen, setRadioOpen)} className={topBtn(radioOpen)} title="Janela do rádio (J)"><RadioTower size={12} /> RÁDIO (J)</button>
         <button onClick={toggleRadioMute} className={topBtn(radioMuted)} title="Silenciar só o rádio/voz ATC (F7) — motor e ambiente continuam">
           {radioMuted ? <VolumeX size={12} /> : <Volume2 size={12} />} {radioMuted ? "RÁDIO MUDO (F7)" : "RÁDIO SOM (F7)"}
         </button>
         <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Tags/indicativos na tela, radar e mapa (T alterna)"><Tag size={12} /> TAGS (T)</button>
-        <button onClick={() => setOptionsOpen((v) => !v)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
+        <button onClick={() => toggleDrawerWindow("options", optionsOpen, setOptionsOpen)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
         </button>
         <button

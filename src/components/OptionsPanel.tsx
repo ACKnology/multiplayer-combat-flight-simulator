@@ -306,6 +306,7 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
       zIndex={50}
       className="pointer-events-auto relative rounded-xl border border-slate-700 bg-slate-950/96 shadow-2xl backdrop-blur-md"
       onOpenDrawer={() => setRolled(false)}
+      rolled={rolled}
     >
       {(api) => (
       <ShowHintsContext.Provider value={showHints}>

@@ -122,6 +122,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       drawer={drawer}
       className="relative rounded-lg border border-emerald-800/80 bg-[#020a05]/95 shadow-[0_10px_40px_rgba(0,0,0,0.6)]"
       onOpenDrawer={() => setRolled(false)}
+      rolled={rolled}
     >
       {(api) => (
       <>

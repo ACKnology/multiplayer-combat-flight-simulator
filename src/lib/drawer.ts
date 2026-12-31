@@ -163,3 +163,33 @@ export function sanitizeDrawer(raw: unknown, fallback: DrawerState): DrawerState
   const drawerOpen = typeof r.drawerOpen === "boolean" ? r.drawerOpen : true;
   return { dock, drawerOpen, x, y };
 }
+
+/**
+ * Tecla/botão do item (R radar, M mapa, J rádio, Y ATC, U ADS-B,
+ * OPÇÕES...) — pedido do Chris, 31/12/2026: a gaveta fechada era
+ * tratada como "janela aberta", então a tecla FECHAVA a janela e a
+ * linguetinha sumia. O certo é alternar pelo estado VISÍVEL:
+ *  - janela desligada: liga já aberta (gaveta aberta e desenrolada);
+ *  - gaveta encaixada e recolhida (só a lingueta) ou janela rolada
+ *    (faixa): a tecla ABRE a gaveta/desenrola — nunca some;
+ *  - gaveta encaixada e aberta: a tecla fecha de volta para a gaveta
+ *    (linguetinha fica, estado anterior), sem desligar a janela;
+ *  - flutuante e visível: a tecla desliga a janela (como antes).
+ */
+export type DrawerKeyAction =
+  | "open-window"
+  | "open-drawer"
+  | "close-drawer"
+  | "close-window";
+
+export function drawerKeyAction(
+  state: DrawerState,
+  windowOpen: boolean,
+  rolled: boolean,
+): DrawerKeyAction {
+  if (!windowOpen) return "open-window";
+  if (state.dock && !state.drawerOpen) return "open-drawer";
+  if (rolled) return "open-drawer";
+  if (state.dock) return "close-drawer";
+  return "close-window";
+}

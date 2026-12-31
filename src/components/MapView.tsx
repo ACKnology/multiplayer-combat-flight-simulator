@@ -210,6 +210,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       drawer={drawer}
       className="relative rounded-lg border border-sky-800/80 bg-slate-950/95 shadow-[0_10px_40px_rgba(0,0,0,0.65)] backdrop-blur-md"
       onOpenDrawer={() => setCollapsed(false)}
+      rolled={collapsed}
     >
       {(api) => (
       <>

@@ -6,8 +6,8 @@ import {
   RadioTower, SatelliteDish, Settings, Trophy,
 } from "lucide-react";
 import {
-  clampFloatPos, floatState, moveTabY, releaseDrag, sanitizeDrawer, shouldUndock,
-  snapSide, toggleDrawer, TAB_WIDTH,
+  clampFloatPos, drawerKeyAction, floatState, moveTabY, releaseDrag, sanitizeDrawer,
+  shouldUndock, snapSide, toggleDrawer, TAB_WIDTH,
   type DrawerSide, type DrawerState,
 } from "@/lib/drawer";
 
@@ -49,6 +49,9 @@ export interface DrawerApi {
 export interface DrawerHandle {
   state: DrawerState;
   setState: (s: DrawerState) => void;
+  /** chave de persistência (sbvs-drawer:<key>); identifica a gaveta
+   *  para a tecla/botão do item alternar pelo estado visível */
+  storageKey?: string;
 }
 
 /** estado da gaveta de um painel, persistido no navegador */
@@ -83,7 +86,84 @@ export function useDrawer(
       /* storage cheio/bloqueado */
     }
   }, [state, storageKey]);
-  return { state, setState };
+  return { state, setState, storageKey };
+}
+
+
+/**
+ * Registro das gavetas montadas, p/ a tecla/botão do item (R/M/J/Y/U,
+ * OPÇÕES...) alternar pelo estado VISÍVEL (pedido do Chris,
+ * 31/12/2026): gaveta fechada (só a lingueta) a tecla abre; aberta,
+ * a tecla fecha de volta p/ a gaveta. Antes a tecla só alternava o
+ * liga/desliga da janela — com a gaveta recolhida ela "fechava" e a
+ * linguetinha sumia. A decisão pura é drawerKeyAction (lib/drawer).
+ */
+interface DrawerRegistryEntry {
+  state: DrawerState;
+  rolled: boolean;
+  openDrawer: () => void;
+  closeDrawer: () => void;
+}
+const drawerRegistry = new Map<string, DrawerRegistryEntry>();
+
+/** gaveta desmontada (ATC/ADS-B fora de cena): prepara o estado
+ *  persistido p/ nascer aberta e desenrolada quando a tecla ligar */
+function preparePersistedOpen(key: string) {
+  try {
+    const raw = localStorage.getItem(`sbvs-drawer:${key}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      localStorage.setItem(
+        `sbvs-drawer:${key}`,
+        JSON.stringify({ ...parsed, drawerOpen: true }),
+      );
+    }
+    // desenrola: radar/mapa/opções (sbvs-rolled) e PanelShell (open)
+    localStorage.setItem(`sbvs-rolled:${key.replace(/^panel:/, "")}`, "0");
+    if (key.startsWith("panel:")) {
+      const panelKey = `sbvs-panel:${key.slice("panel:".length)}`;
+      const rawPanel = localStorage.getItem(panelKey);
+      const parsed = rawPanel ? (JSON.parse(rawPanel) as Record<string, unknown>) : {};
+      localStorage.setItem(panelKey, JSON.stringify({ ...parsed, open: true }));
+    }
+  } catch {
+    /* storage bloqueado: nasce no estado salvo que houver */
+  }
+}
+
+/**
+ * Alterna um item de gaveta pela tecla/botão dele. `key` é a chave do
+ * useDrawer ("radar", "map", "options", "panel:radio",
+ * "panel:liveatc", "panel:adsb"...); `windowOpen`/`setWindowOpen` são
+ * o liga/desliga da janela na página.
+ */
+export function toggleDrawerWindow(
+  key: string,
+  windowOpen: boolean,
+  setWindowOpen: (v: boolean) => void,
+) {
+  const entry = drawerRegistry.get(key);
+  if (!entry) {
+    // desmontada: a tecla só liga (já aberta) ou desliga a janela
+    if (!windowOpen) preparePersistedOpen(key);
+    setWindowOpen(!windowOpen);
+    return;
+  }
+  switch (drawerKeyAction(entry.state, windowOpen, entry.rolled)) {
+    case "open-window":
+      entry.openDrawer();
+      setWindowOpen(true);
+      break;
+    case "open-drawer":
+      entry.openDrawer();
+      break;
+    case "close-drawer":
+      entry.closeDrawer();
+      break;
+    case "close-window":
+      setWindowOpen(false);
+      break;
+  }
 }
 
 /** nomes nas abinhas: opção das configurações (padrão só puxador,
@@ -212,11 +292,13 @@ interface Props {
   className?: string;
   /** chamado quando a lingueta abre a gaveta (ex.: expandir o conteúdo) */
   onOpenDrawer?: () => void;
+  /** conteúdo rolado/recolhido (faixa): a tecla do item desenrola */
+  rolled?: boolean;
   children: ReactNode | ((api: DrawerApi) => ReactNode);
 }
 
 export default function DrawerPanel({
-  title, tabIcon, width, drawer, zIndex = 30, className = "", onOpenDrawer, children,
+  title, tabIcon, width, drawer, zIndex = 30, className = "", onOpenDrawer, rolled = false, children,
 }: Props) {
   const { state, setState } = drawer;
   const box = useRef<HTMLDivElement>(null);
@@ -253,6 +335,32 @@ export default function DrawerPanel({
       setState({ dock: side, drawerOpen: true, x: state.x, y: state.y });
     }
   };
+
+  // registro p/ a tecla/botão do item (toggleDrawerWindow): abrir
+  // força gaveta aberta + desenrola (onOpenDrawer); fechar volta p/
+  // a linguetinha sem desligar a janela
+  const registryKey = drawer.storageKey;
+  useEffect(() => {
+    if (!registryKey) return;
+    drawerRegistry.set(registryKey, {
+      state,
+      rolled,
+      openDrawer: () => {
+        onOpenDrawer?.();
+        if (state.dock && !state.drawerOpen) {
+          setState({ ...state, drawerOpen: true });
+        }
+      },
+      closeDrawer: () => {
+        if (state.dock && state.drawerOpen) {
+          setState({ ...state, drawerOpen: false });
+        }
+      },
+    });
+    return () => {
+      drawerRegistry.delete(registryKey);
+    };
+  }, [registryKey, state, rolled, onOpenDrawer, setState]);
 
   const onDown = (e: React.PointerEvent) => {
     const r = box.current?.getBoundingClientRect();

@@ -98,6 +98,7 @@ export default function PanelShell({
       zIndex={zIndex}
       className="rounded-lg border border-slate-700/70 bg-slate-950/92 shadow-[0_6px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
       onOpenDrawer={() => setShown(true)}
+      rolled={!shown}
     >
       {(api) => (
         <>

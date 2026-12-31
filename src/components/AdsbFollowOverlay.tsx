@@ -50,6 +50,7 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
       drawer={drawer}
       className="pointer-events-auto relative rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md"
       onOpenDrawer={() => setOpen(true)}
+      rolled={!open}
     >
       {(api) => (
       <div data-adsb-card>
