@@ -468,6 +468,8 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [isoRestName, setIsoRestName] = useState("");
   /** nome digitado p/ renomear o nó selecionado (qualquer nó desta janela) */
   const [renameSelName, setRenameSelName] = useState("");
+  /** renomear direto na hierarquia (duplo clique): caixinha inline ✓/X */
+  const [inlineRename, setInlineRename] = useState<{ uuid: string; value: string } | null>(null);
   const [isoSearch, setIsoSearch] = useState("");
   /** meshes marcados p/ separar juntos num mesmo nó novo */
   const [isoChecked, setIsoChecked] = useState<Set<string>>(new Set());
@@ -3097,36 +3099,41 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
    */
   const stageRenameSelected = () => {
     const e = engineRef.current;
+    const obj = selNode ? e?.scene.getObjectByProperty("uuid", selNode.uuid) ?? null : null;
+    if (!obj) { setIsoMsg("Selecione um nó na lista ou no 3D para renomear."); return; }
+    if (renameNodeStaged(obj, renameSelName)) setRenameSelName("");
+  };
+
+  /** Renomeia um nó qualquer (pendente na vista isolada; quem chama decide salvar). */
+  const renameNodeStaged = (obj: THREE.Object3D, desired: string): boolean => {
+    const e = engineRef.current;
     const iso = isoRef.current;
-    if (!e?.model || !iso) return;
-    const obj = selNode ? e.scene.getObjectByProperty("uuid", selNode.uuid) : null;
-    const clean = renameSelName.trim();
-    if (!obj || obj.name.startsWith("__")) { setIsoMsg("Selecione um nó na lista ou no 3D para renomear."); return; }
-    if (!clean || clean === obj.name) { setIsoMsg("Digite o nome novo do nó selecionado."); return; }
+    if (!e?.model || !iso) return false;
+    const clean = desired.trim();
+    if (obj.name.startsWith("__")) { setIsoMsg("Este nó interno não pode ser renomeado."); return false; }
+    if (!clean || clean === obj.name) { setIsoMsg("Digite o nome novo do nó selecionado."); return false; }
     // parte de separação pendente: edita a operação pendente direto
     const sepId = separationIdOf(obj);
     if (sepId) {
       const pending = iso.ops.find((o) => (o.kind === "separate" || o.kind === "cut") && (o.def.id === sepId || `${o.def.id}:b` === sepId));
       if (pending) {
         renamePendingOp(pending, sepId.endsWith(":b") ? "b" : "a", clean);
-        setRenameSelName("");
-        return;
+        return true;
       }
       const saved = separationsRef.current.find((d) => d.id === sepId || `${d.id}:b` === sepId);
       if (saved) {
         stageRename(saved, clean, sepId.endsWith(":b") ? "b" : "a");
-        setRenameSelName("");
-        return;
+        return true;
       }
     }
     // restante de separação ainda pendente: edita a operação pendente
     const pendingRest = iso.ops.find((o) => o.kind === "separate" && o.def.restName === obj.name);
-    if (pendingRest) { renamePendingOp(pendingRest, "rest", clean); setRenameSelName(""); return; }
+    if (pendingRest) { renamePendingOp(pendingRest, "rest", clean); return true; }
     // restante de separação salva / nó já renomeado antes: mesma definição
     const restDef = separationsRef.current.find((d) => d.restName === obj.name);
-    if (restDef) { stageRename(restDef, clean, "rest"); setRenameSelName(""); return; }
+    if (restDef) { stageRename(restDef, clean, "rest"); return true; }
     const prior = separationsRef.current.find((d) => d.renameOnly && d.name === obj.name);
-    if (prior) { stageRename(prior, clean, "a"); setRenameSelName(""); return; }
+    if (prior) { stageRename(prior, clean, "a"); return true; }
     // nó original do GLB: definição renameOnly nova (referência = nome original)
     const name = uniqueSeparationName(clean, allNodeNames(e.model).filter((n) => n !== obj.name));
     const oldName = obj.name;
@@ -3142,10 +3149,10 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     renameSeparationNode(obj, name);
     iso.ops.push(op);
     iso.redoStack = [];
-    setRenameSelName("");
     setIsoMsg(`"${oldName}" renomeado para "${name}" (pendente). SALVAR confirma e persiste ao recarregar.`);
     refreshTree();
     bumpIso();
+    return true;
   };
 
   /** Editar o nome A/B/restante de uma operação ainda pendente (antes de salvar). */
@@ -3168,6 +3175,76 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     bumpIso();
     return name;
   };
+
+  /** Clicar de novo no nome já selecionado (igual renomear arquivo no Windows): abre a caixinha inline ali mesmo. */
+  const startInlineRename = (uuid: string, name: string) => {
+    if (!name || name.startsWith("__")) return;
+    setInlineRename({ uuid, value: name });
+  };
+
+  /** ✓ da caixinha inline: renomeia E SALVA na hora (sessão + histórico no banco). */
+  const confirmInlineRename = () => {
+    const e = engineRef.current;
+    const editing = inlineRename;
+    setInlineRename(null);
+    if (!e?.model || !editing) return;
+    const obj = e.scene.getObjectByProperty("uuid", editing.uuid);
+    const clean = editing.value.trim();
+    if (!obj || !clean || clean === obj.name) return;
+    const oldName = obj.name;
+    const hadIso = Boolean(isoRef.current);
+    if (!hadIso) {
+      // fora da vista isolada: estrutura mínima só p/ reaproveitar o mesmo
+      // caminho de salvar (commitIsolation grava sessão + histórico/banco)
+      isoRef.current = {
+        root: obj, hiddenBranches: [], hiddenMeshes: new Map(), ops: [], redoStack: [],
+        cam: { pos: e.persp.position.clone(), target: e.controls.target.clone() },
+      };
+    }
+    const ok = renameNodeStaged(obj, clean);
+    if (ok) commitIsolation();
+    if (!hadIso) isoRef.current = null;
+    if (ok) {
+      selectNodeForce(obj);
+      refreshTree();
+      bumpIso();
+      setConfigMsg(`"${oldName}" renomeado para "${obj.name}" e salvo (histórico no banco; restaurar volta atrás).`);
+      setIsoMsg(`"${oldName}" renomeado para "${obj.name}" e SALVO no histórico.`);
+    }
+  };
+
+  /** Caixinha inline de renomear: texto + ✓ verde (salva) + X (cancela). */
+  const renderInlineRename = (uuid: string) => (
+    <span className="flex min-w-0 flex-1 items-center gap-1" onClick={(ev) => ev.stopPropagation()} onDoubleClick={(ev) => ev.stopPropagation()}>
+      <input
+        autoFocus
+        value={inlineRename?.value ?? ""}
+        onChange={(ev) => setInlineRename({ uuid, value: ev.target.value })}
+        onFocus={(ev) => ev.target.select()}
+        onKeyDown={(ev) => {
+          if (ev.key === "Enter") { ev.preventDefault(); confirmInlineRename(); }
+          else if (ev.key === "Escape") { ev.preventDefault(); setInlineRename(null); }
+        }}
+        className="min-w-0 flex-1 rounded border border-emerald-500/70 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-100 outline-none focus:border-emerald-400"
+        aria-label="Novo nome do nó"
+        data-testid="hierarchy-rename-input"
+      />
+      <button
+        onClick={confirmInlineRename}
+        className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[11px] font-black leading-none text-white hover:bg-emerald-500"
+        title="Salvar o nome novo (grava no histórico/banco; Enter também confirma)"
+        aria-label="Salvar nome novo"
+        data-testid="hierarchy-rename-confirm"
+      >✓</button>
+      <button
+        onClick={() => setInlineRename(null)}
+        className="shrink-0 rounded border border-slate-600 px-1.5 py-0.5 text-[11px] font-black leading-none text-slate-300 hover:border-red-400 hover:text-red-300"
+        title="Cancelar sem alterar (Esc também cancela)"
+        aria-label="Cancelar renomear"
+        data-testid="hierarchy-rename-cancel"
+      >✕</button>
+    </span>
+  );
 
   /** Ocultar/mostrar um mesh que atrapalha (só nesta vista; volta ao sair). */
   const toggleIsoHidden = (obj: THREE.Object3D) => {
@@ -3221,11 +3298,17 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
           <button className="flex min-w-0 flex-1 items-center gap-1 text-left" onClick={() => (hasKids ? toggleNode(n.id) : undefined)}>
             {hasKids ? (open ? <ChevronDown size={10} /> : <ChevronRight size={10} />) : <span className="w-2.5" />}
           </button>
-          <button className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => selectNode(n.id, n.name, n.kind)}>
-            <span className={n.mesh ? "text-emerald-300" : "text-slate-500"}>{n.name}</span>
-            <span className="shrink-0 rounded bg-slate-800 px-1 text-[8px] text-slate-400">{n.kind}</span>
-            {n.triangles > 0 && <span className="shrink-0 text-[8px] text-slate-600">{fmt(n.triangles)} tri</span>}
-          </button>
+          {inlineRename?.uuid === n.id ? renderInlineRename(n.id) : (
+            <button
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              title={isSel ? "Clique de novo no nome para renomear aqui mesmo (✓ salva no histórico, X cancela)" : "Selecionar (depois clique de novo no nome para renomear)"}
+              onClick={() => (isSel ? startInlineRename(n.id, n.name) : selectNode(n.id, n.name, n.kind))}
+            >
+              <span className={n.mesh ? "text-emerald-300" : "text-slate-500"}>{n.name}</span>
+              <span className="shrink-0 rounded bg-slate-800 px-1 text-[8px] text-slate-400">{n.kind}</span>
+              {n.triangles > 0 && <span className="shrink-0 text-[8px] text-slate-600">{fmt(n.triangles)} tri</span>}
+            </button>
+          )}
           <button className="shrink-0 rounded p-0.5 text-slate-500 hover:text-slate-200" title={n.visible ? "Ocultar objeto" : "Exibir objeto"} onClick={() => toggleVisible(n.id)}>
             {n.visible ? <Eye size={11} /> : <EyeOff size={11} />}
           </button>
@@ -3540,14 +3623,19 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                         className="shrink-0 accent-amber-400"
                         title="Marcar para separar junto com outros meshes num mesmo nó novo"
                       />
-                      <button
-                        className="min-w-0 flex-1 truncate text-left"
-                        title={path}
-                        onClick={() => { selectNodeForce(obj, true); setIsoName(`${obj.name || "elemento"} separado`); setIsoMsg(null); }}
-                      >
-                        <span className={(obj as THREE.Mesh).isMesh ? "text-emerald-300" : "text-slate-300"}>{obj.name || `(${obj.type})`}</span>
-                        {separationIdOf(obj) && <span className="ml-1 rounded bg-emerald-500/20 px-1 text-[8px] text-emerald-300">separado</span>}
-                      </button>
+                      {inlineRename?.uuid === obj.uuid ? renderInlineRename(obj.uuid) : (
+                        <button
+                          className="min-w-0 flex-1 truncate text-left"
+                          title={selNode?.uuid === obj.uuid ? `${path} — clique de novo no nome para renomear aqui mesmo (✓ salva no histórico, X cancela)` : path}
+                          onClick={() => {
+                            if (selNode?.uuid === obj.uuid) { startInlineRename(obj.uuid, obj.name); return; }
+                            selectNodeForce(obj, true); setIsoName(`${obj.name || "elemento"} separado`); setIsoMsg(null);
+                          }}
+                        >
+                          <span className={(obj as THREE.Mesh).isMesh ? "text-emerald-300" : "text-slate-300"}>{obj.name || `(${obj.type})`}</span>
+                          {separationIdOf(obj) && <span className="ml-1 rounded bg-emerald-500/20 px-1 text-[8px] text-emerald-300">separado</span>}
+                        </button>
+                      )}
                       <button className="shrink-0 rounded p-0.5 text-slate-500 hover:text-slate-200" title={obj.visible ? "Ocultar nesta vista (volta ao sair)" : "Mostrar de novo"} onClick={() => toggleIsoHidden(obj)}>
                         {obj.visible ? <Eye size={11} /> : <EyeOff size={11} />}
                       </button>
@@ -3977,6 +4065,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
                 <div className="rounded border border-slate-800 bg-slate-900/40 p-1">
                   {tree.length ? tree.map((n) => renderTree(n)) : <div className="p-2 text-[9px] text-slate-500">Nada carregado.</div>}
+                  {tree.length > 0 && <div className="px-1 pb-0.5 pt-1 text-[8px] text-slate-500">Renomear: selecione o nó e clique de novo no nome (igual arquivo no Windows) — ✓ verde salva no histórico, X cancela.</div>}
                 </div>
                 <div className="mt-3 text-[10px] font-bold tracking-widest text-slate-400">GEOMETRIA</div>
                 <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 rounded border border-slate-800 bg-slate-900/40 p-2 font-mono text-[9px] text-slate-300">
