@@ -7,6 +7,7 @@ import { NightLights } from "./nightLights";
 import type { DamageRegistry, Damageable, Team } from "./damage";
 import { type FX } from "./fx";
 import { CloudField } from "./clouds";
+import { CloudShadowRain } from "./cloudShadowRain";
 import { aboveCloudK } from "./cloudModel";
 import { byId } from "./aircraft";
 import { buildAircraft } from "./models";
@@ -150,6 +151,13 @@ export interface World {
    *  de Alexandre, glória, fogbow e halo de gelo como função angular
    *  da meteorologia/células. Desligado = sem domo (A/B de FPS). */
   setPrecipOptics(on: boolean): void;
+  /** Sombra de nuvem + chuva localizada (etapa 9): sombra projetada
+   *  no solo ao longo do Sol e cortina de precipitação por célula
+   *  (virga/cisalhamento/tipo), do mesmo campo das nuvens/radar.
+   *  Desligado = sem sombra/cortina e chuva regional clássica. */
+  setCloudShadowRain(on: boolean): void;
+  /** Contagens p/ Opções/snapshot (sombras e cortinas ativas). */
+  shadowRainState(): { shadows: number; curtains: number };
   /** Estado p/ Opções/snapshot: dip/distância do horizonte e ótica. */
   horizonState(): {
     dipDeg: number; distanceKm: number;
@@ -392,6 +400,9 @@ export function buildWorld(c: {
   // nuvens dinâmicas em múltiplas camadas + cumulonimbus
   const clouds = new CloudField(quality, wx0);
   scene.add(clouds.mesh);
+  // sombra de nuvem + cortina localizada (etapa 9), mesmo campo
+  const shadowRain = new CloudShadowRain();
+  scene.add(shadowRain.group);
 
   // horizonte distante + ótica da precipitação (etapa 8)
   const horizonDisc = new HorizonDisc();
@@ -919,6 +930,8 @@ export function buildWorld(c: {
   // nascem LIGADAS nesta branch; desligar volta ao plano/sem domo
   let horizonCurvatureOn = true;
   let precipOpticsOn = true;
+  // sombra de nuvem + chuva localizada (etapa 9): nasce LIGADA
+  let cloudShadowRainOn = true;
   let opticsRefreshT = 0;
   const _discBase = new THREE.Color();
   const _discFog = new THREE.Color();
@@ -1230,6 +1243,13 @@ export function buildWorld(c: {
       if (!on) opticsDome.mesh.visible = false;
       opticsRefreshT = 0; // recalcula já no próximo quadro
     },
+    setCloudShadowRain(on: boolean) {
+      cloudShadowRainOn = on;
+      shadowRain.setEnabled(on);
+    },
+    shadowRainState() {
+      return { shadows: shadowRain.shadowCount, curtains: shadowRain.curtainCount };
+    },
     horizonState() {
       const altAgl = Math.max(0, lastAltitudeMslM - (terrain.coastal ? 0 : ap.elevM));
       return {
@@ -1307,6 +1327,15 @@ export function buildWorld(c: {
         nightLights.update(p.x, p.z, performance.now(), renderer.domElement.height / (2 * Math.tan((fov * Math.PI) / 360)));
       }
       clouds.update(dt, t / 1000, (playerPos ?? camera.position).x, (playerPos ?? camera.position).z, wind, camera.position);
+      // etapa 9: sombra projetada + cortina por célula, do mesmo campo.
+      // Vento baixo p/ o cisalhamento da cortina = vento da simulação.
+      if (cloudShadowRainOn) {
+        shadowRain.update(
+          dt, t / 1000, clouds.fieldCells(),
+          clouds.precipInput(wind.x, wind.z),
+          sunDir, st.daylight, camera.position,
+        );
+      }
       // ---- etapa 8: curvatura ancorada na câmera + horizonte distante
       setCurvatureUniform(horizonCurvatureOn, camera.position.x, camera.position.z);
       horizonDisc.mesh.visible = horizonCurvatureOn;

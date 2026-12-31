@@ -7,6 +7,10 @@ import {
   type CloudKind, type CloudState,
 } from "./cloudModel";
 import { curvatureUniforms } from "./horizonRender";
+import {
+  cellPrecipRateMmH, precipKindOf, reflectivityDbz,
+  type WxCell, type WxPrecipInput,
+} from "./wxField";
 
 export interface CloudPuff {
   ox: number; oy: number; oz: number;
@@ -46,8 +50,19 @@ export interface WeatherRadarCell {
   x: number;
   z: number;
   radius: number;
-  intensity: number; // 0.1..1.0 -> verde / amarelo / vermelho
+  intensity: number; // 0..1 normalizado da taxa (clássico + arco-íris)
   isCB: boolean;
+  // etapa 9: a célula inteira p/ o radar orgânico amostrar o MESMO
+  // campo que gera nuvem/cortina/sombra (wxField.ts)
+  rx: number;
+  rz: number;
+  baseM: number;
+  topM: number;
+  kind: CloudKind;
+  fade: number;
+  seed: number;
+  rateMmH: number; // taxa de precipitação do núcleo
+  dbz: number; // refletividade do núcleo
 }
 
 const clamp = THREE.MathUtils.clamp;
@@ -696,18 +711,55 @@ export class CloudField {
     return { density: clamp(bestD, 0, 1), isCB, turb: clamp(turb, 0, 1) };
   }
 
-  /** Retorna células com eco de chuva/tempestade para a camada WX do Radar */
+  /** Entrada meteorológica do campo único (wxField) a partir do wx atual. */
+  precipInput(windX = 0, windZ = 0): WxPrecipInput {
+    const w = this.wx;
+    return {
+      precipMmH: w.precip, snowCmH: w.snow, hail01: w.hail ?? 0,
+      thunder: w.thunder, code: w.code, humidity01: w.humidity / 100,
+      tempC: w.tempC, windX, windZ,
+    };
+  }
+
+  /** Todas as células do campo (inclusive cirrus, p/ sombra véu). */
+  fieldCells(): WxCell[] {
+    return this.cells
+      .filter((c) => c.fade > 0.02)
+      .map((c) => ({
+        x: c.x, z: c.z, rx: c.rx, rz: c.rz,
+        baseM: Math.max(40, c.y - c.ry), topM: c.y + c.ry,
+        kind: c.kind, intensity: c.intensity, fade: c.fade, seed: c.seed,
+      }));
+  }
+
+  /** Camada stratus corrente (deck) p/ precipitação stratiforme ampla. */
+  deckParams(): { coverage: number; alpha: number; baseM: number; topM: number } {
+    const d = this.blend.current.deck;
+    return { coverage: d.coverage, alpha: d.alpha, baseM: d.baseM, topM: d.topM };
+  }
+
+  /**
+   * Células que PRECIPITAM (etapa 9): radar vê precipitação, não
+   * nuvem — cumulus de tempo bom e cirrus ficam fora, e a intensidade
+   * nasce da taxa real da célula (a mesma da cortina na cena). Serve
+   * ao radar WX (orgânico e clássico) e à chuva direcional do arco.
+   */
   weatherCells(): WeatherRadarCell[] {
+    const wxIn = this.precipInput();
     const out: WeatherRadarCell[] = [];
-    for (const c of this.cells) {
-      if (c.kind === "cirrus" || c.fade < 0.25) continue;
-      if (c.intensity < 0.1 && this.blend.current.cover < 0.25) continue;
+    for (const c of this.fieldCells()) {
+      const rate = cellPrecipRateMmH(c, wxIn);
+      if (rate <= 0.04) continue;
       out.push({
         x: c.x,
         z: c.z,
-        radius: Math.max(c.rx, c.rz) * 0.95,
-        intensity: c.intensity * c.fade,
+        radius: Math.max(c.rx, c.rz) * 0.9,
+        intensity: Math.min(1, rate / 26),
         isCB: c.kind === "cb",
+        rx: c.rx, rz: c.rz, baseM: c.baseM, topM: c.topM,
+        kind: c.kind, fade: c.fade, seed: c.seed,
+        rateMmH: rate,
+        dbz: reflectivityDbz(rate, precipKindOf(c, wxIn), wxIn.hail01),
       });
     }
     return out;

@@ -74,6 +74,18 @@ export interface SimOptions {
       de gelo pela geometria Sol/antissolar + meteorologia/células.
       Nasce LIGADA nesta branch; desligado = sem domo (A/B de FPS). */
   precipOptics: boolean;
+  /** radar WX orgânico (etapa 9): mancha contínua em dBZ do mesmo
+      campo de células que gera nuvem/chuva na cena, varredura em
+      leque à frente, tilt/ganho no próprio radar, atenuação atrás
+      de célula forte e eco de solo. Nasce LIGADO nesta branch;
+      desligado = bolotinhas clássicas (A/B). */
+  wxRadarOrganic: boolean;
+  /** sombra de nuvem + chuva localizada (etapa 9): sombra projetada
+      no solo ao longo do Sol e cortina de precipitação por célula
+      (virga, cisalhamento, tipo); dentro da cortina a chuva em
+      partículas liga forte, fora é zero. Nasce LIGADO nesta branch;
+      desligado = sem sombra/cortina e chuva regional clássica. */
+  cloudShadowRain: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -98,6 +110,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   realSatellites: true,
   horizonCurvature: true,
   precipOptics: true,
+  wxRadarOrganic: true,
+  cloudShadowRain: true,
 };
 
 interface Props {
@@ -247,6 +261,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Curvatura real do horizonte" hint={snap ? `A Terra curva no render (a física local continua plana p/ pouso/colisão): terreno, oceano fosco, nuvens e prédios descem com a distância pela fórmula real d²/2R — 50 km caem ~196 m, 100 km ~785 m — e o horizonte distante fecha até ~420 km. Agora ele está a ~${Math.round(snap.horizonDistanceKm)} km, mergulhando ${snap.horizonDipDeg.toFixed(1)}° abaixo da horizontal (suba a 10 km sobre o mar: ~357 km e 3,2°, e compare ligando/desligando na mesma cena). Objetos distantes somem de baixo p/ cima, como na vida real. Desligado = plano clássico, p/ comparar FPS no mesmo cenário` : "Terreno/oceano descem d²/2R e o horizonte mergulha com a altitude. Desligado = plano clássico"} />
         <Toggle on={options.precipOptics ?? true} onClick={() => set({ precipOptics: !(options.precipOptics ?? true) })}
           label="Ótica da precipitação (arco-íris/glória/fogbow/halo)" hint={snap ? `Fenômenos pela geometria, sem desenho colado: com chuva na direção oposta ao Sol e Sol baixo atrás nasce o arco primário a 42° do ponto antissolar (violeta dentro, vermelho fora), o secundário invertido a ~51° e a banda escura de Alexandre entre eles — de altitude olhando p/ baixo o círculo fecha inteiro. Acima da nuvem, glória em anéis ao redor da sombra da aeronave; na névoa com Sol baixo, fogbow branco e largo; no cirrus, halo de 22° ao redor do Sol. Agora: arco ${Math.round(snap.opticsPrimary * 100)}% · glória ${Math.round(snap.opticsGlory * 100)}% · fogbow ${Math.round(snap.opticsFogbow * 100)}% · halo ${Math.round(snap.opticsHalo * 100)}%. Desligado = sem domo, p/ comparar FPS no mesmo cenário` : "Arco-íris, glória, fogbow e halo pela geometria Sol/antissolar. Desligado = sem domo"} />
+        <Toggle on={options.wxRadarOrganic ?? true} onClick={() => set({ wxRadarOrganic: !(options.wxRadarOrganic ?? true) })}
+          label="Radar WX orgânico (mancha em dBZ)" hint="Fim das bolotinhas: o radar amostra o mesmo campo de células que gera as nuvens e a chuva da cena e desenha mancha contínua com degradê por refletividade — verde nas bordas, amarelo no meio, vermelho/magenta no núcleo do CB. Varredura em leque à frente da proa, alcance nos botões do radar, tilt e ganho ajustáveis na própria janela (tilt alto passa por cima da chuva baixa; tilt baixo traz eco de solo perto do relevo). Atrás de célula muito forte forma área cega por atenuação, e nuvem sem precipitação quase não aparece — radar vê chuva, não nuvem. Célula vermelha no radar é a célula de chuva que você vê na cena. Desligado = bolotinhas clássicas, p/ comparar FPS na mesma cena" />
+        <Toggle on={options.cloudShadowRain ?? true} onClick={() => set({ cloudShadowRain: !(options.cloudShadowRain ?? true) })}
+          label="Sombra de nuvem + chuva localizada" hint={snap ? `Cada nuvem projeta a sombra no solo ao longo do Sol (Sol baixo = sombra longa e difusa, à noite some; cirrus quase nada, CB escurece forte — ${snap.cloudShadows} sombras agora) e cada célula que precipita ganha cortina da base ao solo, inclinada pelo cisalhamento, com estrias descendentes: prateada com o Sol atrás (é onde o arco-íris nasce), escura contra o Sol. Ar seco abaixo = virga, a chuva evapora antes do solo. Vale p/ chuva, neve, granizo e chuva congelante conforme a célula. Dentro da cortina a precipitação em partículas liga forte e sacode (${snap.precipCurtains} cortinas agora; em você: ${Math.round(snap.localPrecip01 * 100)}%); fora dela não chove, mesmo com tempo regional chuvoso — atravesse a borda e veja ligar/desligar. Desligado = sem sombra/cortina e chuva regional em todo lugar, p/ comparar FPS na mesma cena` : "Sombra projetada no solo + cortina de precipitação por célula (virga/cisalhamento). Desligado = chuva regional clássica"} />
         <Toggle on={options.waterPolygonOffset} onClick={() => set({ waterPolygonOffset: !options.waterPolygonOffset })}
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}

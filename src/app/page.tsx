@@ -904,6 +904,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setRealSatellites(o.realSatellites ?? true);
     engineRef.current?.setHorizonCurvature(o.horizonCurvature ?? true);
     engineRef.current?.setPrecipOptics(o.precipOptics ?? true);
+    engineRef.current?.setWxRadarOrganic(o.wxRadarOrganic ?? true);
+    engineRef.current?.setCloudShadowRain(o.cloudShadowRain ?? true);
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -950,6 +952,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setRealSatellites(next.realSatellites ?? true);
       engineRef.current?.setHorizonCurvature(next.horizonCurvature ?? true);
       engineRef.current?.setPrecipOptics(next.precipOptics ?? true);
+      engineRef.current?.setWxRadarOrganic(next.wxRadarOrganic ?? true);
+      engineRef.current?.setCloudShadowRain(next.cloudShadowRain ?? true);
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1418,6 +1422,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setRealSatellites(optionsRef.current.realSatellites ?? true);
           engineRef.current?.setHorizonCurvature(optionsRef.current.horizonCurvature ?? true);
           engineRef.current?.setPrecipOptics(optionsRef.current.precipOptics ?? true);
+          engineRef.current?.setWxRadarOrganic(optionsRef.current.wxRadarOrganic ?? true);
+          engineRef.current?.setCloudShadowRain(optionsRef.current.cloudShadowRain ?? true);
         },
         onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
         onKilled: (by, cause) => {

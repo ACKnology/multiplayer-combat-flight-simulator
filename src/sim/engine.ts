@@ -50,6 +50,7 @@ import {
 } from "./atmosphere";
 import { CityBuildings } from "./cityBuildings";
 import { horizonDistanceM } from "./horizonOptics";
+import { localPrecipAt, type LocalPrecip } from "./wxField";
 import { applyCurvature } from "./horizonRender";
 import {
   boundingRadius, buildAircraftVolumes, contactKindForVolume, contactKinematics,
@@ -119,6 +120,14 @@ export interface Snapshot {
   horizonDistanceKm: number;
   /** ótica da precipitação (etapa 8) + intensidades vigentes 0..1 */
   precipOptics: boolean;
+  /** radar WX orgânico (etapa 9) ligado */
+  wxRadarOrganic: boolean;
+  /** sombra de nuvem + chuva localizada (etapa 9) + estado atual */
+  cloudShadowRain: boolean;
+  cloudShadows: number;
+  precipCurtains: number;
+  localPrecip01: number;
+  localPrecipKind: string;
   opticsPrimary: number;
   opticsGlory: number;
   opticsFogbow: number;
@@ -146,6 +155,13 @@ export interface RadarData {
   self: { x: number; z: number; hdg: number; altFt: number; gsKt: number; callsign: string };
   contacts: RadarContact[];
   weatherCells: WeatherRadarCell[];
+  /** etapa 9: radar WX orgânico ligado + contexto p/ amostrar o campo
+      (tilt/eco de solo/atenuação) sem o RadarView conhecer o motor */
+  wxOrganic: boolean;
+  wxMeta: {
+    altAglM: number; precipMmH: number; snowCmH: number; hail01: number;
+    thunder: boolean; code: number; humidity01: number; tempC: number;
+  };
   windDir: number;
   windKt: number;
   selectedHex: string | null;
@@ -374,6 +390,18 @@ export class FlightEngine {
    *  glória, fogbow e halo pela geometria Sol/antissolar e pela
    *  meteorologia/células. Nasce LIGADA nesta branch. */
   precipOpticsOn = true;
+  /** radar WX orgânico (etapa 9): mancha contínua em dBZ amostrada do
+   *  mesmo campo de células (varredura em leque, tilt/ganho, atenuação
+   *  atrás de célula forte, eco de solo). Nasce LIGADO; desligado
+   *  volta às bolotinhas clássicas no RadarView (A/B). */
+  wxRadarOrganicOn = true;
+  /** sombra de nuvem + chuva localizada (etapa 9): sombra projetada
+   *  no solo e cortina por célula; dentro da cortina a precipitação
+   *  em partículas liga forte, fora é zero mesmo com tempo regional
+   *  chuvoso. Nasce LIGADO; desligado = chuva regional clássica. */
+  cloudShadowRainOn = true;
+  private localPrecipT = 0;
+  private localPrecip: LocalPrecip = { intensity01: 0, rateMmH: 0, kind: "rain", hail01: 0, turb01: 0, inCurtain: false };
   private cityBuildings: CityBuildings | null = null;
   private lastOsmRadioAt = 0;
   private playerVolumesCache: { key: string; vols: CapsuleVolume[] } | null = null;
@@ -870,6 +898,7 @@ export class FlightEngine {
     this.world.setRealSatellites(this.realSatellitesOn);
     this.world.setHorizonCurvature(this.horizonCurvatureOn);
     this.world.setPrecipOptics(this.precipOpticsOn);
+    this.world.setCloudShadowRain(this.cloudShadowRainOn);
     this.world.setOceanOffset(this.oceanOffset);
     this.world.setWaterPolygonOffset(this.waterPolygonOffset);
     this.applyWeather();
@@ -1472,6 +1501,21 @@ export class FlightEngine {
   setPrecipOptics(on: boolean) {
     this.precipOpticsOn = on;
     if (this.ready && this.world) this.world.setPrecipOptics(on);
+  }
+
+  /** Liga/desliga o radar WX orgânico (etapa 9). Desligado: o
+   *  RadarView volta às bolotinhas clássicas (A/B na mesma cena). */
+  setWxRadarOrganic(on: boolean) {
+    this.wxRadarOrganicOn = on;
+  }
+
+  /** Liga/desliga sombra de nuvem + chuva localizada (etapa 9).
+   *  Desligado: sem sombra/cortina e precipitação regional clássica
+   *  em todo lugar (A/B de FPS na mesma cena). */
+  setCloudShadowRain(on: boolean) {
+    this.cloudShadowRainOn = on;
+    if (this.ready && this.world) this.world.setCloudShadowRain(on);
+    this.precipK = -1; // reaplica partículas já no modo novo
   }
 
   /** Dano a prédio do OSM causado por outro jogador (evento do sync):
@@ -2406,6 +2450,13 @@ export class FlightEngine {
       self: { x: this.pos.x, z: this.pos.z, hdg: hdgOf(fwd.x, fwd.z), altFt: (this.pos.y + elev) * FT, gsKt: this.vel.length() * KTS, callsign: this.opts.callsign },
       contacts,
       weatherCells: this.world.clouds.weatherCells(),
+      wxOrganic: this.wxRadarOrganicOn,
+      wxMeta: {
+        altAglM: Math.max(0, this.pos.y - groundHeight(this.pos.x, this.pos.z)),
+        precipMmH: this.wx.precip, snowCmH: this.wx.snow, hail01: this.wx.hail ?? 0,
+        thunder: this.wx.thunder, code: this.wx.code,
+        humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
+      },
       windDir: this.wx.windDir,
       windKt: windKt(this.wx),
       selectedHex: this.selectedHex,
@@ -2579,6 +2630,21 @@ export class FlightEngine {
     const cloudSample = this.world.clouds.sample(this.pos);
     this.inCloud = cloudSample.density;
     this.inCB = cloudSample.isCB;
+    // precipitação LOCALIZADA (etapa 9): dentro da cortina da célula
+    // chove/neva/graniza forte (+turbulência); fora, zero — mesmo com
+    // tempo regional chuvoso. Desligado, volta o regional clássico.
+    this.localPrecipT -= dt;
+    if (this.localPrecipT <= 0) {
+      this.localPrecipT = 0.1; // ~10 Hz basta p/ borda da cortina
+      this.localPrecip = this.cloudShadowRainOn
+        ? localPrecipAt(
+            this.world.clouds.fieldCells(),
+            this.world.clouds.precipInput(wind.x, wind.z),
+            this.pos.x, this.pos.y, this.pos.z,
+            this.world.clouds.deckParams(),
+          )
+        : { intensity01: 0, rateMmH: 0, kind: "rain", hail01: 0, turb01: 0, inCurtain: false };
+    }
     // raios/trovão: sistema único no loop (flash nas nuvens + atraso dist/343)
 
     // ---- spoiler (freio aerodinâmico): anima, mata sustentação e aumenta fortemente o arrasto
@@ -2634,7 +2700,10 @@ export class FlightEngine {
     const grip = 1 - 0.4 * clamp(this.wx.precip / 3 + this.wx.snow, 0, 1);
     // turbulência atmosférica + nuvens densas/CB como aceleração extra
     const wxTurb = (clamp(this.wx.gustMs / 25, 0, 1) * (this.wx.thunder ? 1.8 : 1) + (this.wx.turbulence ?? 0) * 0.9) * (agl < 2500 ? 1 : 0.4);
-    const cloudTurb = cloudSample.turb * (cloudSample.isCB ? 2.6 : 0.9);
+    const cloudTurb = Math.max(
+      cloudSample.turb * (cloudSample.isCB ? 2.6 : 0.9),
+      this.localPrecip.turb01 * 1.7, // dentro da cortina sacode junto
+    );
     const turbK = Math.max(wxTurb, cloudTurb) * (contactNow ? 0.12 : 1);
     const extraAccel = { x: 0, y: 0, z: 0 };
     if (turbK > 0.02) {
@@ -4078,9 +4147,26 @@ export class FlightEngine {
   /** mantém a precipitação coerente com o vento atual */
   private precipBase: { mode: "rain" | "snow"; intensity: number; hail: number } = { mode: "rain", intensity: 0, hail: 0 };
   private precipK = -1;
-  /** Chuva/neve/granizo são da camada das nuvens: acima do teto, param. */
+  /**
+   * Precipitação em partículas perto da aeronave. Clássico: regional
+   * (chove em todo lugar abaixo do teto das nuvens). Etapa 9 ligada:
+   * LOCALIZADA — só dentro da cortina da célula (ou sob deck
+   * stratiforme fechado); fora da cortina, zero mesmo em tempestade
+   * regional, e o tipo (chuva/neve/granizo/congelante) vem da célula.
+   */
   private applyPrecipAltitude() {
     const k = 1 - aboveCloudK(this.pos.y, this.world.clouds.ceilingM());
+    if (this.cloudShadowRainOn) {
+      const lp = this.localPrecip;
+      const mode = lp.kind === "snow" ? "snow" : "rain";
+      const intensity = lp.intensity01 * k;
+      const hail = lp.hail01 * k;
+      const sig = intensity * 4 + hail * 2 + (mode === "snow" ? 10 : 0);
+      if (Math.abs(sig - this.precipK) < 0.05) return;
+      this.precipK = sig;
+      this.precip.set(mode, intensity, this.windVec, hail);
+      return;
+    }
     if (Math.abs(k - this.precipK) < 0.02) return;
     this.precipK = k;
     const b = this.precipBase;
@@ -4248,6 +4334,12 @@ export class FlightEngine {
       horizonDipDeg: this.world.horizonState().dipDeg,
       horizonDistanceKm: this.world.horizonState().distanceKm,
       precipOptics: this.precipOpticsOn,
+      wxRadarOrganic: this.wxRadarOrganicOn,
+      cloudShadowRain: this.cloudShadowRainOn,
+      cloudShadows: this.world.shadowRainState().shadows,
+      precipCurtains: this.world.shadowRainState().curtains,
+      localPrecip01: this.localPrecip.intensity01,
+      localPrecipKind: this.localPrecip.kind,
       opticsPrimary: this.world.horizonState().primary,
       opticsGlory: this.world.horizonState().glory,
       opticsFogbow: this.world.horizonState().fogbow,

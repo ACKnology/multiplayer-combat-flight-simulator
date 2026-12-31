@@ -2,6 +2,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, RadarData } from "@/sim/engine";
 import { altColor } from "@/sim/altColor";
+import {
+  dbzColor, groundEchoDbz, specificAttenuationDbPerKm, tiltFactor,
+} from "@/sim/wxField";
 import { Radar, Tag, X, Plus, Minus, Navigation, Compass, GripHorizontal, GripVertical, CloudRain } from "lucide-react";
 
 const RANGES = [2, 5, 10, 20, 40, 80]; // milhas náuticas
@@ -22,9 +25,12 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
   const [rangeIdx, setRangeIdx] = useState(2);
   const [northUp, setNorthUp] = useState(false);
   const [wxOn, setWxOn] = useState(true);
+  // radar WX orgânico (etapa 9): tilt do feixe e ganho, como no real
+  const [tiltDeg, setTiltDeg] = useState(0);
+  const [gainDb, setGainDb] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const opts = useRef({ rangeIdx, northUp, labels, wxOn, size: geo.size });
-  opts.current = { rangeIdx, northUp, labels, wxOn, size: geo.size };
+  const opts = useRef({ rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb });
+  opts.current = { rangeIdx, northUp, labels, wxOn, size: geo.size, tiltDeg, gainDb };
   const trails = useRef(new Map<string, { x: number; z: number; altFt: number }[]>());
   const lastTrail = useRef(0);
   const loaded = useRef(false);
@@ -36,14 +42,16 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
       if (typeof s?.rangeIdx === "number") setRangeIdx(s.rangeIdx);
       if (typeof s?.northUp === "boolean") setNorthUp(s.northUp);
       if (typeof s?.wxOn === "boolean") setWxOn(s.wxOn);
+      if (typeof s?.tiltDeg === "number") setTiltDeg(s.tiltDeg);
+      if (typeof s?.gainDb === "number") setGainDb(s.gainDb);
     } catch {
       /* ignore */
     }
     loaded.current = true;
   }, []);
   useEffect(() => {
-    if (loaded.current) localStorage.setItem("sbvs-radar", JSON.stringify({ geo, rangeIdx, northUp, wxOn }));
-  }, [geo, rangeIdx, northUp, wxOn]);
+    if (loaded.current) localStorage.setItem("sbvs-radar", JSON.stringify({ geo, rangeIdx, northUp, wxOn, tiltDeg, gainDb }));
+  }, [geo, rangeIdx, northUp, wxOn, tiltDeg, gainDb]);
 
   useEffect(() => {
     if (!open) return;
@@ -137,6 +145,21 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
           <button title="Fechar (R)" onClick={onClose} className={`${btn} text-emerald-600 hover:text-red-400`}><X size={12} /></button>
         </div>
       </div>
+      {wxOn && (
+        <div className="flex select-none items-center gap-1 border-b border-emerald-900/60 bg-emerald-950/40 px-1.5 py-0.5">
+          <span className="text-[9px] font-bold tracking-wider text-sky-300/80">WX</span>
+          <button title="Baixar o tilt do feixe (vê chuva baixa, traz eco de solo)" onClick={() => setTiltDeg((v) => Math.max(-6, v - 1))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Minus size={10} /></button>
+          <span className="w-14 text-center font-mono text-[9px] text-emerald-200">TILT {tiltDeg > 0 ? "+" : ""}{tiltDeg.toFixed(0)}°</span>
+          <button title="Subir o tilt do feixe (passa por cima da chuva baixa, limpa eco de solo)" onClick={() => setTiltDeg((v) => Math.min(10, v + 1))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Plus size={10} /></button>
+          <button title="Diminuir o ganho" onClick={() => setGainDb((v) => Math.max(-12, v - 3))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Minus size={10} /></button>
+          <span className="w-14 text-center font-mono text-[9px] text-emerald-200">GANHO {gainDb > 0 ? "+" : ""}{gainDb}dB</span>
+          <button title="Aumentar o ganho (eco fraco aparece, núcleo satura)" onClick={() => setGainDb((v) => Math.min(12, v + 3))} className={`${btn} bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60`}><Plus size={10} /></button>
+          <span className="ml-auto flex items-center gap-1" title="Refletividade em dBZ: verde fraco, amarelo moderado, vermelho forte, magenta granizo/CB">
+            <span className="h-2 w-16 rounded-sm" style={{ background: "linear-gradient(90deg,#16a34a,#22c55e 25%,#eab308 50%,#ef4444 78%,#e826b4)" }} />
+            <span className="font-mono text-[8px] text-emerald-400/80">dBZ</span>
+          </span>
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         style={{ width: geo.size, height: geo.size, display: "block" }}
@@ -151,7 +174,7 @@ export default function RadarView({ engineRef, open, onClose, labels, setLabels 
 
 function draw(
   cv: HTMLCanvasElement, d: RadarData, t: number,
-  o: { rangeIdx: number; northUp: boolean; labels: boolean; wxOn: boolean; size: number },
+  o: { rangeIdx: number; northUp: boolean; labels: boolean; wxOn: boolean; size: number; tiltDeg: number; gainDb: number },
   trails: Map<string, { x: number; z: number; altFt: number }[]>
 ) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -185,8 +208,13 @@ function draw(
   c.arc(cx, cy, R - 4, 0, Math.PI * 2);
   c.clip();
 
-  // camada de Radar Meteorológico (WX): células reais de nuvens/chuva/trovoada
-  if (o.wxOn && d.weatherCells?.length) {
+  // camada de Radar Meteorológico (WX). Etapa 9 orgânico: mancha
+  // contínua em dBZ amostrada do MESMO campo de células da cena
+  // (leque à frente, tilt/ganho, atenuação, eco de solo). Desligado
+  // nas Opções, volta às bolotinhas clássicas abaixo (A/B).
+  if (o.wxOn && d.wxOrganic) {
+    drawOrganicWx(c, d, t, o, cx, cy, R, rangeM);
+  } else if (o.wxOn && d.weatherCells?.length) {
     for (const w of d.weatherCells) {
       const [wx, wy] = P(w.x, w.z);
       const rad = Math.max(8, w.radius * k);
@@ -413,5 +441,183 @@ function draw(
   c.textAlign = "left";
   c.fillStyle = "rgba(160,255,190,0.65)";
   const nTr = d.contacts.filter((x) => x.kind === "traffic" || x.kind === "player").length;
-  c.fillText(`${nTr} tráfegos · ${o.wxOn ? `WX ${String(Math.round(d.windDir)).padStart(3, "0")}°/${d.windKt}kt` : "WX off"}`, 8, S - 8);
+  c.fillText(`${nTr} tráfegos · ${o.wxOn ? `WX ${String(Math.round(d.windDir)).padStart(3, "0")}°/${d.windKt}kt${d.wxOrganic ? ` · TILT ${o.tiltDeg > 0 ? "+" : ""}${o.tiltDeg}° G${o.gainDb > 0 ? "+" : ""}${o.gainDb}` : ""}` : "WX off"}`, 8, S - 8);
+}
+// ------------------------------------------------ radar WX orgânico
+// Textura pequena (168×168) do campo de precipitação em dBZ,
+// regenerada a ~4 Hz: cada célula precipitante é "espirrada" como
+// metaball elíptico erodido por ruído ancorado no mundo (células
+// vizinhas fundem numa mancha só), somada em Z linear, com fator de
+// tilt por célula, atenuação ida+volta ao longo do raio (área cega
+// atrás de núcleo forte) e eco de solo com feixe baixo. O leque de
+// varredura (±68° à frente da proa) oscila como antena real e o eco
+// esmaece atrás do feixe até a próxima passada.
+const WX_N = 168;
+const WX_SECTOR_DEG = 68;
+let wxTex: { cv: HTMLCanvasElement; at: number; key: string } | null = null;
+
+function wxHash(ix: number, iy: number): number {
+  let h = (ix * 374761393 + iy * 668265263) | 0;
+  h = Math.imul(h ^ (h >> 13), 1274126177);
+  return ((h ^ (h >> 16)) >>> 0) / 4294967295;
+}
+function wxNoise(x: number, y: number): number {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  const fx = x - ix, fy = y - iy;
+  const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  const a = wxHash(ix, iy), b = wxHash(ix + 1, iy);
+  const c = wxHash(ix, iy + 1), d = wxHash(ix + 1, iy + 1);
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
+/** Ângulo do feixe WX (graus rel. à proa): oscila no leque, ~3,4 s. */
+function wxSweepDeg(t: number): number {
+  const phase = (t / 3400) % 1;
+  const tri = phase < 0.5 ? phase * 2 : 2 - phase * 2; // ida e volta
+  return -WX_SECTOR_DEG + tri * 2 * WX_SECTOR_DEG;
+}
+
+function drawOrganicWx(
+  c: CanvasRenderingContext2D, d: RadarData, t: number,
+  o: { northUp: boolean; labels: boolean; tiltDeg: number; gainDb: number; rangeIdx: number },
+  cx: number, cy: number, R: number, rangeM: number,
+) {
+  const sweepDeg = wxSweepDeg(t);
+  const key = `${o.rangeIdx}|${o.tiltDeg}|${o.gainDb}`;
+  if (!wxTex || wxTex.key !== key || t - wxTex.at > 250) {
+    const cv = wxTex?.cv ?? document.createElement("canvas");
+    cv.width = WX_N; cv.height = WX_N;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const img = ctx.createImageData(WX_N, WX_N);
+    const zLin = new Float32Array(WX_N * WX_N);
+    const rateG = new Float32Array(WX_N * WX_N);
+    const hdg = (d.self.hdg * Math.PI) / 180;
+    const fwdX = Math.sin(hdg), fwdZ = -Math.cos(hdg); // proa no mundo
+    const rgtX = Math.cos(hdg), rgtZ = Math.sin(hdg);
+    const mPerPx = (2 * rangeM) / WX_N;
+    const altAgl = d.wxMeta?.altAglM ?? 1000;
+    // espirra cada célula precipitante (metaball elíptico + ruído)
+    for (const cell of d.weatherCells) {
+      const dxw = cell.x - d.self.x, dzw = cell.z - d.self.z;
+      const dist = Math.hypot(dxw, dzw);
+      if (dist > rangeM + Math.max(cell.rx, cell.rz) * 1.6) continue;
+      const relR = dxw * rgtX + dzw * rgtZ;
+      const relF = dxw * fwdX + dzw * fwdZ;
+      const bearing = (Math.atan2(relR, relF) * 180) / Math.PI;
+      if (Math.abs(bearing) > WX_SECTOR_DEG + 24) continue; // fora do leque
+      const tiltK = tiltFactor(cell, dist, o.tiltDeg, altAgl);
+      if (tiltK <= 0.03) continue;
+      const zCore = Math.pow(10, cell.dbz / 10) * tiltK;
+      const ci = (relR / (2 * rangeM) + 0.5) * WX_N;
+      const cj = (0.5 - relF / (2 * rangeM)) * WX_N;
+      const radPx = Math.ceil((Math.max(cell.rx, cell.rz) * 1.55) / mPerPx);
+      for (let j = Math.max(0, Math.floor(cj - radPx)); j <= Math.min(WX_N - 1, Math.ceil(cj + radPx)); j++) {
+        for (let i = Math.max(0, Math.floor(ci - radPx)); i <= Math.min(WX_N - 1, Math.ceil(ci + radPx)); i++) {
+          const xRel = ((i + 0.5) / WX_N - 0.5) * 2 * rangeM;
+          const fRel = (0.5 - (j + 0.5) / WX_N) * 2 * rangeM;
+          const wxp = d.self.x + rgtX * xRel + fwdX * fRel;
+          const wzp = d.self.z + rgtZ * xRel + fwdZ * fRel;
+          const qx = (wxp - cell.x) / (cell.rx * 0.82);
+          const qz = (wzp - cell.z) / (cell.rz * 0.82);
+          const q2 = qx * qx + qz * qz;
+          if (q2 > 3.2) continue;
+          const n = 0.62 * wxNoise(wxp / 850 + cell.seed, wzp / 850) +
+                    0.38 * wxNoise(wxp / 320, wzp / 320 + cell.seed);
+          const profile = Math.exp(-q2 * 1.35) * (0.6 + 0.66 * n);
+          const idx = j * WX_N + i;
+          zLin[idx] += zCore * profile;
+          rateG[idx] += cell.rateMmH * profile;
+        }
+      }
+    }
+    // segunda passada: atenuação ao longo do raio + eco de solo + cor
+    const center = WX_N / 2;
+    for (let j = 0; j < WX_N; j++) {
+      for (let i = 0; i < WX_N; i++) {
+        const idx = j * WX_N + i;
+        const di = i + 0.5 - center, dj = center - (j + 0.5);
+        const pxDist = Math.hypot(di, dj);
+        if (pxDist > center) continue;
+        const bearing = (Math.atan2(di, dj) * 180) / Math.PI;
+        if (Math.abs(bearing) > WX_SECTOR_DEG) continue; // leque à frente
+        const rangePxM = (pxDist / center) * rangeM;
+        let dbz = zLin[idx] > 0 ? 10 * Math.log10(zLin[idx]) : -10;
+        if (dbz > 14 && pxDist > 6) {
+          // atenuação ida+volta: amostra a taxa entre a aeronave e o
+          // pixel (sem o trecho final, p/ não auto-atenuar o núcleo)
+          const steps = Math.min(26, Math.max(4, Math.round(pxDist / 4)));
+          let att = 0;
+          for (let sIdx = 1; sIdx < steps; sIdx++) {
+            const f = (sIdx / steps) * 0.82;
+            const si = Math.round(center + di * f - 0.5);
+            const sj = Math.round(center - dj * f - 0.5);
+            if (si < 0 || sj < 0 || si >= WX_N || sj >= WX_N) continue;
+            att += specificAttenuationDbPerKm(rateG[sj * WX_N + si]) *
+              ((rangePxM * 0.82) / steps / 1000);
+          }
+          dbz -= Math.min(38, 2 * att);
+        }
+        // eco de solo: feixe baixo perto do relevo (ruído do mundo)
+        const xRel = (di / center) * rangeM, fRel = (dj / center) * rangeM;
+        const wxp = d.self.x + rgtX * xRel + fwdX * fRel;
+        const wzp = d.self.z + rgtZ * xRel + fwdZ * fRel;
+        const gDbz = groundEchoDbz(rangePxM, o.tiltDeg, altAgl, wxNoise(wxp / 620, wzp / 620));
+        if (gDbz > dbz) dbz = gDbz;
+        const col = dbzColor(dbz + o.gainDb);
+        if (col.a <= 0) continue;
+        // esmaece atrás do feixe até a próxima varredura
+        const behind = Math.abs(bearing - sweepDeg);
+        const sweepK = 0.5 + 0.5 * Math.exp(-behind / 55);
+        const o4 = idx * 4;
+        img.data[o4] = col.r;
+        img.data[o4 + 1] = col.g;
+        img.data[o4 + 2] = col.b;
+        img.data[o4 + 3] = Math.round(255 * col.a * sweepK);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    wxTex = { cv, at: t, key };
+  }
+  // desenha a textura (proa acima; norte acima gira pela proa)
+  c.save();
+  c.translate(cx, cy);
+  if (o.northUp) c.rotate((d.self.hdg * Math.PI) / 180);
+  c.imageSmoothingEnabled = true;
+  const rr = R - 12;
+  c.drawImage(wxTex.cv, -rr, -rr, rr * 2, rr * 2);
+  // feixe WX oscilando no leque
+  const beam = (sweepDeg * Math.PI) / 180;
+  c.strokeStyle = "rgba(125,211,252,0.55)";
+  c.lineWidth = 1.4;
+  c.beginPath();
+  c.moveTo(0, 0);
+  c.lineTo(Math.sin(beam) * rr, -Math.cos(beam) * rr);
+  c.stroke();
+  // bordas do leque
+  c.strokeStyle = "rgba(125,211,252,0.16)";
+  c.lineWidth = 1;
+  for (const edge of [-WX_SECTOR_DEG, WX_SECTOR_DEG]) {
+    const a = (edge * Math.PI) / 180;
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(Math.sin(a) * rr, -Math.cos(a) * rr);
+    c.stroke();
+  }
+  c.restore();
+  // rótulo CB nos núcleos fortes (mesma célula da cena)
+  if (o.labels) {
+    const k = (R - 12) / rangeM;
+    const rot = o.northUp ? 0 : (-d.self.hdg * Math.PI) / 180;
+    const cs = Math.cos(rot), sn = Math.sin(rot);
+    c.fillStyle = "rgba(255,140,170,0.8)";
+    c.font = "bold 9px 'IBM Plex Mono', monospace";
+    for (const cell of d.weatherCells) {
+      if (!cell.isCB || cell.dbz < 42) continue;
+      const dx = (cell.x - d.self.x) * k, dz = (cell.z - d.self.z) * k;
+      const x = cx + dx * cs - dz * sn, y = cy + dx * sn + dz * cs;
+      if (x < 8 || x > cx * 2 - 8 || y < 8 || y > cy * 2 - 8) continue;
+      c.fillText("CB", x - 6, y + 3);
+    }
+  }
 }
