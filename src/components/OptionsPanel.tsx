@@ -146,6 +146,10 @@ export interface SimOptions {
       arquivos em public/audio/engine (ver README lá). Desligado =
       procedural puro. Nasce LIGADO (armado). */
   hybridSound: boolean;
+  /** nomes escritos nas abinhas das gavetinhas laterais. Padrão
+      DESLIGADO (Chris, 31/12/2026): só o puxadorzinho, nome aparece
+      no hover; gaveta aberta nunca mostra nome na aba. */
+  drawerTabNames?: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -183,6 +187,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   envDamage: true,
   longFlight: true,
   hybridSound: true,
+  drawerTabNames: false,
 };
 
 interface Props {
@@ -421,6 +426,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         {/* interface */}
         <Toggle on={options.autoHideToolbar} onClick={() => set({ autoHideToolbar: !options.autoHideToolbar })}
           label="Menu superior em gavetinha" hint="Recolhe o menu de botões; abre/fecha só clicando na linguetinha MENU no topo (sem abrir ao aproximar o mouse)" />
+        <Toggle on={options.drawerTabNames ?? false} onClick={() => set({ drawerTabNames: !(options.drawerTabNames ?? false) })}
+          label="Nomes nas abinhas das gavetinhas" hint="Desligado (padrão): na lateral fica só o puxadorzinho e o nome da gaveta aparece ao passar o mouse. Ligado: nome escrito na aba fechada. Gaveta aberta nunca mostra nome na aba — só o puxador com a setinha p/ recolher" />
 
         {/* controles virtuais */}
         <Toggle on={options.showVirtualControls} onClick={() => set({ showVirtualControls: !options.showVirtualControls })}

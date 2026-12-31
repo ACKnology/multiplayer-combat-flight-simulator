@@ -929,6 +929,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     } catch {
       /* storage bloqueado */
     }
+    window.dispatchEvent(new Event("sbvs-options-changed"));
   }, []);
   const setGlare = useCallback((v: number) => {
     const g = Math.min(1, Math.max(0, v));

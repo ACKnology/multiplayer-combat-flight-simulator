@@ -82,8 +82,26 @@ export function useDrawer(
   return { state, setState };
 }
 
+/** nomes nas abinhas: opção das configurações (padrão só puxador,
+ *  nome no hover). Lê sbvs-options e ouve mudanças na mesma aba. */
+function useDrawerTabNames(): boolean {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    const read = () => {
+      try {
+        setOn(Boolean(JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.drawerTabNames));
+      } catch { /* storage bloqueado: padrão sem nome */ }
+    };
+    read();
+    window.addEventListener("sbvs-options-changed", read);
+    return () => window.removeEventListener("sbvs-options-changed", read);
+  }, []);
+  return on;
+}
+
 interface Props {
-  /** nome curto do painel, escrito na linguetinha */
+  /** nome curto do painel (tooltip da linguetinha; escrito na aba só
+   *  se a opção estiver ligada E a gaveta fechada) */
   title: string;
   width: number;
   drawer: DrawerHandle;
@@ -108,6 +126,10 @@ export default function DrawerPanel({
   // alça da linguetinha: arrastar p/ cima/baixo move a gaveta na lateral;
   // clique sem arrastar continua abrindo/fechando
   const tabDrag = useRef<{ sy: number; oy: number; moved: boolean } | null>(null);
+  const tabNames = useDrawerTabNames();
+  // nome escrito só na aba FECHADA e com a opção ligada; aberta é só
+  // puxador + setinha p/ recolher (o nome já está no cabeçalho)
+  const showTabName = tabNames && !state.drawerOpen;
 
   const docked = state.dock !== null;
   const closed = docked && !state.drawerOpen && !dragPos;
@@ -219,26 +241,38 @@ export default function DrawerPanel({
             }}
             onPointerUp={() => { /* clique tratado no onClick; arrasto já moveu */ }}
             onPointerCancel={() => { tabDrag.current = null; }}
-            title={`${state.drawerOpen ? `Recolher ${title} para a lateral` : `Abrir ${title}`} · arraste a alça para cima/baixo p/ mover a gaveta na lateral`}
-            aria-label={state.drawerOpen ? `Recolher ${title}` : `Abrir ${title}`}
+            aria-label={state.drawerOpen ? `Recolher ${title} para a lateral` : `Abrir ${title}`}
             style={{
               width: TAB_WIDTH,
               ...(state.dock === "left" ? { right: -TAB_WIDTH } : { left: -TAB_WIDTH }),
             }}
-            className={`absolute top-3 flex min-h-[84px] cursor-grab touch-none flex-col items-center justify-center gap-1 border active:cursor-grabbing border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
+            className={`group absolute top-3 flex ${showTabName ? "min-h-[84px]" : "min-h-[52px]"} cursor-grab touch-none flex-col items-center justify-center gap-1 border active:cursor-grabbing border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
               state.dock === "left" ? "rounded-r-lg border-l-0" : "rounded-l-lg border-r-0"
             }`}
           >
             {state.dock === "left"
               ? (state.drawerOpen ? <ChevronLeft size={14} /> : <ChevronRight size={14} />)
               : (state.drawerOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />)}
-            <span
-              className="font-display text-[9px] font-bold tracking-[0.18em]"
-              style={{ writingMode: "vertical-rl" }}
-            >
-              {title}
-            </span>
+            {showTabName && (
+              <span
+                className="font-display text-[9px] font-bold tracking-[0.18em]"
+                style={{ writingMode: "vertical-rl" }}
+              >
+                {title}
+              </span>
+            )}
             <GripVertical size={12} className="opacity-60" aria-hidden />
+            {/* nome da gaveta como dica no hover (sem nome fixo na aba) */}
+            {!showTabName && (
+              <span
+                aria-hidden
+                className={`pointer-events-none absolute top-1/2 z-10 -translate-y-1/2 whitespace-nowrap rounded-md border border-slate-600/80 bg-slate-900/95 px-2 py-1 text-[10px] font-bold tracking-wide text-slate-100 opacity-0 shadow-[0_6px_24px_rgba(0,0,0,0.5)] transition-opacity duration-150 group-hover:opacity-100 ${
+                  state.dock === "left" ? "left-full ml-2" : "right-full mr-2"
+                }`}
+              >
+                {title}
+              </span>
+            )}
           </button>
         )}
         <div
