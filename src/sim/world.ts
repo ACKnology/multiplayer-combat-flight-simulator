@@ -948,20 +948,20 @@ export function buildWorld(c: {
   function refreshPhysical() {
     if (!physicalOn) return;
     const alt = lastAltitudeMslM;
-    const sun = sunColorLut(st.elev, alt, lastParams);
+    const sunCol = sunColorLut(st.elev, alt, lastParams);
     const sky = skyRadiance(0.02, 0, st.elev, alt, lastParams);
     const skyClear = skyRadiance(0.02, 0, st.elev, alt, { ...lastParams, cloud01: 0 });
-    const mx = Math.max(0.02, sun.rgb[0], sun.rgb[1], sun.rgb[2]);
-    const discGain = 2.6 * Math.pow(Math.max(0.004, sun.intensity), 0.32);
-    const disc: Rgb = [sun.rgb[0] / mx * discGain, sun.rgb[1] / mx * discGain, sun.rgb[2] / mx * discGain];
+    const mx = Math.max(0.02, sunCol.rgb[0], sunCol.rgb[1], sunCol.rgb[2]);
+    const discGain = 2.6 * Math.pow(Math.max(0.004, sunCol.intensity), 0.32);
+    const disc: Rgb = [sunCol.rgb[0] / mx * discGain, sunCol.rgb[1] / mx * discGain, sunCol.rgb[2] / mx * discGain];
     skyDome.setPhysicalAtmosphere({ zenith: sky.zenith, horizon: sky.horizon, sunDisc: disc });
     const cel = celestialTransmittance(1, alt, lastParams);
     nightSky.setPhysicalAtmosphere([-Math.log(Math.max(1e-4, cel[0])), -Math.log(Math.max(1e-4, cel[1])), -Math.log(Math.max(1e-4, cel[2]))]);
     clearFogColor.setRGB(skyClear.horizon[0], skyClear.horizon[1], skyClear.horizon[2]);
     if (!sunIsMoon && st.elev > -2) {
-      _sunNorm.setRGB(sun.rgb[0] / mx, sun.rgb[1] / mx, sun.rgb[2] / mx);
+      _sunNorm.setRGB(sunCol.rgb[0] / mx, sunCol.rgb[1] / mx, sunCol.rgb[2] / mx);
       sun.color.copy(_sunNorm);
-      const k = THREE.MathUtils.clamp(Math.pow(Math.max(0.004, sun.intensity), 0.4) / 0.86, 0.15, 1.15);
+      const k = THREE.MathUtils.clamp(Math.pow(Math.max(0.004, sunCol.intensity), 0.4) / 0.86, 0.15, 1.15);
       sun.intensity = THREE.MathUtils.lerp(classicBaseSunI, classicClearSunI, Math.max(0, lastAboveK)) * k;
     }
     physRefreshAlt = alt;

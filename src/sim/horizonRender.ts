@@ -62,8 +62,8 @@ export function applyCurvature<T extends THREE.Material>(mat: T): T {
   if (mat.userData.curvatureApplied) return mat;
   // ShaderMaterial próprio e Sprite não têm project_vertex p/ patchar
   // (nuvens/disco/domo tratam a queda no shader deles; rótulo é sprite)
-  if ((mat as THREE.ShaderMaterial).isShaderMaterial) return mat;
-  if ((mat as THREE.SpriteMaterial).isSpriteMaterial) return mat;
+  if ((mat as { isShaderMaterial?: boolean }).isShaderMaterial) return mat;
+  if ((mat as { isSpriteMaterial?: boolean }).isSpriteMaterial) return mat;
   mat.userData.curvatureApplied = true;
   const prev = mat.onBeforeCompile;
   const prevKey = mat.customProgramCacheKey?.bind(mat);

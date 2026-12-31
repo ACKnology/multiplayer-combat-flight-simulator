@@ -118,7 +118,7 @@ export function calibrationFromPoses(
  * e para os testes conferirem a ida e volta poses → def → poses.
  */
 export function angleForCmd(
-  def: Pick<ArticulationDef, "neutral" | "min" | "max" | "gain" | "reverse">,
+  def: Pick<ArticulationDef, "neutral" | "min" | "max" | "gain" | "reverse"> & { channel?: LabChannel },
   cmd: number,
 ): number {
   const raw = (def.reverse ? -cmd : cmd) * def.gain + def.neutral;
