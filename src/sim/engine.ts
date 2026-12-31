@@ -9,7 +9,9 @@ import { applyLightBrightness, beaconOnAt, buildAircraft, gearGatedLightOn, labe
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { DEFAULT_OCEAN_MODE, sanitizeOceanMode, type OceanMode } from "./ocean";
 import { Terrain, groundHeight, isWater, setActiveTerrain, type Quality } from "./terrain";
-import { GeoFrame, type MapProvider } from "./geo";
+import { GeoFrame, normalizeLon, type MapProvider } from "./geo";
+import { renderShiftFor, shouldReanchor, greatCircleM, longFlightSummary } from "./longFlight";
+import { AIRPORTS } from "./airports";
 import { FX, attachHole, clearHoles, makeHolePool, type HolePool } from "./fx";
 import { Scars } from "./scars";
 import { DamageRegistry, segSphere, type Damageable, type WeaponType } from "./damage";
@@ -59,7 +61,7 @@ import {
 import { CityBuildings } from "./cityBuildings";
 import { horizonDistanceM } from "./horizonOptics";
 import { localPrecipAt, type LocalPrecip } from "./wxField";
-import { applyCurvature } from "./horizonRender";
+import { applyCurvature, curvatureUniforms } from "./horizonRender";
 import {
   boundingRadius, buildAircraftVolumes, contactKindForVolume, contactKinematics,
   dimsForSpec, partIdsForVolume, rotateVec, sweptContactVolumes, worldToLocal,
@@ -177,6 +179,9 @@ export interface Snapshot {
   /** danos ambientais (Frente 9) + estado local agora */
   envDamage: boolean;
   envSummary: string;
+  /** voo longo (Frente 10) + estado geográfico agora */
+  longFlight: boolean;
+  longFlightSummary: string;
   icePct: number;
   antiIce: boolean;
   hail01: number;
@@ -507,6 +512,12 @@ export class FlightEngine {
   envDamageOn = true;
   /** anti-gelo do jogador (F6): corta formação e derrete o gelo */
   antiIceOn = false;
+  /** voo longo (Frente 10): reancoragem geográfica por escala + origem
+   *  flutuante de render + destino do catálogo utilizável. Nasce LIGADO
+   *  nesta branch; desligado = escala fixa da partida e render clássico
+   *  (o wrap do antimeridiano fica sempre: é correção, não experimento). */
+  longFlightOn = true;
+  private reanchorCheckT = 0;
   followMode: FollowMode = "simulated";
   /** som híbrido (Frente 5): amostras reais em loop por regime com
    *  crossfade/pitch + procedural por cima. Sem amostras de licença
@@ -1754,6 +1765,10 @@ export class FlightEngine {
 
   /** Liga/desliga os danos ambientais (Frente 9, A/B). Desligado, o
       gelo acumulado derrete e nenhum dano novo entra. */
+  setLongFlight(on: boolean) {
+    this.longFlightOn = on;
+  }
+
   setEnvDamage(on: boolean) {
     this.envDamageOn = on;
     if (this.traffic) this.traffic.envDamageOn = on;
@@ -2888,6 +2903,17 @@ export class FlightEngine {
 
   respawn() {
     if (this.wreckFalling) { this.fx.cancelWreck(this.model.group); this.wreckFalling = false; }
+    // voo longo: renascer é voltar ao aeroporto de partida — o mapeamento
+    // geográfico volta ao original exato (âncora/escala da partida) e os
+    // tiles/platôs dinâmicos são refeitos nele, senão o pátio nasceria
+    // geograficamente em outro lugar do planeta
+    if (this.frame.reanchored) {
+      this.frame.resetToOrigin();
+      const home = this.layout.spawn;
+      this.terrain.onFrameReanchored(home.x, home.z);
+      this.live?.setObserver(this.opts.airport.lat, this.opts.airport.lon);
+      this.wxObserverFix = null; // meteorologia do observador rebusca em casa
+    }
     const slot = this.pickSpawnSlot();
     this.pos.copy(slot).setY(groundHeight(slot.x, slot.z) + this.spec.gearHeight);
     // alinha à pista (nascimento) ou ao eixo do pátio
@@ -4993,6 +5019,68 @@ export class FlightEngine {
     }
   }
 
+  /**
+   * Desenha um quadro. Voo longo: origem flutuante de RENDER — longe da
+   * partida, cena e câmera são deslocadas pelo mesmo vetor só durante o
+   * desenho (e o uniform de curvatura acompanha), p/ os float32 da GPU
+   * trabalharem perto do zero e a imagem parar de tremer a milhões de
+   * metros. A simulação e o multiplayer seguem nas coordenadas de mundo
+   * contínuas; ao restaurar, nada fora do desenho percebeu o deslocamento.
+   * Perto da origem o deslocamento é zero: render clássico exato.
+   */
+  private renderFrame() {
+    const shift = this.longFlightOn
+      ? renderShiftFor(this.camera.position.x, this.camera.position.z)
+      : { x: 0, z: 0 };
+    if (shift.x === 0 && shift.z === 0) {
+      if (this.composer) this.composer.render();
+      else this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    const camXZ = curvatureUniforms.uCurvatureCamXZ.value;
+    const savedCamX = camXZ.x, savedCamZ = camXZ.y;
+    this.scene.position.set(-shift.x, 0, -shift.z);
+    this.camera.position.x -= shift.x;
+    this.camera.position.z -= shift.z;
+    camXZ.set(savedCamX - shift.x, savedCamZ - shift.z);
+    try {
+      if (this.composer) this.composer.render();
+      else this.renderer.render(this.scene, this.camera);
+    } finally {
+      this.scene.position.set(0, 0, 0);
+      this.camera.position.x += shift.x;
+      this.camera.position.z += shift.z;
+      camXZ.set(savedCamX, savedCamZ);
+    }
+  }
+
+  /**
+   * Voo longo: quando a escala da âncora já não é a da latitude atual
+   * (Rio→Tóquio são ~12% se ficasse a da partida) ou a âncora ficou
+   * longe, reancora o GeoFrame na aeronave. Nenhuma coordenada de mundo
+   * muda — sem teleporte visual, sem quebrar multiplayer/NPC/armas; só
+   * tiles/platôs dinâmicos são refeitos com a escala nova ao redor.
+   */
+  private maybeReanchor(dt: number) {
+    if (!this.longFlightOn || this.crashed || !this.ready) return;
+    this.reanchorCheckT -= dt;
+    if (this.reanchorCheckT > 0) return;
+    this.reanchorCheckT = 5;
+    const [lat] = this.frame.toLatLon(this.pos.x, this.pos.z);
+    const distFromAnchorM = Math.hypot(
+      this.pos.x - this.frame.anchorX, this.pos.z - this.frame.anchorZ,
+    );
+    if (!shouldReanchor({ scaleErr: this.frame.scaleErrorAt(lat), distFromAnchorM })) return;
+    const anchor = this.frame.reanchorAt(this.pos.x, this.pos.z);
+    this.terrain.onFrameReanchored(this.pos.x, this.pos.z);
+    this.opts.onRadio(
+      "SISTEMA",
+      `Reancoragem geográfica do voo longo: escala corrigida p/ a latitude ${anchor.lat.toFixed(1).replace(".", ",")}° ` +
+      `(longitude ${anchor.lon.toFixed(1).replace(".", ",")}°) sem teleporte — terreno e pistas ao redor voltam ao tamanho real.`,
+      "system",
+    );
+  }
+
   // ------------------------------------------------------------ loop
   private loop = (t: number) => {
     if (this.disposed) return;
@@ -5007,8 +5095,7 @@ export class FlightEngine {
 
     if (this.paused) {
       // mantém o render e o HUD vivos, mas congela física, tráfego, relógio e áudio
-      if (this.composer) this.composer.render();
-      else this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       this.snapT -= dt;
       if (this.snapT <= 0) {
         this.snapT = 1 / 12;
@@ -5029,6 +5116,9 @@ export class FlightEngine {
       const obsPos = followedObs ?? (this.cameraMode === "tower" ? this.camera.position : this.pos);
       const [obsLat, obsLon] = this.frame.toLatLon(obsPos.x, obsPos.z);
       this.world.setObserver(obsLat, obsLon, this.opts.airport.elevM + obsPos.y);
+      // tráfego real também segue o observador (voo longo): sem isto o
+      // ADS-B ficava buscando p/ sempre ao redor da partida
+      this.live?.setObserver(obsLat, obsLon);
       this.world.setEnvironment(new Date(this.simMs), this.wx);
       this.hemiBase = this.world.hemi.intensity;
       this.applyWeather0();
@@ -5037,6 +5127,7 @@ export class FlightEngine {
     this.flash = Math.max(0, this.flash - dt * 5);
     this.world.hemi.intensity = this.hemiBase + this.flash * 3.5;
 
+    this.maybeReanchor(dt);
     this.physics(dt, t);
     this.weapons.eye.copy(this.camera.position);
     this.weapons.update(dt, this.guide(), t, this.playerState());
@@ -5064,7 +5155,7 @@ export class FlightEngine {
       this.trailGeoT = 1.5;
       const [tLat, tLon] = this.frame.toLatLon(this.pos.x, this.pos.z);
       const last = this.trailGeo[this.trailGeo.length - 1];
-      if (!last || Math.hypot(last[0] - tLat, last[1] - tLon) > 0.00025) {
+      if (!last || Math.hypot(last[0] - tLat, normalizeLon(last[1] - tLon)) > 0.00025) {
         this.trailGeo.push([tLat, tLon, Math.round(this.pos.y * 3.28084)]);
         if (this.trailGeo.length > 250) this.trailGeo.shift();
       }
@@ -5127,8 +5218,7 @@ export class FlightEngine {
     this.world.updateShadow(this.pos);
     this.updateHeatHaze(t);
 
-    if (this.composer) this.composer.render();
-    else this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
 
     this.snapT -= dt;
     if (this.snapT <= 0) {
@@ -5354,6 +5444,25 @@ export class FlightEngine {
       fps: Math.round(this.fpsAvg),
       envDamage: this.envDamageOn,
       envSummary: envSummary(this.envHazard, this.envState, this.antiIceOn),
+      longFlight: this.longFlightOn,
+      longFlightSummary: (() => {
+        const [lat, lon] = this.frame.toLatLon(this.pos.x, this.pos.z);
+        let nearestIcao: string | null = null, nearestDistM: number | null = null;
+        for (const a of AIRPORTS) {
+          const d = greatCircleM(lat, lon, a.lat, a.lon);
+          if (nearestDistM === null || d < nearestDistM) { nearestDistM = d; nearestIcao = a.icao; }
+        }
+        const shift = this.longFlightOn
+          ? renderShiftFor(this.camera.position.x, this.camera.position.z)
+          : { x: 0, z: 0 };
+        return longFlightSummary({
+          lat, lon, anchorLat: this.frame.lat0,
+          scaleErr: this.frame.scaleErrorAt(lat),
+          reanchors: this.frame.reanchors,
+          renderShiftM: Math.hypot(shift.x, shift.z),
+          nearestIcao, nearestDistM,
+        });
+      })(),
       icePct: Math.round(this.envState.ice01 * 100),
       antiIce: this.antiIceOn,
       hail01: this.envHazard.hail01,
