@@ -45,6 +45,8 @@ export interface AudioParams {
   /** umidade relativa 0..1 + temperatura: absorção atmosférica do caminho */
   humidity01?: number;
   tempC?: number;
+  /** aeronave-fonte destruída: turbina/vento/rolagem acabam de vez */
+  engineDead?: boolean;
 }
 
 /** Uma aeronave alheia candidata a emissor (NPC/multiplayer/ADS-B). */
@@ -107,6 +109,7 @@ const ROLL_CFG = {
  */
 interface EmitterVoice {
   id: string | null;
+  connected: boolean;
   label: string;
   out: GainNode;
   pan: StereoPannerNode;
@@ -215,6 +218,8 @@ export class FlightAudio {
   private isProp: boolean;
   private specClassKey: string;
   private disposed = false;
+  private engineDead = false;
+  private resumePending = false;
   private muted = false;
   private baseVolume = 0.58;
 
@@ -222,23 +227,32 @@ export class FlightAudio {
     this.isProp = spec.propeller;
     this.specClassKey = spec.propeller ? "prop" : spec.afterburner ? "jet" : "bypass";
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new Ctor({ latencyHint: "playback" }); // buffer maior = sem cortes em quadro pesado
+    // Buffer de saída generoso (250 ms): o quadro gráfico/streaming pode
+    // engasgar sem a thread de áudio ficar sem amostras p/ entregar —
+    // era o corte seco da turbina/ambiente (rádio, esparso, não sofria).
+    let ctx: AudioContext;
+    try { ctx = new Ctor({ latencyHint: 0.25 }); }
+    catch { ctx = new Ctor({ latencyHint: "playback" }); }
     this.ctx = ctx;
 
     const master = ctx.createGain();
-    master.gain.value = 0.58;
-    this.baseVolume = 0.58;
+    master.gain.value = 0.46;
+    this.baseVolume = 0.46;
     // compressor suave para evitar distorção em pós-combustão + explosões
     const comp = ctx.createDynamicsCompressor();
     // Só rede de segurança contra clipping, NÃO limitador agressivo: o
     // ratio 9 / threshold -13 bombeava com emissores+boom e cortava a
     // turbina do jogador (rádio, em outro contexto, ficava ok). Suave:
     // quase nunca atua no voo normal, só segura pico de explosão/boom.
-    comp.threshold.value = -8;
-    comp.knee.value = 18;
-    comp.ratio.value = 3;
-    comp.attack.value = 0.012;
-    comp.release.value = 0.4;
+    // Headroom de verdade: com turbina+vento+emissores somando, o
+    // threshold antigo (-8) vivia atuando e o release bombeava o
+    // volume da turbina (corte/interrupção percebida). Agora só segura
+    // pico raro perto do clipping.
+    comp.threshold.value = -3;
+    comp.knee.value = 24;
+    comp.ratio.value = 2;
+    comp.attack.value = 0.02;
+    comp.release.value = 0.25;
     master.connect(comp).connect(ctx.destination);
     this.master = master;
 
@@ -469,13 +483,14 @@ export class FlightAudio {
       competindo com o quadro do ADS-B — uma das causas do pipoco. */
   private sp(param: AudioParam, value: number, t: number, tau: number) {
     const prev = this.paramCacheW.get(param);
-    if (prev !== undefined && Math.abs(prev - value) < Math.max(0.0012, Math.abs(value) * 0.012)) return;
+    if (prev !== undefined && Math.abs(prev - value) < Math.max(0.0018, Math.abs(value) * 0.02)) return;
     this.paramCacheW.set(param, value);
-    param.setTargetAtTime(value, t, tau);
+    // tau mínimo: rampa curta demais a 14 Hz vira degrau audível (zipper)
+    param.setTargetAtTime(value, t, Math.max(tau, 0.055));
   }
 
   private takeVoice(prio: number, durSec: number): boolean {
-    const MAX = 22;
+    const MAX = 10; // one-shots simultâneos: 22 saturava a thread de áudio
     if (this.voices >= MAX + 6) return false; // teto duro, nem boom fura
     if (this.voices >= MAX && prio < 2) return false;
     this.voices++;
@@ -568,6 +583,45 @@ export class FlightAudio {
     return this.muted;
   }
 
+  private ensureRunning() {
+    if (this.ctx.state !== "suspended" || this.resumePending) return;
+    this.resumePending = true;
+    void this.ctx.resume().catch(() => undefined).finally(() => { this.resumePending = false; });
+  }
+
+  /**
+   * Colidiu/explodiu, acabou: turbina (procedural + amostras), vento da
+   * fuselagem, buffet, rolagem e aviônica silenciam com rampa curta e
+   * ficam travados em zero até o renascimento (setEngineDead(false)).
+   * Chuva/vento ambiente do mundo e as outras aeronaves continuam.
+   */
+  setEngineDead(dead: boolean) {
+    if (this.disposed) return;
+    this.engineDead = dead;
+    const t = this.ctx.currentTime;
+    const ramp = (param: AudioParam, v: number, tau: number) => {
+      param.cancelScheduledValues(t);
+      param.setTargetAtTime(v, t, tau);
+      this.paramCacheW.set(param, v);
+    };
+    if (dead) {
+      ramp(this.planeBus.gain, 0, 0.045);
+      if (this.sampleBus) ramp(this.sampleBus.gain, 0, 0.045);
+      ramp(this.windLowGain.gain, 0, 0.06);
+      ramp(this.windAirGain.gain, 0, 0.06);
+      ramp(this.buffetGain.gain, 0, 0.06);
+      ramp(this.avionicsGain.gain, 0, 0.04);
+      ramp(this.rollPavedGain.gain, 0, 0.04);
+      ramp(this.rollRoughGain.gain, 0, 0.04);
+      ramp(this.rollToneGain.gain, 0, 0.04);
+      ramp(this.rollGrainGain.gain, 0, 0.04);
+      ramp(this.reflGain.gain, 0, 0.06);
+    } else {
+      ramp(this.planeBus.gain, this.sampleLayers.length && this.hybridOn ? 0.38 : 1, 0.12);
+      if (this.sampleBus) ramp(this.sampleBus.gain, 0.9, 0.12);
+    }
+  }
+
   /** Atualiza todo o áudio contínuo a cada frame (Doppler, cabine/externo, reflexão, vento) */
   private lastParamT = 0;
   update(p: AudioParams) {
@@ -575,9 +629,13 @@ export class FlightAudio {
     // Parâmetros a 20 Hz com rampas + cache (setP): 60 Hz × dezenas de
     // setTargetAtTime/frame acumulava eventos de automação e cortava o
     // áudio (mau contato). O dt de rolagem/juntas continua correto.
-    if (this.ctx.currentTime - this.lastParamT < 1 / 20) return;
+    if (this.ctx.currentTime - this.lastParamT < 1 / 14) return;
     this.lastParamT = this.ctx.currentTime;
-    if (this.ctx.state === "suspended") void this.ctx.resume();
+    this.ensureRunning();
+    if (p.engineDead !== undefined && p.engineDead !== this.engineDead) {
+      this.setEngineDead(p.engineDead);
+    }
+    const deadK = this.engineDead ? 0 : 1;
     const t = this.ctx.currentTime;
     const dt = 0.06;
 
@@ -603,33 +661,37 @@ export class FlightAudio {
 
     // 2. Cabine vs. Externo
     this.sp(this.cabinFilter.frequency, p.cockpit ? 920 : 18000, t, 0.08);
-    this.sp(this.avionicsGain.gain, p.cockpit ? 0.012 : 0, t, 0.15);
+    this.sp(this.avionicsGain.gain, (p.cockpit ? 0.012 : 0) * deadK, t, 0.15);
 
     // 3. Reflexão sonora do terreno (perto do chão / pista / torre / passagem baixa)
     const groundRefl = p.cockpit
       ? clamp(1 - p.agl / 90, 0, 1) * 0.07
       : clamp(1 - p.agl / 220, 0.04, 1) * 0.24 * distAtt;
-    this.sp(this.reflGain.gain, groundRefl, t, 0.12);
+    this.sp(this.reflGain.gain, groundRefl * deadK, t, 0.12);
 
     // corpo híbrido: com amostras carregadas elas viram o corpo da
     // turbina e o procedural recua p/ camada física (vento/buffet/etc.)
     this.updateSampleBody(p, doppler, distAtt, t);
-    this.sp(this.planeBus.gain, this.sampleLayers.length && this.hybridOn ? 0.38 : 1, t, 0.2);
+    this.sp(this.planeBus.gain, (this.sampleLayers.length && this.hybridOn ? 0.38 : 1) * deadK, t, 0.2);
 
     // 4. Motores
     const propMode = p.isJetOverride !== undefined ? !p.isJetOverride : this.isProp;
     const e = clamp(p.eng, 0, 1);
+    // Sem piso de ganho: motor desligado/destruído = silêncio de turbina.
+    // Antes rumble/roar/assovio mantinham 0,09/0,03/frontBias mesmo com
+    // eng=0 — a turbina nunca acabava depois da colisão.
+    const engK = clamp((e - 0.015) / 0.06, 0, 1) * deadK;
 
     if (propMode) {
       const rpmHz = (28 + e * 52) * doppler;
       if (this.propOsc && this.propGain) {
         this.sp(this.propOsc.frequency, rpmHz, t, 0.05);
-        this.sp(this.propGain.gain, (p.cockpit ? 0.16 : 0.22) * (0.35 + 0.65 * e) * distAtt, t, 0.08);
+        this.sp(this.propGain.gain, (p.cockpit ? 0.16 : 0.22) * (0.35 + 0.65 * e) * distAtt * engK, t, 0.08);
       }
-      this.sp(this.jetRumbleGain.gain, (0.08 + 0.14 * e) * distAtt, t, 0.1);
+      this.sp(this.jetRumbleGain.gain, (0.08 + 0.14 * e) * distAtt * engK, t, 0.1);
       this.sp(this.jetRumbleFilter.frequency, (120 + 180 * e) * doppler, t, 0.08);
       this.sp(this.jetRumbleSrc.playbackRate, doppler, t, 0.04);
-      this.sp(this.jetRoarGain.gain, 0.03 * e * distAtt, t, 0.1);
+      this.sp(this.jetRoarGain.gain, 0.03 * e * distAtt * engK, t, 0.1);
       this.sp(this.abGain.gain, 0, t, 0.08);
       this.sp(this.turbineGain.gain, 0, t, 0.08);
     } else {
@@ -637,22 +699,22 @@ export class FlightAudio {
       const extMul = p.cockpit ? 0.55 : 1.0;
       this.sp(this.jetRumbleSrc.playbackRate, (0.8 + 0.35 * e) * doppler, t, 0.04);
       this.sp(this.jetRumbleFilter.frequency, (140 + 280 * e + (p.ab ? 160 : 0)) * doppler, t, 0.08);
-      this.sp(this.jetRumbleGain.gain, (0.09 + 0.36 * e + (p.ab ? 0.22 : 0)) * rearFactor * distAtt, t, 0.08);
+      this.sp(this.jetRumbleGain.gain, (0.09 + 0.36 * e + (p.ab ? 0.22 : 0)) * rearFactor * distAtt * engK, t, 0.08);
 
       this.sp(this.jetRoarSrc.playbackRate, (0.75 + 0.45 * e) * doppler, t, 0.04);
       this.sp(this.jetRoarFilter.frequency, (240 + 1150 * e) * doppler, t, 0.08);
-      this.sp(this.jetRoarGain.gain, (0.03 + 0.26 * e) * extMul * rearFactor * distAtt, t, 0.08);
+      this.sp(this.jetRoarGain.gain, (0.03 + 0.26 * e) * extMul * rearFactor * distAtt * engK, t, 0.08);
 
       // pós-combustão: rugido/estalo de plasma
       this.sp(this.abSrc.playbackRate, 0.99 * doppler, t, 0.12); // sem sorteio a 20 Hz: era tremolo na turbina
-      this.sp(this.abGain.gain, p.ab ? (p.cockpit ? 0.09 : 0.28) * rearFactor * distAtt : 0, t, 0.06);
+      this.sp(this.abGain.gain, p.ab ? (p.cockpit ? 0.09 : 0.28) * rearFactor * distAtt * engK : 0, t, 0.06);
 
       // assovio de turbina (mais audível em marcha lenta/média e de frente/cabine)
       const n1 = (240 + 580 * Math.pow(e, 0.75)) * doppler;
       this.sp(this.turbineOsc1.frequency, n1, t, 0.05);
       this.sp(this.turbineOsc2.frequency, n1 * 2.04, t, 0.05);
       const frontBias = p.cockpit ? 0.045 : clamp(0.035 - 0.02 * u.dot(p.srcFwd), 0.008, 0.045);
-      this.sp(this.turbineGain.gain, frontBias * (0.25 + 0.75 * e) * distAtt, t, 0.1);
+      this.sp(this.turbineGain.gain, frontBias * (0.25 + 0.75 * e) * distAtt * engK, t, 0.1);
     }
 
     // 5. Aerodinâmica e vento realista (com ângulo de ataque, spoiler, trem e nuvem)
@@ -663,7 +725,7 @@ export class FlightAudio {
     const spoilerWind = p.spoilerPos * speedFrac * 0.9;
     // turbulência do ar na asa em curva fechada: nasce ~3G, forte perto do limite
     const gBuffet = clamp((Math.abs(p.gForce ?? 1) - 3) / 5.5, 0, 1) * clamp(speedFrac, 0, 1);
-    const windAudible = p.cockpit ? 1.0 : distAtt * 0.65; // distAtt já inclui o cone
+    const windAudible = (p.cockpit ? 1.0 : distAtt * 0.65) * deadK; // distAtt já inclui o cone
 
     this.sp(this.windLowSrc.playbackRate, (0.75 + 0.55 * speedFrac) * doppler, t, 0.06);
     this.sp(this.windLowFilter.frequency, clamp((120 + p.speed * 1.4 + spoilerWind * 200) * doppler, 90, 1200), t, 0.1);
@@ -674,7 +736,7 @@ export class FlightAudio {
     this.sp(this.windAirGain.gain, clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5), t, 0.1);
 
     // buffet aerodinâmico: dentro de nuvem densa / spoiler aberto / trem baixado em alta / alto AoA
-    const buffetAmt = clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
+    const buffetAmt = deadK * clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
     this.sp(this.buffetGain.gain, buffetAmt, t, 0.12);
     this.sp(this.buffetFilter.frequency, 160 + p.inCloud * 240 + p.spoilerPos * 180 + gBuffet * 260, t, 0.12);
 
@@ -688,7 +750,7 @@ export class FlightAudio {
     const surf: RollSurface = p.rollSurface ?? "asphalt";
     const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
     // pneu rolando SÓ dentro do cockpit (torre/externa não ouvem rolagem)
-    const rollVol = p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 : 0;
+    const rollVol = p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 * deadK : 0;
     const jitter = 1; // sem sorteio a 20 Hz nos ganhos: modulava/cortava o som
     // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
     const wheelHz = gs / (2 * Math.PI * 0.55);
@@ -1046,7 +1108,7 @@ export class FlightAudio {
 
   /** Teto de vozes do pool por qualidade (low 4 · medium 6 · high 8). */
   setEmitterMax(n: number) {
-    this.emitterMax = Math.max(0, Math.min(10, Math.round(n)));
+    this.emitterMax = Math.max(0, Math.min(6, Math.round(n))); // teto de CPU da thread de áudio
   }
 
   get sampleBankStatus() {
@@ -1147,7 +1209,7 @@ export class FlightAudio {
     const pitch = regimePitch(eng, p.cockpit ? 1 : doppler);
     for (const layer of this.sampleLayers) {
       const weight = layer.regime === "idle" ? w.idle : layer.regime === "military" ? w.military : w.ab;
-      this.sp(layer.gain.gain, this.hybridOn ? weight * distAtt : 0, t, 0.14);
+      this.sp(layer.gain.gain, this.hybridOn && !this.engineDead ? weight * distAtt : 0, t, 0.14);
       this.sp(layer.src.playbackRate, pitch, t, 0.06);
     }
   }
@@ -1193,7 +1255,7 @@ export class FlightAudio {
     osc.connect(oscGain).connect(out);
     osc.start();
     return {
-      id: null, label: "", out, pan, lp,
+      id: null, connected: true, label: "", out, pan, lp,
       rumbleSrc: rumble.src, rumbleFilter: rumble.f, rumbleGain: rumble.g,
       roarSrc: roar.src, roarFilter: roar.f, roarGain: roar.g,
       osc, oscGain,
@@ -1226,7 +1288,7 @@ export class FlightAudio {
     const t = this.ctx.currentTime;
     if (t - this.emitterLastT < 0.09) return;
     this.emitterLastT = t;
-    if (this.ctx.state === "suspended") void this.ctx.resume();
+    this.ensureRunning();
 
     interface Cand {
       e: EmitterParams; score: number; dist: number; doppler: number;
@@ -1265,7 +1327,12 @@ export class FlightAudio {
       if (v.id !== null && !chosen.has(v.id)) {
         v.id = null;
         v.label = "";
-        this.sp(v.out.gain, 0, t, 0.35);
+        this.sp(v.out.gain, 0, t, 0.2);
+        // Voz ociosa sai do grafo: fonte+3 filtros em loop com ganho 0
+        // continuavam custando CPU da thread de áudio p/ sempre.
+        window.setTimeout(() => {
+          if (v.id === null && v.connected) { v.pan.disconnect(); v.connected = false; }
+        }, 700);
       }
     }
     const labels: string[] = [];
@@ -1281,6 +1348,7 @@ export class FlightAudio {
         }
         if (!voice) continue;
         voice.id = id;
+        if (!voice.connected) { voice.pan.connect(this.master); voice.connected = true; }
       }
       voice.label = c.e.label;
       labels.push(c.e.label);
@@ -1288,7 +1356,7 @@ export class FlightAudio {
       const eng = clamp(e.eng01, 0, 1);
       const dir = directivity(c.aspect, Boolean(e.propeller));
       const groundK = e.onGround ? 0.85 : 1;
-      const vol = clamp(c.score * 2.5, 0, 0.85) * lis.muffle01 * groundK;
+      const vol = clamp(c.score * 2.5, 0, 0.5) * lis.muffle01 * groundK;
       this.sp(voice.out.gain, vol, t, 0.18);
       this.sp(voice.pan.pan, c.pan, t, 0.12);
       this.sp(voice.lp.frequency, clamp(c.cutoff * c.behindK * (lis.muffle01 < 0.8 ? 0.55 : 1), 160, 16000), t, 0.15);

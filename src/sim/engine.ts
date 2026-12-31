@@ -2293,7 +2293,7 @@ export class FlightEngine {
     if (this.audio || this.disposed) return;
     try {
       this.audio = new FlightAudio(this.spec);
-      this.audio.setEmitterMax(this.opts.quality === "high" ? 8 : this.opts.quality === "medium" ? 6 : 4);
+      this.audio.setEmitterMax(this.opts.quality === "high" ? 6 : this.opts.quality === "medium" ? 4 : 3);
       this.audio.setHybrid(this.hybridSoundOn);
     } catch {
       /* sem áudio */
@@ -2774,6 +2774,8 @@ export class FlightEngine {
     this.hp = 0;
     this.engineOn = false;
     this.throttle = 0;
+    this.rpm = 0;
+    this.audio?.setEngineDead(true); // colidiu: turbina acabou
     const gy = groundHeight(this.pos.x, this.pos.z);
     this.model.group.visible = true;
     if (water) {
@@ -2816,6 +2818,10 @@ export class FlightEngine {
     this.crashKind = "explosion";
     this.crashTimer = 8; // 3 s vendo a explosão + splash semitransparente (ENTER renasce antes)
     this.hp = 0;
+    this.engineOn = false;
+    this.throttle = 0;
+    this.rpm = 0;
+    this.audio?.setEngineDead(true); // explodiu: sem turbina depois
     const gy = groundHeight(this.pos.x, this.pos.z);
     const boomLocal = this.imported?.mounts.emitter("explosion");
     const boomAt = boomLocal ? this.model.group.localToWorld(boomLocal) : this.pos.clone();
@@ -3015,6 +3021,7 @@ export class FlightEngine {
     this.engineOn = true;
     this.rpm = 0.18;
     this.crashed = false;
+    this.audio?.setEngineDead(false); // renasceu: turbina volta no idle
     // proteção curta: evita colisão imediata caso outra aeronave chegue perto
     this.spawnProtectUntil = performance.now() + 4000;
     this.missileGrace = true;
@@ -4223,6 +4230,7 @@ export class FlightEngine {
           humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
           ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
           isJetOverride: followed.isJet,
+          engineDead: false, // fonte é o voo acompanhado, vivo
           rollSpeed: followed.info.onGround ? Math.hypot(followed.vel.x, followed.vel.z) : 0,
           rollSurface: this.surfaceAt(followed.pos.x, followed.pos.z),
         });
@@ -4249,6 +4257,7 @@ export class FlightEngine {
           rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
           humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
           ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
+          engineDead: this.crashed,
           rollSpeed: contactNow && this.gearPos > 0.5 && !this.crashed ? Math.hypot(this.vel.x, this.vel.z) : 0,
           rollSurface: this.surfaceAt(this.pos.x, this.pos.z),
         });
