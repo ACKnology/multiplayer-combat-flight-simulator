@@ -1297,6 +1297,8 @@ export class FlightEngine {
     this.mouseFire = false;
     this.camOrbit.dragging = false;
     if (on) this.mouseZero = { ...this.cursor };
+    // pilotando com o mouse, a setinha some (volta ao sair do modo)
+    document.documentElement.classList.toggle("sbvs-mouse-pilot", on);
     this.opts.onRadio("SISTEMA", on
       ? "🖱 Mouse como CONTROLE ativado (zero do manche onde o cursor está) — mova para profundor/aileron; roda = potência; esquerdo = disparar; botão direito ou O volta ao mouse normal. Flares/chaff: Z/X."
       : "🖱 Mouse normal — clique nos painéis, arraste no fundo para orbitar a câmera externa, roda = zoom. Botão direito ou O reativa o mouse-controle.", "system");
@@ -5586,6 +5588,7 @@ export class FlightEngine {
 
   dispose() {
     this.disposed = true;
+    document.documentElement.classList.remove("sbvs-mouse-pilot");
     this.wakeSys?.dispose();
     this.cityBuildings?.dispose();
     this.cityBuildings = null;

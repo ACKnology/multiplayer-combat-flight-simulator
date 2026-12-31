@@ -65,3 +65,5 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 1);
 }
+/* pilotagem com o mouse: setinha invisível nesse modo */
+.sbvs-mouse-pilot, .sbvs-mouse-pilot * { cursor: none !important; }
