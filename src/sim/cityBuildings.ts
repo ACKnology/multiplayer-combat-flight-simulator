@@ -21,8 +21,11 @@ import {
  * extrudadas no motor ao redor da aeronave em voo baixo: em altitude o
  * satélite basta e a malha some (histerese), descendo ela volta.
  * Fachada procedural por shader (janelas por grade métrica, variação
- * de parede determinística por id, teto escuro, janelas acesas à noite
- * com o mesmo `dark` das luzes da cidade), sombra do Sol do sistema
+ * de parede determinística por id, teto escuro, só parte das janelas
+ * acesa à noite — ocupação por prédio, temperatura de cor variada
+ * (branca, amarela menos/mais quente) e acende/apaga bem lento, em
+ * ciclos de muitos minutos, como gente em casa — com o mesmo `dark`
+ * das luzes da cidade), sombra do Sol do sistema
  * atual (castShadow na malha mesclada).
  *
  * Cada prédio ativo é um Damageable comum: cápsulas de colisão da
@@ -74,6 +77,8 @@ export class CityBuildings {
   private mesh: THREE.Mesh | null = null;
   private material: THREE.MeshStandardMaterial;
   private nightUniform = { value: 0 };
+  /** relógio lento das janelas (s acumulados; fase estável por janela) */
+  private timeUniform = { value: 0 };
   private cells = new Map<string, CellEntry>();
   private fetchQueue: { key: string; lat: number; lon: number }[] = [];
   private fetching = 0;
@@ -116,6 +121,7 @@ export class CityBuildings {
     });
     this.material.onBeforeCompile = (shader) => {
       shader.uniforms.uNight = this.nightUniform;
+      shader.uniforms.uTime = this.timeUniform;
       shader.vertexShader = shader.vertexShader
         .replace("#include <common>", `#include <common>
           attribute vec4 aFacade; // u ao longo da parede, v altura, semente, tipo (0 parede, 1 teto, 2 entulho)
@@ -129,20 +135,32 @@ export class CityBuildings {
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", `#include <common>
           uniform float uNight;
+          uniform float uTime;
           varying vec4 vFacade;
           varying vec3 vWPos;
           varying vec3 vObjN;
           float osmHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-          // máscara de janela (grade métrica 3,2 x 3,1 m) + hash da janela
-          vec2 osmWindow(){
+          // hash estável sem sin (o de sin agrupa valores em algumas GPUs)
+          float osmHash12(vec2 p){
+            vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+            p3 += dot(p3, p3.yzx + 33.33);
+            return fract((p3.x + p3.y) * p3.z);
+          }
+          // máscara de janela (grade métrica 3,2 x 3,1 m) + hashes
+          // independentes da janela: x máscara, y ciclo acende/apaga,
+          // z temperatura de cor, w brilho. Estáveis por prédio+janela.
+          vec4 osmWindow(){
             float col = floor(vFacade.x / 3.2);
             float row = floor(vFacade.y / 3.1);
             float fx = fract(vFacade.x / 3.2) * 3.2;
             float fy = fract(vFacade.y / 3.1) * 3.1;
             float mask = step(0.85, fx) * step(fx, 2.35) * step(0.95, fy) * step(fy, 2.45);
             mask *= step(2.2, vFacade.y); // térreo sem janela (loja/embasamento)
-            float h = osmHash(vec2(col + vFacade.z * 37.0, row + vFacade.z * 91.0));
-            return vec2(mask, h);
+            vec2 cell = vec2(col + vFacade.z * 37.0, row + vFacade.z * 91.0);
+            return vec4(mask,
+              osmHash12(cell + vec2(17.0, 3.0)),
+              osmHash12(cell + vec2(43.0, 29.0)),
+              osmHash12(cell + vec2(71.0, 53.0)));
           }`)
         .replace("#include <color_fragment>", `#include <color_fragment>
           {
@@ -150,9 +168,10 @@ export class CityBuildings {
             if (kind < 0.5) {
               // parede: embasamento escuro + janelas (vidro de dia)
               diffuseColor.rgb *= mix(0.62, 1.0, smoothstep(0.0, 2.4, vFacade.y));
-              vec2 win = osmWindow();
-              vec3 glass = mix(vec3(0.07, 0.10, 0.14), vec3(0.30, 0.38, 0.44), step(0.82, win.y));
-              diffuseColor.rgb = mix(diffuseColor.rgb, glass, win.x * (1.0 - uNight * 0.85));
+              vec4 win = osmWindow();
+              vec3 glass = mix(vec3(0.07, 0.10, 0.14), vec3(0.30, 0.38, 0.44), step(0.82, win.w));
+              // à noite o vidro apagado continua escuro (contraste c/ acesas)
+              diffuseColor.rgb = mix(diffuseColor.rgb, glass, win.x * (1.0 - uNight * 0.35));
             } else if (kind < 1.5) {
               // teto amostrado/escuro com variação por quadra de 7 m
               float h = osmHash(floor(vWPos.xz / 7.0) + vFacade.z);
@@ -165,12 +184,26 @@ export class CityBuildings {
           }`)
         .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>
           {
-            // janelas acesas à noite (mesma lógica/dark das luzes da cidade)
+            // Só algumas janelas acesas (ninguém dorme, não): ocupação
+            // varia por prédio e cada janela acende/apaga num ciclo bem
+            // lento e aleatório — período de 25 a 50 min, acesa por
+            // muitos minutos seguidos, fade de ~3 s. Nada de pisca-pisca.
             if (vFacade.w < 0.5 && uNight > 0.01) {
-              vec2 win = osmWindow();
-              float lit = step(win.y, 0.42);
-              vec3 warm = mix(vec3(1.0, 0.72, 0.38), vec3(0.85, 0.92, 1.0), step(0.9, win.y));
-              totalEmissiveRadiance += warm * (win.x * lit * uNight * 1.35);
+              vec4 win = osmWindow();
+              float occupancy = mix(0.18, 0.42, osmHash12(vec2(vFacade.z * 13.7, 4.2)));
+              float period = mix(1500.0, 3000.0, win.w); // 25–50 min
+              float phase = fract(uTime / period + win.y);
+              float fade = 3.0 / period;
+              float lit = smoothstep(0.0, fade, phase)
+                        * (1.0 - smoothstep(occupancy - fade, occupancy, phase));
+              // temperatura de cor variada: amarela bem quente, amarela
+              // menos quente, branca neutra e branca fria
+              vec3 lamp = vec3(1.0, 0.62, 0.30);
+              lamp = mix(lamp, vec3(1.0, 0.78, 0.52), step(0.35, win.z));
+              lamp = mix(lamp, vec3(1.0, 0.92, 0.82), step(0.65, win.z));
+              lamp = mix(lamp, vec3(0.82, 0.90, 1.0), step(0.85, win.z));
+              float bright = mix(0.55, 1.15, win.w);
+              totalEmissiveRadiance += lamp * (win.x * lit * uNight * 1.25 * bright);
             }
           }`);
     };
@@ -241,6 +274,7 @@ export class CityBuildings {
   update(dt: number, pos: THREE.Vector3, aglM: number, dark: number, nowMs: number) {
     if (!this.enabled) return;
     this.nightUniform.value = dark;
+    this.timeUniform.value += dt;
     // visibilidade por altitude com histerese (malha some em altitude;
     // Damageables ficam: bomba de altitude ainda acerta a cidade)
     this.visible = lodVisibleByAltitude(this.visible, aglM);
