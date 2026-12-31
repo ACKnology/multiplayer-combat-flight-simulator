@@ -427,6 +427,7 @@ export class FlightEngine {
   private virtualStick = { pitch: 0, roll: 0, active: false };
   /** potência definida diretamente pela manete virtual (null = usa teclado) */
   private virtualThrottle: number | null = null;
+  private virtualReverse = 0; // reverso da manete de tela (abaixo do idle)
   private virtualFire = false;
   private virtualFlares = false;
   private virtualChaff = false;
@@ -1526,6 +1527,7 @@ export class FlightEngine {
       this.mcpAuto.on = false;
     }
     if (channels.includes("throttle") || channels.includes("engine") || channels.includes("autopilot")) {
+      this.virtualReverse = 0;
       this.mcpThrottle = null;
       if (this.mcpAuto.on) this.mcpAuto.speedKt = null;
     }
@@ -1624,6 +1626,13 @@ export class FlightEngine {
   setVirtualThrottle(v: number | null) {
     if (v !== null) this.localTakeover(["throttle", "autopilot"]);
     this.virtualThrottle = v === null ? null : clamp(v, 0, 1);
+  }
+  /** Reverso da manete de tela: arrastar p/ trás abaixo do idle.
+   *  0 = recolhido, 1 = reverso máximo (só jato, no solo). */
+  setVirtualReverse(v: number) {
+    if (v > 0) this.localTakeover(["throttle", "autopilot"]);
+    this.virtualReverse = clamp(v, 0, 1);
+    if (this.virtualReverse > 0) this.throttle = 0;
   }
   setVirtualFire(on: boolean) {
     if (on) this.localTakeover(["fire"]);
@@ -3717,6 +3726,10 @@ export class FlightEngine {
     else if (hpFrac < 0.3) T *= 0.55;
     // sem empuxo com motor desligado/parando (some conforme o RPM cai)
     T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
+    // reverso (manete de tela abaixo do idle): empuxo contrário no solo
+    if (this.virtualReverse > 0 && !s.propeller && this.onGroundNow) {
+      T = -0.45 * s.thrust * this.virtualReverse * clamp((this.rpm - 0.07) / 0.09, 0, 1);
+    }
     if (this.fuel <= 0) T = 0;
     // consumo: arcade = ritmo rápido de gameplay; realista = fluxo pelo
     // empuxo (TSFC) — autonomia de horas em cruzeiro, minutos em PC.
