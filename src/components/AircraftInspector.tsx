@@ -510,6 +510,27 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   const [regionDraw, setRegionDraw] = useState<{ kind: "lasso" | "rect"; points: { x: number; y: number }[]; done: boolean } | null>(null);
   /** região 3D pronta p/ prévia/confirmação (prisma no espaço local do mesh) */
   const [regionReady, setRegionReady] = useState<{ meshUuid: string; region: MeshRegionDef } | null>(null);
+  /** MÃO LIVRE/JANELA: sem Ctrl o arrasto gira/move o objeto; segurar
+   *  Ctrl desativa a órbita e ativa o desenho; soltar volta a girar. */
+  const [ctrlDraw, setCtrlDraw] = useState(false);
+  const drawToolActiveRef = useRef(false);
+  useEffect(() => {
+    drawToolActiveRef.current = !!isolation && isoMode === "cortar" && cutTool !== "plano";
+    if (!drawToolActiveRef.current) setCtrlDraw(false);
+  }, [isolation, isoMode, cutTool]);
+  useEffect(() => {
+    const down = (ev: KeyboardEvent) => { if (ev.key === "Control" || ev.key === "Meta") setCtrlDraw(true); };
+    const up = (ev: KeyboardEvent) => { if (ev.key === "Control" || ev.key === "Meta") setCtrlDraw(false); };
+    const blur = () => setCtrlDraw(false);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", blur);
+    };
+  }, []);
 
 
   // ---------------- engine persistente (monta 1×) ----------------
@@ -636,6 +657,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
       const d = downAt;
       downAt = null;
       if (!d || d.button !== 0 || ev.button !== 0) return;
+      if (drawToolActiveRef.current && (ev.ctrlKey || ev.metaKey)) return; // Ctrl = desenhar, não selecionar
       if (isClickGesture(d.x, d.y, d.t, ev.clientX, ev.clientY, performance.now())) {
         pickAtRef.current?.(ev.clientX, ev.clientY);
       }
@@ -666,6 +688,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
     };
     let drag: { id: number; button: number; x: number; y: number; moved: boolean; t: number } | null = null;
     const onDragDown = (ev: PointerEvent) => {
+      // MÃO LIVRE/JANELA com Ctrl: órbita desligada, quem recebe o arrasto
+      // é o desenho do contorno. Sem Ctrl, arrastar gira/move normalmente.
+      if (drawToolActiveRef.current && ev.button === 0 && (ev.ctrlKey || ev.metaKey)) return;
       if (e.cockpitCam || interactive(ev.target)) return;
       if (ev.pointerType === "touch") return; // toque/pinça: OrbitControls
       if (ev.button !== 0 && ev.button !== 2) return;
@@ -3083,7 +3108,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
   useEffect(() => {
     if (!regionDraw) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") { clearRegionDraw(); setIsoMsg("Contorno cancelado. Desenhe de novo ou volte ao PLANO para girar a vista."); }
+      if (ev.key === "Escape") { clearRegionDraw(); setIsoMsg("Contorno cancelado. Segure Ctrl e desenhe de novo; sem Ctrl, arrastar gira a vista."); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -3859,11 +3884,12 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
               o 3D; o painel (z-20) continua clicável p/ trocar de ferramenta */}
           {isolation && isoMode === "cortar" && cutTool !== "plano" && (
             <div
-              className="absolute inset-0 z-[15] cursor-crosshair touch-none select-none"
+              className={`absolute inset-0 z-[15] touch-none select-none ${ctrlDraw ? "cursor-crosshair" : "cursor-grab"}`}
               data-testid="iso-region-overlay"
               onContextMenu={(ev) => ev.preventDefault()}
               onPointerDown={(ev) => {
-                if (ev.button !== 0 && ev.pointerType === "mouse") return;
+                if (ev.pointerType === "mouse" && (ev.button !== 0 || !(ev.ctrlKey || ev.metaKey))) return;
+                ev.preventDefault();
                 const host = hostRef.current;
                 if (!host) return;
                 const r = host.getBoundingClientRect();
@@ -3917,11 +3943,15 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                 )}
               </svg>
               <div className="pointer-events-none absolute left-1/2 top-14 -translate-x-1/2 rounded border border-red-500/60 bg-slate-950/90 px-3 py-1.5 text-center text-[10px] font-bold text-red-200 backdrop-blur">
-                {regionReady
-                  ? "Contorno pronto: o pedaço em vermelho é a parte B. Nomeie e confirme no painel, ou desenhe de novo."
-                  : cutTool === "mao-livre"
-                    ? "MÃO LIVRE: arraste desenhando o contorno em volta da parte que quer separar"
-                    : "JANELA: arraste a caixa retangular em volta da parte que quer separar"}
+                {regionDraw && !regionDraw.done
+                  ? "DESENHANDO — solte o mouse para fechar o contorno (o objeto não gira)"
+                  : regionReady
+                    ? "Contorno pronto: o pedaço em vermelho é a parte B. Nomeie e confirme no painel, ou Ctrl+arraste para desenhar de novo."
+                    : ctrlDraw
+                      ? cutTool === "mao-livre"
+                        ? "DESENHO ATIVO: Ctrl+arraste o contorno em volta da parte · solte o Ctrl para voltar a girar"
+                        : "DESENHO ATIVO: Ctrl+arraste a janela em volta da parte · solte o Ctrl para voltar a girar"
+                      : "Arraste para girar/mover o objeto · segure Ctrl e arraste para desenhar sem mover"}
               </div>
             </div>
           )}
@@ -4043,9 +4073,9 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   </div>) : (
                   <div className="mb-1.5 text-[9px] leading-4 text-slate-400">
                     {cutTool === "mao-livre"
-                      ? "Arraste sobre o objeto desenhando o contorno (laço) em volta da parte que quer separar."
-                      : "Arraste sobre o objeto a janela retangular em volta da parte que quer separar."}
-                    {" "}O pedaço de dentro fica em vermelho na prévia. Para girar a vista, volte ao PLANO.
+                      ? "Segure Ctrl e arraste sobre o objeto desenhando o contorno (laço) em volta da parte que quer separar."
+                      : "Segure Ctrl e arraste sobre o objeto a janela retangular em volta da parte que quer separar."}
+                    {" "}O pedaço de dentro fica em vermelho na prévia. Sem Ctrl, arrastar gira/move o objeto; soltar o Ctrl volta a girar.
                   </div>)}
                   {cutTool === "plano" && (<>
                   <div className="mb-1.5 flex items-center gap-1.5">
@@ -4071,7 +4101,7 @@ export default function AircraftInspector({ entry, initialAircraftId, initialSou
                   </div>
                   </>)}
                   {cutTool !== "plano" && regionDraw && (
-                    <button onClick={() => { clearRegionDraw(); setIsoMsg("Contorno cancelado. Desenhe de novo ou volte ao PLANO para girar a vista."); }} className="mb-1.5 w-full rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 hover:border-red-400 hover:text-red-300" data-testid="iso-region-cancel">
+                    <button onClick={() => { clearRegionDraw(); setIsoMsg("Contorno cancelado. Segure Ctrl e desenhe de novo; sem Ctrl, arrastar gira a vista."); }} className="mb-1.5 w-full rounded border border-slate-600 px-2 py-1.5 text-[9px] font-bold text-slate-200 hover:border-red-400 hover:text-red-300" data-testid="iso-region-cancel">
                       ✕ CANCELAR CONTORNO
                     </button>
                   )}
