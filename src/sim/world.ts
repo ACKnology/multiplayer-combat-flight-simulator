@@ -323,10 +323,38 @@ export function buildWorld(c: {
   sun.shadow.normalBias = 0.8;
   scene.add(sun, sun.target);
 
-  // domo de céu encoberto (cinza) para dias nublados/chuvosos
+  // Domo de céu encoberto (cinza) p/ dias nublados/chuvosos. Shader com
+  // fade vertical perto do horizonte: o hemisfério chapado cortava
+  // abruptamente contra a faixa azul do horizonte (bug do Chris acima
+  // da tempestade: faixa azul -> domo cinza, com lua/estrelas visíveis).
+  const overMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(0x9aa3ab) },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec3 vDir;
+      void main() {
+        float up = clamp(normalize(vDir).y, 0.0, 1.0);
+        // some no horizonte, cheio só bem acima dele: transição longa
+        float fade = smoothstep(0.0, 0.38, up);
+        // leve clareamento perto do horizonte, como nuvem real iluminada
+        vec3 col = uColor * (0.92 + 0.16 * (1.0 - up));
+        gl_FragColor = vec4(col, uOpacity * fade);
+      }`,
+    side: THREE.BackSide, transparent: true, depthWrite: false, fog: false,
+  });
   const overDome = new THREE.Mesh(
-    new THREE.SphereGeometry(36000, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2),
-    new THREE.MeshBasicMaterial({ color: 0x9aa3ab, side: THREE.BackSide, transparent: true, opacity: 0, depthWrite: false, fog: false })
+    new THREE.SphereGeometry(36000, 24, 12, 0, Math.PI * 2, 0, Math.PI),
+    overMat,
   );
   overDome.renderOrder = -1;
   scene.add(overDome);
@@ -1162,7 +1190,10 @@ export function buildWorld(c: {
     if (!physicalOn) return;
     const alt = lastAltitudeMslM;
     const sunCol = sunColorLut(st.elev, alt, lastParams);
-    const sky = skyRadiance(0.02, 0, st.elev, alt, lastParams);
+    // acima do teto das nuvens o cinza NÃO acompanha o observador:
+    // a 45–60 mil pés o céu é limpo/escuro, a camada fica embaixo
+    const effParams = { ...lastParams, cloud01: lastParams.cloud01 * (1 - Math.max(0, lastAboveK)) };
+    const sky = skyRadiance(0.02, 0, st.elev, alt, effParams);
     const skyClear = skyRadiance(0.02, 0, st.elev, alt, { ...lastParams, cloud01: 0 });
     const mx = Math.max(0.02, sunCol.rgb[0], sunCol.rgb[1], sunCol.rgb[2]);
     const discGain = 2.6 * Math.pow(Math.max(0.004, sunCol.intensity), 0.32);
@@ -1187,7 +1218,8 @@ export function buildWorld(c: {
   // do teto o aboveK fica constante em 1 e o teste de mudança não disparava
   // — o céu azul abria ao furar as nuvens e o cinza voltava segundos depois.
   function applyAboveCloud(aboveK: number) {
-    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity * (1 - aboveK);
+    overMat.uniforms.uOpacity.value = baseOverOpacity * (1 - aboveK);
+    overDome.visible = overMat.uniforms.uOpacity.value > 0.003;
     sun.intensity = THREE.MathUtils.lerp(baseSunI, clearSunI, aboveK);
     renderer.toneMappingExposure = THREE.MathUtils.lerp(baseExposure, clearExposure, aboveK);
     moonMat.opacity = THREE.MathUtils.lerp(baseMoonOpacity, clearMoonOpacity, aboveK);
@@ -1255,8 +1287,8 @@ export function buildWorld(c: {
     }
     // overcast fecha o céu por completo (opacidade 1); parcial só embacia
     baseOverOpacity = wx.cloud >= 0.97 ? 1 : over * 0.55 * (0.25 + 0.75 * daylight);
-    (overDome.material as THREE.MeshBasicMaterial).opacity = baseOverOpacity;
-    (overDome.material as THREE.MeshBasicMaterial).color.copy(mixC(0x0d1119, 0xc3ccd4, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
+    overMat.uniforms.uOpacity.value = baseOverOpacity;
+    (overMat.uniforms.uColor.value as THREE.Color).copy(mixC(0x0d1119, 0xc3ccd4, daylight)).lerp(new THREE.Color(0xb98d72), warm * 0.4);
 
     // luz direcional: Sol ou Lua
     const sunClearI = 2.1 * smooth(-1, 14, elev);
@@ -1536,8 +1568,9 @@ export function buildWorld(c: {
       const aboveK = aboveCloudK(camera.position.y, clouds.ceilingM());
       if (Math.abs(aboveK - lastAboveK) > 0.005) {
         lastAboveK = aboveK;
-        applyAboveCloud(aboveK);
+        if (physicalOn) refreshPhysical(); // cinza físico sai ao furar o teto
       }
+      applyAboveCloud(aboveK); // todo quadro: setEnvironment não ressuscita o cinza
       const effectiveCover = Math.max(lastCloudCover * (1 - aboveK), inCloud);
       nightSky.setCloudCover(effectiveCover);
       skyDome.setCloudCover(effectiveCover);
