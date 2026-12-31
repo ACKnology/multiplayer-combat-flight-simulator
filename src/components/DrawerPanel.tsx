@@ -1,6 +1,10 @@
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GripVertical } from "lucide-react";
+import {
+  AppWindow, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock,
+  Gauge, GripVertical, Headphones, Lightbulb, Map as MapIcon, Plane, Radar,
+  RadioTower, SatelliteDish, Settings, Trophy,
+} from "lucide-react";
 import {
   clampFloatPos, floatState, moveTabY, releaseDrag, sanitizeDrawer, shouldUndock,
   snapSide, toggleDrawer, TAB_WIDTH,
@@ -175,10 +179,32 @@ export function RollToggle({
   );
 }
 
+/** ícone representativo da janela p/ a abinha (pedido do Chris): com o
+ *  nome desabilitado, no lugar do nome escrito fica o ícone; o nome
+ *  continua aparecendo no hover. Reconhece pelo título do painel. */
+function tabIconFor(title: string) {
+  const t = title.toUpperCase();
+  const size = 15;
+  if (t.includes("RADAR")) return <Radar size={size} aria-hidden />;
+  if (t.includes("MAPA")) return <MapIcon size={size} aria-hidden />;
+  if (t.includes("OPÇ") || t.includes("CONFIG")) return <Settings size={size} aria-hidden />;
+  if (t.includes("RÁDIO") || t.includes("RADIO") || t.includes("CHAT")) return <RadioTower size={size} aria-hidden />;
+  if (t.includes("RELÓGIO") || t.includes("RELOGIO") || t.includes("CLIMA")) return <Clock size={size} aria-hidden />;
+  if (t.includes("LUZ")) return <Lightbulb size={size} aria-hidden />;
+  if (t.includes("PONTUA") || t.includes("SCORE")) return <Trophy size={size} aria-hidden />;
+  if (t.includes("ATC")) return <Headphones size={size} aria-hidden />;
+  if (t.includes("ADS-B") || t.includes("TRÁFEGO") || t.includes("TRAFEGO")) return <SatelliteDish size={size} aria-hidden />;
+  if (t.includes("ACOMPANHANDO") || t.includes("VOO")) return <Plane size={size} aria-hidden />;
+  if (t.includes("STATUS") || t.includes("INSTRUMENT")) return <Gauge size={size} aria-hidden />;
+  return <AppWindow size={size} aria-hidden />;
+}
+
 interface Props {
   /** nome curto do painel (tooltip da linguetinha; escrito na aba só
    *  se a opção estiver ligada E a gaveta fechada) */
   title: string;
+  /** ícone da abinha quando o nome está desabilitado (padrão: pelo título) */
+  tabIcon?: ReactNode;
   width: number;
   drawer: DrawerHandle;
   zIndex?: number;
@@ -190,7 +216,7 @@ interface Props {
 }
 
 export default function DrawerPanel({
-  title, width, drawer, zIndex = 30, className = "", onOpenDrawer, children,
+  title, tabIcon, width, drawer, zIndex = 30, className = "", onOpenDrawer, children,
 }: Props) {
   const { state, setState } = drawer;
   const box = useRef<HTMLDivElement>(null);
@@ -328,12 +354,17 @@ export default function DrawerPanel({
             }`}
           >
             {state.dock === "left" ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
-            {showTabName && (
+            {showTabName ? (
               <span
                 className="font-display text-[9px] font-bold tracking-[0.18em]"
                 style={{ writingMode: "vertical-rl" }}
               >
                 {title}
+              </span>
+            ) : (
+              /* nome desabilitado: no lugar do nome escrito, o ícone */
+              <span className="flex items-center justify-center text-emerald-300/90">
+                {tabIcon ?? tabIconFor(title)}
               </span>
             )}
             <GripVertical size={12} className="opacity-60" aria-hidden />

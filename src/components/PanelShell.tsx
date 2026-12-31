@@ -92,6 +92,7 @@ export default function PanelShell({
   return (
     <DrawerPanel
       title={title}
+      tabIcon={icon}
       width={width}
       drawer={drawer}
       zIndex={zIndex}
