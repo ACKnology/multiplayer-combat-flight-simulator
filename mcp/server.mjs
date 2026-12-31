@@ -1,13 +1,33 @@
 #!/usr/bin/env node
 // MCP do simulador de voo — sem dependências (Node >= 18).
-// Transporte MCP: stdio (JSON-RPC). Ponte com o navegador: HTTP local
-// 127.0.0.1:8790 com token (SIM_MCP_TOKEN). Ver mcp/README.md.
+// Transporte MCP: stdio (JSON-RPC). Ponte com o navegador: HTTP com
+// token (SIM_MCP_TOKEN), bind em 127.0.0.1 por padrão ou no endereço
+// da tailnet (SIM_MCP_HOST=100.x.y.z) p/ a Joy alcançar via Tailscale
+// sem expor na internet. Ver mcp/README.md.
 import http from "node:http";
 import readline from "node:readline";
 import crypto from "node:crypto";
 
-const TOKEN = process.env.SIM_MCP_TOKEN || crypto.randomBytes(12).toString("hex");
+const HOST = process.env.SIM_MCP_HOST || "127.0.0.1";
 const PORT = Number(process.env.SIM_MCP_PORT || 8790);
+// Segurança (Tailscale): bind só em loopback ou endereço da tailnet
+// (100.64.0.0/10 ou fd7a:115c:a1e0::/48). 0.0.0.0/internet pública é
+// recusado — quem tem o token tem controle total, inclusive armas.
+const isLoopback = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
+const isTailnet = (() => {
+  const m = HOST.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) return Number(m[1]) === 100 && Number(m[2]) >= 64 && Number(m[2]) <= 127;
+  return HOST.toLowerCase().startsWith("fd7a:115c:a1e0:");
+})();
+if (!isLoopback && !isTailnet) {
+  console.error(`[sim-mcp] SIM_MCP_HOST=${HOST} recusado: use 127.0.0.1 (local) ou o IP da tailnet (100.x.y.z). Nada de internet pública.`);
+  process.exit(1);
+}
+if (!isLoopback && (!process.env.SIM_MCP_TOKEN || process.env.SIM_MCP_TOKEN.length < 16)) {
+  console.error("[sim-mcp] fora do loopback o token é obrigatório: defina SIM_MCP_TOKEN com 16+ caracteres.");
+  process.exit(1);
+}
+const TOKEN = process.env.SIM_MCP_TOKEN || crypto.randomBytes(12).toString("hex");
 let lastState = null, lastSeen = 0;
 const queue = [], waiters = new Map();
 
@@ -16,7 +36,11 @@ const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Headers", "content-type,x-sim-token");
   res.setHeader("Access-Control-Allow-Private-Network", "true");
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
-  if (req.headers["x-sim-token"] !== TOKEN) { res.writeHead(401); return res.end("{}"); }
+  const given = Buffer.from(String(req.headers["x-sim-token"] ?? ""));
+  const want = Buffer.from(TOKEN);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+    res.writeHead(401); return res.end("{}");
+  }
   let body = "";
   req.on("data", (c) => { body += c; if (body.length > 8e6) req.destroy(); });
   req.on("end", () => {

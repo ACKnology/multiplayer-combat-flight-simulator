@@ -44,3 +44,54 @@ como um **controlador de tráfego aéreo** externo.
 - Ponte só em `127.0.0.1:8790` (nada exposto na rede) e só com o token;
   sem `?mcp=TOKEN` o navegador nem tenta conectar.
 - Quem tem o token tem controle total, inclusive armas: trate como senha.
+
+## Joy alcançando o MCP via Tailscale (rede do Chris)
+
+Cenário: o servidor MCP roda na máquina da Joy (VM), o simulador roda
+no navegador do Chris. A ponte HTTP precisa ser alcançável pelo
+navegador dele **só dentro da tailnet** — nunca na internet pública
+(nada de `tailscale funnel`, nada de bind `0.0.0.0`; o servidor
+recusa os dois). Token obrigatório fora do loopback.
+
+### Opção A (recomendada): `tailscale serve` com HTTPS
+
+HTTPS evita o bloqueio de conteúdo misto do navegador (página
+`https://` chamando `http://100.x` costuma ser barrada).
+
+1. Na máquina da Joy, entrar na tailnet do Chris:
+   `tailscale up` (autorizar no painel; ideal: ACL liberando só a
+   porta 8443 dessa máquina para os aparelhos do Chris).
+2. Subir o MCP local com token forte (16+ caracteres):
+   `SIM_MCP_TOKEN=<redacted>
+3. Publicar **só na tailnet** via serve:
+   `tailscale serve --bg --https=8443 http://127.0.0.1:8790`
+   Isso expõe `https://<maquina>.<tailnet>.ts.net:8443` apenas para
+   quem está na tailnet, com certificado válido.
+4. Chris abre o simulador uma vez apontando p/ a ponte:
+   `https://sbvs-teste.vercel.app/?mcp=TOKEN&mcpUrl=https://<maquina>.<tailnet>.ts.net:8443`
+   Token e URL ficam salvos no navegador dele.
+5. Conferir: `tailscale serve status` na máquina da Joy;
+   para desligar: `tailscale serve --https=8443 off`.
+
+### Opção B: bind direto no endereço da tailnet
+
+1. Descobrir o IP tailnet da máquina da Joy: `tailscale ip -4`
+   (algo como `100.x.y.z`).
+2. Subir com bind nesse endereço e token obrigatório:
+   `SIM_MCP_HOST=100.x.y.z SIM_MCP_TOKEN=<redacted>
+   O servidor recusa qualquer host que não seja loopback ou faixa
+   da tailnet (`100.64.0.0/10`), e recusa subir sem token forte.
+3. Chris abre:
+   `https://sbvs-teste.vercel.app/?mcp=TOKEN&mcpUrl=http://100.x.y.z:8790`
+   Atenção: alguns navegadores bloqueiam `http://` a partir de
+   página `https://` fora do loopback; se não conectar, use a
+   Opção A.
+
+### Segurança
+
+- Token = controle total (inclusive armas): tratar como senha,
+  trocar se vazar, nunca commitar.
+- A ponte só aceita `https://` ou `http://` em loopback/tailnet no
+  `mcpUrl`; URL pública é ignorada pelo simulador.
+- ACL do Tailscale: liberar só `tcp:8443` (ou `tcp:8790` na
+  Opção B) da máquina da Joy para os aparelhos do Chris.
