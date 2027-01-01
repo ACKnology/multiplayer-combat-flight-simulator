@@ -958,5 +958,43 @@ export function makeLabel(text: string, color = "#7dd3fc", sub = ""): THREE.Spri
   sprite.scale.set(16, 4, 1); // inicial; o motor compensa p/ ~36 px constantes
   sprite.center.set(0.5, -0.9);
   sprite.renderOrder = 999;
+  sprite.name = AIRCRAFT_LABEL_NAME;
+  sprite.userData.isAircraftLabel = true;
   return sprite;
+}
+
+/** Nome/marca de TODA etiqueta de aeronave (NPC, ADS-B, multiplayer,
+ *  jogador). É o que permite garantir UMA por aeronave: quem reutiliza
+ *  um modelo (pool do ADS-B, troca p/ GLB, respawn) limpa as etiquetas
+ *  antigas pela marca antes de pendurar a nova — sem isso a etiqueta
+ *  viajava dentro do grupo devolvido ao pool e acumulava uma a cada
+ *  reutilização (relato do Chris, 01/01/2027). */
+export const AIRCRAFT_LABEL_NAME = "__aircraft_label";
+
+export function isAircraftLabel(o: THREE.Object3D): boolean {
+  return o.userData?.isAircraftLabel === true || o.name === AIRCRAFT_LABEL_NAME;
+}
+
+/** Remove e descarta TODAS as etiquetas penduradas na subárvore. */
+export function stripAircraftLabels(root: THREE.Object3D): number {
+  const found: THREE.Object3D[] = [];
+  root.traverse((o) => { if (o !== root && isAircraftLabel(o)) found.push(o); });
+  for (const o of found) {
+    o.removeFromParent();
+    const sp = o as THREE.Sprite;
+    const mat = sp.material as THREE.SpriteMaterial | undefined;
+    mat?.map?.dispose();
+    mat?.dispose();
+  }
+  return found.length;
+}
+
+/** Pendura a etiqueta garantindo que é a ÚNICA do grupo. */
+export function attachSingleLabel(group: THREE.Object3D, label: THREE.Sprite): THREE.Sprite {
+  label.removeFromParent(); // a que fica nunca é descartada pela limpeza
+  stripAircraftLabels(group);
+  label.name = AIRCRAFT_LABEL_NAME;
+  label.userData.isAircraftLabel = true;
+  group.add(label);
+  return label;
 }

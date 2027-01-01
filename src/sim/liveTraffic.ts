@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec } from "./aircraft";
-import { buildAircraft, makeLabel, type AircraftModel } from "./models";
+import { attachSingleLabel, buildAircraft, makeLabel, stripAircraftLabels, type AircraftModel } from "./models";
 import type { GeoFrame } from "./geo";
 import { groundHeight } from "./terrain";
 import type { Layout } from "./world";
@@ -258,6 +258,30 @@ interface Entry {
 const MAX_MODELS = 36;
 const RENDER_DIST = 48000;
 const LABEL_DIST = 30000;
+/**
+ * Cobertura ADS-B (Chris, 01/01/2027): ao redor da AERONAVE e da BASE,
+ * raio >= 500 km. A fonte (adsb.fi/adsb.lol) limita cada consulta a
+ * 250 NM (~463 km), então o cliente ROTACIONA centros na mesma cadência
+ * de poll (4 s — caixa maior, não mais chamadas): aeronave (maioria dos
+ * polls), base, e um centro deslocado de 120 km em direção rotativa
+ * (N/L/S/O), que estende a cobertura p/ ~583 km naquele lado; ao longo
+ * da rotação todos os lados passam de 500 km. LOD: modelo/etiqueta/GLB
+ * só perto (<=90 km do jogador, teto MAX_MODELS); o resto é contato
+ * distante só-dado, extrapolado sob demanda p/ radar/mapa, sem custo
+ * por frame.
+ */
+const ADSB_DIST_NM = 250;
+const MODEL_RADIUS_M = 90000;
+const DEMOTE_RADIUS_M = 130000;
+const FAR_MAX = 1500;
+const FAR_PRUNE_MS = 240000;
+const RING_OFFSET_KM = 120;
+
+interface FarContact {
+  data: AdsbAircraft;
+  /** instante do fix (performance.now, já descontado o seenSec) */
+  fixAt: number;
+}
 const FT = 3.28084;
 const clamp = THREE.MathUtils.clamp;
 
@@ -366,6 +390,13 @@ export class LiveTraffic {
   private startedAt = performance.now();
   private downAnnounced = false;
   private total = 0;
+  /** centro da base (aeroporto de partida): segundo centro da busca */
+  private baseLat: number;
+  private baseLon: number;
+  private pollSeq = 0;
+  private ringDir = 0;
+  /** contatos distantes só-dado (LOD longe): sem modelo/etiqueta */
+  private far = new Map<string, FarContact>();
   private fetching = false;
   private announced = false;
   private playerPos = new THREE.Vector3();
@@ -417,6 +448,8 @@ export class LiveTraffic {
       (a) => Math.abs(a.lat - lat) < 0.01 && Math.abs(a.lon - lon) < 0.01,
     );
     this.activeIcao = active?.icao ?? "";
+    this.baseLat = lat;
+    this.baseLon = lon;
     this.buildGroundCtxs(lat, lon);
     // Catálogo inteiro: cada GLB ativo vira candidato; o casamento por
     // tipo ICAO/descrição/operador (glbMatch) escolhe exato > família >
@@ -544,9 +577,10 @@ export class LiveTraffic {
         iv.model.group.position.copy(old.group.position);
         iv.model.group.quaternion.copy(old.group.quaternion);
         iv.model.group.visible = this.enabled && !e.ghostLost;
-        old.group.remove(e.label);
+        e.label.removeFromParent();
+        stripAircraftLabels(old.group);
         e.label.position.y = spec.span * scale * 0.28 + 5;
-        iv.model.group.add(e.label);
+        attachSingleLabel(iv.model.group, e.label);
         this.scene.add(iv.model.group);
         this.scene.remove(old.group);
         const arr = this.pool.get(e.poolKey) ?? [];
@@ -560,9 +594,9 @@ export class LiveTraffic {
           const cs = e.data.flight || e.data.reg || e.hex.toUpperCase();
           const nl = makeLabel(cs, "#fcd34d", `≈ ${e.data.type || e.data.category || "ADS-B"}${e.data.reg ? " · " + e.data.reg : ""}`);
           nl.position.y = e.label.position.y;
-          iv.model.group.remove(e.label);
+          nl.visible = e.label.visible;
           e.label = nl;
-          iv.model.group.add(nl);
+          attachSingleLabel(iv.model.group, nl); // descarta a anterior
         }
         e.model = {
           group: iv.model.group, gear: iv.model.gear, prop: null,
@@ -636,8 +670,28 @@ export class LiveTraffic {
     if (this.fetching || this.disposed || !this.enabled) return;
     this.fetching = true;
     try {
+      // rotação de centros na mesma cadência (ver ADSB_DIST_NM): ciclo
+      // de 8 polls = aeronave ×6, base ×1, anel deslocado ×1. Se a base
+      // está perto da aeronave, o poll da base vira aeronave (sem
+      // gastar chamada repetindo a mesma caixa).
+      const seq = this.pollSeq++ % 8;
+      let qLat = this.lat, qLon = this.lon;
+      const baseFarKm = Math.hypot(
+        (this.baseLat - this.lat) * 111.32,
+        (this.baseLon - this.lon) * 111.32 * Math.cos((this.lat * Math.PI) / 180),
+      );
+      if (seq === 3 && baseFarKm > 60) {
+        qLat = this.baseLat; qLon = this.baseLon;
+      } else if (seq === 7) {
+        const dirs: [number, number][] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+        const [dLa, dLo] = dirs[this.ringDir++ % 4];
+        qLat = Math.max(-85, Math.min(85, this.lat + (dLa * RING_OFFSET_KM) / 111.32));
+        qLon = this.lon + (dLo * RING_OFFSET_KM) /
+          (111.32 * Math.max(0.2, Math.cos((this.lat * Math.PI) / 180)));
+        qLon = ((qLon + 540) % 360) - 180;
+      }
       const r = await fetch(
-        `/api/adsb?lat=${this.lat.toFixed(4)}&lon=${this.lon.toFixed(4)}&dist=30`,
+        `/api/adsb?lat=${qLat.toFixed(4)}&lon=${qLon.toFixed(4)}&dist=${ADSB_DIST_NM}`,
         { signal: AbortSignal.timeout(15000) },
       );
       if (!r.ok) throw new Error(`adsb ${r.status}`);
@@ -680,7 +734,7 @@ export class LiveTraffic {
       }
       if (!this.announced) {
         this.announced = true;
-        this.onEvent(`📡 ADS-B conectado (${this.source}): ${this.total} aeronaves reais num raio de 55 km. Posições ao vivo como no FlightRadar24 — U liga/desliga.`);
+        this.onEvent(`📡 ADS-B conectado (${this.source}): ${this.total} aeronaves reais num raio de 500 km ao redor da aeronave e da base. Posições ao vivo como no FlightRadar24 — U liga/desliga.`);
       }
     } catch {
       if (!this.disposed) this.onFeedDown(0);
@@ -691,7 +745,12 @@ export class LiveTraffic {
 
   private acquire(key: string, spec: AircraftSpec, scale: number, reg = ""): LiveModel {
     const pooled = this.pool.get(key)?.pop();
-    if (pooled) return pooled;
+    if (pooled) {
+      // modelo reciclado NUNCA traz etiqueta da aeronave anterior
+      // (era a causa do acúmulo: a etiqueta viajava dentro do grupo)
+      stripAircraftLabels(pooled.group);
+      return pooled;
+    }
     if (key === "heli") return buildHeli();
     const m: AircraftModel = buildAircraft(spec, reg);
     if (scale !== 1) m.group.scale.multiplyScalar(scale);
@@ -706,6 +765,7 @@ export class LiveTraffic {
 
   /** devolve um modelo ao pool (ou descarta o GLB), sem furos presos */
   private releaseModel(model: LiveModel, poolKey: string, holes?: HolePool) {
+    stripAircraftLabels(model.group); // pool recebe modelo sem etiqueta
     this.scene.remove(model.group);
     if (holes) {
       clearHoles(holes);
@@ -726,7 +786,7 @@ export class LiveTraffic {
     // pool (senão o próximo tráfego nasce translúcido)
     if (e.rupture) {
       for (const { mesh, mat } of e.rupture.ghostMats) mesh.material = mat;
-      this.scene.remove(e.rupture.label);
+      stripAircraftLabels(e.rupture.model.group);
       if (!e.rupture.modelReleased) {
         e.rupture.modelReleased = true;
         // destroço ainda caindo: cancela sem explosão e devolve o modelo
@@ -735,8 +795,10 @@ export class LiveTraffic {
       }
       e.rupture = null;
     }
+    // a etiqueta é filha do grupo (não da cena): remover da cena era
+    // no-op e ela voltava ao pool junto, acumulando na reutilização
+    stripAircraftLabels(e.model.group);
     this.scene.remove(e.model.group);
-    this.scene.remove(e.label);
     this.registry.remove(e.dmg);
     if (e.model.imported) {
       e.model.imported.dispose();
@@ -915,7 +977,7 @@ export class LiveTraffic {
     const model = this.acquire(e.poolKey, baseSpec, e.specScale, cs);
     const label = makeLabel(`${cs} ⚠`, "#f87171", "SIMULADO AVARIADO");
     label.position.y = model.span * 0.28 + 5;
-    model.group.add(label);
+    attachSingleLabel(model.group, label);
     const pos = e.pos.clone();
     const quat = e.model.group.quaternion.clone();
     model.group.position.copy(pos);
@@ -940,10 +1002,9 @@ export class LiveTraffic {
       mesh.material = Array.isArray(mesh.material) ? mesh.material.map(clone) : clone(mesh.material);
       mesh.castShadow = false;
     });
-    e.model.group.remove(e.label);
-    e.label = makeLabel(cs, "#7dd3fc", "FANTASMA — voo real");
-    e.label.position.y = e.model.span * 0.28 + 5;
-    e.model.group.add(e.label);
+    const ghostLabel = makeLabel(cs, "#7dd3fc", "FANTASMA — voo real");
+    ghostLabel.position.y = e.model.span * 0.28 + 5;
+    e.label = attachSingleLabel(e.model.group, ghostLabel);
 
     const partDmg = createPartDamage();
     // combustível real desconhecido: 62% é a hipótese declarada da cópia
@@ -1134,8 +1195,8 @@ export class LiveTraffic {
       onDone: () => {
         if (r.modelReleased) return;
         r.modelReleased = true;
-        this.scene.remove(label);
-        this.releaseModel(model, e.poolKey, holes);
+        void label;
+        this.releaseModel(model, e.poolKey, holes); // limpa a etiqueta
         if (this.entries.get(e.hex) === e && e.ghostLost) this.release(e);
       },
     });
@@ -1144,7 +1205,14 @@ export class LiveTraffic {
   private ingest(list: AdsbAircraft[]) {
     const now = performance.now();
     const seen = new Set<string>();
-    for (const a of list) {
+    // LOD: mais perto do jogador primeiro — os modelos (teto) vão p/
+    // quem está perto; o resto vira contato distante só-dado.
+    const pLatLon = this.frame.toLatLon(this.playerPos.x, this.playerPos.z);
+    const kx = Math.cos((pLatLon[0] * Math.PI) / 180);
+    const sorted = [...list].sort((a, b) =>
+      ((a.lat - pLatLon[0]) ** 2 + ((a.lon - pLatLon[1]) * kx) ** 2) -
+      ((b.lat - pLatLon[0]) ** 2 + ((b.lon - pLatLon[1]) * kx) ** 2));
+    for (const a of sorted) {
       if (!a.hex || this.downed.has(a.hex)) continue;
       seen.add(a.hex);
       const w = this.frame.toWorld(a.lat, a.lon);
@@ -1154,6 +1222,17 @@ export class LiveTraffic {
       const vel = new THREE.Vector3(Math.sin(trackRad) * gsMs, 0, -Math.cos(trackRad) * gsMs);
       let e = this.entries.get(a.hex);
       if (!e) {
+        // longe do jogador (e não marcado): contato distante só-dado,
+        // sem modelo/etiqueta/GLB — extrapolado sob demanda.
+        const distPlayerM = Math.hypot(w.x - this.playerPos.x, w.z - this.playerPos.z);
+        if (distPlayerM > MODEL_RADIUS_M && !this.pinnedHexes.has(a.hex)) {
+          this.far.set(a.hex, {
+            data: a,
+            fixAt: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000,
+          });
+          continue;
+        }
+        this.far.delete(a.hex);
         if (this.entries.size >= MAX_MODELS) {
           // substitui o mais distante, se o novo estiver mais perto
           let far: Entry | null = null;
@@ -1172,7 +1251,7 @@ export class LiveTraffic {
         const cs = a.flight || a.reg || a.hex.toUpperCase();
         const label = makeLabel(cs, emergencyOf(a) ? "#f87171" : "#fcd34d", `${a.type || a.category || "ADS-B"}${a.reg ? " · " + a.reg : ""}`);
         label.position.y = model.span * 0.28 + 5;
-        model.group.add(label);
+        attachSingleLabel(model.group, label);
         this.scene.add(model.group);
         const pos = new THREE.Vector3(w.x, altY + (a.onGround ? model.gearH : 0), w.z);
         model.group.position.copy(pos);
@@ -1264,6 +1343,7 @@ export class LiveTraffic {
               }
             },
             onDone: () => {
+              stripAircraftLabels(ent.model.group);
               this.scene.remove(ent.model.group);
               if (ent.model.imported) {
                 ent.model.imported.dispose();
@@ -1360,6 +1440,23 @@ export class LiveTraffic {
         e.trackT = trackRad;
         this.maybeUpgradeGlb(e);
       }
+    }
+    // rebaixa p/ contato distante quem ficou longe demais (modelo
+    // liberado; acompanhado/marcado/rompida nunca rebaixa)
+    for (const e of [...this.entries.values()]) {
+      if (e.rupture || this.isKept(e, now) || e.phase !== "live") continue;
+      if (Math.hypot(e.pos.x - this.playerPos.x, e.pos.z - this.playerPos.z) > DEMOTE_RADIUS_M) {
+        this.far.set(e.hex, { data: e.data, fixAt: e.lastFix });
+        this.release(e);
+      }
+    }
+    // poda dos distantes: velhos demais ou acima do teto (mais velhos)
+    for (const [hex, f] of this.far) {
+      if (this.entries.has(hex) || now - f.fixAt > FAR_PRUNE_MS) this.far.delete(hex);
+    }
+    if (this.far.size > FAR_MAX) {
+      const byAge = [...this.far.entries()].sort((a, b) => a[1].fixAt - b[1].fixAt);
+      for (let i = 0; i < byAge.length - FAR_MAX; i++) this.far.delete(byAge[i][0]);
     }
     // remove quem sumiu do feed (pousou fora do raio, transponder
     // desligado…). Durante queda do feed inteiro o limite no ar é bem
@@ -1956,7 +2053,7 @@ export class LiveTraffic {
           ? this.nearestCtx(e.pos.x, e.pos.z, 700) : null;
         if (nearTouch && e.pos.y <= nearTouch.ctx.level + e.model.gearH + 4) {
           this.beginGround(e, now, nearTouch.ctx, nearTouch.rwy);
-        } else if (fixAge > 6000) {
+        } else if (fixAge > 12000) {
           // feed sumiu/velho (idade real via seen_pos, não o poll)
           const near = this.nearestCtx(e.pos.x, e.pos.z, 12000);
           const aglCtx = near ? e.pos.y - near.ctx.level : agl;
@@ -1992,9 +2089,9 @@ export class LiveTraffic {
         }
         // live no solo com fix velho: velocidade-alvo morre — nada de
         // dead-reckoning reto para fora do aeroporto
-        if (e.phase === "live" && e.data.onGround && fixAge > 4000) {
+        if (e.phase === "live" && e.data.onGround && fixAge > 9000) {
           e.velT.multiplyScalar(Math.max(0, 1 - dt * 0.8));
-          if (fixAge > 10000) e.velT.set(0, 0, 0);
+          if (fixAge > 16000) e.velT.set(0, 0, 0);
         }
       }
       if (e.phase === "synthetic") {
@@ -2298,6 +2395,34 @@ export class LiveTraffic {
       });
   }
 
+  /**
+   * Contatos distantes (LOD longe, até ~583 km): posição extrapolada
+   * sob demanda a partir do último fix — custo só quando radar/mapa
+   * pede, nenhum modelo/etiqueta. Quem tem modelo vai em contacts().
+   */
+  farContacts(): { hex: string; cs: string; type: string; lat: number; lon: number; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; ageSec: number }[] {
+    if (!this.enabled) return [];
+    const now = performance.now();
+    const out: ReturnType<LiveTraffic["farContacts"]> = [];
+    for (const f of this.far.values()) {
+      const a = f.data;
+      const ageSec = Math.max(0, (now - f.fixAt) / 1000);
+      const gsMs = a.onGround ? 0 : a.gsKt / 1.94384;
+      const tr = (a.trackDeg * Math.PI) / 180;
+      const dLat = (Math.cos(tr) * gsMs * ageSec) / 111320;
+      const dLon = (Math.sin(tr) * gsMs * ageSec) /
+        (111320 * Math.max(0.2, Math.cos((a.lat * Math.PI) / 180)));
+      out.push({
+        hex: a.hex, cs: a.flight || a.reg || a.hex.toUpperCase(),
+        type: a.type || "ADSB", lat: a.lat + dLat,
+        lon: ((a.lon + dLon + 540) % 360) - 180,
+        altFt: a.altFt, gsKt: a.gsKt, trackDeg: a.trackDeg,
+        onGround: a.onGround, ageSec,
+      });
+    }
+    return out;
+  }
+
   private toInfo(e: Entry, mode: FollowMode = this.followMode): LiveFlightInfo {
     const r = e.rupture && e.rupture.phase !== "dead" ? e.rupture : null;
     const showSim = Boolean(r) && (mode === "simulated" || e.ghostLost);
@@ -2425,7 +2550,7 @@ export class LiveTraffic {
       retryInSec: this.status === "live" ? 0
         : Math.max(0, Math.ceil((this.nextPollAt - performance.now()) / 1000)),
       count: this.entries.size,
-      total: this.total,
+      total: Math.max(this.total, this.entries.size + this.far.size),
       flights,
     };
   }
@@ -2435,5 +2560,6 @@ export class LiveTraffic {
     window.clearTimeout(this.timer);
     for (const e of [...this.entries.values()]) this.release(e);
     this.pool.clear();
+    this.far.clear();
   }
 }

@@ -5,7 +5,7 @@ import {
   npcPilotCommand, npcLod, npcLineupAligned, separationAdjustment, NPC_GROUND_PHASES,
   type NpcPhase, type NpcTrafficInfo,
 } from "./npcPilot";
-import { buildAircraft, makeLabel, type AircraftModel } from "./models";
+import { attachSingleLabel, buildAircraft, makeLabel, stripAircraftLabels, type AircraftModel } from "./models";
 import { loadCatalog, refFromEntry, trafficGlbOnly, visualSourceFor, type ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { buildImportedVisual, type ImportedVisual } from "@/lib/aircraft/importedVisual";
 import { matchGlb, type GlbCandidate } from "@/lib/aircraft/glbMatch";
@@ -153,7 +153,7 @@ export class TrafficSystem {
       const spec = byId(id);
       const model = buildAircraft(spec);
       const label = makeLabel(callsign, "#86efac", spec.short);
-      model.group.add(label);
+      attachSingleLabel(model.group, label);
       scene.add(model.group);
       const wps = this.circuit(spec);
       const start = starts[idx % starts.length];
@@ -236,11 +236,18 @@ export class TrafficSystem {
         iv.model.group.position.copy(old.group.position);
         iv.model.group.quaternion.copy(old.group.quaternion);
         iv.model.group.visible = old.group.visible;
-        old.group.remove(plane.label);
+        // UMA etiqueta por aeronave: a antiga sai do procedural (e é
+        // descartada se nasce outra) antes de pendurar no GLB
+        const prevLabel = plane.label;
+        prevLabel.removeFromParent();
+        stripAircraftLabels(old.group);
         if (m.approximation) {
           plane.label = makeLabel(plane.callsign, "#86efac", `≈ ${plane.spec.short}`);
+          plane.label.visible = prevLabel.visible;
+          const pm = prevLabel.material as THREE.SpriteMaterial;
+          pm.map?.dispose(); pm.dispose();
         }
-        iv.model.group.add(plane.label);
+        attachSingleLabel(iv.model.group, plane.label);
         this.scene.add(iv.model.group);
         this.scene.remove(old.group);
         plane.model = iv.model;

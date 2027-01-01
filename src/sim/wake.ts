@@ -429,7 +429,10 @@ export function contrailAlpha(o: {
   strength01: number;
 }): number {
   const k = clamp(o.ageS / Math.max(1, o.lifeS), 0, 1);
-  const born = clamp(o.ageS / 4, 0, 1); // pluma leva segundos p/ virar risco
+  // nasce como vapor contínuo junto à aeronave (a cabeça viva do
+  // WakeSystem cobre o trecho até ela); ~1,2 s p/ o risco fechar,
+  // sem o degrau de segmentos que o nascimento lento criava
+  const born = clamp(o.ageS / 1.2, 0, 1);
   const dilute = Math.pow(Math.max(1, o.width0M) / Math.max(1, o.widthM), 0.55);
   return clamp(o.strength01, 0, 1) * 0.62 * born * dilute * Math.pow(1 - k, 1.35);
 }

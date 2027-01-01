@@ -5,7 +5,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
-import { applyLightBrightness, beaconOnAt, buildAircraft, gearGatedLightOn, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, type AircraftLightKind, type AircraftModel } from "./models";
+import { applyLightBrightness, attachSingleLabel, beaconOnAt, buildAircraft, gearGatedLightOn, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, stripAircraftLabels, type AircraftLightKind, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { DEFAULT_OCEAN_MODE, sanitizeOceanMode, type OceanMode } from "./ocean";
 import { setPolygonOffsetSign } from "../lib/depthMode";
@@ -381,6 +381,8 @@ export class FlightEngine {
   score = 0;
   kills = 0;
   labelsOn = true;
+  /** etiqueta da PRÓPRIA aeronave (vistas externas; cockpit não polui) */
+  private playerLabel: THREE.Sprite | null = null;
   wx: Weather = { ...DEFAULT_WX };
   simMs = Date.now();
   timeScale = 1;
@@ -795,6 +797,11 @@ export class FlightEngine {
     this.precip = new Precip(this.scene);
     this.model = buildAircraft(this.spec, opts.callsign);
     this.scene.add(this.model.group);
+    // etiqueta do jogador: mesma das outras aeronaves, UMA só, visível
+    // de fora (chase/orbit/torre/flyby); no cockpit some (updateLabelScales)
+    this.playerLabel = makeLabel(opts.callsign, "#e0f2fe", this.spec.short);
+    this.playerLabel.position.y = this.spec.span * 0.28 + 5;
+    attachSingleLabel(this.model.group, this.playerLabel);
     this.abLight = new THREE.PointLight(0xff9a40, 0, 120, 2);
     this.abLight.position.copy(this.model.exhausts[0] ?? new THREE.Vector3(0, 0, 8)).add(new THREE.Vector3(0, 0, 4));
     this.model.group.add(this.abLight);
@@ -942,6 +949,11 @@ export class FlightEngine {
     nm.group.visible = old.group.visible;
     old.group.remove(this.abLight);
     nm.group.add(this.abLight);
+    if (this.playerLabel) {
+      this.playerLabel.removeFromParent();
+      stripAircraftLabels(old.group);
+      attachSingleLabel(nm.group, this.playerLabel);
+    }
     for (const vc of this.vaporCones) { vc.removeFromParent(); nm.group.add(vc); }
     this.aimLandLights(nm);
     this.aimCockpitLights(nm);
@@ -2251,7 +2263,12 @@ export class FlightEngine {
     engineOn: boolean; afterburnerActive: boolean;
   }) {
     if (!this.contrailOn) return;
-    const spacing = clamp(o.speedMs * 1.7, 140, 460);
+    // nascimento CONTÍNUO perto da câmera (fita de vapor, sem segmentos
+    // visíveis): emissão fina; longe, espaça (o WakeSystem desbasta os
+    // trechos velhos/longe, onde a transição é imperceptível)
+    const distCam = o.pos.distanceTo(this.camera.position);
+    const spacingS = distCam < 6000 ? 0.45 : distCam < 20000 ? 0.9 : 1.7;
+    const spacing = clamp(o.speedMs * spacingS, 40, 460);
     this.wakeSys.emitContrail(o.src, o.pos, spacing, () => {
       if (!o.engineOn || o.speedMs < 95) return null;
       const elev = this.opts.airport.elevM;
@@ -2436,6 +2453,7 @@ export class FlightEngine {
     if (!this.ready) return;
     this.traffic.setLabels(on);
     for (const r of this.remotes.values()) r.label.visible = on && r.alive;
+    if (this.playerLabel) this.playerLabel.visible = on && this.cameraMode !== "cockpit";
   }
 
   // ------------------------------------------------------------ áudio
@@ -3234,7 +3252,7 @@ export class FlightEngine {
         const model = buildAircraft(spec);
         const label = makeLabel(r.callsign, "#7dd3fc", spec.short);
         label.visible = this.labelsOn;
-        model.group.add(label);
+        attachSingleLabel(model.group, label);
         model.group.position.set(r.x, r.y, r.z);
         model.group.quaternion.set(r.qx, r.qy, r.qz, r.qw);
         this.scene.add(model.group);
@@ -3317,6 +3335,7 @@ export class FlightEngine {
     for (const [id, e] of this.remotes) {
       if (seen.has(id)) continue;
       this.fx.cancelWreck(e.model.group);
+      stripAircraftLabels(e.model.group);
       this.scene.remove(e.model.group);
       this.registry.remove(e.dmg);
       this.remotes.delete(id);
@@ -3405,7 +3424,13 @@ export class FlightEngine {
         if (!c.ghostPos) return [main];
         const [gLat, gLon] = this.frame.toLatLon(c.ghostPos.x, c.ghostPos.z);
         return [main, { hex: `${c.hex}-ghost`, cs: `${c.cs} fantasma`, type: c.type, lat: gLat, lon: gLon, altFt: (c.ghostPos.y + elev) * FT, gsKt: 0, trackDeg: c.trackDeg, onGround: false }];
-      }),
+      }).concat(this.live.farContacts().map((c) => ({
+        // LOD distante (até ~583 km, aeronave+base): só dado no mapa,
+        // sem modelo/etiqueta — contato p/ desvio/planejamento
+        hex: c.hex, cs: c.cs, type: c.type, lat: c.lat, lon: c.lon,
+        altFt: c.altFt, gsKt: Math.round(c.gsKt), trackDeg: c.trackDeg,
+        onGround: c.onGround,
+      }))),
       traffic: this.traffic.planes.filter((p) => p.state === "ok").map((p) => {
         const [lat, lon] = this.frame.toLatLon(p.pos.x, p.pos.z);
         return { id: p.id, cs: p.callsign, lat, lon, hdg: hdgOf(p.vel.x, p.vel.z) };
@@ -4817,6 +4842,14 @@ export class FlightEngine {
     for (const p of this.traffic.planes) apply(p.label, p.pos);
     for (const r of this.remotes.values()) apply(r.label, r.model.group.position);
     for (const e of this.live.labelSprites()) apply(e.label, e.pos);
+    if (this.playerLabel) {
+      // de fora (chase/orbit/torre/flyby, ou acompanhando ADS-B) a
+      // aeronave do jogador tem etiqueta como as outras; no cockpit
+      // ela some p/ não poluir a cabine
+      const external = this.cameraMode !== "cockpit" || !!this.followHex;
+      this.playerLabel.visible = this.labelsOn && external && this.model.group.visible;
+      if (this.playerLabel.visible) apply(this.playerLabel, this.pos);
+    }
   }
 
   private collisions(now: number, dt: number) {

@@ -154,10 +154,19 @@ async function fetchFresh(lat: number, lon: number, distNm: number): Promise<Cac
     if (now < src.cooldownUntil || now - src.lastTry < src.minIntervalMs) continue;
     src.lastTry = now;
     try {
-      const aircraft = await src.fetch(lat, lon, distNm);
+      const all = await src.fetch(lat, lon, distNm);
+      // caixa de 250 NM em região densa traz milhares: devolve os 900
+      // mais próximos do centro (payload limitado; o total real vai em
+      // `total`). LOD no cliente decide modelo/etiqueta/dado distante.
+      const kx = Math.cos((lat * Math.PI) / 180);
+      const aircraft = all.length > 900
+        ? [...all].sort((a, b) =>
+            ((a.lat - lat) ** 2 + ((a.lon - lon) * kx) ** 2) -
+            ((b.lat - lat) ** 2 + ((b.lon - lon) * kx) ** 2)).slice(0, 900)
+        : all;
       src.failures = 0;
       src.lastStatus = 200;
-      return { t: Date.now(), aircraft, source: src.name, total: aircraft.length };
+      return { t: Date.now(), aircraft, source: src.name, total: all.length };
     } catch (err) {
       const e = err instanceof UpstreamError ? err : new UpstreamError(0);
       src.failures++;
@@ -196,7 +205,10 @@ function respond(entry: CacheEntry, stale: boolean) {
 export async function GET(req: NextRequest) {
   const lat = Number(req.nextUrl.searchParams.get("lat"));
   const lon = Number(req.nextUrl.searchParams.get("lon"));
-  const distNm = Math.min(60, Math.max(5, Number(req.nextUrl.searchParams.get("dist")) || 30));
+  // teto da fonte: adsb.fi/adsb.lol aceitam dist até 250 NM (~463 km);
+  // o cliente compõe >=500 km ao redor da aeronave E da base rotacionando
+  // centros na MESMA cadência de poll (caixa maior, não mais chamadas)
+  const distNm = Math.min(250, Math.max(5, Number(req.nextUrl.searchParams.get("dist")) || 30));
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
     return NextResponse.json({ error: "coords" }, { status: 400 });
   }

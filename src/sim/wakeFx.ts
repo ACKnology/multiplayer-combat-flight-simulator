@@ -75,6 +75,9 @@ export interface ContrailEmitParams {
 interface EmitState {
   wakeX: number; wakeY: number; wakeZ: number; wakeSeq: number; wakeInit: boolean;
   contrailX: number; contrailY: number; contrailZ: number; contrailSeq: number; contrailInit: boolean;
+  /** cabeça viva do contrail: posição ATUAL da aeronave (atualizada a
+   *  cada chamada) p/ a fita nascer contínua até ela, sem degrau */
+  headX: number; headY: number; headZ: number; headOn: boolean;
 }
 
 /** Fita de quads com alpha por vértice + queda por curvatura (etapa 8). */
@@ -86,7 +89,7 @@ class SegmentRibbon {
   readonly maxQuads: number;
   quads = 0;
 
-  constructor(maxQuads: number, color: [number, number, number], renderOrder: number) {
+  constructor(maxQuads: number, color: [number, number, number], renderOrder: number, vapor = false) {
     this.maxQuads = maxQuads;
     const geo = new THREE.BufferGeometry();
     this.posAttr = new THREE.BufferAttribute(new Float32Array(maxQuads * 4 * 3), 3).setUsage(THREE.DynamicDrawUsage);
@@ -110,29 +113,42 @@ class SegmentRibbon {
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
       uniforms: {
         uColor: { value: new THREE.Vector3(...color) },
+        uVapor: { value: vapor ? 1 : 0 },
         uCurvatureK: curvatureUniforms.uCurvatureK,
         uCurvatureCamXZ: curvatureUniforms.uCurvatureCamXZ,
       },
       vertexShader: `
         attribute float aAlpha; attribute float aEdge;
-        varying float vA; varying float vE;
+        varying float vA; varying float vE; varying vec3 vW;
         uniform float uCurvatureK; uniform vec2 uCurvatureCamXZ;
         #include <logdepthbuf_pars_vertex>
         void main(){
           vA = aAlpha; vE = aEdge;
           vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
+          vW = p;
           vec2 d = p.xz - uCurvatureCamXZ;
           p.y -= uCurvatureK * dot(d, d) / ${(2 * EARTH_RADIUS_M).toFixed(1)};
           gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
           #include <logdepthbuf_vertex>
         }`,
       fragmentShader: `
-        uniform vec3 uColor; varying float vA; varying float vE;
+        uniform vec3 uColor; uniform float uVapor;
+        varying float vA; varying float vE; varying vec3 vW;
         #include <logdepthbuf_pars_fragment>
         void main(){
           #include <logdepthbuf_fragment>
           float edge = 1.0 - abs(vE);
-          gl_FragColor = vec4(uColor, vA * edge * edge);
+          float a = vA * edge * edge;
+          if (uVapor > 0.5) {
+            // vapor gasoso: perfil macio + ondulação contínua no
+            // ESPAÇO DO MUNDO (sem costura entre trechos/segmentos)
+            float soft = pow(edge, 1.35);
+            float billow = 0.84
+              + 0.10 * sin(vW.x * 0.021 + vW.y * 0.013)
+              + 0.06 * sin(vW.z * 0.017 - vW.x * 0.009 + vW.y * 0.021);
+            a = vA * soft * billow;
+          }
+          gl_FragColor = vec4(uColor, a);
         }`,
     });
     this.mesh = new THREE.Mesh(geo, mat);
@@ -204,7 +220,7 @@ export class WakeSystem {
     this.wakeCap = quality === "low" ? 450 : quality === "medium" ? 750 : 1050;
     this.contrailCap = quality === "low" ? 650 : quality === "medium" ? 1050 : 1450;
     this.wakeRibbon = new SegmentRibbon(this.wakeCap * 2, [1.04, 1.05, 1.07], 5);
-    this.contrailRibbon = new SegmentRibbon(this.contrailCap, [0.98, 1.0, 1.05], 4);
+    this.contrailRibbon = new SegmentRibbon(this.contrailCap * 2 + 128, [0.98, 1.0, 1.05], 4, true);
     scene.add(this.wakeRibbon.mesh);
     scene.add(this.contrailRibbon.mesh);
   }
@@ -229,6 +245,7 @@ export class WakeSystem {
       e = {
         wakeX: 0, wakeY: 0, wakeZ: 0, wakeSeq: 0, wakeInit: false,
         contrailX: 0, contrailY: 0, contrailZ: 0, contrailSeq: 0, contrailInit: false,
+        headX: 0, headY: 0, headZ: 0, headOn: false,
       };
       this.emitters.set(src, e);
     }
@@ -283,6 +300,8 @@ export class WakeSystem {
   ) {
     if (!this.contrailEnabled) return;
     const e = this.emitter(src);
+    // cabeça viva acompanha a aeronave a cada quadro (nascimento contínuo)
+    e.headX = pos.x; e.headY = pos.y; e.headZ = pos.z;
     if (!e.contrailInit) {
       e.contrailInit = true; e.contrailX = pos.x; e.contrailY = pos.y; e.contrailZ = pos.z;
       return;
@@ -291,9 +310,10 @@ export class WakeSystem {
     const dist = Math.hypot(dx, dy, dz);
     if (dist < spacingM) return;
     e.contrailX = pos.x; e.contrailY = pos.y; e.contrailZ = pos.z;
-    if (dist > spacingM * 9) return;
+    if (dist > spacingM * 9) { e.headOn = false; return; } // teleporte/respawn
     const p = make();
-    if (!p) return;
+    if (!p) { e.headOn = false; return; } // Schmidt–Appleman barrou: solta a cabeça
+    e.headOn = true;
     this.contrailSegs.push({
       src, seq: e.contrailSeq++,
       x: pos.x, y: pos.y, z: pos.z, age: 0,
@@ -399,6 +419,11 @@ export class WakeSystem {
         const s = segs[i];
         s.age += dt;
         if (s.age > s.lifeS) { segs.splice(i, 1); continue; }
+        // desbaste longe da aeronave: trecho velho (atrás, largo e
+        // diluído) vira segmento espaçado sem transição visível —
+        // é o que paga a emissão fina do nascimento contínuo
+        if (s.age > 110 && s.seq % 16 !== 0) { segs.splice(i, 1); continue; }
+        if (s.age > 45 && s.seq % 4 !== 0) { segs.splice(i, 1); continue; }
         const rv = relaxVel(s.vx, s.vz, windAt(Math.max(0, s.y)), dt, ADVECT_TAU.contrail);
         s.vx = rv.x; s.vz = rv.z;
         s.x += s.vx * dt;
@@ -410,22 +435,53 @@ export class WakeSystem {
       const rib = this.contrailRibbon;
       rib.begin();
       const lastBySrc = new Map<string, ContrailSeg>();
+      const alphaOf = (q: ContrailSeg, fadeDist: number) => contrailAlpha({
+        ageS: q.age, lifeS: q.lifeS, widthM: q.width,
+        width0M: q.width0, strength01: q.strength01,
+      }) * fadeDist;
+      // fita de vapor em duas camadas: halo largo e tênue + miolo
+      const vaporQuad = (
+        ax: number, ay: number, az: number, bx: number, by: number, bz: number,
+        wA: number, wB: number, aA: number, aB: number,
+      ) => {
+        rib.quad(ax, ay, az, bx, by, bz, wA * 1.9, wB * 1.9, aA * 0.34, aB * 0.34,
+          cameraPos.x, cameraPos.y, cameraPos.z);
+        rib.quad(ax, ay, az, bx, by, bz, wA * 0.58, wB * 0.58, aA, aB,
+          cameraPos.x, cameraPos.y, cameraPos.z);
+      };
       for (const s of segs) {
         const prev = lastBySrc.get(s.src);
         lastBySrc.set(s.src, s);
-        if (!prev || s.seq !== prev.seq + 1) continue;
+        if (!prev) continue;
+        // continuidade por distância (não por seq): o desbaste dos
+        // trechos velhos não abre buraco; salto/teleporte, sim
+        const gap = Math.hypot(s.x - prev.x, s.y - prev.y, s.z - prev.z);
+        if (gap > 2600) continue;
         const distCam = Math.hypot(s.x - cameraPos.x, s.y - cameraPos.y, s.z - cameraPos.z);
         if (distCam > 120000) continue;
         const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
-        const alphaOf = (q: ContrailSeg) => contrailAlpha({
-          ageS: q.age, lifeS: q.lifeS, widthM: q.width,
-          width0M: q.width0, strength01: q.strength01,
-        }) * fadeDist;
-        rib.quad(
+        vaporQuad(
           prev.x, prev.y, prev.z, s.x, s.y, s.z,
           prev.width / 2, s.width / 2,
-          alphaOf(prev), alphaOf(s),
-          cameraPos.x, cameraPos.y, cameraPos.z,
+          alphaOf(prev, fadeDist), alphaOf(s, fadeDist),
+        );
+      }
+      // cabeça viva: fita contínua do trecho mais novo ATÉ a aeronave
+      // agora — nasce vapor perceptível junto a ela, sem degrau/jump
+      for (const [src, s] of lastBySrc) {
+        const e = this.emitters.get(src);
+        if (!e?.headOn) continue;
+        const gap = Math.hypot(e.headX - s.x, e.headY - s.y, e.headZ - s.z);
+        if (gap < 2 || gap > 900) continue;
+        const distCam = Math.hypot(e.headX - cameraPos.x, e.headY - cameraPos.y, e.headZ - cameraPos.z);
+        if (distCam > 120000) continue;
+        const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
+        const aSeg = Math.max(alphaOf(s, fadeDist), s.strength01 * 0.3 * fadeDist);
+        const aHead = s.strength01 * 0.16 * fadeDist; // vapor recém-nascido, tênue
+        vaporQuad(
+          s.x, s.y, s.z, e.headX, e.headY, e.headZ,
+          s.width / 2, s.width0 * 0.24,
+          aSeg, aHead,
         );
       }
       rib.end();
