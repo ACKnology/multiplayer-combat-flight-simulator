@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { GeoFrame, ElevationCache, loadImage, tileUrls, MAP_PROVIDERS, type MapProvider } from "./geo";
 import { AIRPORTS, NEARBY_AIRPORT_RADIUS_M } from "./airports";
 import { DYNAMIC_AIRPORT_RADIUS_M } from "./longFlight";
+import type { StreamedAirport } from "@/lib/airportData";
 import { applyCurvature, applyHorizonFade } from "./horizonRender";
 
 export type Quality = "low" | "medium" | "high";
@@ -105,6 +106,11 @@ export class Terrain {
   /** aeroportos que já nascem com deck estático do world.ts (vizinhos da
    *  partida) + o principal: o dinâmico não duplica o pavimento deles */
   private staticDeckIcaos = new Set<string>();
+  /** aeroportos do mundo (OurAirports) transmitidos por proximidade:
+   *  dentro do raio dinâmico ganham platô + pista pousável como os do
+   *  catálogo; fora, só marcador no mapa (engine). Teto de decks p/
+   *  performance em região densa. */
+  private streamed: StreamedAirport[] = [];
 
   constructor(o: { frame: GeoFrame; elevM: number; zones: FlatZone[]; provider: MapProvider; quality: Quality; anisotropy: number }) {
     this.frame = o.frame;
@@ -133,6 +139,12 @@ export class Terrain {
    * partida e vizinhos). Fora do raio, somem. Reconstrói só quando o
    * conjunto muda ou em force (reancoragem do GeoFrame muda a escala).
    */
+  /** lista transmitida pelo servidor (proximidade); força reconstrução */
+  setStreamedAirports(list: StreamedAirport[], px: number, pz: number) {
+    this.streamed = list;
+    this.refreshDynamicAirports(px, pz, true);
+  }
+
   refreshDynamicAirports(px: number, pz: number, force = false) {
     if (!force && Math.hypot(px - this.dynamicCx, pz - this.dynamicCz) < 20000) return;
     this.dynamicCx = px;
@@ -141,7 +153,21 @@ export class Terrain {
       const c = this.frame.toWorld(a.lat, a.lon);
       return Math.hypot(c.x - px, c.z - pz) <= DYNAMIC_AIRPORT_RADIUS_M;
     });
-    const key = near.map((a) => a.icao).join(",");
+    // transmitidos (OurAirports): mesmo raio, sem duplicar o catálogo,
+    // mais próximos primeiro, teto de 40 aeroportos com deck/platô
+    const catalogIcaos = new Set(AIRPORTS.map((a) => a.icao));
+    const nearStreamed = this.streamed
+      .filter((a) => !catalogIcaos.has(a.icao) && !catalogIcaos.has(a.ident))
+      .map((a) => {
+        const c = this.frame.toWorld(a.lat, a.lon);
+        return { a, d: Math.hypot(c.x - px, c.z - pz) };
+      })
+      .filter((x) => x.d <= DYNAMIC_AIRPORT_RADIUS_M)
+      .sort((x, y) => x.d - y.d)
+      .slice(0, 40)
+      .map((x) => x.a);
+    const key = near.map((a) => a.icao).join(",") + "|" +
+      nearStreamed.map((a) => a.ident).join(",");
     if (!force && key === this.dynamicKey) return;
     this.dynamicKey = key;
     const zones: FlatZone[] = [];
@@ -179,6 +205,43 @@ export class Terrain {
         deck.receiveShadow = true;
         deck.renderOrder = 1;
         this.dynamicDecks.add(deck);
+      }
+    }
+    for (const a of nearStreamed) {
+      const level = a.elevFt * 0.3048 - this.elevM;
+      for (const r of a.runways) {
+        const p0 = this.frame.toWorld(r.leLat, r.leLon);
+        const q0 = this.frame.toWorld(r.heLat, r.heLon);
+        const dx = q0.x - p0.x, dz = q0.z - p0.z;
+        const lenC = Math.hypot(dx, dz) || 1;
+        const len = Math.max(lenC, r.lengthM);
+        const wid = Math.max(12, r.widthM);
+        const cx = (p0.x + q0.x) / 2, cz = (p0.z + q0.z) / 2;
+        const ux = dx / lenC, uz = dz / lenC;
+        zones.push({
+          cx, cz, ux, uz,
+          halfLen: len / 2 + 200, halfWid: wid / 2 + 240, level,
+        });
+        const deck = new THREE.Mesh(
+          new THREE.PlaneGeometry(len, wid).rotateX(-Math.PI / 2), deckMat(),
+        );
+        deck.position.set(cx, level + DECK_LEVEL + 0.012, cz);
+        deck.rotation.y = Math.atan2(-uz, ux);
+        deck.receiveShadow = true;
+        deck.renderOrder = 1;
+        this.dynamicDecks.add(deck);
+        // linha central: pista legível de longe sem textura por aeroporto
+        const stripe = new THREE.Mesh(
+          new THREE.PlaneGeometry(len * 0.92, Math.min(1.2, wid * 0.04)).rotateX(-Math.PI / 2),
+          applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({
+            color: 0xd8dde2, roughness: 0.9,
+            polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -8,
+          }))),
+        );
+        stripe.position.set(cx, level + DECK_LEVEL + 0.02, cz);
+        stripe.rotation.y = Math.atan2(-uz, ux);
+        stripe.renderOrder = 1;
+        this.dynamicDecks.add(stripe);
       }
     }
     this.dynamicZones = zones;

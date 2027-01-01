@@ -86,6 +86,7 @@ import {
   NO_HAZARD, type EnvHazard, type EnvDamageState, type EnvStepEvent,
 } from "./envDamage";
 import type { WxCell } from "./wxField";
+import type { StreamedAirport } from "@/lib/airportData";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -264,6 +265,9 @@ export interface MapData {
   selectedHex: string | null;
   followHex: string | null;
   icao: string;
+  /** aeroportos do mundo próximos (OurAirports, streaming): marcador
+   *  longe, pista pousável perto — opcional p/ não quebrar consumidores */
+  airports?: { ident: string; name: string; lat: number; lon: number; distKm: number; longestM: number }[];
 }
 
 export interface RemoteState {
@@ -346,6 +350,12 @@ export class FlightEngine {
   traffic!: TrafficSystem;
   live!: LiveTraffic;
   ready = false;
+  /** aeroportos transmitidos por proximidade (OurAirports) */
+  private streamedAirports: (StreamedAirport & { distKm: number })[] = [];
+  private airportsFetchAt = 0;
+  private airportsFetchLat = 999;
+  private airportsFetchLon = 999;
+  private airportsFetching = false;
 
   pos = new THREE.Vector3();
   vel = new THREE.Vector3();
@@ -3409,6 +3419,35 @@ export class FlightEngine {
     };
   }
 
+  /**
+   * Aeroportos/pistas do mundo por proximidade (OurAirports via
+   * /api/airports): busca raio 350 km ao nascer, ao se afastar >60 km
+   * do último centro ou a cada 5 min. Perto (<=150 km) o terreno dá
+   * platô+pista pousável; longe fica marcador no mapa.
+   */
+  private maybeFetchAirports(lat: number, lon: number) {
+    const now = performance.now();
+    const movedKm = Math.hypot(
+      (lat - this.airportsFetchLat) * 111.32,
+      (lon - this.airportsFetchLon) * 111.32 * Math.cos((lat * Math.PI) / 180),
+    );
+    if (this.airportsFetching) return;
+    if (now - this.airportsFetchAt < 300000 && movedKm < 60) return;
+    this.airportsFetching = true;
+    this.airportsFetchAt = now;
+    this.airportsFetchLat = lat;
+    this.airportsFetchLon = lon;
+    void fetch(`/api/airports?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}&distKm=350`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (!j || !Array.isArray(j.airports)) return;
+        this.streamedAirports = j.airports;
+        this.terrain.setStreamedAirports(j.airports, this.pos.x, this.pos.z);
+      })
+      .catch(() => { /* sem rede: segue só com o catálogo curado */ })
+      .finally(() => { this.airportsFetching = false; });
+  }
+
   getMapData(): MapData | null {
     if (!this.ready) return null;
     const hdgOf = (vx: number, vz: number) => ((Math.atan2(vx, -vz) * 180) / Math.PI + 360) % 360;
@@ -3447,6 +3486,11 @@ export class FlightEngine {
       selectedHex: this.selectedHex,
       followHex: this.followHex,
       icao: this.opts.airport.icao,
+      airports: this.streamedAirports.map((a) => ({
+        ident: a.icao || a.ident, name: a.name, lat: a.lat, lon: a.lon,
+        distKm: a.distKm,
+        longestM: a.runways.reduce((m, r) => Math.max(m, r.lengthM), 0),
+      })),
     };
   }
 
@@ -5592,6 +5636,7 @@ export class FlightEngine {
       // tráfego real também segue o observador (voo longo): sem isto o
       // ADS-B ficava buscando p/ sempre ao redor da partida
       this.live?.setObserver(obsLat, obsLon);
+      this.maybeFetchAirports(obsLat, obsLon);
       this.world.setEnvironment(new Date(this.simMs), this.wx);
       this.hemiBase = this.world.hemi.intensity;
       this.applyWeather0();
