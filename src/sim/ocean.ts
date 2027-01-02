@@ -74,8 +74,10 @@ export function oceanDepthK(shoreDistM: number): number {
  *  praia nem disputar profundidade com ela. */
 export function oceanAlpha(shoreDistM: number, maskWeight: number, farK = 0): number {
   const depthK = oceanDepthK(shoreDistM);
-  let alpha = 0.34 + (0.9 - 0.34) * depthK;
-  alpha += (0.92 - alpha) * clamp01(farK);
+  // mar fundo/aberto OPACO: alfa < 1 deixava os tiles azul-claro de
+  // oceano vazarem como retângulos (Mar do Japão, 02/01/2027)
+  let alpha = 0.34 + (1 - 0.34) * depthK;
+  alpha += (1 - alpha) * clamp01(farK);
   return alpha * oceanSmooth(0.08, 0.55, clamp01(maskWeight));
 }
 

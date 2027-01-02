@@ -78,6 +78,7 @@ export class Terrain {
   private queue: TileEntry[] = [];
   private inflight = 0;
   private placeholder: THREE.DataTexture;
+  private oceanPlaceholder: THREE.DataTexture;
   private anisotropy: number;
   private centerKey = "";
   private lastUpdate = 0;
@@ -128,6 +129,12 @@ export class Terrain {
     this.placeholder = new THREE.DataTexture(new Uint8Array([92, 106, 80, 255]), 1, 1);
     this.placeholder.colorSpace = THREE.SRGBColorSpace;
     this.placeholder.needsUpdate = true;
+    // tile de oceano ainda sem imagem (ou com erro): cor de mar fundo,
+    // nunca o verde-terra — quadradão verde/azul-claro no meio do mar
+    // era o tile faltante desenhado chapado (Chris, Mar do Japão)
+    this.oceanPlaceholder = new THREE.DataTexture(new Uint8Array([29, 74, 99, 255]), 1, 1);
+    this.oceanPlaceholder.colorSpace = THREE.SRGBColorSpace;
+    this.oceanPlaceholder.needsUpdate = true;
     this.group.add(this.dynamicDecks);
     this.refreshDynamicAirports(0, 0, true);
   }
@@ -792,12 +799,32 @@ export class Terrain {
     return { geo, pending: !this.elevReady(x0, z0, size, tz) };
   }
 
+  /** tile predominantemente oceano? (centro + cantos pela máscara/
+   *  elevação; sem dado de elevação ainda, assume terra — o placeholder
+   *  é trocado quando a imagem chega) */
+  private tileMostlyOcean(x0: number, z0: number, size: number): boolean {
+    let ocean = 0, known = 0;
+    for (const [fx, fz] of [[0.5, 0.5], [0.15, 0.15], [0.85, 0.15], [0.15, 0.85], [0.85, 0.85]] as const) {
+      const x = x0 + size * fx, z = z0 + size * fz;
+      const [mx, my] = this.frame.toMerc(x, z);
+      const e = this.elev.sample(mx, my);
+      if (e === null) continue;
+      known++;
+      if (this.oceanWeight(x, z, e) >= 0.5) ocean++;
+    }
+    return known > 0 && ocean / known >= 0.6;
+  }
+
   private makeTile(z: number, x: number, y: number): TileEntry {
     const o = this.frame.tileOrigin(z, x, y);
     const size = this.frame.tileSize(z);
     const { geo, pending } = this.tileGeometry(o.x, o.z, size, this.segFor(z), z);
     // albedo levemente reduzido: as imagens de satélite já trazem iluminação "assada"
-    const mat = applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({ map: this.placeholder, color: 0xb4b4b4, roughness: 1, metalness: 0 }))); // curvatura + degradê p/ o horizonte (sem quadrado dos tiles)
+    const oceanTile = this.tileMostlyOcean(o.x, o.z, size);
+    const mat = applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({
+      map: oceanTile ? this.oceanPlaceholder : this.placeholder,
+      color: oceanTile ? 0xffffff : 0xb4b4b4, roughness: 1, metalness: 0,
+    }))); // curvatura + degradê p/ o horizonte (sem quadrado dos tiles)
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(o.x + size / 2, 0, o.z + size / 2);
     mesh.receiveShadow = z >= 15;
@@ -858,7 +885,16 @@ export class Terrain {
         })
         .catch(() => {
           t.state = "error";
-          t.mat.color.setHex(0x7d8a6a);
+          // sem imagem: mar continua mar, terra continua terra — nunca
+          // um retângulo chapado de outra cor no meio do oceano
+          const o = this.frame.tileOrigin(t.z, t.x, t.y), s = this.frame.tileSize(t.z);
+          if (this.tileMostlyOcean(o.x, o.z, s)) {
+            t.mat.map = this.oceanPlaceholder;
+            t.mat.color.setHex(0xffffff);
+          } else {
+            t.mat.color.setHex(0x7d8a6a);
+          }
+          t.mat.needsUpdate = true;
         })
         .finally(() => {
           this.inflight--;

@@ -49,6 +49,8 @@ interface Props {
   spec: AircraftSpec;
   settings: VirtualCtlSettings;
   paused: boolean;
+  /** incrementado pelo RESET de janelas: controles voltam ao padrão visíveis */
+  resetGen?: number;
   onPause: () => void;
   onCamera: () => void;
 }
@@ -72,11 +74,26 @@ const LS_KEY = "sbvs-mobile-ctl-v2";
 function loadPositions(): PosMap {
   try {
     const raw = localStorage.getItem(LS_KEY);
-    return raw ? (JSON.parse(raw) as PosMap) : {};
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: PosMap = {};
+    // saneamento: posição salva inválida (NaN/string/fora de versão antiga)
+    // virava left/top NaN e o controle SUMIA da tela sem jeito de voltar
+    for (const [k, v] of Object.entries(parsed ?? {})) {
+      const pos = v as { x?: unknown; y?: unknown } | null;
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        out[k] = { x: pos.x as number, y: pos.y as number };
+      }
+    }
+    return out;
   } catch {
     return {};
   }
 }
+
+/** último reset já consumido (o componente remonta ao fechar as Opções;
+ *  sem isto, todo remontar reabriria os controles) */
+let consumedResetGen = 0;
 
 /**
  * Responsivo (Chris, 31/12/2026): posição salva numa tela larga é trazida
@@ -106,6 +123,7 @@ function elementSize(id: string, warOpen = false, cfgOpen = false): { w: number;
 }
 
 function clampPos(p: Pos, id?: string, warOpen = false, cfgOpen = false): Pos {
+  if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return { x: 0, y: 0 };
   if (typeof window === "undefined") return p;
   const size = id ? elementSize(id, warOpen, cfgOpen) : { w: 56, h: 56 };
   return {
@@ -486,7 +504,7 @@ function DrawerButton({
 // ---------------------------------------------------------------------------
 // COMPONENTE PRINCIPAL
 // ---------------------------------------------------------------------------
-export default function VirtualControls({ engineRef, snap, spec, settings, paused, onPause, onCamera }: Props) {
+export default function VirtualControls({ engineRef, snap, spec, settings, paused, resetGen = 0, onPause, onCamera }: Props) {
   const [open, setOpen] = useState(false); // começa só com o puxador
   const [warOpen, setWarOpen] = useState(false);
   const [cfgOpen, setCfgOpen] = useState(false);
@@ -513,6 +531,20 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
       setPositionsState({});
     }
   }, [settings.invertSides]);
+
+  // RESET de janelas (Chris, 02/01/2027): os controles de tela entram no
+  // reset — limpa as posições salvas (inclusive inválidas/fora da tela),
+  // fecha as gavetas e ABRE os controles nas posições padrão visíveis.
+  // Fora do reset, continua começando fechado só com o puxador.
+  useEffect(() => {
+    if (!resetGen || resetGen === consumedResetGen) return;
+    consumedResetGen = resetGen;
+    try { localStorage.removeItem(LS_KEY); } catch { /* sem storage */ }
+    setPositionsState({});
+    setWarOpen(false);
+    setCfgOpen(false);
+    setOpen(true);
+  }, [resetGen]);
 
   // posições padrão (responsivas) na primeira abertura / troca de lado
   useEffect(() => {
@@ -601,9 +633,11 @@ export default function VirtualControls({ engineRef, snap, spec, settings, pause
     reclamp();
     window.addEventListener("resize", reclamp);
     window.addEventListener("orientationchange", reclamp);
+    window.visualViewport?.addEventListener("resize", reclamp);
     return () => {
       window.removeEventListener("resize", reclamp);
       window.removeEventListener("orientationchange", reclamp);
+      window.visualViewport?.removeEventListener("resize", reclamp);
     };
   }, [open, warOpen, cfgOpen]);
 

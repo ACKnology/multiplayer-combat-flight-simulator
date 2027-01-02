@@ -671,8 +671,14 @@ export function buildWorld(c: {
             float cosV = clamp(dot(viewDir, normalize(uOceanUpView)), 0.0, 1.0);
             float fres = 0.02 + 0.98 * pow(1.0 - cosV, 5.0);
             col = mix(col, uOceanSky, fres * 0.38 * dayK);
-            float alpha = mix(0.34, 0.90, depthK);
-            alpha = mix(alpha, 0.92, farK);
+            // mar fundo/aberto é OPACO (Chris, 02/01/2027, Mar do Japão
+            // a 9 mil pés): com alfa 0,90 os tiles de oceano azul-claro
+            // vazavam por baixo como RETÂNGULOS gigantes, embaixo e à
+            // distância. Sem tile ou com tile, em mar aberto aparece MAR
+            // contínuo — retângulo nunca. Só o raso junto à costa segue
+            // translúcido p/ a areia/satélite aparecer.
+            float alpha = mix(0.34, 1.0, depthK);
+            alpha = mix(alpha, 1.0, farK);
             // degradê radial longo até sumir antes da borda do disco
             // (oceanEdgeFade): o mar vira o disco do horizonte, que já
             // está na mesma cor de fog — sem retângulo, sem limite

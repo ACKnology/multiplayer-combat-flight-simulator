@@ -1385,6 +1385,10 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       }
       localStorage.removeItem("sbvs-hud-status-pos");
       localStorage.removeItem("sbvs-hud-adsb-follow");
+      // controles de tela também voltam (Chris, 02/01/2027): limpa as
+      // posições salvas do stick/manete/PTT/gavetas — posição inválida
+      // ou fora da tela fazia os controles sumirem sem volta pelo reset
+      localStorage.removeItem("sbvs-mobile-ctl-v2");
     } catch {
       /* noop */
     }
@@ -1395,6 +1399,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAdsbPanelOpen(true);
     setShowHelp(false);
     setPanelHidden(true); // padrão de fábrica: painel oculto
+    // controles de tela visíveis de novo (o resetGen remonta/abre o
+    // VirtualControls nas posições padrão, dentro do viewport)
+    if (!optionsRef.current.showVirtualControls) setOptions({ ...optionsRef.current, showVirtualControls: true });
     windowsVisibleRef.current = true;
     setWindowsVisible(true);
     setWindowGen((g) => g + 1); // remonta todas as janelas com as posições padrão
@@ -2298,6 +2305,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           spec={spec}
           settings={{ show: options.showVirtualControls, invertSides: options.invertHands, mode: options.controlMode }}
           paused={paused}
+          resetGen={windowGen}
           onPause={togglePause}
           onCamera={() => engineRef.current?.cycleCamera?.()}
         />
