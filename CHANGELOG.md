@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.75.1 — 2027-01-02
+
+Lista ADS-B separada dos 500 km do mapa: coleção próxima própria, painel sem processar o alcance inteiro
+
+O painel continuava lento porque, mesmo filtrando p/ ~56 km, o info() convertia e ordenava TODOS os contatos dos 500 km (até ~1.500 só-dado + modelos) a cada 500 ms p/ mostrar dezenas — medido ~0,77 ms e ~1.500 objetos alocados por chamada em CPU de desktop, pior no celular. Agora a lista tem coleção própria (índice adsbListIndex) mantida na ingestão, na cadência do poll: dentro do raio configurável da lista entra, fora sai; acompanhado/marcado entra sempre e é resolvido por busca direta. O info() resolve só os membros do índice — os 500 km do mapa não são convertidos, ordenados nem filtrados no caminho da lista. Sem consulta extra à fonte (segunda ida ao adsb.fi/adsb.lol gastaria o rate limit do IP compartilhado da Vercel): a separação é de coleção/caminho de dados. Mudar o raio nas Opções reconstrói o índice uma única vez, fora do snapshot. Mapa de 500 km, captação e clique em voo distante (getFlight) intactos. Bônus: contato próximo sem modelo pelo teto de 36, e o despejado por um mais perto, viram contato só-dado em vez de sumir da lista/mapa. Testes adsbListIndex 4/4.
+
 ## v2.75.0 — 2027-01-02
 
 Opções de tela: ligar/desligar dashboard compacto e listagem de armamentos

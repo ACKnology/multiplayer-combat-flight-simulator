@@ -42,6 +42,9 @@ import {
   POLL_OK_MS, backoffDelayMs, correctionRate, extrapolateLimitMs,
   feedPhase, isNewerSnapshot,
 } from "@/lib/adsbFeed";
+import {
+  noteListContact, pruneListIndex, type AdsbListIndex,
+} from "./adsbListIndex";
 
 export interface LiveFlightInfo {
   hex: string; cs: string; type: string; reg: string; desc: string; squawk: string;
@@ -420,6 +423,10 @@ export class LiveTraffic {
    *  (~56 km); ajustável nas Opções, persistente; captação/mapa 500 km
    *  não mudam com isto */
   listRadiusKm = 56;
+  /** coleção própria da LISTA (separada dos 500 km do mapa): membros
+   *  dentro do raio da lista, mantidos na ingestão; info() resolve só
+   *  estes — nunca converte/ordena o alcance inteiro (adsbListIndex) */
+  private listIndex: AdsbListIndex = new Map();
   /** permanência após parar de acompanhar (Opções; padrão 3 min) */
   keepAfterFollowMs = 180000;
   private disposed = false;
@@ -863,6 +870,38 @@ export class LiveTraffic {
     this.keepAfterFollowMs = Math.max(0, Math.min(3600000, Number.isFinite(ms) ? ms : 180000));
   }
 
+  /**
+   * Raio da lista "tráfego real próximo". Mudar o raio reconstrói o
+   * índice da lista UMA vez (varredura barata de distância sobre
+   * entries+far, fora do caminho do snapshot); daí em diante quem
+   * mantém o índice é a ingestão. Mapa/captação de 500 km intactos.
+   */
+  setListRadiusKm(km: number) {
+    const v = Math.max(10, Math.min(500, Number.isFinite(km) ? km : 56));
+    if (v === this.listRadiusKm) return;
+    this.listRadiusKm = v;
+    this.infoCache = null;
+    const now = performance.now();
+    this.listIndex.clear();
+    for (const e of this.entries.values()) {
+      noteListContact(
+        this.listIndex, e.hex,
+        e.pos.distanceTo(this.playerPos) / 1000, v,
+        this.pinnedHexes.has(e.hex) || e.hex === this.followHex, now,
+      );
+    }
+    const [pLat, pLon] = this.frame.toLatLon(this.playerPos.x, this.playerPos.z);
+    const kx = 111.32 * Math.max(0.2, Math.cos((pLat * Math.PI) / 180));
+    for (const [hex, f] of this.far) {
+      if (this.entries.has(hex)) continue;
+      const distKm = Math.hypot((f.data.lat - pLat) * 111.32, (f.data.lon - pLon) * kx);
+      noteListContact(
+        this.listIndex, hex, distKm, v,
+        this.pinnedHexes.has(hex) || hex === this.followHex, now,
+      );
+    }
+  }
+
   /** Marca/desmarca voo p/ permanecer (janela de tráfego real). */
   setPinned(hex: string, on: boolean) {
     if (on) this.pinnedHexes.add(hex); else this.pinnedHexes.delete(hex);
@@ -1233,6 +1272,14 @@ export class LiveTraffic {
       if (!a.hex || this.downed.has(a.hex)) continue;
       seen.add(a.hex);
       const w = this.frame.toWorld(a.lat, a.lon);
+      // coleção da lista mantida aqui, na ingestão: dentro do raio da
+      // lista (ou acompanhado/marcado) entra no índice; fora, sai. O
+      // mapa segue com entries+far dos 500 km, sem passar pela lista.
+      const distPlayerM = Math.hypot(w.x - this.playerPos.x, w.z - this.playerPos.z);
+      noteListContact(
+        this.listIndex, a.hex, distPlayerM / 1000, this.listRadiusKm,
+        this.pinnedHexes.has(a.hex) || a.hex === this.followHex, now,
+      );
       const altY = a.onGround ? groundHeight(w.x, w.z) : a.altFt / FT - this.elevM;
       const trackRad = (a.trackDeg * Math.PI) / 180;
       const gsMs = a.gsKt / 1.94384;
@@ -1241,7 +1288,6 @@ export class LiveTraffic {
       if (!e) {
         // longe do jogador (e não marcado): contato distante só-dado,
         // sem modelo/etiqueta/GLB — extrapolado sob demanda.
-        const distPlayerM = Math.hypot(w.x - this.playerPos.x, w.z - this.playerPos.z);
         if (distPlayerM > MODEL_RADIUS_M && !this.pinnedHexes.has(a.hex)) {
           this.far.set(a.hex, {
             data: a,
@@ -1260,7 +1306,17 @@ export class LiveTraffic {
             if (d > fd) { fd = d; far = x; }
           }
           const nd = (w.x - this.playerPos.x) ** 2 + (w.z - this.playerPos.z) ** 2;
-          if (!far || nd >= fd) continue;
+          if (!far || nd >= fd) {
+            // sem modelo pelo teto, mas continua contato só-dado:
+            // lista próxima e mapa enxergam (antes sumia de tudo)
+            this.far.set(a.hex, {
+              data: a,
+              fixAt: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000,
+            });
+            continue;
+          }
+          // despejado vira contato só-dado, não some do mapa/lista
+          this.far.set(far.hex, { data: far.data, fixAt: far.lastFix });
           this.release(far);
         }
         const { key, spec, scale, identity } = specFor(a);
@@ -2670,28 +2726,35 @@ export class LiveTraffic {
     const key = `${this.enabled}|${this.status}|${this.followHex ?? ""}|${this.pinnedHexes.size}|${this.listRadiusKm}`;
     const cache = this.infoCache;
     if (cache && cache.key === key && now - cache.at < 500) return cache.value;
-    // perto (com modelo) + distante (só-dado, alcance inteiro): a janela
-    // virtualiza a lista, então centenas de contatos não pesam no DOM;
-    // acompanhado/marcado/permanente e emergência vêm primeiro
-    const near: LiveFlightInfo[] = [...this.entries.values()]
-      .sort((a, b) => Number(this.isKept(b, now)) - Number(this.isKept(a, now))
-        || Number(emergencyOf(b.data)) - Number(emergencyOf(a.data))
-        || a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos))
-      .map((e) => this.toInfo(e));
-    const nearHexes = new Set(near.map((f) => f.hex));
-    const far: LiveFlightInfo[] = [];
-    for (const [hex, f] of this.far) {
-      if (!nearHexes.has(hex)) far.push(this.farToInfo(hex, f, now));
+    // LISTA separada do mapa (Chris, 02/01/2027): resolve SÓ a coleção
+    // próxima mantida na ingestão (listIndex) + acompanhado/marcado por
+    // busca direta. Os ~1.500 contatos dos 500 km do mapa NÃO são
+    // convertidos, ordenados nem filtrados aqui — era esse custo, a
+    // cada 500 ms, que deixava o painel lento de manipular/clicar.
+    const keep = new Set(this.pinnedHexes);
+    if (this.followHex) keep.add(this.followHex);
+    pruneListIndex(this.listIndex, now, keep);
+    const hexes = new Set(this.listIndex.keys());
+    for (const hex of keep) hexes.add(hex);
+    const flights: LiveFlightInfo[] = [];
+    for (const hex of hexes) {
+      const e = this.entries.get(hex);
+      const f = e ? this.toInfo(e) : (() => {
+        const far = this.far.get(hex);
+        return far ? this.farToInfo(hex, far, now) : null;
+      })();
+      if (!f) continue;
+      // membro pode ter voado p/ fora do raio entre polls: a distância
+      // viva manda (a ingestão o remove do índice no fix seguinte)
+      if (f.distKm > this.listRadiusKm && !keep.has(hex)) continue;
+      flights.push(f);
     }
-    far.sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false)
+    // acompanhado/marcado/permanente e emergência primeiro, depois perto
+    flights.sort((a, b) =>
+      Number(keep.has(b.hex)) - Number(keep.has(a.hex))
       || Number(b.emergency) - Number(a.emergency)
       || a.distKm - b.distKm);
-    // refino do Chris: captação/mapa seguem 500 km, mas a LISTA da
-    // janela é "tráfego real próximo" — só o raio antigo de 30 NM
-    // (~56 km, o "raio 55 km" de antes); acompanhado/marcado nunca sai
-    const flights = [...near, ...far]
-      .filter((f) => f.distKm <= this.listRadiusKm || f.pinned || f.hex === this.followHex)
-      .slice(0, 600);
+    flights.length = Math.min(flights.length, 600);
     const value: LiveInfo = {
       on: this.enabled,
       status: this.status,
@@ -2714,5 +2777,6 @@ export class LiveTraffic {
     for (const e of [...this.entries.values()]) this.release(e);
     this.pool.clear();
     this.far.clear();
+    this.listIndex.clear();
   }
 }
