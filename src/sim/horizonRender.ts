@@ -118,6 +118,7 @@ export const horizonFadeUniforms = {
   uHorizonHazeDist: { value: 65000 },
   uHorizonFogDensity: { value: 0.00003 },
   uHorizonCamXZ: { value: new THREE.Vector2(0, 0) },
+  uHorizonCamY: { value: 0 },
   uHorizonFadeStart: { value: 36000 },
   uHorizonFadeEnd: { value: 66000 },
 };
@@ -128,7 +129,7 @@ export const horizonFadeUniforms = {
 export function setHorizonFadeAppearance(o: {
   base: THREE.Color; fog: THREE.Color; sunDir: THREE.Vector3;
   glint: number; hazeDistM: number; fogDensity: number;
-  camX: number; camZ: number; fadeStartM: number; fadeEndM: number;
+  camX: number; camZ: number; camY?: number; fadeStartM: number; fadeEndM: number;
 }) {
   (horizonFadeUniforms.uHorizonBase.value as THREE.Color).copy(o.base);
   (horizonFadeUniforms.uHorizonFog.value as THREE.Color).copy(o.fog);
@@ -137,6 +138,7 @@ export function setHorizonFadeAppearance(o: {
   horizonFadeUniforms.uHorizonHazeDist.value = Math.max(8000, o.hazeDistM);
   horizonFadeUniforms.uHorizonFogDensity.value = Math.max(0, o.fogDensity);
   horizonFadeUniforms.uHorizonCamXZ.value.set(o.camX, o.camZ);
+  horizonFadeUniforms.uHorizonCamY.value = o.camY ?? 0;
   horizonFadeUniforms.uHorizonFadeStart.value = o.fadeStartM;
   horizonFadeUniforms.uHorizonFadeEnd.value = Math.max(o.fadeStartM + 1000, o.fadeEndM);
 }
@@ -173,13 +175,22 @@ export function applyHorizonFade<T extends THREE.Material>(mat: T): T {
         uniform float uHorizonHazeDist;
         uniform float uHorizonFogDensity;
         uniform vec2 uHorizonCamXZ;
+        uniform float uHorizonCamY;
         uniform float uHorizonFadeStart;
         uniform float uHorizonFadeEnd;`)
       .replace("#include <fog_fragment>", `#include <fog_fragment>
         {
           float horizonDist = length(vHorizonWorld.xz - uHorizonCamXZ);
           float horizonFade = smoothstep(uHorizonFadeStart, uHorizonFadeEnd, horizonDist);
-          if (horizonFade > 0.001) {
+          // PERSPECTIVA AÉREA do chão: tile é detalhe, nunca geometria
+          // aparente — com altitude/distância o contraste dos tiles
+          // (placeholder, emenda de LOD, linha de montagem, quadradão)
+          // dissolve p/ a cor contínua do horizonte. Perto/baixo o
+          // detalhe fica intacto.
+          float aerialAlt = smoothstep(1200.0, 9000.0, uHorizonCamY);
+          float aerialDist = smoothstep(5000.0, 42000.0, horizonDist);
+          float aerial = max(aerialAlt * aerialDist * 0.72, aerialDist * 0.22);
+          if (horizonFade > 0.001 || aerial > 0.001) {
             // cor EXATA do disco do horizonte nesta distância
             float fogF = 1.0 - exp(-pow(uHorizonFogDensity * horizonDist, 2.0));
             float haze = max(fogF, 1.0 - exp(-horizonDist / uHorizonHazeDist));
@@ -194,7 +205,7 @@ export function applyHorizonFade<T extends THREE.Material>(mat: T): T {
               discCol = toneMapping(discCol);
             #endif
             discCol = linearToOutputTexel(vec4(discCol, 1.0)).rgb;
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, discCol, horizonFade);
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, discCol, max(horizonFade, aerial));
           }
         }`);
   };

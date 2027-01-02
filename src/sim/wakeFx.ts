@@ -320,7 +320,7 @@ class ContrailStrip {
           // perfil que dissolve + borda corroída pelo ruído:
           // nenhuma linha, nenhum quadro, nenhuma espícula
           float prof = edge * edge * (3.0 - 2.0 * edge);
-          float a = vA * pow(prof, 1.2) * (0.45 + 0.85 * n);
+          float a = vA * pow(prof, 0.9) * (0.62 + 0.55 * n);
           if (a < 0.003) discard;
           gl_FragColor = vec4(uColor * a, a);
         }`,
@@ -377,7 +377,7 @@ class ContrailStrip {
       const pl = Math.hypot(px, py, pz);
       if (pl > 1e-4) {
         px /= pl; py /= pl; pz /= pl;
-        sx = px + (sx - px) * 0.35; sy = py + (sy - py) * 0.35; sz = pz + (sz - pz) * 0.35;
+        sx = px + (sx - px) * 0.55; sy = py + (sy - py) * 0.55; sz = pz + (sz - pz) * 0.55;
         const ml = Math.hypot(sx, sy, sz) || 1;
         sx /= ml; sy /= ml; sz /= ml;
       }
@@ -427,10 +427,17 @@ function drawStrip(rib: ContrailStrip, ctrl: StripPoint[], cameraPos: Vec3Like) 
     const p0 = ctrl[Math.max(0, i - 1)], p1 = ctrl[i];
     const p2 = ctrl[i + 1], p3 = ctrl[Math.min(ctrl.length - 1, i + 2)];
     const span = Math.hypot(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
-    // passo de subdivisão ~ largura da esteira: perto fino, longe
-    // (largo e diluído) grosso sem transição visível
-    const step = Math.max(14, Math.min(p1.w, p2.w) * 1.1);
-    const sub = Math.max(1, Math.min(8, Math.ceil(span / step)));
+    // passo de subdivisão ~ largura da esteira E distância da câmera:
+    // perto (inclusive olhando ao longo, bem alto) bem fino p/ nenhuma
+    // triangulação aparecer; longe (largo e diluído) grosso
+    const distCam = Math.hypot((p1.x + p2.x) / 2 - cameraPos.x,
+      (p1.y + p2.y) / 2 - cameraPos.y, (p1.z + p2.z) / 2 - cameraPos.z);
+    const wMin = Math.min(p1.w, p2.w);
+    const step = distCam < 3000 ? Math.max(5, wMin * 0.5)
+      : distCam < 15000 ? Math.max(10, wMin * 0.8)
+      : Math.max(24, wMin * 1.4);
+    const subCap = distCam < 3000 ? 28 : distCam < 15000 ? 14 : 6;
+    const sub = Math.max(1, Math.min(subCap, Math.ceil(span / step)));
     for (let j = 0; j < sub; j++) {
       const t = j / sub, t2 = t * t, t3 = t2 * t;
       const cr = (a: number, b: number, c: number, d: number) =>
@@ -476,7 +483,7 @@ export class WakeSystem {
     this.wakeCap = quality === "low" ? 450 : quality === "medium" ? 750 : 1050;
     this.contrailCap = quality === "low" ? 650 : quality === "medium" ? 1050 : 1450;
     this.wakeRibbon = new SegmentRibbon(this.wakeCap * 2, [1.04, 1.05, 1.07], 5);
-    this.contrailRibbon = new ContrailStrip(this.contrailCap * 6 + 512, [0.98, 1.0, 1.05], 4);
+    this.contrailRibbon = new ContrailStrip(this.contrailCap * 16 + 1024, [0.98, 1.0, 1.05], 4);
     scene.add(this.wakeRibbon.mesh);
     scene.add(this.contrailRibbon.mesh);
     this.setDaylight(1); // até o primeiro setEnvironment do motor
@@ -744,7 +751,7 @@ export class WakeSystem {
             const d = Math.hypot(x - px, y - py, z - pz);
             // coordenada de arco em unidades de largura, como o aS
             // da fumaça: o ruído de vapor tem escala da esteira
-            sCoord += d / Math.max(6, w * 2) * 0.55;
+            sCoord += d / Math.max(6, w * 2) * 0.22;
           }
           ctrl.push({ x, y, z, w, a, s: sCoord });
           px = x; py = y; pz = z; hasPrev = true;
@@ -760,7 +767,7 @@ export class WakeSystem {
           }
           // camada única um pouco mais larga/forte que o núcleo
           // antigo (o halo somava ~20% por cima dele)
-          pushCtrl(q.x, q.y, q.z, q.width * 0.58, alphaOf(q, fadeDist) * 1.12);
+          pushCtrl(q.x, q.y, q.z, q.width * 0.72, alphaOf(q, fadeDist) * 1.12);
         }
         const e = this.emitters.get(src);
         const last = arr[arr.length - 1];
@@ -769,8 +776,8 @@ export class WakeSystem {
           const distCam = Math.hypot(e.headX - cameraPos.x, e.headY - cameraPos.y, e.headZ - cameraPos.z);
           if (gap >= 2 && gap <= 900 && distCam <= 120000) {
             const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
-            const aHead = last.strength01 * 0.18 * fadeDist; // vapor recém-nascido, tênue
-            pushCtrl(e.headX, e.headY, e.headZ, last.width0 * 0.3, aHead);
+            const aHead = last.strength01 * 0.22 * fadeDist; // vapor recém-nascido, tênue
+            pushCtrl(e.headX, e.headY, e.headZ, last.width * 0.55, aHead);
           }
         }
         drawStrip(rib, ctrl, cameraPos);

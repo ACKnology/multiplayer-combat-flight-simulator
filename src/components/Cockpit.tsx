@@ -600,8 +600,12 @@ function Warnings({ snap }: { snap: Snapshot }) {
   if (snap.envDamage && snap.shear01 > 0.42 && !snap.onGround) w.push({ txt: "WIND SHEAR — ARREMETA", color: "#ff4a3a" });
   if (snap.envDamage && snap.icePct > 45) w.push({ txt: `GELO SEVERO ${snap.icePct}% — ANTI-GELO (F6)`, color: "#7dd3fc" });
   else if (snap.envDamage && snap.icePct > 12) w.push({ txt: `GELO ${snap.icePct}%${snap.antiIce ? " · ANTI-GELO ON" : " — F6"}`, color: "#bae6fd" });
-  if (snap.radioOut) w.push({ txt: "RÁDIO FORA (RAIO)", color: "#facc15" });
+  if (snap.radioOut) w.push({ txt: "RÁDIO FORA", color: "#facc15" });
   else if (snap.inCloud > 0.45) w.push({ txt: "VOO POR INSTRUMENTOS (IMC — EM NUVEM)", color: "#7dd3fc" });
+  for (const f of snap.failures ?? []) {
+    if (f.kind === "engine_fire" || f.kind === "radio") continue; // já têm aviso próprio
+    w.push({ txt: `${f.label.toUpperCase()} ${Math.round(f.intensity * 100)}%`, color: f.intensity > 0.6 ? "#ff4a3a" : "#ffb02a" });
+  }
   if (snap.brake && snap.onGround) w.push({ txt: "FREIO ESTACIONÁRIO", color: "#ffd23c" });
   if (snap.gearLegsOn && !snap.onGround) {
     const bad = (["left", "nose", "right"] as const).filter((id) => snap.gearLegs[id].ind === "red");

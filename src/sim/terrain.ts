@@ -738,6 +738,7 @@ export class Terrain {
     for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) H[j * m + i] = this.visualHeight(x0 + (i - 1) * step, z0 + (j - 1) * step);
     const vCount = n * n + 8 * n;
     const pos = new Float32Array(vCount * 3), nor = new Float32Array(vCount * 3), uv = new Float32Array(vCount * 2);
+    const col = new Float32Array(vCount * 3).fill(1);
     for (let j = 0; j < n; j++)
       for (let i = 0; i < n; i++) {
         const k = j * n + i;
@@ -767,7 +768,7 @@ export class Terrain {
       Array.from({ length: n }, (_, j) => j * n),
       Array.from({ length: n }, (_, j) => j * n + n - 1),
     ];
-    const drop = 25 + size * 0.004;
+    const drop = 10 + size * 0.0016;
     let v = n * n;
     for (const e of edges) {
       const top = v;
@@ -783,6 +784,9 @@ export class Terrain {
         pos[v * 3 + 1] -= drop;
         nor.copyWithin(v * 3, k * 3, k * 3 + 3);
         uv.copyWithin(v * 2, k * 2, k * 2 + 2);
+        // saia dissolve p/ um tom de horizonte: sem listra/linha de
+        // montagem entre níveis de LOD vista de cima
+        col[v * 3] = 0.42; col[v * 3 + 1] = 0.52; col[v * 3 + 2] = 0.62;
         v++;
       }
       for (let t = 0; t < n - 1; t++) {
@@ -794,6 +798,7 @@ export class Terrain {
     geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
     geo.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
     geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
     geo.setIndex(idx);
     geo.computeBoundingSphere();
     return { geo, pending: !this.elevReady(x0, z0, size, tz) };
@@ -823,7 +828,7 @@ export class Terrain {
     const oceanTile = this.tileMostlyOcean(o.x, o.z, size);
     const mat = applyCurvature(applyHorizonFade(new THREE.MeshStandardMaterial({
       map: oceanTile ? this.oceanPlaceholder : this.placeholder,
-      color: oceanTile ? 0xffffff : 0xb4b4b4, roughness: 1, metalness: 0,
+      color: oceanTile ? 0xffffff : 0xb4b4b4, roughness: 1, metalness: 0, vertexColors: true,
     }))); // curvatura + degradê p/ o horizonte (sem quadrado dos tiles)
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(o.x + size / 2, 0, o.z + size / 2);

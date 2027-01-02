@@ -254,6 +254,9 @@ interface Props {
   options: SimOptions;
   setOptions: (o: SimOptions) => void;
   onShift: (h: number) => void;
+  /** clima local do Chris (prevalece sobre MCP até F8) + reparar defeitos */
+  onWeatherLocal?: (choice: "live" | "limpo" | "nublado" | "chuva" | "tempestade" | "granizo" | "furacao" | "neve" | "neblina") => void;
+  onClearFailures?: () => void;
   onSync: () => void;
   onScale: (n: number) => void;
 }
@@ -278,7 +281,7 @@ function Toggle({ on, onClick, label, hint }: { on: boolean; onClick: () => void
   );
 }
 
-export default function OptionsPanel({ open, onClose, snap, glare, setGlare, options, setOptions, onShift, onSync, onScale }: Props) {
+export default function OptionsPanel({ open, onClose, snap, glare, setGlare, options, setOptions, onShift, onSync, onScale, onWeatherLocal, onClearFailures }: Props) {
   const [hour, setHour] = useState(12);
   // opções também são gavetinha: arrastar p/ borda encaixa, lingueta reabre
   const drawer = useDrawer("options", {
@@ -396,6 +399,29 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
               </button>
             ))}
           </div>
+        </div>
+
+        {/* clima (local prevalece sobre MCP até F8) + defeitos injetados */}
+        <div className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400">🌦 CLIMA</span>
+            <span className="font-mono text-[10px] text-sky-300">{snap ? `${snap.wx.mode === "live" ? "REAL" : `MANUAL${snap.wx.preset ? ` · ${snap.wx.preset}` : ""}`} · ${snap.wx.wind} · QNH ${snap.wx.qnh}` : "—"}</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {([["live", "REAL"], ["limpo", "Limpo"], ["nublado", "Nublado"], ["chuva", "Chuva"], ["tempestade", "Tempestade"], ["granizo", "Granizo"], ["furacao", "Furacão"], ["neve", "Neve"], ["neblina", "Neblina"]] as const).map(([id, label]) => (
+              <button key={id} onClick={() => onWeatherLocal?.(id)}
+                className={`rounded border px-2 py-1 text-[9px] font-bold ${(id === "live" ? snap?.wx.mode === "live" : snap?.wx.mode === "manual" && snap?.wx.preset === id) ? "border-sky-400/70 bg-sky-400/10 text-sky-300" : "border-slate-700 bg-slate-800 text-slate-400"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-[8px] leading-3 text-slate-500">Ajuste seu aqui prevalece sobre o MCP (set_weather) até liberar com F8. Detalhe fino (vento, nuvens, precipitação…) também pelo MCP.</p>
+          {(snap?.failures?.length ?? 0) > 0 && (
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <span className="text-[9px] font-bold text-red-300">⚠ {snap!.failures.map((f) => `${f.label} ${Math.round(f.intensity * 100)}%`).join(" · ")}</span>
+              <button onClick={() => onClearFailures?.()} className="shrink-0 rounded border border-emerald-700 bg-emerald-900/50 px-2 py-1 text-[9px] font-bold text-emerald-300">REPARAR</button>
+            </div>
+          )}
         </div>
 
         {/* glare */}

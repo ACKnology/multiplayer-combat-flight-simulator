@@ -25,19 +25,20 @@ export interface SimWeatherSettings {
   lightningPerMin: number; // descargas por minuto (frequência)
   visKm: number; // visibilidade / haze
   tempC: number;
+  humidity: number; // umidade relativa 0..100 %
   qnh: number; // pressão ao nível do mar (hPa)
   snowCmH: number; // neve cm/h
 }
 
 export const SIM_PRESETS: { id: SimPresetId; label: string; settings: Omit<SimWeatherSettings, "preset"> }[] = [
-  { id: "limpo", label: "Céu limpo", settings: { windKt: 6, windDir: 90, gustKt: 9, turbulence: 0.05, cloudKind: "cumulus", cloudCover: 0.08, cloudBaseM: 1800, cloudTopM: 2600, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 40, tempC: 26, qnh: 1016, snowCmH: 0 } },
-  { id: "nublado", label: "Nublado (overcast)", settings: { windKt: 10, windDir: 140, gustKt: 15, turbulence: 0.15, cloudKind: "stratus", cloudCover: 1, cloudBaseM: 700, cloudTopM: 1600, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 12, tempC: 21, qnh: 1010, snowCmH: 0 } },
-  { id: "chuva", label: "Chuva", settings: { windKt: 14, windDir: 160, gustKt: 22, turbulence: 0.3, cloudKind: "stratus", cloudCover: 0.95, cloudBaseM: 500, cloudTopM: 2200, rainMmH: 8, hail: 0, lightning: false, lightningPerMin: 0, visKm: 5, tempC: 20, qnh: 1004, snowCmH: 0 } },
-  { id: "tempestade", label: "Tempestade c/ raios", settings: { windKt: 22, windDir: 200, gustKt: 38, turbulence: 0.75, cloudKind: "cb", cloudCover: 0.9, cloudBaseM: 800, cloudTopM: 9000, rainMmH: 25, hail: 0.25, lightning: true, lightningPerMin: 6, visKm: 4, tempC: 24, qnh: 998, snowCmH: 0 } },
-  { id: "granizo", label: "Granizo", settings: { windKt: 18, windDir: 210, gustKt: 32, turbulence: 0.65, cloudKind: "cb", cloudCover: 0.92, cloudBaseM: 900, cloudTopM: 8500, rainMmH: 14, hail: 1, lightning: true, lightningPerMin: 4, visKm: 3.5, tempC: 18, qnh: 1000, snowCmH: 0 } },
-  { id: "furacao", label: "Furacão / vento forte", settings: { windKt: 72, windDir: 120, gustKt: 98, turbulence: 1, cloudKind: "cb", cloudCover: 1, cloudBaseM: 350, cloudTopM: 11000, rainMmH: 45, hail: 0.3, lightning: true, lightningPerMin: 3, visKm: 1.8, tempC: 27, qnh: 962, snowCmH: 0 } },
-  { id: "neve", label: "Neve", settings: { windKt: 12, windDir: 300, gustKt: 19, turbulence: 0.25, cloudKind: "stratus", cloudCover: 0.97, cloudBaseM: 450, cloudTopM: 1800, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 2.5, tempC: -3, qnh: 1008, snowCmH: 3 } },
-  { id: "neblina", label: "Neblina", settings: { windKt: 3, windDir: 80, gustKt: 5, turbulence: 0.05, cloudKind: "stratus", cloudCover: 1, cloudBaseM: 90, cloudTopM: 420, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 0.45, tempC: 17, qnh: 1018, snowCmH: 0 } },
+  { id: "limpo", label: "Céu limpo", settings: { windKt: 6, windDir: 90, gustKt: 9, turbulence: 0.05, cloudKind: "cumulus", cloudCover: 0.08, cloudBaseM: 1800, cloudTopM: 2600, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 40, tempC: 26, humidity: 55, qnh: 1016, snowCmH: 0 } },
+  { id: "nublado", label: "Nublado (overcast)", settings: { windKt: 10, windDir: 140, gustKt: 15, turbulence: 0.15, cloudKind: "stratus", cloudCover: 1, cloudBaseM: 700, cloudTopM: 1600, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 12, tempC: 21, humidity: 72, qnh: 1010, snowCmH: 0 } },
+  { id: "chuva", label: "Chuva", settings: { windKt: 14, windDir: 160, gustKt: 22, turbulence: 0.3, cloudKind: "stratus", cloudCover: 0.95, cloudBaseM: 500, cloudTopM: 2200, rainMmH: 8, hail: 0, lightning: false, lightningPerMin: 0, visKm: 5, tempC: 20, humidity: 88, qnh: 1004, snowCmH: 0 } },
+  { id: "tempestade", label: "Tempestade c/ raios", settings: { windKt: 22, windDir: 200, gustKt: 38, turbulence: 0.75, cloudKind: "cb", cloudCover: 0.9, cloudBaseM: 800, cloudTopM: 9000, rainMmH: 25, hail: 0.25, lightning: true, lightningPerMin: 6, visKm: 4, tempC: 24, humidity: 85, qnh: 998, snowCmH: 0 } },
+  { id: "granizo", label: "Granizo", settings: { windKt: 18, windDir: 210, gustKt: 32, turbulence: 0.65, cloudKind: "cb", cloudCover: 0.92, cloudBaseM: 900, cloudTopM: 8500, rainMmH: 14, hail: 1, lightning: true, lightningPerMin: 4, visKm: 3.5, tempC: 18, humidity: 80, qnh: 1000, snowCmH: 0 } },
+  { id: "furacao", label: "Furacão / vento forte", settings: { windKt: 72, windDir: 120, gustKt: 98, turbulence: 1, cloudKind: "cb", cloudCover: 1, cloudBaseM: 350, cloudTopM: 11000, rainMmH: 45, hail: 0.3, lightning: true, lightningPerMin: 3, visKm: 1.8, tempC: 27, humidity: 92, qnh: 962, snowCmH: 0 } },
+  { id: "neve", label: "Neve", settings: { windKt: 12, windDir: 300, gustKt: 19, turbulence: 0.25, cloudKind: "stratus", cloudCover: 0.97, cloudBaseM: 450, cloudTopM: 1800, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 2.5, tempC: -3, humidity: 85, qnh: 1008, snowCmH: 3 } },
+  { id: "neblina", label: "Neblina", settings: { windKt: 3, windDir: 80, gustKt: 5, turbulence: 0.05, cloudKind: "stratus", cloudCover: 1, cloudBaseM: 90, cloudTopM: 420, rainMmH: 0, hail: 0, lightning: false, lightningPerMin: 0, visKm: 0.45, tempC: 17, humidity: 98, qnh: 1018, snowCmH: 0 } },
 ];
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, Number.isFinite(v) ? v : a));
@@ -66,6 +67,8 @@ export function normalizeSimWeather(raw: unknown): SimWeatherSettings {
     lightningPerMin: clamp(num(o.lightningPerMin, base.lightningPerMin), 0, 30),
     visKm: clamp(num(o.visKm, base.visKm), 0.1, 60),
     tempC: clamp(num(o.tempC, base.tempC), -40, 48),
+    humidity: clamp(num(o.humidity, clamp(42 + clamp(num(o.cloudCover, base.cloudCover), 0, 1) * 38
+      + Math.min(18, num(o.rainMmH, base.rainMmH)) + (num(o.visKm, base.visKm) < 1.5 ? 14 : 0), 15, 100)), 0, 100),
     qnh: clamp(num(o.qnh, base.qnh), 920, 1060),
     snowCmH: clamp(num(o.snowCmH, base.snowCmH), 0, 12),
   };
@@ -105,8 +108,7 @@ export function simWeatherToWeather(sIn: SimWeatherSettings): Weather {
     : s.visKm < 1 ? "Neblina (simulado)"
     : s.cloudCover >= 0.97 ? "Overcast (simulado)"
     : s.cloudCover >= 0.45 ? "Nublado (simulado)" : "Céu limpo (simulado)";
-  // umidade coerente com chuva/neblina (alimenta base de nuvem e vapor)
-  const humidity = clamp(42 + s.cloudCover * 38 + Math.min(18, s.rainMmH) + (s.visKm < 1.5 ? 14 : 0), 15, 100);
+  const humidity = s.humidity;
   return {
     tempC: s.tempC,
     pressureHpa: s.qnh,
@@ -216,3 +218,190 @@ export function flybyAheadM(speedMs: number, seconds: number): number {
   return Math.max(160, Math.max(0, speedMs) * sec);
 }
 export const clampFlybySeconds = (v: number) => clamp(Number.isFinite(v) ? v : 3, 2, 10);
+
+// ------------------------------------------------- clima via MCP (Chris, 02/01/2027)
+// set_weather: controle total nos mínimos detalhes, com validação de
+// faixas (erro claro, sem clamp silencioso) e transição suave no engine
+// (blendWeather). Edição parcial parte do clima vigente.
+
+export const MCP_PRESET_ALIASES: Record<string, SimPresetId> = {
+  limpo: "limpo", clear: "limpo", ceu_limpo: "limpo",
+  nublado: "nublado", overcast: "nublado", cloudy: "nublado",
+  chuva: "chuva", rain: "chuva",
+  tempestade: "tempestade", storm: "tempestade", thunderstorm: "tempestade",
+  granizo: "granizo", hail: "granizo",
+  furacao: "furacao", hurricane: "furacao",
+  neve: "neve", snow: "neve",
+  neblina: "neblina", nevoeiro: "neblina", fog: "neblina",
+};
+
+const MS_TO_KT_WX = 1.94384;
+
+/** Configurações editáveis derivadas do clima vigente (p/ edição parcial). */
+export function weatherToSimSettings(w: Weather): SimWeatherSettings {
+  return normalizeSimWeather({
+    preset: "custom",
+    windKt: Math.round(w.windMs * MS_TO_KT_WX),
+    windDir: Math.round(w.windDir),
+    gustKt: Math.round(w.gustMs * MS_TO_KT_WX),
+    turbulence: w.turbulence ?? 0.1,
+    cloudKind: w.cloudKind ?? (w.cloud > 0.85 ? "stratus" : w.cloud > 0.12 ? "cumulus" : "none"),
+    cloudCover: w.cloud,
+    cloudBaseM: w.cloudBaseM ?? 1200,
+    cloudTopM: w.cloudTopM ?? Math.max(2000, (w.cloudBaseM ?? 1200) + 1500),
+    rainMmH: w.precip, hail: w.hail ?? 0,
+    lightning: w.thunder, lightningPerMin: w.lightningPerMin ?? (w.thunder ? 4 : 0),
+    visKm: w.visM / 1000, tempC: w.tempC, humidity: w.humidity,
+    qnh: Math.round(w.pressureHpa), snowCmH: w.snow,
+  });
+}
+
+export interface McpWeatherRequest {
+  /** true = volta ao clima real; false = manual; undefined = não mexe no modo */
+  live?: boolean;
+  settings?: SimWeatherSettings;
+  transitionSec: number;
+  errors: string[];
+}
+
+const WX_FIELDS: Record<string, [number, number, string]> = {
+  // campo: [min, max, unidade]
+  windKt: [0, 120, "kt"], windDirDeg: [0, 360, "°"], gustKt: [0, 150, "kt"],
+  tempC: [-40, 48, "°C"], qnhHpa: [920, 1060, "hPa"], humidityPct: [0, 100, "%"],
+  cloudCover: [0, 1, "0..1"], cloudCoverPct: [0, 100, "%"],
+  cloudBaseM: [30, 6000, "m"], cloudBaseFt: [100, 20000, "ft"],
+  cloudTopM: [110, 14000, "m"], cloudTopFt: [360, 46000, "ft"],
+  rainMmH: [0, 80, "mm/h"], snowCmH: [0, 12, "cm/h"], hail: [0, 1, "0..1"],
+  lightningPerMin: [0, 30, "/min"], visibilityKm: [0.1, 60, "km"],
+  visibilityM: [100, 60000, "m"], turbulence: [0, 1, "0..1"],
+  turbulencePct: [0, 100, "%"], precipIntensity: [0, 1, "0..1"],
+  transitionSec: [0, 180, "s"],
+};
+const WX_KNOWN = new Set([
+  ...Object.keys(WX_FIELDS),
+  "preset", "live", "cloudKind", "precipType", "thunder", "lightning",
+]);
+
+/**
+ * Valida e traduz os argumentos do set_weather. `current` = configurações
+ * vigentes (manual) ou derivadas do clima real — edição parcial preserva
+ * o resto. Qualquer erro => nada é aplicado (errors preenchido).
+ */
+export function parseMcpWeather(
+  args: Record<string, unknown>, current: SimWeatherSettings,
+): McpWeatherRequest {
+  const errors: string[] = [];
+  const out: McpWeatherRequest = { transitionSec: 18, errors };
+  for (const k of Object.keys(args)) {
+    if (!WX_KNOWN.has(k)) errors.push(`campo desconhecido: ${k} (válidos: ${[...WX_KNOWN].join(", ")})`);
+  }
+  const num = (k: string): number | undefined => {
+    const v = args[k];
+    if (v === undefined) return undefined;
+    const [lo, hi, unit] = WX_FIELDS[k];
+    if (typeof v !== "number" || !Number.isFinite(v)) { errors.push(`${k}: esperado número em ${unit}`); return undefined; }
+    if (v < lo || v > hi) { errors.push(`${k}: ${v} fora da faixa ${lo}..${hi} ${unit}`); return undefined; }
+    return v;
+  };
+  const bool = (k: string): boolean | undefined => {
+    const v = args[k];
+    if (v === undefined) return undefined;
+    if (typeof v !== "boolean") { errors.push(`${k}: esperado true/false`); return undefined; }
+    return v;
+  };
+
+  let base: SimWeatherSettings | null = null;
+  let manual = false;
+  if (args.preset !== undefined) {
+    const id = typeof args.preset === "string" ? MCP_PRESET_ALIASES[args.preset.toLowerCase()] : undefined;
+    if (!id) errors.push(`preset inválido: ${String(args.preset)} (válidos: ${Object.keys(MCP_PRESET_ALIASES).join(", ")})`);
+    else { base = applySimPreset(id); manual = true; }
+  }
+  out.live = bool("live");
+  const patch: Partial<SimWeatherSettings> = {};
+  const set = <K extends keyof SimWeatherSettings>(k: K, v: SimWeatherSettings[K] | undefined) => {
+    if (v !== undefined) { patch[k] = v; manual = true; }
+  };
+  set("windKt", num("windKt"));
+  set("windDir", num("windDirDeg"));
+  set("gustKt", num("gustKt"));
+  set("tempC", num("tempC"));
+  set("qnh", num("qnhHpa"));
+  set("humidity", num("humidityPct"));
+  const cover = num("cloudCover"), coverPct = num("cloudCoverPct");
+  set("cloudCover", cover ?? (coverPct !== undefined ? coverPct / 100 : undefined));
+  const baseM = num("cloudBaseM"), baseFt = num("cloudBaseFt");
+  set("cloudBaseM", baseM ?? (baseFt !== undefined ? baseFt * 0.3048 : undefined));
+  const topM = num("cloudTopM"), topFt = num("cloudTopFt");
+  set("cloudTopM", topM ?? (topFt !== undefined ? topFt * 0.3048 : undefined));
+  if (args.cloudKind !== undefined) {
+    if (KINDS.includes(args.cloudKind as SimCloudKind)) set("cloudKind", args.cloudKind as SimCloudKind);
+    else errors.push(`cloudKind inválido: ${String(args.cloudKind)} (válidos: ${KINDS.join(", ")})`);
+  }
+  set("rainMmH", num("rainMmH"));
+  set("snowCmH", num("snowCmH"));
+  set("hail", num("hail"));
+  if (args.precipType !== undefined) {
+    const t = String(args.precipType).toLowerCase();
+    const inten = num("precipIntensity") ?? 0.5;
+    if (t === "none" || t === "nenhuma") { set("rainMmH", 0); set("snowCmH", 0); set("hail", 0); }
+    else if (t === "rain" || t === "chuva") { set("rainMmH", inten * 40); set("snowCmH", 0); }
+    else if (t === "drizzle" || t === "garoa") { set("rainMmH", 0.3 + inten * 1.2); set("snowCmH", 0); }
+    else if (t === "snow" || t === "neve") { set("snowCmH", inten * 6); set("rainMmH", 0); }
+    else if (t === "hail" || t === "granizo") { set("hail", inten); if (patch.rainMmH === undefined) set("rainMmH", 6 + inten * 14); }
+    else if (t === "freezing_rain" || t === "chuva_congelante") { set("rainMmH", 2 + inten * 8); set("tempC", Math.min(patch.tempC ?? current.tempC, 0)); }
+    else errors.push(`precipType inválido: ${t} (válidos: none, rain, drizzle, snow, hail, freezing_rain)`);
+  } else if (args.precipIntensity !== undefined) num("precipIntensity"); // valida faixa mesmo sem tipo
+  const thunder = bool("thunder") ?? bool("lightning");
+  if (thunder !== undefined) {
+    set("lightning", thunder);
+    if (thunder && args.lightningPerMin === undefined) set("lightningPerMin", Math.max(2, current.lightningPerMin));
+    if (!thunder) set("lightningPerMin", 0);
+  }
+  const lpm = num("lightningPerMin");
+  if (lpm !== undefined) { set("lightningPerMin", lpm); set("lightning", lpm > 0); }
+  const visKm = num("visibilityKm"), visM = num("visibilityM");
+  set("visKm", visKm ?? (visM !== undefined ? visM / 1000 : undefined));
+  const turb = num("turbulence"), turbPct = num("turbulencePct");
+  set("turbulence", turb ?? (turbPct !== undefined ? turbPct / 100 : undefined));
+  const trans = num("transitionSec");
+  if (trans !== undefined) out.transitionSec = trans;
+
+  if (out.live === true && manual) {
+    errors.push("live:true conflita com preset/campos manuais — envie um ou outro");
+  }
+  if (!manual && out.live === undefined && errors.length === 0) {
+    errors.push("nada para aplicar: envie preset, campos do clima ou live:true/false");
+  }
+  if (manual && errors.length === 0) {
+    const merged = normalizeSimWeather({ ...(base ?? current), ...patch, preset: base && Object.keys(patch).length === 0 ? base.preset : "custom" });
+    if (merged.gustKt < merged.windKt) merged.gustKt = merged.windKt;
+    out.settings = merged;
+    if (out.live === undefined) out.live = false;
+  }
+  return out;
+}
+
+/** Resumo detalhado p/ get_weather (modo, fonte e todos os parâmetros). */
+export function describeWeatherDetailed(
+  w: Weather, mode: "live" | "manual", settings: SimWeatherSettings | null,
+  transitioning: boolean,
+) {
+  return {
+    mode, source: w.source, summary: w.summary, transitioning,
+    wind: { dirDeg: Math.round(w.windDir), kt: Math.round(w.windMs * MS_TO_KT_WX), gustKt: Math.round(w.gustMs * MS_TO_KT_WX) },
+    tempC: w.tempC, qnhHpa: Math.round(w.pressureHpa), humidityPct: Math.round(w.humidity),
+    cloud: {
+      cover01: w.cloud, kind: w.cloudKind ?? null,
+      baseM: w.cloudBaseM ?? null, topM: w.cloudTopM ?? null,
+      low01: w.cloudLow ?? null, mid01: w.cloudMid ?? null, high01: w.cloudHigh ?? null,
+    },
+    precip: { rainMmH: w.precip, snowCmH: w.snow, hail01: w.hail ?? 0, code: w.code },
+    visibilityM: Math.round(w.visM),
+    thunder: w.thunder, lightningPerMin: w.lightningPerMin ?? 0,
+    turbulence01: w.turbulence ?? null,
+    freezingLevelM: w.freezingLevelM ?? null,
+    manualSettings: mode === "manual" ? settings : null,
+    observed: w.observed,
+  };
+}

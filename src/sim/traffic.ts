@@ -28,7 +28,7 @@ import {
 
 type Phase = "hold" | "lineup" | "takeoff" | "climb" | "crosswind" | "downwind" | "base" | "final" | "flare" | "rollout" | "exit" | "taxiback";
 
-interface WP {
+export interface TrafficWP {
   pos: THREE.Vector3;
   speed: number;
   phase: Phase;
@@ -50,7 +50,7 @@ export interface TrafficPlane {
   quat: THREE.Quaternion;
   bank: number;
   prevHdg: number;
-  wps: WP[];
+  wps: TrafficWP[];
   wpIndex: number;
   holdTimer: number;
   goAround: boolean;
@@ -94,6 +94,8 @@ export interface TrafficPlane {
   /** idade da fase atual e tempo parado no solo sem motivo (watchdog) */
   phaseAge: number;
   stuckAge: number;
+  /** criado via MCP (removível via MCP; circuito padrão não) */
+  mcpCreated?: boolean;
 }
 
 export interface PlayerCtx { pos: THREE.Vector3; onGround: boolean; onRunway: boolean; vel?: THREE.Vector3 }
@@ -135,6 +137,7 @@ export class TrafficSystem {
   localizedDamageOn = true;
   /** Frente 9: danos ambientais localizados (granizo/CB/gelo/raio/shear) */
   envDamageOn = true;
+  private glbCands: (GlbCandidate & { ref: ImportedModelRef })[] = [];
 
   constructor(
     scene: THREE.Scene, L: Layout, registry: DamageRegistry, fx: FX,
@@ -149,26 +152,51 @@ export class TrafficSystem {
     this.onRadio = onRadio;
     this.tpl = { "{TWR}": `Torre ${ctx.atcName}`, "{RWY}": L.activeIdent, "{GND}": ctx.gnd, "{WIND}": ctx.wind };
     const starts = [0, 7, 5]; // hold / downwind / crosswind no circuito novo
-    configs.forEach(([id, callsign], idx) => {
+    configs.forEach(([id, callsign], idx) => { this.createPlane(id, callsign, idx); });
+    // NPC com GLB do catálogo (mesmo casamento do ADS-B): nasce procedural
+    // (placeholder) e troca quando o GLB chega; sem GLB compatível ou com
+    // falha de carga, segue procedural. Catálogo novo entra sem código.
+    void loadCatalog().then((cat) => {
+      const cands: (GlbCandidate & { ref: ImportedModelRef })[] = [];
+      for (const entry of cat.aircraft) {
+        const ref = refFromEntry(entry);
+        if (!ref || visualSourceFor(entry.aircraftId, true) !== "imported") continue;
+        cands.push({
+          aircraftId: entry.aircraftId, ref,
+          name: `${entry.name} ${ref.manifest.name} ${ref.manifest.notes ?? ""}`,
+          wingspan: ref.manifest.dimensions?.wingspan || undefined,
+          length: ref.manifest.dimensions?.length || undefined,
+        });
+      }
+      this.glbCands = cands;
+      for (const plane of this.planes) this.upgradeGlb(plane, cands);
+    }).catch(() => { /* sem catálogo: NPC segue procedural */ });
+  }
+
+  /** Cria um NPC (circuito padrão ou rota/posição customizada via MCP). */
+  createPlane(id: string, callsign: string, idx: number, opts: {
+    wps?: TrafficWP[]; start?: number; pos?: THREE.Vector3; vel?: THREE.Vector3;
+    id?: string; holdTimer?: number; mcpCreated?: boolean;
+  } = {}): TrafficPlane {
       const spec = byId(id);
       const model = buildAircraft(spec);
       const label = makeLabel(callsign, "#86efac", spec.short);
       attachSingleLabel(model.group, label);
-      scene.add(model.group);
-      const wps = this.circuit(spec);
-      const start = starts[idx % starts.length];
+      this.scene.add(model.group);
+      const wps = opts.wps ?? this.circuitWps(spec);
+      const start = opts.start ?? [0, 7, 5][idx % 3];
       const wp = wps[start];
-      const pos = wp.pos.clone();
+      const pos = opts.pos?.clone() ?? wp.pos.clone();
       if (GROUND.includes(wp.phase)) pos.y = groundHeight(pos.x, pos.z) + spec.gearHeight;
       const next = wps[(start + 1) % wps.length].pos;
-      const vel = GROUND.includes(wp.phase) ? new THREE.Vector3() : next.clone().sub(pos).setLength(wp.speed);
+      const vel = opts.vel?.clone() ?? (GROUND.includes(wp.phase) ? new THREE.Vector3() : next.clone().sub(pos).setLength(wp.speed));
       // spawn no solo já orientado pelo rumo da pista ativa (antes nascia
       // p/ o norte qualquer que fosse a pista e taxiava torto até alinhar)
       const groundQuat = new THREE.Quaternion().setFromAxisAngle(UP, Math.atan2(-this.L.dir.x, -this.L.dir.z));
       const spawnQuat = GROUND.includes(wp.phase) ? groundQuat : new THREE.Quaternion();
       const plane: TrafficPlane = {
-        id: `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: spawnQuat.clone(), bank: 0, prevHdg: 0,
-        wps, wpIndex: start, holdTimer: 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
+        id: opts.id ?? `ai-${idx}`, callsign, spec, model, label, pos, vel, quat: spawnQuat.clone(), bank: 0, prevHdg: 0,
+        wps, wpIndex: start, holdTimer: opts.holdTimer ?? 10 + idx * 15, goAround: false, state: "ok", respawnAt: 0, spin: 0,
         dmg: null as unknown as Damageable, shedStage: 0,
         phys: {
           pos: { x: pos.x, y: pos.y, z: pos.z }, vel: { x: vel.x, y: vel.y, z: vel.z },
@@ -187,10 +215,10 @@ export class TrafficSystem {
         partDmg: createPartDamage(), envState: createEnvDamage(idx * 13 + 3),
         envFx: null, holes: makeHolePool(),
         fuelFrac: spec.propeller ? 0.5 : 0.85, gForce: 1, fxAcc: 0,
-        emergencyAnnounced: false, phaseAge: 0, stuckAge: 0,
+        emergencyAnnounced: false, phaseAge: 0, stuckAge: 0, mcpCreated: opts.mcpCreated ?? false,
       };
       const volumes = buildAircraftVolumes(dimsForSpec(spec));
-      plane.dmg = registry.add({
+      plane.dmg = this.registry.add({
         id: plane.id, name: callsign, kind: "aircraft", team: "friendly", center: pos.clone(), radius: spec.span * 0.42,
         hp: spec.hp * 0.8, points: -500, heat: spec.afterburner ? 0.95 : 0.8, respawnMs: 0,
         // colisão pela geometria: cápsulas por peça + pose viva do NPC
@@ -201,24 +229,8 @@ export class TrafficSystem {
       plane.dmg.onHit = (amount, at, _w, part) => this.onNpcHit(plane, amount, at, part);
       if (vel.lengthSq() > 1) this.orient(plane, 1, true);
       this.planes.push(plane);
-    });
-    // NPC com GLB do catálogo (mesmo casamento do ADS-B): nasce procedural
-    // (placeholder) e troca quando o GLB chega; sem GLB compatível ou com
-    // falha de carga, segue procedural. Catálogo novo entra sem código.
-    void loadCatalog().then((cat) => {
-      const cands: (GlbCandidate & { ref: ImportedModelRef })[] = [];
-      for (const entry of cat.aircraft) {
-        const ref = refFromEntry(entry);
-        if (!ref || visualSourceFor(entry.aircraftId, true) !== "imported") continue;
-        cands.push({
-          aircraftId: entry.aircraftId, ref,
-          name: `${entry.name} ${ref.manifest.name} ${ref.manifest.notes ?? ""}`,
-          wingspan: ref.manifest.dimensions?.wingspan || undefined,
-          length: ref.manifest.dimensions?.length || undefined,
-        });
-      }
-      for (const plane of this.planes) this.upgradeGlb(plane, cands);
-    }).catch(() => { /* sem catálogo: NPC segue procedural */ });
+      if (this.glbCands.length) this.upgradeGlb(plane, this.glbCands);
+      return plane;
   }
 
   private upgradeGlb(plane: TrafficPlane, cands: (GlbCandidate & { ref: ImportedModelRef })[]) {
@@ -257,12 +269,49 @@ export class TrafficSystem {
       .catch(() => { /* GLB falhou: NPC segue procedural */ });
   }
 
+
+  /** Remove um NPC criado via MCP (modelo, etiqueta e registro de dano). */
+  removePlane(plane: TrafficPlane): boolean {
+    const i = this.planes.indexOf(plane);
+    if (i < 0) return false;
+    this.planes.splice(i, 1);
+    this.registry.remove(plane.dmg);
+    plane.label.removeFromParent();
+    stripAircraftLabels(plane.model.group);
+    this.scene.remove(plane.model.group);
+    plane.imported?.dispose();
+    return true;
+  }
+
+  /** Rota customizada: substitui os waypoints e aponta p/ o primeiro. */
+  setRoute(plane: TrafficPlane, wps: TrafficWP[]) {
+    plane.wps = wps;
+    plane.wpIndex = 0;
+    plane.phaseAge = 0;
+    plane.stuckAge = 0;
+    plane.goAround = false;
+    plane.goAroundFrom = null;
+    plane.holdTimer = 0;
+  }
+
+  /** Volta ao circuito padrão do aeroporto (pouso/decolagem inclusos). */
+  setCircuit(plane: TrafficPlane, phase?: string) {
+    plane.wps = this.circuitWps(plane.spec);
+    const idx = phase ? plane.wps.findIndex((w) => w.phase === phase) : -1;
+    plane.wpIndex = idx >= 0 ? idx : 0;
+    plane.phaseAge = 0;
+    plane.stuckAge = 0;
+    plane.goAround = false;
+    plane.goAroundFrom = null;
+    if (plane.wps[plane.wpIndex].phase === "hold") plane.holdTimer = 5;
+  }
+
   setLabels(on: boolean) {
     this.labels = on;
     for (const p of this.planes) p.label.visible = on && p.state === "ok";
   }
 
-  private circuit(spec: AircraftSpec): WP[] {
+  circuitWps(spec: AircraftSpec): TrafficWP[] {
     const L = this.L;
     const left = L.right.clone().negate();
     const W = (a: number, c: number, h: number) => L.thr.clone().addScaledVector(L.dir, a).addScaledVector(left, c).setY(h);

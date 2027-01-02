@@ -144,3 +144,47 @@ HTTPS evita o bloqueio de conteúdo misto do navegador (página
   `mcpUrl`; URL pública é ignorada pelo simulador.
 - ACL do Tailscale: liberar só `tcp:8443` (ou `tcp:8790` na
   Opção B) da máquina da Joy para os aparelhos do Chris.
+
+## Clima, defeitos e tráfego total (v2.65.0)
+
+- **`set_weather`** — controle total do clima, transição suave
+  (`transitionSec`, padrão 18 s). Presets `limpo|nublado|chuva|
+  tempestade|granizo|furacao|neve|neblina` (aliases EN), `live:true`
+  volta ao clima real e `live:false` congela o atual em manual.
+  Campos parciais editam o clima corrente: `windKt`, `windDirDeg`,
+  `gustKt`, `tempC`, `qnhHpa`, `humidityPct`, `cloudCover` 0..1 (ou
+  `cloudCoverPct`), `cloudBaseM/Ft`, `cloudTopM/Ft`, `cloudKind`,
+  `precipType` (`none|rain|drizzle|snow|hail|freezing_rain`) +
+  `precipIntensity` 0..1, `rainMmH`, `snowCmH`, `hail`, `thunder`,
+  `lightningPerMin`, `visibilityKm/M`, `turbulence` 0..1 (ou
+  `turbulencePct`). Fora de faixa = erro claro, sem clamp silencioso.
+  O clima manual alimenta nuvens, precipitação, oceano, turbulência,
+  gelo, ATC (vento/QNH falados) e WX radar. **Prioridade local:** se
+  o Chris ajustar o clima nas Opções (ou escolher clima simulado no
+  hangar), o dele prevalece e o MCP é recusado até ele liberar no
+  F8 — `get_weather` mostra `controlLatched`. `get_weather` devolve
+  o estado detalhado (modo live/manual, preset, tudo acima).
+- **`inject_failure` / `clear_failures` / `get_failures`** — defeitos
+  em tempo real com `intensity` 0..1: `engine`, `engine_fire`,
+  `gear_jammed`, `flap_asymmetry`, `fuel_leak`, `electrical`,
+  `hydraulic`, `radio`, `icing`, `pitot`, `brake`, `trim_runaway`.
+  Refletem em física, painel/alertas, som e visual. Camada
+  **separada** do dano de colisão/guerra: reparar defeito injetado
+  não repara dano real, e vice-versa. Nas Opções há a lista de
+  defeitos ativos com botão REPARAR (o Chris prevalece: reparar
+  trava o canal até F8). Renascer limpa os defeitos.
+- **`get_traffic`** — todo o tráfego: NPCs (posição, altitude,
+  velocidade, rumo, fase, `mcpCreated`), multiplayer, ADS-B real,
+  navios (AIS real/sintético) e limites.
+- **`spawn_npc`** — cria NPC (`aircraft` f16|a10|su35|fa18|c172|b737,
+  `callsign`, `mode` circuit|takeoff|position|route, `lat/lon`,
+  `altitudeFt`, `speedKt`, `headingDeg`, `route` até 12 waypoints,
+  `land`, `loop`). Limites duros: 12 NPC no total, 8 via MCP.
+- **`command_npc`** — `go_around|hold|release|land|takeoff|circuit|
+  route|heading|altitude|speed` por `id`/`callsign`.
+- **`remove_npc`** — remove só NPC criado via MCP.
+- **`speak`** — texto vira voz sintetizada com efeito de rádio, como
+  ATC ou piloto (`role`), `language` pt|en|es, `gender` male|female;
+  sem `gender`, timbre consistente da estação/aeronave. `atc_message`
+  aceita os mesmos `language`/`gender`.
+- F8 pausa também clima/defeitos/tráfego MCP, como o controle de voo.

@@ -851,6 +851,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
                     {slider("RAIOS/MIN", simWx.lightningPerMin, 0, 20, 0.5, `${simWx.lightningPerMin}/min`, (v) => edit({ lightningPerMin: v, lightning: v > 0 ? true : simWx.lightning }))}
                     {slider("VISIBILIDADE", simWx.visKm, 0.2, 50, 0.1, `${simWx.visKm.toFixed(1)} km`, (v) => edit({ visKm: v }))}
                     {slider("TEMPERATURA", simWx.tempC, -25, 42, 1, `${simWx.tempC}°C`, (v) => edit({ tempC: v }))}
+                    {slider("UMIDADE", simWx.humidity, 0, 100, 1, `${simWx.humidity}%`, (v) => edit({ humidity: v }))}
                     {slider("QNH", simWx.qnh, 940, 1050, 1, `${simWx.qnh} hPa`, (v) => edit({ qnh: v }))}
                   </div>
                 );
@@ -1495,7 +1496,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
     // voz de quem fala: masc./fem. + tom próprio, consistente por
     // estação/aeronave; urgência vira emoção na prosódia
-    const speaker = atcSpeakerVoice(m.adsbHex ?? m.callsign);
+    const hashSpeaker = atcSpeakerVoice(m.adsbHex ?? m.callsign);
+    // gênero explícito (MCP speak) prevalece; tom seguro, SEM
+    // pitch-shift (preservesPitch sempre — lição da voz de formiguinha)
+    const speaker = m.voiceGender
+      ? { gender: m.voiceGender, pitchFactor: m.voiceGender === "male" ? 0.92 : 1.09 }
+      : hashSpeaker;
     const urgency = speechUrgency(m.text);
 
     // TODA fala de ATC/piloto passa pelo efeito de rádio (Chris,
@@ -1606,8 +1612,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     });
   }, [config.callsign, speak]);
 
-  const addLocal = useCallback((callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage) => {
-    addMsgs([{ id: localId.current--, callsign, channel: kind === "system" ? "local" : "tower", text, kind, lang }]);
+  const addLocal = useCallback((callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage, voiceGender?: "male" | "female") => {
+    addMsgs([{ id: localId.current--, callsign, channel: kind === "system" ? "local" : "tower", text, kind, lang, voiceGender }]);
   }, [addMsgs]);
 
   const sendChat = useCallback(async (channel: string, text: string, kind: "pilot" | "system" = "pilot") => {
@@ -2368,6 +2374,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         options={options}
         setOptions={setOptions}
         onShift={(h) => engineRef.current?.shiftTime(h)}
+        onWeatherLocal={(choice) => engineRef.current?.setWeatherLocal(choice)}
+        onClearFailures={() => engineRef.current?.clearFailuresLocal()}
         onSync={() => engineRef.current?.syncRealTime()}
         onScale={(n) => engineRef.current?.setTimeScale(n)}
       />

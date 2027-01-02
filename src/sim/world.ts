@@ -1533,7 +1533,7 @@ export function buildWorld(c: {
     scene.environmentIntensity = (0.1 + 0.2 * daylight) * (1 - 0.25 * over);
 
     // névoa: cor do horizonte + visibilidade real
-    const dayFog = mixC(0x9db6cc, 0xd1a283, warm);
+    const dayFog = mixC(0x8fb8dd, 0xd1a283, warm);
     const fogC = mixC(0x070b18, 0x070b18, 0).lerp(dayFog, daylight);
     clearFogColor.copy(fogC); // horizonte de céu aberto (sem o cinza do overcast)
     fogC.lerp(mixC(0x05070c, 0xaebac4, daylight), over * 0.45);
@@ -1930,7 +1930,11 @@ export function buildWorld(c: {
       {
         const glint = horizonCurvatureOn && terrain.coastal
           ? st.daylight * smooth(1, 10, st.elev) * (1 - st.over * 0.85) * 0.55 : 0;
-        const hazeDistM = THREE.MathUtils.clamp(lastWx.visM * 2.4, 26000, 150000);
+        // visibilidade inclinada cresce com a altitude: o haze do
+        // disco acompanha (senão a 42k o chão distante lava p/ o
+        // cinza do fog de superfície mesmo com atmosfera física off)
+        const hazeDistM = THREE.MathUtils.clamp(
+          lastWx.visM * 2.4 * (1 + Math.max(0, camera.position.y) / 2200), 26000, 420000);
         _discBase.copy(mixC(0x0a1622, terrain.coastal ? 0x1d4a63 : 0x4a5548, st.daylight));
         if (!horizonCurvatureOn) _discBase.copy(fog.color); // sem disco: solo some no fundo/fog
         _discFog.copy(fog.color);
@@ -1944,7 +1948,7 @@ export function buildWorld(c: {
         setHorizonFadeAppearance({
           base: _discBase, fog: _discFog, sunDir, glint, hazeDistM,
           fogDensity: fog.density,
-          camX: camera.position.x, camZ: camera.position.z,
+          camX: camera.position.x, camZ: camera.position.z, camY: camera.position.y,
           fadeStartM: range.startM, fadeEndM: range.endM,
         });
       }

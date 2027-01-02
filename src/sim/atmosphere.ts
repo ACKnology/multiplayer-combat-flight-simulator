@@ -321,7 +321,17 @@ export function skyRadiance(
   const tauRayV: Rgb = BETA_RAYLEIGH.map((b) => b * scaleHeightM(p) * col) as Rgb;
   const tauMieV = mie0 * AEROSOL_SCALE_HEIGHT_M * Math.exp(-Math.max(0, observerAltMslM) / AEROSOL_SCALE_HEIGHT_M);
 
-  const radiance = (sinAlt: number, cosT: number): Rgb => {
+  // Olhando p/ o horizonte de bem alto, o caminho DESCE p/ o ar denso
+  // de baixo: a coluna efetiva é a de uma altitude bem menor que a do
+  // observador (senão a faixa do horizonte escurece e o azul some a
+  // 42 mil pés — relato do Chris sobre Cabo Frio). Zênite usa a coluna
+  // verdadeira (escurece subindo, como na vida real).
+  const colHorizon = columnAbove(observerAltMslM * 0.28, p);
+  const tauRayH: Rgb = BETA_RAYLEIGH.map((b) => b * scaleHeightM(p) * colHorizon) as Rgb;
+  const tauMieH = mie0 * AEROSOL_SCALE_HEIGHT_M * Math.exp(-Math.max(0, observerAltMslM * 0.28) / AEROSOL_SCALE_HEIGHT_M);
+  const radiance = (sinAlt: number, cosT: number, horizonPath = false): Rgb => {
+    const tauRay = horizonPath ? tauRayH : tauRayV;
+    const tauMie = horizonPath ? tauMieH : tauMieV;
     const up = clamp(sinAlt, 0.012, 1);
     // caminho relativo da vista (horizonte atravessa ~20-30x o zênite)
     const path = 1 / (up + 0.12) * 0.35 + 0.65;
@@ -329,8 +339,8 @@ export function skyRadiance(
     const pm = Math.min(6, miePhase(cosT)) / 6;
     return [0, 1, 2].map((i) => {
       // Rayleigh (azul, fase suave) + Mie (branco, p/ frente perto do Sol)
-      const tauR = tauRayV[i] * (0.35 + pr) * path;
-      const tauM = tauMieV * Math.pow(550 / LAMBDA_NM[i], ANGSTROM) * (0.10 + 1.5 * pm) * path;
+      const tauR = tauRay[i] * (0.35 + pr) * path;
+      const tauM = tauMie * Math.pow(550 / LAMBDA_NM[i], ANGSTROM) * (0.10 + 1.5 * pm) * path;
       const inscatter = (1 - Math.exp(-tauR * 2.0)) + 0.55 * (1 - Math.exp(-tauM * 2.2));
       // luz que ilumina o ar ao longo do caminho: menos extinta que o disco
       // (o espalhamento acontece no caminho, não só no fim dele) + resíduo
@@ -342,7 +352,7 @@ export function skyRadiance(
   };
 
   const zenith = radiance(1, clamp(Math.sin(clamp(sunElevDeg, -90, 90) * D2R), -1, 1));
-  const horizon = radiance(0.02, 0); // direção média (perpendicular ao Sol)
+  const horizon = radiance(0.02, 0, true); // direção média (perpendicular ao Sol)
   const airlight = radiance(clamp(viewSinAlt, 0.005, 1), clamp(sunCos, -1, 1));
   const ambientSky = zenith.map((v, i) => v * 0.75 + horizon[i] * 0.45) as Rgb;
   const ambientGround = horizon.map((v) => v * 0.32 * (0.25 + 0.75 * daylight)) as Rgb;

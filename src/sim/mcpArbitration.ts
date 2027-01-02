@@ -23,13 +23,13 @@ export type McpChannel =
   | "stick" | "throttle" | "engine" | "brake" | "autopilot"
   | "gear" | "flaps" | "trim" | "spoiler" | "speedBrake"
   | "weapon" | "fire" | "countermeasure" | "war" | "camera"
-  | "lights" | "respawn" | "pause" | "time" | "qnh";
+  | "lights" | "respawn" | "pause" | "time" | "qnh" | "weather" | "failures" | "traffic";
 
 export const MCP_CHANNELS: McpChannel[] = [
   "stick", "throttle", "engine", "brake", "autopilot",
   "gear", "flaps", "trim", "spoiler", "speedBrake",
   "weapon", "fire", "countermeasure", "war", "camera",
-  "lights", "respawn", "pause", "time", "qnh",
+  "lights", "respawn", "pause", "time", "qnh", "weather", "failures", "traffic",
 ];
 
 /** Canais que cada ação MCP comanda (conflito = mesmo canal). */
@@ -57,13 +57,19 @@ export const MCP_ACTION_CHANNELS: Record<string, McpChannel[]> = {
   time_scale: ["time"],
   shift_time: ["time"],
   qnh: ["qnh"],
+  weather: ["weather"],
+  inject_failure: ["failures"],
+  clear_failures: ["failures"],
+  spawn_npc: ["traffic"],
+  command_npc: ["traffic"],
+  remove_npc: ["traffic"],
   adsb_follow: ["camera"],
 };
 
 /** Ações que NÃO comandam a aeronave do jogador: seguem mesmo com
  *  MCP pausado/travado (telemetria é __state, fora daqui). */
 export const MCP_ALWAYS_ALLOWED = new Set([
-  "atc_message", "clearance", "traffic_command", "adsb_select", "adsb_pin",
+  "atc_message", "speak", "clearance", "traffic_command", "adsb_select", "adsb_pin",
 ]);
 
 export interface McpArbitration {

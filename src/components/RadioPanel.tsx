@@ -22,6 +22,8 @@ export interface RadioMsg {
   adsbHex?: string;
   /** idioma de quem fala (ATC pt/en/es/misturado): TTS acompanha */
   lang?: AtcLanguage;
+  /** timbre explícito (MCP speak): prevalece sobre o hash da estação */
+  voiceGender?: "male" | "female";
 }
 
 export interface VoiceSettings {

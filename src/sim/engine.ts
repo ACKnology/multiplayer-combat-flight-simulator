@@ -4,7 +4,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
-import { byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
+import { AIRCRAFT, byId, computeMassKg, fuelFlowKgPerSec, type AircraftSpec, type WeaponKind } from "./aircraft";
 import { applyLightBrightness, attachSingleLabel, beaconOnAt, buildAircraft, gearGatedLightOn, labelOpacity, labelWorldHeight, makeLabel, strobeOnAt, stripAircraftLabels, type AircraftLightKind, type AircraftModel } from "./models";
 import { buildWorld, computeLayout, flatZones, placeFacilities, insideRunway, type World, type Layout } from "./world";
 import { DEFAULT_OCEAN_MODE, sanitizeOceanMode, type OceanMode } from "./ocean";
@@ -17,7 +17,7 @@ import { FX, attachHole, clearHoles, makeHolePool, type HolePool } from "./fx";
 import { Scars } from "./scars";
 import { DamageRegistry, segSphere, type Damageable, type WeaponType } from "./damage";
 import { WeaponSystem, type PlayerState, type Warning } from "./weapons";
-import { TrafficSystem } from "./traffic";
+import { TrafficSystem, type TrafficPlane, type TrafficWP } from "./traffic";
 import {
   normalizeAtcLanguageMode, resolveAtcLanguage, translateRadioText,
   type AtcLanguage, type AtcLanguageMode,
@@ -55,7 +55,8 @@ import { DEFAULT_WX, airDensity, fetchWeather, startEpoch, windKt, windText, typ
 import {
   boomDelaySec, clampQnhSet, indicatedAltFt, lightningEnvelope, machConeAudible,
   clampFlybySeconds, flybyAheadM, normalizeSimWeather, simWeatherToWeather, speedMarksKt, vaporConeStrength,
-  type SimWeatherSettings,
+  applySimPreset, parseMcpWeather, weatherToSimSettings, describeWeatherDetailed,
+  type SimWeatherSettings, type SimPresetId,
 } from "./climate";
 import { aboveCloudK } from "./cloudModel";
 import { ambientAtAltitude, condensationStrengths } from "./condensation";
@@ -76,6 +77,10 @@ import {
   pauseMcp, releaseMcp, spawnBarrier, type McpChannel, type McpCommandMode,
 } from "./mcpArbitration";
 import { horizonDistanceM } from "./horizonOptics";
+import {
+  clearFailures, describeFailures, failureFactors, injectFailure, parseFailureKind,
+  parseInjectFailure, FAILURE_LABEL, type FailureState,
+} from "./failures";
 import { localPrecipAt, type LocalPrecip } from "./wxField";
 import { applyCurvature, curvatureUniforms } from "./horizonRender";
 import {
@@ -264,7 +269,9 @@ export interface Snapshot {
   slew?: { on: boolean; altFt: number; speedKt: number; headingDeg: number };
   followed: LiveFollowState["info"] | null;
   simMs: number; timeScale: number; sunEl: number;
-  wx: { summary: string; tempC: number; wind: string; windKt: number; windDir: number; visKm: number; cloud: number; qnh: number; precip: number; live: boolean; simulated: boolean };
+  wx: { summary: string; tempC: number; wind: string; windKt: number; windDir: number; visKm: number; cloud: number; qnh: number; precip: number; live: boolean; simulated: boolean; mode: "live" | "manual"; preset: string | null };
+  /** defeitos injetados via MCP ativos (camada separada do dano real) */
+  failures: { kind: string; label: string; intensity: number; activeForSec: number }[];
   adsb: LiveInfo;
 }
 
@@ -343,7 +350,7 @@ export interface EngineOpts {
   importedVisual?: ImportedModelRef | null;
   arcade: boolean;
   onSnapshot: (s: Snapshot) => void;
-  onRadio: (callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage) => void;
+  onRadio: (callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage, voiceGender?: "male" | "female") => void;
   onLoading: (text: string, pct: number) => void;
   onReady: () => void;
   onRemoteHit: (targetId: string, dmg: number, weapon: string) => void;
@@ -681,6 +688,13 @@ export class FlightEngine {
   private wxTarget: Weather | null = null;
   private wxBlendApplyT = 0;
   private wxAirportFetchT = 0;
+  /** clima: real (live) ou manual (hangar/MCP/Opções) — MCP set_weather */
+  private wxMode: "live" | "manual" = "live";
+  private wxSettings: SimWeatherSettings | null = null;
+  private wxBlendTau = 6;
+  /** defeitos injetados via MCP (separados do dano por colisão/guerra) */
+  private failures: FailureState = {};
+  private failIce01 = 0;
   private extinctionT = 0;
   private lightMatsCache = new WeakMap<THREE.Object3D, { mats: THREE.Material[]; children: number }>();
   private labelExtinction = new WeakMap<THREE.Sprite, number>();
@@ -803,7 +817,7 @@ export class FlightEngine {
 
   constructor(container: HTMLElement, opts: EngineOpts) {
     const origRadio = opts.onRadio;
-    this.opts = { ...opts, onRadio: (c, t, k, lang) => {
+    this.opts = { ...opts, onRadio: (c, t, k, lang, voiceGender) => {
       // idioma do ATC: fala de controlador/piloto sai no idioma de quem
       // fala (no misturado, consistente por estação/aeronave); SISTEMA
       // é interface e fica em português. Texto livre sem fragmento
@@ -819,7 +833,7 @@ export class FlightEngine {
       }
       this.mcpLog.push({ at: new Date(this.simMs).toISOString(), from: callsign, text, kind: k });
       if (this.mcpLog.length > 200) this.mcpLog.splice(0, this.mcpLog.length - 200);
-      origRadio(callsign, text, k, speakLang);
+      origRadio(callsign, text, k, speakLang, voiceGender);
     } };
     this.spec = byId(opts.aircraftId);
     this.ammo = { ...this.spec.loadout };
@@ -1088,6 +1102,10 @@ export class FlightEngine {
 
   private async init() {
     const ap = this.opts.airport;
+    this.wxMode = this.opts.liveWeather ? "live" : "manual";
+    this.wxSettings = this.opts.simWeather ? normalizeSimWeather(this.opts.simWeather) : null;
+    // clima escolhido pelo Chris no hangar prevalece sobre o MCP até F8
+    if (this.wxMode === "manual") this.localTakeover(["weather"]);
     this.opts.onLoading("Consultando meteorologia ao vivo…", 0.02);
     const wxP: Promise<Weather> = this.opts.liveWeather
       ? fetchWeather(ap.lat, ap.lon, 6000)
@@ -1187,6 +1205,7 @@ export class FlightEngine {
       // avisos do próprio cockpit (SISTEMA) continuam
       if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
       if (this.envDamageOn && this.envState.radioOutT > 0) return; // raio derrubou o rádio
+      if (failureFactors(this.failures).radioOut) return; // pane de rádio/elétrica injetada
       this.opts.onRadio(c, t, k);
     });
     this.traffic.localizedDamageOn = this.localizedDamageOn;
@@ -1199,6 +1218,7 @@ export class FlightEngine {
         // rádio perdido (Frente 7): Mayday alheio também some do fone
         if (this.localizedDamageOn && !systems(this.partDmg).radio) return;
         if (this.envDamageOn && this.envState.radioOutT > 0) return;
+        if (failureFactors(this.failures).radioOut) return;
         this.opts.onRadio(c, t, k);
       },
       onEmergencyYield: (destIcao, cs) => {
@@ -1321,7 +1341,7 @@ export class FlightEngine {
     // mantém a leitura atual/preset simulado. O aeroporto segue sendo
     // atualizado à parte (QNH/pista), sem trocar a do observador.
     this.wxTimer = window.setInterval(async () => {
-      if (!this.opts.liveWeather || this.disposed) return;
+      if (this.wxMode !== "live" || this.disposed) return;
       const now = Date.now();
       if (now - this.wxAirportFetchT > 600000) {
         this.wxAirportFetchT = now;
@@ -2607,8 +2627,8 @@ export class FlightEngine {
     // visíveis): emissão fina; longe, espaça (o WakeSystem desbasta os
     // trechos velhos/longe, onde a transição é imperceptível)
     const distCam = o.pos.distanceTo(this.camera.position);
-    const spacingS = distCam < 6000 ? 0.45 : distCam < 20000 ? 0.9 : 1.7;
-    const spacing = clamp(o.speedMs * spacingS, 40, 460);
+    const spacingS = distCam < 6000 ? 0.3 : distCam < 20000 ? 0.7 : 1.4;
+    const spacing = clamp(o.speedMs * spacingS, 26, 380);
     this.wakeSys.emitContrail(o.src, o.pos, spacing, () => {
       if (!o.engineOn || o.speedMs < 95) return null;
       const elev = this.opts.airport.elevM;
@@ -3224,6 +3244,7 @@ export class FlightEngine {
     this.lostParts.clear();
     resetPartDamage(this.partDmg);
     resetEnvDamage(this.envState);
+    clearFailures(this.failures); this.failIce01 = 0;
     this.envFx = null;
     clearHoles(this.holes);
     this.leakAnnounced = false;
@@ -4144,11 +4165,18 @@ export class FlightEngine {
       ? Math.min(1, this.brakeProg + dt / 1.8)
       : Math.max(0, this.brakeProg - dt / 1.2);
 
+    // defeitos injetados via MCP (camada separada do dano real)
+    const ff = failureFactors(this.failures);
+    if (ff.trimRunaway > 0 && !this.crashed) {
+      this.trimPilot = clamp(this.trimPilot + ff.trimRunaway * 0.22 * dt, -1, 1);
+    }
     // ---- trem de pouso (animação + som de trava mecânica)
-    if (this.gearLegsOn) {
+    if (ff.gearJammed) {
+      // trem travado: não move do estado atual, comando ignorado
+    } else if (this.gearLegsOn) {
       // por perna: comando move as três; saúde decide ritmo/trava/emperro
       const gev = stepGearLegs(this.gearLegs, this.gear,
-        this.localizedDamageOn ? dt * Math.max(0.15, hydraulics(this.partDmg)) : dt, !!s.fixedGear);
+        (this.localizedDamageOn ? dt * Math.max(0.15, hydraulics(this.partDmg)) : dt) * ff.actuatorRate, !!s.fixedGear);
       this.gearPos = s.fixedGear ? 1 : gearPosAverage(this.gearLegs);
       if (gev.justLocked.length > 0) this.audio?.playGearLock();
       for (const id of gev.justFailedToLock) {
@@ -4164,7 +4192,7 @@ export class FlightEngine {
     } else if (!s.fixedGear) {
       const tgt = this.gear ? 1 : 0;
       const prevGP = this.gearPos;
-      this.gearPos += Math.sign(tgt - this.gearPos) * Math.min(Math.abs(tgt - this.gearPos), dt / 3.2);
+      this.gearPos += Math.sign(tgt - this.gearPos) * Math.min(Math.abs(tgt - this.gearPos), (dt / 3.2) * ff.actuatorRate);
       if (this.gearPrevMoving && this.gearPos === tgt && prevGP !== tgt) {
         this.gearPrevMoving = false;
         this.audio?.playGearLock();
@@ -4277,7 +4305,7 @@ export class FlightEngine {
     // roda em flightModel.stepFlight, depois do empuxo — ver abaixo.
     // flap obedece à hidráulica no modo localizado (lento/preso se furada)
     if (this.localizedDamageOn) {
-      const rate = dt / (2.4 / Math.max(0.15, hydraulics(this.partDmg)));
+      const rate = (dt / (2.4 / Math.max(0.15, hydraulics(this.partDmg)))) * ff.actuatorRate;
       this.flapPos += clamp(this.flaps - this.flapPos, -rate, rate);
     } else this.flapPos = this.flaps;
     const flaps = this.flapPos;
@@ -4288,7 +4316,7 @@ export class FlightEngine {
     const running = this.engineOn && this.fuel > 0;
     const ab = running && s.afterburner && this.eng > 0.9;
     // só responde à manete depois do spool de partida passar da ignição
-    const cmd = running && this.rpm > 0.1 ? this.throttle : 0;
+    const cmd = running && this.rpm > 0.1 ? this.throttle * Math.max(0, 1 - (this.failures.engine?.intensity ?? 0)) : 0;
     const spool = s.propeller ? 2.4 : s.id === "b737" ? (cmd > this.eng ? 0.35 : 0.65) : cmd > this.eng ? 0.85 : 1.4;
     this.eng += Math.sign(cmd - this.eng) * Math.min(Math.abs(cmd - this.eng), spool * dt);
     // RPM: partida sobe devagar até a marcha lenta; corte decai gradualmente
@@ -4308,6 +4336,7 @@ export class FlightEngine {
     else T *= jetThrustFactor(sigma, mach); // rarefação + ram do Mach (teto de serviço atingível)
     if (this.localizedDamageOn) T *= thrustFactor(this.partDmg);
     else if (hpFrac < 0.3) T *= 0.55;
+    T *= ff.thrust; // falha de motor/fogo injetados
     // sem empuxo com motor desligado/parando (some conforme o RPM cai)
     T *= clamp((this.rpm - 0.07) / 0.09, 0, 1);
     // reverso (manete de tela abaixo do idle): empuxo contrário no solo
@@ -4320,6 +4349,9 @@ export class FlightEngine {
     if (this.rpm > 0.03 && s.fuelKg > 0) {
       const flow = fuelFlowKgPerSec(s, { thrustN: T, afterburner: ab, throttle: this.throttle, rpmFrac: clamp(this.rpm / IDLE_RPM, 0, 1), arcade });
       this.fuel = Math.max(0, this.fuel - (dt * flow) / s.fuelKg);
+    }
+    if (ff.fuelLeakFracPerSec > 0 && this.fuel > 0) {
+      this.fuel = Math.max(0, this.fuel - ff.fuelLeakFracPerSec * dt);
     }
 
     // ---- MODELO DE VOO POR PONTOS + contato com o solo por pontos
@@ -4419,13 +4451,18 @@ export class FlightEngine {
       thrustN: T, flaps, spoiler: sp, speedBrake: this.speedBrakePos, gearPos: this.gearPos,
       gearLegs: this.gearLegsOn ? this.gearLegs : null,
       allAttitudeContact: this.gearLegsOn,
-      brake: this.brake, brakeForce: brakeHeld ? 1 : this.brakeProg, trimPilot: this.trimPilot, steer: steerSrc, grip,
+      brake: this.brake, brakeForce: (brakeHeld ? 1 : this.brakeProg) * ff.brake, trimPilot: this.trimPilot, steer: steerSrc, grip,
       offroad: !onRunwayNow && !onFieldNow,
       controlEff: (this.localizedDamageOn ? controlFactor(this.partDmg)
-        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1) * (this.envFx?.controlFactorMul ?? 1),
+        : hpFrac < 0.5 ? 0.6 + hpFrac * 0.8 : 1) * (this.envFx?.controlFactorMul ?? 1) * ff.control,
       arcade,
       // eficiência interpolada pela saúde de cada peça (Frente 7)
-      dmg: this.localizedDamageOn ? aeroFromHealth(this.partDmg) : aeroDamage(this.lostParts),
+      dmg: (() => {
+        const d = this.localizedDamageOn ? aeroFromHealth(this.partDmg) : aeroDamage(this.lostParts);
+        // flap assimétrico injetado: o esquerdo não acompanha o direito
+        if (ff.flapAsym > 0) return { ...d, flapL: d.flapL * (1 - ff.flapAsym) };
+        return d;
+      })(),
     }, {
       rho, wind: windEff,
       groundHeight: (x, z) => groundHeight(x, z),
@@ -4486,18 +4523,22 @@ export class FlightEngine {
             : this.partLocalPos(id === "canopy" ? "cockpit" : id);
           return lp.applyQuaternion(this.quat).add(this.pos);
         };
-        const leakStr = dev.leakRate > 0 ? Math.min(1, dev.leakRate / 0.002) : 0;
+        const leakStr = Math.max(dev.leakRate > 0 ? Math.min(1, dev.leakRate / 0.002) : 0,
+          ff.fuelLeakFracPerSec > 0 && this.fuel > 0 ? Math.min(1, ff.fuelLeakFracPerSec / 0.002) : 0);
         this.fx.damageTrail("leak", leakStr > 0 ? partWorld("tank") : null, upS, rightS, leakStr,
           { color: [0.75, 0.78, 0.8], alpha: 0.34, width0: 0.35, width1: 2.6, lifeS: 2.2, tauS: 3.5 },
           jetVel.clone().multiplyScalar(0.55));
         const engH = this.partDmg.health.engine;
-        const engStr = engH < 0.72 && this.fuel > 0 && this.rpm > 0.03
-          ? Math.min(1, 0.3 + (0.72 - engH) * 1.1) : 0;
+        const engStr = Math.max(
+          engH < 0.72 && this.fuel > 0 && this.rpm > 0.03
+            ? Math.min(1, 0.3 + (0.72 - engH) * 1.1) : 0,
+          ff.engineFire > 0 && this.fuel > 0 ? 0.4 + 0.6 * ff.engineFire : 0,
+          (this.failures.engine?.intensity ?? 0) > 0.4 && this.rpm > 0.03 ? 0.35 : 0);
         this.fx.damageTrail("engine-smoke", engStr > 0 ? partWorld("engine") : null, upS, rightS, engStr,
           { color: [0.1, 0.1, 0.1], alpha: 0.62, width0: 0.55, width1: 5.5, lifeS: 4.5 },
           jetVel.clone().multiplyScalar(0.75));
         for (const id of Object.keys(this.partDmg.fire) as HealthPartId[]) {
-          const f = this.partDmg.fire[id];
+          const f = id === "engine" ? Math.max(this.partDmg.fire[id], ff.engineFire) : this.partDmg.fire[id];
           const at = f > 0.03 ? partWorld(id) : null;
           // chama CONTÍNUA de poucos metros p/ trás (fita, sem
           // bolotinhas); depois dela, só a fumaça contínua abaixo
@@ -4535,6 +4576,8 @@ export class FlightEngine {
       }
     }
     this.gForce = ev.gForce;
+    this.failIce01 += clamp(ff.icingFloor - this.failIce01, -dt * 0.03, dt * 0.05);
+    if (this.failIce01 > this.envState.ice01) this.envState.ice01 = this.failIce01;
     const iceStallK = 1 - 0.35 * this.envState.ice01;
     this.stallFlag = !touching && (ev.stalled || (alpha > s.aStall * 0.92 * iceStallK && V > Math.max(8, s.stallSpeed * 0.35) && V < s.stallSpeed * (this.envFx?.stallSpeedFactor ?? 1) * Math.sqrt(m / s.mass) * 1.4)); // sem estol parado no solo/táxi lento
     if (!arcade && !touching && this.gForce > s.gLimit * 1.2) {
@@ -6288,11 +6331,13 @@ export class FlightEngine {
     this.lastCam.copy(this.camera.position);
     // transição suave da meteorologia do observador entre leituras
     if (this.wxTarget) {
-      this.wx = blendWeather(this.wx, this.wxTarget, 1 - Math.exp(-dt / 6));
+      this.wx = blendWeather(this.wx, this.wxTarget, 1 - Math.exp(-dt / Math.max(0.4, this.wxBlendTau)));
       this.wxBlendApplyT -= dt;
       if (this.wxBlendApplyT <= 0) { this.wxBlendApplyT = 2; this.applyWeather(); }
       if (Math.abs(this.wx.tempC - this.wxTarget.tempC) < 0.05 &&
-          Math.abs(this.wx.visM - this.wxTarget.visM) < 50) {
+          Math.abs(this.wx.visM - this.wxTarget.visM) < 50 &&
+          Math.abs(this.wx.windMs - this.wxTarget.windMs) < 0.05 &&
+          Math.abs(this.wx.pressureHpa - this.wxTarget.pressureHpa) < 0.05) {
         this.wx = this.wxTarget;
         this.wxTarget = null;
         this.applyWeather();
@@ -6429,7 +6474,9 @@ export class FlightEngine {
     });
     return {
       speedKt: gs * KTS,
-      ias: tas * KTS * Math.sqrt(atm.sigma),
+      ias: tas * KTS * Math.sqrt(atm.sigma)
+        * (1 - 0.85 * failureFactors(this.failures).pitot)
+        * (failureFactors(this.failures).pitot > 0 ? 1 + 0.06 * Math.sin(now / 370) * failureFactors(this.failures).pitot : 1),
       mach: tas / atm.a,
       altFt: indicatedAltFt(trueAltFt, w.pressureHpa, this.altimeterQnh),
       trueAltFt,
@@ -6483,9 +6530,9 @@ export class FlightEngine {
       hp: Math.max(0, this.hp),
       hpMax: this.hpMax,
       hitFlash: Math.max(0, 1 - (now - this.lastHit) / 700),
-      engineFire: !this.crashed && (this.localizedDamageOn
+      engineFire: !this.crashed && (failureFactors(this.failures).engineFire > 0.05 || (this.localizedDamageOn
         ? this.partDmg.fire.engine > 0.05 || this.partDmg.fire.tank > 0.05
-        : this.hp < this.hpMax * 0.3),
+        : this.hp < this.hpMax * 0.3)),
       repair: this.repairT / 4,
       towerAlive: this.world.towerAlive(),
       runway: this.layout.activeIdent,
@@ -6504,7 +6551,9 @@ export class FlightEngine {
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
       spoiler: this.spoilerPos,
       speedBrake: this.speedBrakePos,
-      lights: { ...this.lights },
+      lights: failureFactors(this.failures).electrical > 0.6
+        ? { nav: false, beacon: false, strobe: false, landing: false, cockpit: false }
+        : { ...this.lights },
       warDeclared: this.warDeclared,
       shapePhysics: this.shapePhysics,
       calculatedEffects: this.calculatedEffectsOn,
@@ -6579,7 +6628,7 @@ export class FlightEngine {
       antiIce: this.antiIceOn,
       hail01: this.envHazard.hail01,
       shear01: this.envHazard.shear01,
-      radioOut: this.envState.radioOutT > 0,
+      radioOut: this.envState.radioOutT > 0 || failureFactors(this.failures).radioOut,
       followMode: this.followMode,
       hybridSound: this.hybridSoundOn,
       sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",
@@ -6606,9 +6655,313 @@ export class FlightEngine {
       wx: {
         summary: w.summary, tempC: w.tempC, wind: windText(w), windKt: windKt(w), windDir: w.windDir,
         visKm: w.visM / 1000, cloud: w.cloud, qnh: Math.round(w.pressureHpa), precip: Math.max(w.precip, w.snow), live: w.source === "live", simulated: w.source === "simulated",
+        mode: this.wxMode, preset: this.wxMode === "manual" ? (this.wxSettings?.preset ?? "custom") : null,
       },
+      failures: describeFailures(this.failures, Date.now()),
       adsb: this.live.info(),
     };
+  }
+
+
+  // ------------------------------------------------- clima manual/live (MCP + Opções)
+  /** Aplica clima manual com transição suave (blend), sem salto de física. */
+  private applyManualWeather(settings: SimWeatherSettings, transitionSec: number, announce: string) {
+    this.wxMode = "manual";
+    this.wxSettings = settings;
+    this.wxBlendTau = Math.max(0.4, transitionSec / 3);
+    this.wxTarget = simWeatherToWeather(settings);
+    this.wxBlendApplyT = 0;
+    this.opts.onRadio("SISTEMA", announce, "system");
+  }
+
+  /** Volta ao clima real: busca já na posição do observador e mistura suave. */
+  private async applyLiveWeather(transitionSec: number) {
+    this.wxMode = "live";
+    this.wxBlendTau = Math.max(0.4, transitionSec / 3);
+    const [lat, lon] = this.frame.toLatLon(this.pos.x, this.pos.z);
+    const w = await fetchWeather(lat, lon, 6000);
+    if (this.disposed || this.wxMode !== "live") return;
+    if (w.source === "live") {
+      this.wxTarget = w;
+      this.wxBlendApplyT = 0;
+      this.wxObserverFix = { lat, lon, atMs: Date.now() };
+      this.wxCellCache.set(weatherCellKey(lat, lon), { t: Date.now(), wx: w });
+    }
+  }
+
+  /** Opções do Chris (prioridade local): trava o canal weather p/ o MCP até F8. */
+  setWeatherLocal(choice: "live" | SimPresetId) {
+    this.localTakeover(["weather"]);
+    if (choice === "live") {
+      void this.applyLiveWeather(18);
+      this.opts.onRadio("SISTEMA", "🌦 Clima REAL religado nas Opções (MCP não mexe no clima até F8).", "system");
+    } else {
+      const settings = applySimPreset(choice);
+      this.applyManualWeather(settings, 18,
+        `🌦 Clima manual nas Opções: ${settings.preset} (MCP não mexe no clima até F8).`);
+    }
+  }
+
+  /** set_weather do MCP: validação clara, edição parcial, preset, live on/off. */
+  private mcpSetWeather(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const current = this.wxSettings ?? weatherToSimSettings(this.wx);
+    const req = parseMcpWeather(a, current);
+    if (req.errors.length) return { ok: false, message: `set_weather recusado: ${req.errors.join("; ")}` };
+    if (req.live === true) {
+      void this.applyLiveWeather(req.transitionSec);
+      return { ok: true, message: `clima real (live) religado, transição ~${req.transitionSec}s` };
+    }
+    if (req.settings) {
+      const st = req.settings;
+      this.applyManualWeather(st, req.transitionSec,
+        `🌦 Clima manual via MCP: ${st.preset === "custom" ? "personalizado" : st.preset}, vento ${String(st.windDir).padStart(3, "0")}°/${st.windKt}kt rajada ${st.gustKt}kt, ${st.tempC}°C, QNH ${st.qnh}, umidade ${st.humidity}%, nuvem ${Math.round(st.cloudCover * 100)}% base ${st.cloudBaseM}m, chuva ${st.rainMmH}mm/h, vis ${st.visKm}km.`);
+      return { ok: true, message: `clima manual aplicado (${st.preset}), transição ~${req.transitionSec}s — get_weather mostra o detalhe` };
+    }
+    // live:false sem campos: congela o clima vigente como manual
+    this.applyManualWeather(current, req.transitionSec, "🌦 Clima real desligado via MCP — manual a partir do clima vigente.");
+    return { ok: true, message: "clima real desligado; manual a partir do vigente" };
+  }
+
+  // ------------------------------------------------- defeitos injetados (MCP)
+  private mcpInjectFailure(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const parsed = parseInjectFailure(a);
+    if ("error" in parsed) return { ok: false, message: `inject_failure recusado: ${parsed.error}` };
+    injectFailure(this.failures, parsed.kind, parsed.intensity, Date.now());
+    this.opts.onRadio("SISTEMA",
+      `⚠ DEFEITO INJETADO (MCP): ${FAILURE_LABEL[parsed.kind].toUpperCase()} ${Math.round(parsed.intensity * 100)}%`,
+      "system");
+    if (parsed.kind === "engine_fire") this.audio?.noiseBurst(0.6, 0.5, 400, "lowpass");
+    return { ok: true, message: `${parsed.kind} injetado a ${Math.round(parsed.intensity * 100)}%` };
+  }
+
+  private mcpClearFailures(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const raw = a.kind ?? a.failure ?? a.type;
+    if (raw !== undefined && raw !== "all" && raw !== "todos") {
+      const kind = parseFailureKind(raw);
+      if (!kind) return { ok: false, message: `clear_failures recusado: kind inválido: ${String(raw)}` };
+      const removed = clearFailures(this.failures, kind);
+      if (kind === "icing") this.failIce01 = 0;
+      if (removed.length) this.opts.onRadio("SISTEMA", `🔧 Defeito reparado: ${FAILURE_LABEL[kind]}.`, "system");
+      return { ok: true, message: removed.length ? `${kind} reparado` : `${kind} não estava ativo` };
+    }
+    const removed = clearFailures(this.failures);
+    this.failIce01 = 0;
+    if (removed.length) this.opts.onRadio("SISTEMA", `🔧 Todos os defeitos injetados reparados (${removed.join(", ")}). Dano real de colisão/guerra não é afetado.`, "system");
+    return { ok: true, message: removed.length ? `reparados: ${removed.join(", ")}` : "nenhum defeito injetado ativo" };
+  }
+
+  /** Opções do Chris: reparar defeitos localmente trava o canal failures até F8. */
+  clearFailuresLocal() {
+    this.localTakeover(["failures"]);
+    this.mcpClearFailures({});
+  }
+
+  // ------------------------------------------------- tráfego via MCP
+  private findNpc(a: Record<string, unknown>): TrafficPlane | null {
+    const id = typeof a.id === "string" ? a.id : "";
+    const cs = typeof a.callsign === "string" ? a.callsign.toUpperCase() : "";
+    return this.traffic?.planes.find((x) => x.id === id || x.callsign.toUpperCase() === cs) ?? null;
+  }
+
+  /** Waypoints de rota simples (lat/lon/alt/vel) + pouso no circuito se pedido. */
+  private routeWps(
+    plane: TrafficPlane,
+    route: { lat: number; lon: number; altitudeFt?: number; speedKt?: number }[],
+    land: boolean, loop: boolean,
+  ): TrafficWP[] {
+    const elev = this.opts.airport.elevM;
+    const wps: TrafficWP[] = route.map((r) => {
+      const w = this.frame.toWorld(r.lat, r.lon);
+      return {
+        pos: new THREE.Vector3(w.x, Math.max(60, (r.altitudeFt ?? 3000) * 0.3048 - elev), w.z),
+        speed: Math.max(35, Math.min(320, (r.speedKt ?? 180) * 0.514444)),
+        phase: "downwind" as const, radius: 420,
+      };
+    });
+    if (land) {
+      const circ = this.traffic.circuitWps(plane.spec);
+      const baseIdx = circ.findIndex((w) => w.phase === "base");
+      wps.push(...circ.slice(baseIdx >= 0 ? baseIdx : 0));
+    } else if (!loop) {
+      // sem pouso nem loop: entra no circuito depois da rota
+      const circ = this.traffic.circuitWps(plane.spec);
+      const dwIdx = circ.findIndex((w) => w.phase === "downwind");
+      wps.push(...circ.slice(dwIdx >= 0 ? dwIdx : 0));
+    }
+    return wps;
+  }
+
+  private parseRoute(a: Record<string, unknown>):
+    { route: { lat: number; lon: number; altitudeFt?: number; speedKt?: number }[] } | { error: string } {
+    if (!Array.isArray(a.route) || a.route.length === 0) return { error: "route: lista de {lat,lon,altitudeFt?,speedKt?} obrigatória" };
+    if (a.route.length > 12) return { error: "route: máximo 12 waypoints" };
+    const route = [];
+    for (const r of a.route as Record<string, unknown>[]) {
+      const lat = r?.lat, lon = r?.lon;
+      if (typeof lat !== "number" || typeof lon !== "number" || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+        return { error: `route: waypoint inválido ${JSON.stringify(r)}` };
+      }
+      route.push({
+        lat, lon,
+        altitudeFt: typeof r.altitudeFt === "number" ? r.altitudeFt : undefined,
+        speedKt: typeof r.speedKt === "number" ? r.speedKt : undefined,
+      });
+    }
+    return { route };
+  }
+
+  /** spawn_npc: cria NPC (circuito, decolagem, posição ou rota). Limites duros. */
+  private mcpSpawnNpc(a: Record<string, unknown>): { ok: boolean; message: string } {
+    if (!this.traffic) return { ok: false, message: "tráfego ainda não montado" };
+    const total = this.traffic.planes.length;
+    const mcpCount = this.traffic.planes.filter((p) => p.mcpCreated).length;
+    if (total >= 12) return { ok: false, message: `limite de tráfego atingido (${total}/12 NPC) — remova um NPC MCP antes` };
+    if (mcpCount >= 8) return { ok: false, message: `limite de NPC criados via MCP (${mcpCount}/8)` };
+    const aircraftId = typeof a.aircraft === "string" ? a.aircraft : "c172";
+    if (!AIRCRAFT.some((x) => x.id === aircraftId)) {
+      return { ok: false, message: `aircraft inválida: ${aircraftId} (válidas: ${AIRCRAFT.map((x) => x.id).join(", ")})` };
+    }
+    const callsign = (typeof a.callsign === "string" && a.callsign.trim()
+      ? a.callsign.trim().toUpperCase().slice(0, 24)
+      : `MCP${mcpCount + 1}`);
+    if (this.traffic.planes.some((p) => p.callsign.toUpperCase() === callsign)) {
+      return { ok: false, message: `callsign já em uso: ${callsign}` };
+    }
+    const mode = typeof a.mode === "string" ? a.mode : (a.route ? "route" : a.lat !== undefined ? "position" : "circuit");
+    const idx = 100 + mcpCount;
+    const id = `mcp-${Date.now().toString(36)}-${mcpCount}`;
+    let plane: TrafficPlane;
+    if (mode === "circuit" || mode === "takeoff") {
+      plane = this.traffic.createPlane(aircraftId, callsign, idx, { id, mcpCreated: true, start: 0, holdTimer: 3 });
+    } else if (mode === "position" || mode === "route") {
+      const lat = typeof a.lat === "number" ? a.lat : null;
+      const lon = typeof a.lon === "number" ? a.lon : null;
+      const altFt = typeof a.altitudeFt === "number" ? a.altitudeFt : 3000;
+      const speedKt = typeof a.speedKt === "number" ? a.speedKt : 180;
+      const headingDeg = typeof a.headingDeg === "number" ? a.headingDeg : 90;
+      if (altFt < 200 || altFt > 45000) return { ok: false, message: `altitudeFt fora da faixa 200..45000: ${altFt}` };
+      if (speedKt < 60 || speedKt > 600) return { ok: false, message: `speedKt fora da faixa 60..600: ${speedKt}` };
+      let startLat = lat, startLon = lon;
+      if (startLat === null || startLon === null) {
+        // sem posição: nasce a 15 km do jogador, no rumo pedido
+        const [plat, plon] = this.frame.toLatLon(this.pos.x, this.pos.z);
+        const brg = (headingDeg * Math.PI) / 180;
+        startLat = plat + (Math.cos(brg) * 15) / 111.32;
+        startLon = plon + (Math.sin(brg) * 15) / (111.32 * Math.cos((plat * Math.PI) / 180));
+      }
+      const w = this.frame.toWorld(startLat, startLon);
+      const elev = this.opts.airport.elevM;
+      const pos = new THREE.Vector3(w.x, Math.max(80, altFt * 0.3048 - elev), w.z);
+      const hdgRad = (headingDeg * Math.PI) / 180;
+      const spd = speedKt * 0.514444;
+      const vel = new THREE.Vector3(Math.sin(hdgRad) * spd, 0, -Math.cos(hdgRad) * spd);
+      plane = this.traffic.createPlane(aircraftId, callsign, idx, {
+        id, mcpCreated: true, pos, vel, holdTimer: 0,
+        wps: [{ pos: pos.clone().addScaledVector(vel, 120), speed: spd, phase: "downwind", radius: 420 }],
+        start: 0,
+      });
+      plane.gearPos = 0; plane.flapsPos = 0; plane.eng = 0.7;
+      if (mode === "route") {
+        const parsed = this.parseRoute(a);
+        if ("error" in parsed) { this.traffic.removePlane(plane); return { ok: false, message: parsed.error }; }
+        this.traffic.setRoute(plane, this.routeWps(plane, parsed.route, a.land === true, a.loop === true));
+      } else if (a.land === true) {
+        this.traffic.setCircuit(plane, "base");
+      }
+    } else {
+      return { ok: false, message: `mode inválido: ${mode} (circuit|takeoff|position|route)` };
+    }
+    this.opts.onRadio("SISTEMA", `✈ NPC criado via MCP: ${callsign} (${aircraftId}, ${mode}).`, "system");
+    return { ok: true, message: `NPC ${callsign} criado (id ${plane.id}, ${aircraftId}, modo ${mode}) — ${total + 1}/12 no tráfego` };
+  }
+
+  /** command_npc: rota, rumo/altitude/velocidade, pouso, decolagem, circuito. */
+  private mcpCommandNpc(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const plane = this.findNpc(a);
+    if (!plane) return { ok: false, message: "NPC não encontrado (id/callsign)" };
+    const cmd = typeof a.command === "string" ? a.command : "";
+    const now = performance.now();
+    switch (cmd) {
+      case "go_around": {
+        plane.goAround = true; plane.goAroundFrom = plane.pos.clone();
+        const circ = this.traffic.circuitWps(plane.spec);
+        plane.wps = circ;
+        plane.wpIndex = Math.max(0, circ.findIndex((w) => w.phase === "climb"));
+        break;
+      }
+      case "hold": plane.holdTimer = Math.max(plane.holdTimer, typeof a.seconds === "number" ? a.seconds : 60); break;
+      case "release": plane.goAround = false; plane.holdTimer = 0; break;
+      case "land": this.traffic.setCircuit(plane, "base"); break;
+      case "circuit": this.traffic.setCircuit(plane); break;
+      case "takeoff": {
+        const phase = plane.wps[plane.wpIndex]?.phase;
+        if (phase !== "hold" && phase !== "lineup" && plane.pos.y > 120) {
+          return { ok: false, message: `${plane.callsign} já está voando — takeoff só no solo (use land/circuit)` };
+        }
+        this.traffic.setCircuit(plane, "hold");
+        plane.holdTimer = Math.min(plane.holdTimer, 3);
+        break;
+      }
+      case "route": {
+        const parsed = this.parseRoute(a);
+        if ("error" in parsed) return { ok: false, message: parsed.error };
+        this.traffic.setRoute(plane, this.routeWps(plane, parsed.route, a.land === true, a.loop === true));
+        break;
+      }
+      case "heading": case "altitude": case "speed": {
+        const [lat, lon] = this.frame.toLatLon(plane.pos.x, plane.pos.z);
+        const headingDeg = typeof a.headingDeg === "number" ? a.headingDeg
+          : ((Math.atan2(plane.vel.x, -plane.vel.z) * 180) / Math.PI + 360) % 360;
+        const altFt = typeof a.altitudeFt === "number" ? a.altitudeFt
+          : (plane.pos.y + this.opts.airport.elevM) / 0.3048;
+        const speedKt = typeof a.speedKt === "number" ? a.speedKt : plane.vel.length() / 0.514444;
+        if (altFt < 200 || altFt > 45000) return { ok: false, message: `altitudeFt fora da faixa 200..45000: ${altFt}` };
+        if (speedKt < 60 || speedKt > 600) return { ok: false, message: `speedKt fora da faixa 60..600: ${speedKt}` };
+        const brg = (headingDeg * Math.PI) / 180;
+        const distKm = 35;
+        const tLat = lat + (Math.cos(brg) * distKm) / 111.32;
+        const tLon = lon + (Math.sin(brg) * distKm) / (111.32 * Math.cos((lat * Math.PI) / 180));
+        this.traffic.setRoute(plane,
+          this.routeWps(plane, [{ lat: tLat, lon: tLon, altitudeFt: altFt, speedKt }], a.land === true, false));
+        break;
+      }
+      default:
+        return { ok: false, message: `command inválido: ${cmd} (go_around|hold|release|land|takeoff|circuit|route|heading|altitude|speed)` };
+    }
+    void now;
+    return { ok: true, message: `${plane.callsign}: ${cmd} aplicado` };
+  }
+
+  private mcpRemoveNpc(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const plane = this.findNpc(a);
+    if (!plane) return { ok: false, message: "NPC não encontrado (id/callsign)" };
+    if (!plane.mcpCreated) return { ok: false, message: `${plane.callsign} é do circuito padrão — só NPC criado via MCP pode ser removido` };
+    this.traffic.removePlane(plane);
+    this.opts.onRadio("SISTEMA", `✈ NPC removido via MCP: ${plane.callsign}.`, "system");
+    return { ok: true, message: `${plane.callsign} removido` };
+  }
+
+  /** speak: texto vira voz sintetizada com efeito de rádio, ATC ou piloto. */
+  private mcpSpeak(a: Record<string, unknown>): { ok: boolean; message: string } {
+    const text = typeof a.text === "string" ? a.text.trim() : "";
+    if (!text) return { ok: false, message: "speak recusado: text obrigatório" };
+    if (text.length > 400) return { ok: false, message: "speak recusado: text máximo 400 caracteres" };
+    const role = a.role === "pilot" ? "pilot" : a.role === "atc" || a.role === undefined ? "atc" : null;
+    if (!role) return { ok: false, message: `role inválido: ${String(a.role)} (atc|pilot)` };
+    const from = (typeof a.from === "string" && a.from.trim() ? a.from.trim() : role === "atc" ? "TORRE" : "TRÁFEGO").slice(0, 40);
+    const langRaw = typeof a.language === "string" ? a.language.toLowerCase() : undefined;
+    const lang = langRaw === "pt" || langRaw === "en" || langRaw === "es" ? langRaw
+      : langRaw === undefined ? resolveAtcLanguage(this.atcLanguageMode, from) : null;
+    if (!lang) return { ok: false, message: `language inválido: ${langRaw} (pt|en|es)` };
+    const genderRaw = typeof a.gender === "string" ? a.gender.toLowerCase() : undefined;
+    const gender = genderRaw === "male" || genderRaw === "masculino" ? "male" as const
+      : genderRaw === "female" || genderRaw === "feminino" ? "female" as const
+      : genderRaw === undefined ? undefined : null;
+    if (gender === null) return { ok: false, message: `gender inválido: ${genderRaw} (male|female)` };
+    // sem gênero explícito, o timbre consistente da estação/aeronave
+    // (hash) decide na página; com gênero, ele prevalece nesta fala
+    this.opts.onRadio(from.toUpperCase(), text, role, lang, gender);
+    return { ok: true, message: `falando como ${role} (${from}, ${lang}${gender ? `, ${gender}` : ""}) com efeito de rádio` };
   }
 
   // ------------------------------------------------------------ MCP
@@ -6659,7 +7012,16 @@ export class FlightEngine {
           posM: { x: d.center.x, y: d.center.y, z: d.center.z },
         })),
       },
-      weather: this.wx,
+      weather: {
+        ...describeWeatherDetailed(this.wx, this.wxMode, this.wxSettings, this.wxTarget !== null),
+        controlLatched: this.mcpArb.latched.has("weather"),
+      },
+      failures: {
+        injected: describeFailures(this.failures, Date.now()),
+        factors: failureFactors(this.failures),
+        controlLatched: this.mcpArb.latched.has("failures"),
+        note: "defeitos injetados são camada separada do dano por colisão/guerra; clear_failures não repara dano real",
+      },
       airport: this.opts.airport,
       airportsNearby: [...AIRPORTS].sort((a, b) => distKm(a) - distKm(b)).slice(0, 12)
         .map((a) => ({ ...a, distKm: distKm(a), bearingDeg: bearing(a) })),
@@ -6672,9 +7034,22 @@ export class FlightEngine {
           distM: pl.pos.distanceTo(this.pos), gearPos: pl.gearPos, flapsPos: pl.flapsPos,
           throttle: pl.throttleCmd, gForce: pl.gForce, fuelFrac: pl.fuelFrac,
           goAround: pl.goAround, holdTimerS: pl.holdTimer,
+          headingDeg: ((Math.atan2(pl.vel.x, -pl.vel.z) * 180) / Math.PI + 360) % 360,
+          mcpCreated: !!pl.mcpCreated, aircraft: pl.spec.id,
         };
       }),
       players: [...this.remotes.values()].map((r) => ({ ...r.st, alive: r.alive })),
+      ships: this.shipSys ? {
+        summary: this.shipSys.summary,
+        contacts: this.shipSys.contacts(performance.now()).map((c) => ({
+          id: c.id, name: c.name, lat: c.lat, lon: c.lon,
+          headingDeg: c.hdg, speedKt: c.sogKt, real: c.real, kind: c.kind,
+        })),
+      } : { summary: null, contacts: [] },
+      trafficLimits: {
+        npc: this.traffic?.planes.length ?? 0, npcMax: 12,
+        npcMcp: this.traffic?.planes.filter((x) => x.mcpCreated).length ?? 0, npcMcpMax: 8,
+      },
       adsb: this.live ? this.live.info() : null,
       radar: this.getRadarData(),
       map: this.getMapData(),
@@ -6759,8 +7134,14 @@ export class FlightEngine {
       case "time_scale": this.setTimeScale(clamp(num("value", 1), 0.1, 16)); break;
       case "shift_time": this.shiftTime(num("hours")); break;
       case "qnh": this.altimeterQnh = clampQnhSet(num("hpa", 1013)); break;
+      case "weather": return this.mcpSetWeather(a);
+      case "inject_failure": return this.mcpInjectFailure(a);
+      case "clear_failures": return this.mcpClearFailures(a);
       // ---- ATC / tráfego ----
       case "atc_message":
+        if (a.language !== undefined || a.gender !== undefined || a.role !== undefined) {
+          return this.mcpSpeak({ ...a, role: a.role ?? (str("kind", "atc") === "pilot" ? "pilot" : "atc") });
+        }
         this.opts.onRadio(str("from", "TORRE"), str("text"), (str("kind", "atc") as "pilot" | "atc" | "system"));
         break;
       case "clearance": this.setClearance(a as Partial<FlightEngine["clearance"]>); break;
@@ -6781,6 +7162,10 @@ export class FlightEngine {
         this.opts.onRadio(mcpLang === "en" ? "TOWER" : "TORRE", `${pl.callsign}, ${mcpPhrase}.`, "atc", mcpLang);
         break;
       }
+      case "spawn_npc": return this.mcpSpawnNpc(a);
+      case "command_npc": return this.mcpCommandNpc(a);
+      case "remove_npc": return this.mcpRemoveNpc(a);
+      case "speak": return this.mcpSpeak(a);
       case "adsb_select": this.setSelectedAdsb(a.hex === null ? null : str("hex")); break;
       case "adsb_follow": this.setFollowAdsb(a.hex === null ? null : str("hex")); break;
       case "adsb_pin": this.setAdsbPinned(str("hex"), bool("on", true)); break;

@@ -306,11 +306,14 @@ void main() {
   float up = max(sinAlt, 0.0);
   float density = exp(-max(uAltitudeM, 0.0) / 8500.0);
   float daylight = 1.0 - uDark;
-  float zenithScatter = pow(density, 0.55);
-  float horizonScatter = 1.0 - exp(-density * 7.0);
+  float zenithScatter = pow(density, 0.38);
+  // horizonte clássico: caminho desce p/ o ar denso — a faixa azul
+  // clara persiste em altitude (não some a 42 mil pés)
+  float horizonDensity = exp(-max(uAltitudeM, 0.0) * 0.28 / 8500.0);
+  float horizonScatter = 1.0 - exp(-horizonDensity * 7.0);
   float horizonBand = pow(1.0 - up, 2.4);
   float scatter = mix(zenithScatter, horizonScatter, horizonBand);
-  vec3 col = vec3(0.018, 0.145, 0.62) + vec3(0.34, 0.40, 0.36) * horizonBand; // azul anil
+  vec3 col = vec3(0.012, 0.16, 0.72) + vec3(0.30, 0.42, 0.42) * horizonBand; // azul anil
   col *= scatter * daylight;
   float sunCos = dot(dir, uSunDir);
   float sunCosP = max(sunCos, 0.0);
