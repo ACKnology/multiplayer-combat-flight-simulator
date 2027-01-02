@@ -13,13 +13,15 @@
 //
 // Convenção do estado:
 //   yaw   rad, > 0 = esquerda, < 0 = direita
-//   pitch rad, > 0 = cima (só sobe; sem W é 0)
+//   pitch rad, > 0 = cima, < 0 = baixo (teclado só sobe; head tracking desce)
 //   lean  0..1, fração do avanço máximo da cabeça p/ frente
 
 /** guinada máxima da cabeça (~64° p/ cada lado, valor histórico do A/D) */
 export const HEAD_YAW_MAX = 1.12;
 /** olhar p/ cima com W: ~43° (teto do canopy / checar tráfego acima) */
 export const HEAD_PITCH_UP_MAX = 0.75;
+/** olhar p/ baixo (head tracking): ~36°, painel/pernas sem virar contorção */
+export const HEAD_PITCH_DOWN_MAX = 0.62;
 /**
  * Avanço máximo do lean (S) em metros: cabeça chega ~32 cm p/ frente,
  * o bastante p/ ler o painel de perto sem atravessar o glareshield
@@ -79,7 +81,7 @@ export function stepHeadLook(state: HeadLookState, target: HeadLookState, dt: nu
   const step = Math.max(0, dt);
   return {
     yaw: clamp(stepAxis(state.yaw, target.yaw, step), -HEAD_YAW_MAX, HEAD_YAW_MAX),
-    pitch: clamp(stepAxis(state.pitch, target.pitch, step), 0, HEAD_PITCH_UP_MAX),
+    pitch: clamp(stepAxis(state.pitch, target.pitch, step), -HEAD_PITCH_DOWN_MAX, HEAD_PITCH_UP_MAX),
     lean: clamp(stepAxis(state.lean, target.lean, step), 0, 1),
   };
 }

@@ -5,6 +5,7 @@ import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import type { OceanMode } from "@/sim/ocean";
 import type { AtcLanguageMode } from "@/lib/atc/language";
+import type { HeadTrackingStatus } from "@/sim/headTracking";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -195,6 +196,17 @@ export interface SimOptions {
    *  destroços com câmera livre orbit/zoom/pan, sem timer, até
    *  respawnar manualmente (ENTER/botão). */
   autoRespawn?: boolean;
+  /** head tracking da câmera do cockpit (Chris, 02/01/2027): nasce
+   *  DESLIGADO e só pede câmera ao habilitar. Processamento local,
+   *  sem identificar a pessoa, sem gravar nem enviar imagem. */
+  headTracking?: boolean;
+  headTrackingSensitivity?: number;
+  headTrackingSmoothing?: number;
+  headTrackingInvertX?: boolean;
+  headTrackingInvertY?: boolean;
+  headTrackingYawLimitDeg?: number;
+  headTrackingPitchLimitDeg?: number;
+  headTrackingZoom?: number;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -243,6 +255,14 @@ export const DEFAULT_OPTIONS: SimOptions = {
   gEffects: true,
   atcLanguage: "pt",
   autoRespawn: true,
+  headTracking: false,
+  headTrackingSensitivity: 1.35,
+  headTrackingSmoothing: 0.55,
+  headTrackingInvertX: false,
+  headTrackingInvertY: false,
+  headTrackingYawLimitDeg: 64,
+  headTrackingPitchLimitDeg: 43,
+  headTrackingZoom: 1,
 };
 
 interface Props {
@@ -257,6 +277,9 @@ interface Props {
   /** clima local do Chris (prevalece sobre MCP até F8) + reparar defeitos */
   onWeatherLocal?: (choice: "live" | "limpo" | "nublado" | "chuva" | "tempestade" | "granizo" | "furacao" | "neve" | "neblina") => void;
   onClearFailures?: () => void;
+  headTrackingStatus?: HeadTrackingStatus;
+  onHeadTrackingArm?: () => void;
+  onHeadTrackingCalibrate?: () => void;
   onSync: () => void;
   onScale: (n: number) => void;
 }
@@ -281,7 +304,7 @@ function Toggle({ on, onClick, label, hint }: { on: boolean; onClick: () => void
   );
 }
 
-export default function OptionsPanel({ open, onClose, snap, glare, setGlare, options, setOptions, onShift, onSync, onScale, onWeatherLocal, onClearFailures }: Props) {
+export default function OptionsPanel({ open, onClose, snap, glare, setGlare, options, setOptions, onShift, onSync, onScale, onWeatherLocal, onClearFailures, headTrackingStatus, onHeadTrackingArm, onHeadTrackingCalibrate }: Props) {
   const [hour, setHour] = useState(12);
   // opções também são gavetinha: arrastar p/ borda encaixa, lingueta reabre
   const drawer = useDrawer("options", {
@@ -620,6 +643,76 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Recolhimento automático do menu superior" hint="Com a gavetinha acima desabilitada: clique no puxador MENU p/ descer a barra; com o puxador aberto, ela aparece ao aproximar o mouse do topo e recolhe ao afastar. Puxador fechado, os botões não aparecem nem com o automático habilitado. Com a gavetinha habilitada, vale só o clique no puxador" />
         <Toggle on={options.drawerTabNames ?? false} onClick={() => set({ drawerTabNames: !(options.drawerTabNames ?? false) })}
           label="Nomes nas abinhas das gavetinhas" hint="Desligado (padrão): na lateral fica só o puxadorzinho e o nome da gaveta aparece ao passar o mouse. Ligado: nome escrito na aba fechada. Gaveta aberta nunca mostra nome na aba — só o puxador com a setinha p/ recolher" />
+
+        {/* head tracking: câmera frontal local, só na vista cockpit */}
+        <Toggle on={options.headTracking ?? false} onClick={() => {
+            const next = !(options.headTracking ?? false);
+            set({ headTracking: next });
+            if (next) onHeadTrackingArm?.();
+          }}
+          label="Head tracking no cockpit (câmera frontal)" hint="Desligado por padrão e só pede permissão de câmera ao ligar. A imagem é processada localmente no seu navegador para estimar só a posição/direção da cabeça: não identifica você, não grava e não envia imagem. Na vista cockpit, virar a cabeça olha p/ os lados/cima/baixo e chegar p/ frente aproxima do painel/vidro. Desligar apaga a câmera na hora; aba oculta também pausa e desliga" />
+        {(options.headTracking ?? false) && (
+          <div className="space-y-2 rounded-lg border border-sky-800/70 bg-sky-950/30 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[10px] font-bold tracking-widest text-sky-300">🎥 CALIBRAÇÃO DA CABEÇA</span>
+              <span className="font-mono text-[10px] text-slate-300">
+                {headTrackingStatus?.kind === "tracking"
+                  ? `${headTrackingStatus.yawDeg ?? 0}° · ${headTrackingStatus.pitchDeg ?? 0}° · zoom ${Math.round((headTrackingStatus.lean ?? 0) * 100)}%`
+                  : headTrackingStatus?.kind ?? "off"}
+              </span>
+            </div>
+            <p className="text-[9px] leading-3.5 text-slate-400">
+              {headTrackingStatus?.message ?? "Ative a câmera e olhe para o centro da tela."}
+            </p>
+            <div className="flex gap-1.5">
+              <button onClick={() => { onHeadTrackingArm?.(); onHeadTrackingCalibrate?.(); }}
+                className="flex-1 rounded border border-sky-500/70 bg-sky-500/15 px-2 py-1.5 text-[10px] font-black tracking-wide text-sky-200">
+                {headTrackingStatus?.kind === "needs-gesture" || headTrackingStatus?.kind === "denied" ? "ATIVAR CÂMERA" : "CENTRAR / CALIBRAR"}
+              </button>
+              <button onClick={() => set({
+                  headTrackingSensitivity: 1.35, headTrackingSmoothing: 0.55,
+                  headTrackingInvertX: false, headTrackingInvertY: false,
+                  headTrackingYawLimitDeg: 64, headTrackingPitchLimitDeg: 43,
+                  headTrackingZoom: 1,
+                })}
+                className="rounded border border-slate-700 bg-slate-800 px-2 py-1.5 text-[10px] font-bold text-slate-300">
+                PADRÃO
+              </button>
+            </div>
+            {([
+              ["Sensibilidade do giro", "headTrackingSensitivity", 0.4, 2.2, 0.05, `${Math.round((options.headTrackingSensitivity ?? 1.35) * 100)}%`],
+              ["Suavização", "headTrackingSmoothing", 0, 1, 0.05, `${Math.round((options.headTrackingSmoothing ?? 0.55) * 100)}%`],
+              ["Limite esquerda/direita", "headTrackingYawLimitDeg", 20, 80, 1, `${Math.round(options.headTrackingYawLimitDeg ?? 64)}°`],
+              ["Limite cima/baixo", "headTrackingPitchLimitDeg", 15, 55, 1, `${Math.round(options.headTrackingPitchLimitDeg ?? 43)}°`],
+              ["Aproximação / zoom ao chegar p/ frente", "headTrackingZoom", 0, 2, 0.05, `${Math.round((options.headTrackingZoom ?? 1) * 100)}%`],
+            ] as const).map(([label, key, min, max, step, value]) => (
+              <label key={key} className="block">
+                <span className="flex items-center justify-between text-[10px] font-bold text-slate-300">
+                  <span>{label}</span><span className="font-mono text-sky-300">{value}</span>
+                </span>
+                <input type="range" min={min} max={max} step={step}
+                  value={options[key] ?? (key === "headTrackingSensitivity" ? 1.35 : key === "headTrackingSmoothing" ? 0.55 : key === "headTrackingYawLimitDeg" ? 64 : key === "headTrackingPitchLimitDeg" ? 43 : 1)}
+                  onChange={(e) => set({ [key]: Number(e.target.value) } as Partial<SimOptions>)}
+                  className="w-full accent-sky-400" aria-label={label} />
+              </label>
+            ))}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button onClick={() => set({ headTrackingInvertX: !(options.headTrackingInvertX ?? false) })}
+                aria-pressed={options.headTrackingInvertX ?? false}
+                className={`rounded border py-1.5 text-[9px] font-bold ${(options.headTrackingInvertX ?? false) ? "border-sky-400/70 bg-sky-500/15 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                INVERTER ESQ/DIR
+              </button>
+              <button onClick={() => set({ headTrackingInvertY: !(options.headTrackingInvertY ?? false) })}
+                aria-pressed={options.headTrackingInvertY ?? false}
+                className={`rounded border py-1.5 text-[9px] font-bold ${(options.headTrackingInvertY ?? false) ? "border-sky-400/70 bg-sky-500/15 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                INVERTER CIMA/BAIXO
+              </button>
+            </div>
+            <p className="text-[8px] leading-3 text-slate-500">
+              Funciona no celular e no desktop, só na vista cockpit. W/S/A/D continuam valendo e somam com a cabeça; mouse-piloto/orbit não são afetados.
+            </p>
+          </div>
+        )}
 
         {/* controles virtuais */}
         <Toggle on={options.showVirtualControls} onClick={() => set({ showVirtualControls: !options.showVirtualControls })}

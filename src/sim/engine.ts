@@ -50,7 +50,8 @@ import { createAircraftVisual, defaultMaxTextureSize, type VisualDiagnostics } f
 import type { ImportedVisual } from "@/lib/aircraft/importedVisual";
 import type { ImportedModelRef } from "@/lib/aircraft/catalog/client";
 import { tzOf, type Airport } from "./airports";
-import { headLookTarget, stepHeadLook, HEAD_LEAN_MAX_M, type HeadLookState } from "./headLook";
+import { headLookTarget, stepHeadLook, HEAD_LEAN_MAX_M, HEAD_PITCH_DOWN_MAX, HEAD_PITCH_UP_MAX, HEAD_YAW_MAX, type HeadLookState } from "./headLook";
+import { HEAD_TRACKING_CENTER, type HeadTrackingTarget } from "./headTracking";
 import { DEFAULT_WX, airDensity, fetchWeather, startEpoch, windKt, windText, type Weather } from "./weather";
 import {
   boomDelaySec, clampQnhSet, indicatedAltFt, lightningEnvelope, machConeAudible,
@@ -534,6 +535,8 @@ export class FlightEngine {
   private mouseZero = { x: 0, y: 0 };
   /** cabeça do piloto no cockpit (W cima · S lean p/ frente · A/D lados) */
   private head: HeadLookState = { yaw: 0, pitch: 0, lean: 0 };
+  /** alvo do head tracking local (câmera frontal); só vista cockpit */
+  private trackedHead: HeadTrackingTarget = { ...HEAD_TRACKING_CENTER };
   /** estado do heat haze das exaustões p/ o passe de pós-processamento */
   private heat = { strength: 0, length: 8, radius: 0.5, radiusEnd: 1.1, peakFrac: -1, decay: 1.6, speedScale: 1 };
   /** efeitos calculados (Frente 3, itens 1–2 — etapa 3): exaustão dinâmica
@@ -2336,6 +2339,20 @@ export class FlightEngine {
   /** Liga/desliga navios (AIS real + sintético de porto). Desligado:
    *  sem busca nem modelos, p/ comparar FPS na mesma cena. */
   setAutoRespawn(on: boolean) { this.autoRespawn = on; }
+  /** Head tracking local: recebe só pose anônima já calibrada/limitada.
+   *  Não guarda imagem nem identidade; inativo volta ao centro suave. */
+  setHeadTrackingPose(target: HeadTrackingTarget) {
+    this.trackedHead = target.active
+      ? {
+          active: true,
+          yaw: clamp(target.yaw, -HEAD_YAW_MAX, HEAD_YAW_MAX),
+          pitch: clamp(target.pitch, -HEAD_PITCH_DOWN_MAX, HEAD_PITCH_UP_MAX),
+          lean: clamp(target.lean, 0, 1),
+          x: clamp(target.x, -1, 1),
+          y: clamp(target.y, -1, 1),
+        }
+      : { ...HEAD_TRACKING_CENTER };
+  }
   setShips(on: boolean) {
     this.shipsOn = on;
     this.shipSys?.setEnabled(on);
@@ -6060,16 +6077,30 @@ export class FlightEngine {
       // (suavização exponencial, não instantânea). Só a câmera se move,
       // a aeronave não. Lógica pura/limites em headLook.ts.
       {
-        const tgt = headLookTarget({
+        const keyTgt = headLookTarget({
           left: this.keys.has("KeyA"), right: this.keys.has("KeyD"),
           up: this.keys.has("KeyW"), lean: this.keys.has("KeyS"),
         });
+        // Head tracking soma com W/S/A/D (teclado continua soberano p/
+        // corrigir/combinar) e o conjunto respeita os tetos da cabeça.
+        const tgt: HeadLookState = {
+          yaw: clamp(keyTgt.yaw + this.trackedHead.yaw, -HEAD_YAW_MAX, HEAD_YAW_MAX),
+          pitch: clamp(keyTgt.pitch + this.trackedHead.pitch, -HEAD_PITCH_DOWN_MAX, HEAD_PITCH_UP_MAX),
+          lean: clamp(Math.max(keyTgt.lean, this.trackedHead.lean), 0, 1),
+        };
         this.head = stepHeadLook(this.head, tgt, dt);
         if (this.head.lean > 0.0005) {
           // lean translada o olho p/ frente da AERONAVE (rumo ao painel),
           // independente de p/ onde a cabeça está olhando (S+A não empurra
           // p/ a lateral); teto modesto p/ não atravessar o glareshield
           this.camera.position.addScaledVector(fwd, HEAD_LEAN_MAX_M * this.head.lean);
+        }
+        if (this.trackedHead.active && (Math.abs(this.trackedHead.x) > 0.001 || Math.abs(this.trackedHead.y) > 0.001)) {
+          // deslocamento físico pequeno da cabeça: olho anda centímetros
+          // p/ o lado/cima no referencial da aeronave, sem sair do assento
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.quat);
+          this.camera.position.addScaledVector(right, this.trackedHead.x * 0.09);
+          this.camera.position.addScaledVector(up, this.trackedHead.y * 0.07);
         }
         if (Math.abs(this.head.yaw) > 0.0005) {
           this.camera.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(UP, this.head.yaw));
@@ -6094,7 +6125,10 @@ export class FlightEngine {
         this.camera.quaternion.slerp(lookQ, kk);
       }
       this.camera.up.copy(up);
-      this.camera.fov = this.imported?.cockpitFov ?? 74;
+      // Chegar a cabeça p/ frente também fecha um pouco o FOV (zoom de
+      // leitura do painel/vidro), além de transladar o olho; o teto do
+      // lean impede atravessar o glareshield.
+      this.camera.fov = (this.imported?.cockpitFov ?? 74) * (1 - 0.16 * this.trackedHead.lean);
     } else if (this.cameraMode === "tower") {
       this.camera.position.copy(this.layout.tower);
       this.camera.up.copy(UP);

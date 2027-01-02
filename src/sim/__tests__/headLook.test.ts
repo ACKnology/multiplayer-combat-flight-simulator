@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   headLookTarget, stepHeadLook,
-  HEAD_YAW_MAX, HEAD_PITCH_UP_MAX, HEAD_LEAN_MAX_M,
+  HEAD_YAW_MAX, HEAD_PITCH_UP_MAX, HEAD_PITCH_DOWN_MAX, HEAD_LEAN_MAX_M,
   type HeadLookKeys, type HeadLookState,
 } from "../headLook";
 
@@ -104,7 +104,7 @@ test("soltar só o S segurando A+W desfaz o lean e mantém o olhar", () => {
 
 test("estado fora dos limites é trazido de volta e dt inválido não move", () => {
   const s = stepHeadLook({ yaw: 5, pitch: -5, lean: 5 }, centro, 1 / 60);
-  assert.ok(s.yaw <= HEAD_YAW_MAX && s.pitch >= 0 && s.lean <= 1);
+  assert.ok(s.yaw <= HEAD_YAW_MAX && s.pitch >= -HEAD_PITCH_DOWN_MAX && s.lean <= 1);
   const parado = { yaw: 0.3, pitch: 0.2, lean: 0.4 };
   assert.deepEqual(stepHeadLook(parado, { yaw: 1, pitch: 1, lean: 1 }, 0), parado);
   assert.deepEqual(stepHeadLook(parado, { yaw: 1, pitch: 1, lean: 1 }, -1), parado);

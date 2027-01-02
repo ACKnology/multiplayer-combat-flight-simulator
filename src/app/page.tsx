@@ -38,6 +38,11 @@ import FollowObjectPanel from "@/components/FollowObjectPanel";
 import TopMenuWindow from "@/components/TopMenuWindow";
 import VirtualControls from "@/components/VirtualControls";
 import OptionsPanel, { DEFAULT_OPTIONS, type SimOptions } from "@/components/OptionsPanel";
+import HeadTrackingController from "@/components/HeadTrackingController";
+import {
+  sanitizeHeadTrackingSettings,
+  type HeadTrackingStatus,
+} from "@/sim/headTracking";
 import { toggleDrawerWindow } from "@/components/DrawerPanel";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
 import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
@@ -1188,6 +1193,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [options, setOptionsState] = useState<SimOptions>(DEFAULT_OPTIONS);
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const [headTrackingArmed, setHeadTrackingArmed] = useState(false);
+  const [headTrackingCalibrateNonce, setHeadTrackingCalibrateNonce] = useState(0);
+  const [headTrackingStatus, setHeadTrackingStatus] = useState<HeadTrackingStatus>({
+    kind: "off", message: "Head tracking desligado.",
+  });
   const [glare, setGlareState] = useState(config.glare ?? 0.5);
   /** barra superior como gavetinha: abre/fecha só por CLIQUE na linguetinha
       (hover no topo atrapalhava: ao aproximar o mouse p/ clicar em outra
@@ -2437,6 +2447,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Clique no mapa", "Navio/avião/NPC/jogador/aeroporto: a câmera segue o objeto (fichinha ao vivo; controle continua na sua aeronave); clicar na sua aeronave ou ESC volta"],
               ["Pause", "Pausar / retomar a simulação"],
+              ["Head tracking", "Opções → Head tracking no cockpit: câmera frontal local (sem identificar, gravar ou enviar imagem), calibração pelo botão CENTRAR; virar a cabeça olha p/ lados/cima/baixo e chegar p/ frente aproxima do painel/vidro, só na vista cockpit"],
               ["F9 · SLEW", "Modo SLEW: posicionar a aeronave onde quiser — abra o mapa (M), clique na posição, ajuste velocidade/altitude/rumo (controles só aparecem com o slew ativado); PgUp/PgDn sobe/desce, setas deslocam, Q/E gira o rumo, Shift rápido; F9 de novo sai voando nesse estado"],
               ["F8", "MCP: retomar o controle (pausa o MCP, telemetria continua) / liberar o MCP — seu input local sempre vence o MCP na hora"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
@@ -2461,6 +2472,22 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           </div>
         </div>
       )}
+      <HeadTrackingController
+        settings={sanitizeHeadTrackingSettings({
+          enabled: options.headTracking ?? false,
+          sensitivity: options.headTrackingSensitivity,
+          smoothing: options.headTrackingSmoothing,
+          invertX: options.headTrackingInvertX,
+          invertY: options.headTrackingInvertY,
+          yawLimitDeg: options.headTrackingYawLimitDeg,
+          pitchLimitDeg: options.headTrackingPitchLimitDeg,
+          zoom: options.headTrackingZoom,
+        })}
+        armed={headTrackingArmed}
+        calibrateNonce={headTrackingCalibrateNonce}
+        onPose={(target) => engineRef.current?.setHeadTrackingPose(target)}
+        onStatus={setHeadTrackingStatus}
+      />
       <OptionsPanel
         open={optionsOpen}
         onClose={() => setOptionsOpen(false)}
@@ -2474,6 +2501,12 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onClearFailures={() => engineRef.current?.clearFailuresLocal()}
         onSync={() => engineRef.current?.syncRealTime()}
         onScale={(n) => engineRef.current?.setTimeScale(n)}
+        headTrackingStatus={headTrackingStatus}
+        onHeadTrackingArm={() => setHeadTrackingArmed(true)}
+        onHeadTrackingCalibrate={() => {
+          setHeadTrackingArmed(true);
+          setHeadTrackingCalibrateNonce((n) => n + 1);
+        }}
       />
 
       {ready && !optionsOpen && (
