@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { FlightEngine, MapData } from "@/sim/engine";
+import type { FlightEngine, FollowKind, MapData } from "@/sim/engine";
 import { loadImage, merc, mercDeltaX, tileUrls, unmerc } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
@@ -19,7 +19,13 @@ interface Props {
   labels: boolean;
   setLabels: (v: boolean) => void;
   onSelectFlight?: (hex: string) => void;
+  /** clique num objeto do mapa: câmera segue (navio/NPC/ADS-B/multiplayer/aeroporto) */
+  onFollowObject?: (kind: FollowKind, id: string, name: string) => void;
+  /** clique na própria aeronave: volta p/ ela */
+  onFollowSelf?: () => void;
 }
+
+export interface MapHit { kind: FollowKind | "self"; id: string; name: string; px: number; py: number }
 
 const tileCache = new Map<string, HTMLImageElement | "err" | "loading">();
 
@@ -51,7 +57,7 @@ function getTile(style: MapStyle, z: number, x: number, y: number, onLoad: () =>
  * Janela de Mapa Real (tecla M) — visão aérea de cima com alternância entre
  * Satélite e Mapa de Ruas, zoom, pan, seguir aeronave e camada de tráfego ADS-B.
  */
-export default function MapView({ engineRef, open, onClose, labels, setLabels, onSelectFlight }: Props) {
+export default function MapView({ engineRef, open, onClose, labels, setLabels, onSelectFlight, onFollowObject, onFollowSelf }: Props) {
   const [geo, setGeo] = useState({ x: 420, y: 215, w: 420, h: 360 });
   const [collapsed, setCollapsed] = useRolled("map");
   const [style, setStyle] = useState<MapStyle>("esri");
@@ -72,7 +78,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const centerRef = useRef<LatLon | null>(null);
   const optsRef = useRef({ style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h });
   optsRef.current = { style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h };
-  const lastHits = useRef<{ hex: string; px: number; py: number }[]>([]);
+  const lastHits = useRef<MapHit[]>([]);
   // modo SLEW: fora dele o mapa fica normal (só o botão discreto no
   // cabeçalho); os controles de posição/velocidade/altitude/rumo só
   // aparecem com o slew ATIVADO (pedido do Chris, 02/01/2027)
@@ -221,13 +227,23 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       engineRef.current?.slewTo(lat, lon);
       return;
     }
-    if (!wasMoved && onSelectFlight && canvasRef.current) {
+    if (!wasMoved && canvasRef.current) {
+      // clique (sem arrastar) num objeto/etiqueta: câmera segue ele;
+      // na própria aeronave: volta p/ ela. Arrastar continua pan e
+      // no SLEW o clique posiciona (tratado acima).
       const rect = canvasRef.current.getBoundingClientRect();
-      const px = e.clientX - rect.left, py = e.clientY - rect.top;
+      const px = (e.clientX - rect.left) * (geo.w / Math.max(1, rect.width));
+      const py = (e.clientY - rect.top) * (geo.h / Math.max(1, rect.height));
+      let best: MapHit | null = null, bestD = 22;
       for (const h of lastHits.current) {
-        if (Math.hypot(h.px - px, h.py - py) < 16) {
-          onSelectFlight(h.hex);
-          break;
+        const d = Math.hypot(h.px - px, h.py - py);
+        if (d < bestD) { bestD = d; best = h; }
+      }
+      if (best) {
+        if (best.kind === "self") onFollowSelf?.();
+        else {
+          if (best.kind === "adsb") onSelectFlight?.(best.id);
+          onFollowObject?.(best.kind, best.id, best.name);
         }
       }
     }
@@ -396,7 +412,7 @@ function drawMap(
   o: { style: MapStyle; zoom: number; follow: boolean; showAdsb: boolean; labels: boolean; w: number; h: number },
   t: number,
   onTileLoad: () => void
-): { hex: string; px: number; py: number }[] {
+): MapHit[] {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const W = o.w, H = o.h;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
@@ -469,7 +485,14 @@ function drawMap(
     c.lineWidth = 1;
   }
 
-  const hits: { hex: string; px: number; py: number }[] = [];
+  const hits: MapHit[] = [];
+  const followed = (kind: string, id: string) =>
+    d.followTarget?.kind === kind && d.followTarget?.id === id;
+  const ring = (px: number, py: number) => {
+    const pulse = 13 + Math.sin(t * 0.008) * 3;
+    c.strokeStyle = "#38bdf8"; c.lineWidth = 2;
+    c.beginPath(); c.arc(px, py, pulse, 0, Math.PI * 2); c.stroke(); c.lineWidth = 1;
+  };
 
   const drawPlane = (x: number, y: number, hdgDeg: number, color: string, size = 7) => {
     c.save();
@@ -504,6 +527,8 @@ function drawMap(
   for (const tr of d.traffic) {
     const [px, py] = toScreen(tr.lat, tr.lon);
     if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+    hits.push({ kind: "npc", id: tr.id, name: tr.cs, px, py });
+    if (followed("npc", tr.id)) ring(px, py);
     drawPlane(px, py, tr.hdg, "#86efac", 6);
     if (o.labels) {
       c.fillStyle = "rgba(6,12,20,0.75)";
@@ -517,6 +542,8 @@ function drawMap(
   for (const pl of d.players) {
     const [px, py] = toScreen(pl.lat, pl.lon);
     if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+    hits.push({ kind: "player", id: pl.id, name: pl.cs, px, py });
+    if (followed("player", pl.id)) ring(px, py);
     drawPlane(px, py, pl.hdg, "#38bdf8", 7);
     if (o.labels) {
       c.fillStyle = "rgba(6,12,20,0.8)";
@@ -531,7 +558,7 @@ function drawMap(
     for (const a of d.adsb) {
       const [px, py] = toScreen(a.lat, a.lon);
       if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
-      hits.push({ hex: a.hex, px, py });
+      if (!a.hex.endsWith("-ghost")) hits.push({ kind: "adsb", id: a.hex, name: a.cs, px, py });
       const sel = d.selectedHex === a.hex;
       const fol = d.followHex === a.hex;
       if (sel || fol) {
@@ -562,6 +589,8 @@ function drawMap(
   for (const sh of d.ships ?? []) {
     const [px, py] = toScreen(sh.lat, sh.lon);
     if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+    hits.push({ kind: "ship", id: sh.id, name: sh.name, px, py });
+    if (followed("ship", sh.id)) ring(px, py);
     c.save();
     c.translate(px, py);
     c.rotate((sh.hdg * Math.PI) / 180);
@@ -580,9 +609,35 @@ function drawMap(
     }
   }
 
-  // sua aeronave
+  // aeroportos do mundo (OurAirports): marcador clicável p/ seguir
+  for (const ap of d.airports ?? []) {
+    const [px, py] = toScreen(ap.lat, ap.lon);
+    if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+    hits.push({ kind: "airport", id: ap.ident, name: `${ap.ident} — ${ap.name}`, px, py });
+    if (followed("airport", ap.ident)) ring(px, py);
+    c.strokeStyle = "#e2e8f0"; c.lineWidth = 1.6;
+    c.beginPath(); c.arc(px, py, 6, 0, Math.PI * 2); c.stroke();
+    c.fillStyle = "#e2e8f0";
+    c.beginPath(); c.arc(px, py, 1.8, 0, Math.PI * 2); c.fill();
+    c.lineWidth = 1;
+    if (o.labels) {
+      c.fillStyle = "rgba(6,12,20,0.75)";
+      c.fillRect(px + 9, py - 10, c.measureText(ap.ident).width + 6, 13);
+      c.fillStyle = "#e2e8f0";
+      c.fillText(ap.ident, px + 12, py);
+    }
+  }
+
+  // sua aeronave (clique volta p/ ela)
   const [mx, my] = toScreen(d.self.lat, d.self.lon);
+  hits.push({ kind: "self", id: "self", name: d.self.callsign, px: mx, py: my });
   drawPlane(mx, my, d.self.hdg, "#ffffff", 9);
+  if (o.labels) {
+    c.fillStyle = "rgba(6,12,20,0.8)";
+    c.fillRect(mx + 11, my - 10, c.measureText(d.self.callsign).width + 6, 13);
+    c.fillStyle = "#ffffff";
+    c.fillText(d.self.callsign, mx + 14, my);
+  }
 
   // barra inferior com coordenadas e legenda
   c.fillStyle = "rgba(4,10,18,0.82)";

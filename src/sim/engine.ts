@@ -96,6 +96,23 @@ import { slewExitState, type SlewRequest } from "./slew";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
+/** seguir objeto clicado no mapa (Chris, 02/01/2027): navio real/
+ *  sintético, NPC, ADS-B (perto ou só-dado longe), multiplayer e
+ *  aeroporto. A câmera orbita o alvo; o CONTROLE continua na aeronave
+ *  do jogador. Alvo persistente enquanto existir; se sumir, avisa e
+ *  volta p/ a própria aeronave. */
+export type FollowKind = "adsb" | "ship" | "npc" | "player" | "airport";
+export interface FollowObjectInfo {
+  kind: FollowKind; id: string; name: string;
+  /** true = real (AIS/ADS-B), false = simulação, null = n/a (aeroporto) */
+  real: boolean | null;
+  typeLabel: string;
+  lat: number; lon: number;
+  altFt: number | null; speedKt: number | null; headingDeg: number | null;
+  /** linhas extras da fichinha conforme a fonte (MMSI, origem/destino...) */
+  extra: [string, string][];
+}
+
 export interface Snapshot {
   speedKt: number; ias: number; mach: number;
   /** altFt = altitude INDICADA (altímetro c/ QNH ajustado); trueAltFt = verdadeira */
@@ -233,6 +250,8 @@ export interface Snapshot {
   inCloud: number; inCB: boolean;
   paused: boolean; muted: boolean;
   followHex: string | null;
+  /** objeto seguido pela câmera (fichinha ao vivo); null = própria aeronave */
+  followObject: FollowObjectInfo | null;
   /** modo SLEW (F9/botão no mapa): posicionar no mapa/altitude e sair voando */
   slew?: { on: boolean; altFt: number; speedKt: number; headingDeg: number };
   followed: LiveFollowState["info"] | null;
@@ -272,9 +291,12 @@ export interface MapData {
   adsb: { hex: string; cs: string; type: string; lat: number; lon: number; altFt: number; gsKt: number; trackDeg: number; onGround: boolean }[];
   traffic: { id: string; cs: string; lat: number; lon: number; hdg: number }[];
   players: { id: string; cs: string; lat: number; lon: number; hdg: number }[];
+  selfId?: string;
   runways: { lat1: number; lon1: number; lat2: number; lon2: number; id1: string; id2: string; active: boolean }[];
   selectedHex: string | null;
   followHex: string | null;
+  /** objeto seguido (anel no mapa) */
+  followTarget?: { kind: FollowKind; id: string } | null;
   icao: string;
   /** aeroportos do mundo próximos (OurAirports, streaming): marcador
    *  longe, pista pousável perto — opcional p/ não quebrar consumidores */
@@ -448,6 +470,8 @@ export class FlightEngine {
   /** hex do voo ADS-B selecionado no radar/mapa e hex sendo acompanhado em câmera 3D */
   selectedHex: string | null = null;
   followHex: string | null = null;
+  /** alvo genérico da câmera (clique no mapa); followHex espelha o ADS-B */
+  followTarget: { kind: FollowKind; id: string; name: string } | null = null;
   /** modo SLEW: física do jogador suspensa, posição/altitude/velocidade/
    *  rumo editáveis (mapa + teclas); sair aplica o estado consistente */
   slewOn = false;
@@ -1287,7 +1311,7 @@ export class FlightEngine {
         const wa = await fetchWeather(ap.lat, ap.lon, 6000);
         if (wa.source === "live") this.wxAirport = wa;
       }
-      const followed = this.followHex ? this.live?.getFollowView(this.followHex)?.pos : null;
+      const followed = this.followTarget ? this.resolveFollowView()?.pos : null;
       const obs = followed ?? (this.cameraMode === "tower" ? this.camera.position : this.pos);
       const [lat, lon] = this.frame.toLatLon(obs.x, obs.z);
       if (!shouldRefetchObserverWeather(this.wxObserverFix, lat, lon, now)) return;
@@ -1412,8 +1436,8 @@ export class FlightEngine {
       case "KeyB": this.localTakeover(["brake"]); this.brake = !this.brake; break;
       case "KeyC": {
         this.localTakeover(["camera"]);
-        if (this.followHex) {
-          this.setFollowAdsb(null);
+        if (this.followTarget) {
+          this.clearFollowObject();
           break;
         }
         const modes: CameraMode[] = ["chase", "cockpit", "tower", "orbit", "flyby"];
@@ -1426,7 +1450,7 @@ export class FlightEngine {
         if (this.crashed) this.respawn();
         break;
       case "Escape":
-        if (this.followHex) this.setFollowAdsb(null);
+        if (this.followTarget) this.clearFollowObject();
         break;
       case "Tab":
         this.toggleRudderCoupled();
@@ -1524,7 +1548,7 @@ export class FlightEngine {
     }
     // câmera externa livre: mouse OU dedo (chase, orbit ou ADS-B).
     // 1 dedo arrasta = orbita ao redor; 2 dedos = pinch zoom.
-    if (e.button === 0 && (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
+    if (e.button === 0 && (this.followTarget || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
       this.camOrbit.dragging = true;
       this.camOrbit.lx = e.clientX;
       this.camOrbit.ly = e.clientY;
@@ -1543,7 +1567,7 @@ export class FlightEngine {
     if (this.camPointers.size === 0) this.camOrbit.dragging = false;
   };
   private onDblClick = () => {
-    if (!this.mouseMode && (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
+    if (!this.mouseMode && (this.followTarget || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
       this.camOrbit.yaw = 0;
       this.camOrbit.pitch = 0.2;
       this.camOrbit.distMul = 1;
@@ -1557,7 +1581,7 @@ export class FlightEngine {
       this.throttle = clamp(this.throttle - Math.sign(e.deltaY) * 0.05, 0, 1);
       return;
     }
-    if (this.followHex || this.cameraMode === "chase" || this.cameraMode === "orbit") {
+    if (this.followTarget || this.cameraMode === "chase" || this.cameraMode === "orbit") {
       e.preventDefault();
       const factor = e.deltaY > 0 ? 1.12 : 0.89;
       this.camOrbit.distMul = clamp(this.camOrbit.distMul * factor, 0.3, 5.5);
@@ -1744,8 +1768,8 @@ export class FlightEngine {
   /** Ciclo de câmera exposto aos botões virtuais (mobile). */
   cycleCamera() {
     this.localTakeover(["camera"]);
-    if (this.followHex) {
-      this.setFollowAdsb(null);
+    if (this.followTarget) {
+      this.clearFollowObject();
       return;
     }
     const modes: CameraMode[] = ["chase", "cockpit", "tower", "orbit", "flyby"];
@@ -1829,19 +1853,206 @@ export class FlightEngine {
   }
 
   setFollowAdsb(hex: string | null) {
-    this.followHex = hex;
     if (hex) {
       this.selectedHex = hex;
-      this.camOrbit.yaw = 0.55;
-      this.camOrbit.pitch = 0.22;
-      this.camOrbit.distMul = 1;
       const f = this.live?.getFlight(hex);
-      if (f) this.opts.onRadio("SISTEMA", `🎥 Acompanhando ${f.cs} (${f.type}) em câmera 3D livre — arraste o mouse para girar, roda para zoom, ESC para voltar.`, "system");
+      this.setFollowObject("adsb", hex, f ? `${f.cs} (${f.type})` : hex, true);
+    } else if (this.followTarget) {
+      this.clearFollowObject();
+    }
+  }
+
+  /** Seguir objeto clicado no mapa: câmera externa orbital ao redor
+   *  dele (arrastar gira, roda zoom), controle continua no jogador.
+   *  Persiste enquanto o objeto existir, mesmo fora do LOD visual. */
+  setFollowObject(kind: FollowKind, id: string, name: string, quiet = false) {
+    this.followTarget = { kind, id, name };
+    this.followHex = kind === "adsb" ? id : null;
+    if (kind === "adsb") this.selectedHex = id;
+    this.camOrbit.yaw = 0.55;
+    this.camOrbit.pitch = 0.22;
+    this.camOrbit.distMul = 1;
+    if (!quiet || kind !== "adsb") {
+      this.opts.onRadio("SISTEMA",
+        `🎥 Seguindo ${name} em câmera externa — arraste p/ girar ao redor, roda p/ zoom, ESC (ou clique na sua aeronave no mapa) p/ voltar. O controle continua na sua aeronave (${this.opts.callsign}).`,
+        "system");
     } else {
-      this.camOrbit.yaw = 0;
-      this.camOrbit.pitch = 0.2;
-      this.camOrbit.distMul = 1;
-      this.opts.onRadio("SISTEMA", `Retornando à sua aeronave (${this.opts.callsign}).`, "system");
+      this.opts.onRadio("SISTEMA", `🎥 Acompanhando ${name} em câmera 3D livre — arraste o mouse para girar, roda para zoom, ESC para voltar. O controle continua na sua aeronave (${this.opts.callsign}).`, "system");
+    }
+  }
+
+  clearFollowObject(lostName?: string) {
+    if (!this.followTarget && !this.followHex) return;
+    this.followTarget = null;
+    this.followHex = null;
+    this.camOrbit.yaw = 0;
+    this.camOrbit.pitch = 0.2;
+    this.camOrbit.distMul = 1;
+    this.opts.onRadio("SISTEMA", lostName
+      ? `⚠ ${lostName} saiu do alcance/sumiu — retornando à sua aeronave (${this.opts.callsign}).`
+      : `Retornando à sua aeronave (${this.opts.callsign}).`, "system");
+  }
+
+  /** posição/rumo/tamanho do alvo seguido agora; null = sumiu */
+  private resolveFollowView(): { pos: THREE.Vector3; headingRad: number; span: number } | null {
+    const t = this.followTarget;
+    if (!t) return null;
+    const elev = this.opts.airport.elevM;
+    switch (t.kind) {
+      case "adsb": {
+        const fv = this.live?.getFollowView(t.id);
+        if (fv) {
+          const f = new THREE.Vector3(0, 0, -1).applyQuaternion(fv.quat);
+          return { pos: fv.pos, headingRad: Math.atan2(f.x, f.z), span: fv.span };
+        }
+        // contato distante só-dado (LOD longe): câmera vai até ele mesmo
+        // sem modelo; quando aproximar, o modelo nasce pelo LOD normal
+        const far = this.live?.farContacts().find((c) => c.hex === t.id);
+        if (!far) return null;
+        const w = this.frame.toWorld(far.lat, far.lon);
+        return {
+          pos: new THREE.Vector3(w.x, far.altFt / FT - elev, w.z),
+          headingRad: Math.PI - (far.trackDeg * Math.PI) / 180, span: 40,
+        };
+      }
+      case "ship": {
+        const sh = this.shipSys?.followView(t.id);
+        if (!sh) return null;
+        return { pos: sh.pos, headingRad: Math.PI - (sh.headingDeg * Math.PI) / 180, span: Math.max(20, sh.lengthM) };
+      }
+      case "npc": {
+        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok");
+        if (!pl) return null;
+        const f = new THREE.Vector3(0, 0, -1).applyQuaternion(pl.quat);
+        return { pos: pl.pos.clone(), headingRad: Math.atan2(f.x, f.z), span: pl.spec.span };
+      }
+      case "player": {
+        const r = this.remotes.get(t.id);
+        if (!r || !r.alive) return null;
+        return {
+          pos: r.model.group.position.clone(),
+          headingRad: Math.atan2(r.st.vx, r.st.vz), span: r.spec.span,
+        };
+      }
+      case "airport": {
+        const a = this.streamedAirports.find((x) => (x.icao || x.ident) === t.id);
+        if (a) {
+          const w = this.frame.toWorld(a.lat, a.lon);
+          const longest = a.runways.reduce((m, r) => Math.max(m, r.lengthM), 0);
+          return {
+            pos: new THREE.Vector3(w.x, a.elevFt / FT - elev, w.z),
+            headingRad: 0, span: Math.max(300, longest),
+          };
+        }
+        if (t.id === this.opts.airport.icao) {
+          return { pos: new THREE.Vector3(0, 0, 0), headingRad: 0, span: 1200 };
+        }
+        return null;
+      }
+    }
+  }
+
+  /** fichinha ao vivo do objeto seguido (null = seguindo a si mesmo) */
+  followObjectInfo(): FollowObjectInfo | null {
+    const t = this.followTarget;
+    if (!t) return null;
+    const elev = this.opts.airport.elevM;
+    const hdgOf = (vx: number, vz: number) => ((Math.atan2(vx, -vz) * 180) / Math.PI + 360) % 360;
+    switch (t.kind) {
+      case "adsb": {
+        const f = this.live?.getFlight(t.id);
+        if (f) return {
+          kind: t.kind, id: t.id, name: f.cs, real: !f.ruptured,
+          typeLabel: f.desc || f.type, lat: f.lat, lon: f.lon,
+          altFt: Math.round(f.altFt), speedKt: Math.round(f.gsKt),
+          headingDeg: Math.round(f.trackDeg),
+          extra: [
+            ["HEX", f.hex.toUpperCase()],
+            ...(f.reg ? [["MATRÍCULA", f.reg] as [string, string]] : []),
+            ...(f.squawk ? [["SQUAWK", f.squawk] as [string, string]] : []),
+            ["VERTICAL", `${f.vsFpm > 0 ? "+" : ""}${f.vsFpm} ft/min`],
+            ["SITUAÇÃO", f.onGround ? "no solo" : "em voo"],
+            ...(f.ruptured ? [["FONTE", "cópia simulada (ruptura ADS-B)"] as [string, string]] : []),
+          ],
+        };
+        const far = this.live?.farContacts().find((c) => c.hex === t.id);
+        if (!far) return null;
+        return {
+          kind: t.kind, id: t.id, name: far.cs, real: true,
+          typeLabel: far.type, lat: far.lat, lon: far.lon,
+          altFt: Math.round(far.altFt), speedKt: Math.round(far.gsKt),
+          headingDeg: Math.round(far.trackDeg),
+          extra: [["HEX", far.hex.toUpperCase()], ["SINAL", `há ${Math.round(far.ageSec)} s (contato distante)`],
+            ["SITUAÇÃO", far.onGround ? "no solo" : "em voo"]],
+        };
+      }
+      case "ship": {
+        const sh = this.shipSys?.followInfo(t.id);
+        if (!sh) return null;
+        return {
+          kind: t.kind, id: t.id, name: sh.name, real: sh.real,
+          typeLabel: sh.kindLabel, lat: sh.lat, lon: sh.lon,
+          altFt: null, speedKt: Math.round(sh.sogKt * 10) / 10,
+          headingDeg: Math.round(sh.headingDeg),
+          extra: [
+            ...(sh.mmsi ? [["MMSI", String(sh.mmsi)] as [string, string]] : []),
+            ["DIMENSÕES", `${Math.round(sh.lengthM)} m × ${Math.round(sh.beamM)} m`],
+            ["NAVEGAÇÃO", sh.navLabel],
+            ["FONTE", sh.real ? "AIS real" : "tráfego sintético de porto"],
+          ],
+        };
+      }
+      case "npc": {
+        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok");
+        if (!pl) return null;
+        const [lat, lon] = this.frame.toLatLon(pl.pos.x, pl.pos.z);
+        return {
+          kind: t.kind, id: t.id, name: pl.callsign, real: false,
+          typeLabel: pl.spec.name, lat, lon,
+          altFt: Math.round((pl.pos.y + elev) * FT),
+          speedKt: Math.round(pl.vel.length() * KTS),
+          headingDeg: Math.round(hdgOf(pl.vel.x, pl.vel.z)),
+          extra: [["FONTE", "tráfego IA do cenário"]],
+        };
+      }
+      case "player": {
+        const r = this.remotes.get(t.id);
+        if (!r || !r.alive) return null;
+        const pos = r.model.group.position;
+        const [lat, lon] = this.frame.toLatLon(pos.x, pos.z);
+        return {
+          kind: t.kind, id: t.id, name: r.st.callsign, real: false,
+          typeLabel: r.spec.name, lat, lon,
+          altFt: Math.round((pos.y + elev) * FT),
+          speedKt: Math.round(r.st.speed * KTS),
+          headingDeg: Math.round(hdgOf(r.st.vx, r.st.vz)),
+          extra: [["FONTE", "jogador multiplayer"]],
+        };
+      }
+      case "airport": {
+        const a = this.streamedAirports.find((x) => (x.icao || x.ident) === t.id);
+        if (a) return {
+          kind: t.kind, id: t.id, name: `${a.icao || a.ident} — ${a.name}`, real: null,
+          typeLabel: a.type.replace("_airport", "").replace("small", "pequeno").replace("medium", "médio").replace("large", "grande") + " (OurAirports)",
+          lat: a.lat, lon: a.lon, altFt: Math.round(a.elevFt),
+          speedKt: null, headingDeg: null,
+          extra: [
+            ...(a.city ? [["CIDADE", a.city] as [string, string]] : []),
+            ...(a.iata ? [["IATA", a.iata] as [string, string]] : []),
+            ["PISTAS", a.runways.map((r) => `${r.le}/${r.he} ${Math.round(r.lengthM)} m`).join(" · ") || "—"],
+          ],
+        };
+        if (t.id === this.opts.airport.icao) {
+          const ap = this.opts.airport;
+          return {
+            kind: t.kind, id: t.id, name: `${ap.icao} — ${ap.name}`, real: null,
+            typeLabel: "aeroporto base", lat: ap.lat, lon: ap.lon,
+            altFt: Math.round(ap.elevM * FT), speedKt: null, headingDeg: null,
+            extra: [["PISTA EM USO", this.layout.activeIdent]],
+          };
+        }
+        return null;
+      }
     }
   }
 
@@ -3253,7 +3464,7 @@ export class FlightEngine {
     if (on === this.slewOn || this.crashed) return;
     const say = (t: string) => this.opts.onRadio("SISTEMA", t, "system");
     if (on) {
-      if (this.followHex) this.setFollowAdsb(null);
+      if (this.followTarget) this.clearFollowObject();
       const fwd = this.forward();
       this.slewReq = {
         speedKt: Math.max(0, Math.round(this.vel.length() * KTS)),
@@ -3712,6 +3923,7 @@ export class FlightEngine {
       selectedHex: this.selectedHex,
       slew: { on: this.slewOn, altFt: Math.round((this.pos.y + elev) * FT), speedKt: Math.round(this.slewReq.speedKt), headingDeg: Math.round(this.slewReq.headingDeg) },
       followHex: this.followHex,
+      followTarget: this.followTarget ? { kind: this.followTarget.kind, id: this.followTarget.id } : null,
       icao: this.opts.airport.icao,
       ships: this.shipSys?.contacts(Date.now()) ?? [],
       airports: this.streamedAirports.map((a) => ({
@@ -5120,7 +5332,7 @@ export class FlightEngine {
       // de fora (chase/orbit/torre/flyby, ou acompanhando ADS-B) a
       // aeronave do jogador tem etiqueta como as outras; no cockpit
       // ela some p/ não poluir a cabine
-      const external = this.cameraMode !== "cockpit" || !!this.followHex;
+      const external = this.cameraMode !== "cockpit" || !!this.followTarget;
       this.playerLabel.visible = this.labelsOn && external && this.model.group.visible;
       if (this.playerLabel.visible) apply(this.playerLabel, this.pos);
     }
@@ -5553,7 +5765,7 @@ export class FlightEngine {
    * vistas distantes (tower/flyby). Cockpit mantém near curto p/ os instrumentos.
    */
   private applyDynamicNearFar(target: THREE.Vector3, targetLength: number) {
-    if (this.cameraMode === "cockpit" && !this.followHex) {
+    if (this.cameraMode === "cockpit" && !this.followTarget) {
       // lean (S) chega a cabeça p/ o painel: o near encolhe junto
       // (0,8 → 0,3 m) p/ os instrumentos não cliparem ao aproximar.
       // Com olho de cabine configurado no Inspector (GLB), o painel do
@@ -5582,13 +5794,14 @@ export class FlightEngine {
   }
 
   private updateCamera(dt: number, now: number) {
-    // 1. Modo acompanhar voo ADS-B em 3D com câmera livre por mouse + zoom
-    if (this.followHex) {
-      const fv = this.live?.getFollowView(this.followHex);
+    // 1. Seguir objeto (ADS-B/navio/NPC/multiplayer/aeroporto) em
+    // câmera externa orbital: arrastar gira ao redor, roda dá zoom.
+    // O controle da aeronave continua com o jogador.
+    if (this.followTarget) {
+      const fv = this.resolveFollowView();
       if (fv) {
         const baseR = Math.max(24, fv.span * 1.45) * this.camOrbit.distMul;
-        const fFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(fv.quat);
-        const hYaw = Math.atan2(fFwd.x, fFwd.z) + this.camOrbit.yaw;
+        const hYaw = fv.headingRad + Math.PI + this.camOrbit.yaw;
         const cp = Math.cos(this.camOrbit.pitch), sp = Math.sin(this.camOrbit.pitch);
         const offset = new THREE.Vector3(Math.sin(hYaw) * cp, sp, Math.cos(hYaw) * cp).multiplyScalar(baseR);
         const target = fv.pos.clone().add(offset);
@@ -5603,9 +5816,8 @@ export class FlightEngine {
         this.model.group.visible = !this.crashed || this.wreckFalling || this.crashKind !== "explosion";
         return;
       }
-      // se o voo saiu do feed ADS-B, volta suavemente para a própria aeronave
-      this.followHex = null;
-      this.opts.onRadio("SISTEMA", "Voo seguido saiu do alcance ADS-B — retornando à sua aeronave.", "system");
+      // objeto sumiu (despawn/fim do AIS/ADS-B): avisa e volta
+      this.clearFollowObject(this.followTarget.name);
     }
 
     const s = this.spec;
@@ -5859,7 +6071,7 @@ export class FlightEngine {
       this.envDirty = false;
       // céu vivo/satélites ancorados no OBSERVADOR (mesma âncora da
       // meteorologia da etapa 4): ADS-B acompanhado, torre ou aeronave
-      const followedObs = this.followHex ? this.live?.getFollowView(this.followHex)?.pos : null;
+      const followedObs = this.followTarget ? this.resolveFollowView()?.pos : null;
       const obsPos = followedObs ?? (this.cameraMode === "tower" ? this.camera.position : this.pos);
       const [obsLat, obsLon] = this.frame.toLatLon(obsPos.x, obsPos.z);
       this.world.setObserver(obsLat, obsLon, this.opts.airport.elevM + obsPos.y);
@@ -5899,7 +6111,7 @@ export class FlightEngine {
     this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, trafficEnv);
     // cópia ADS-B rompida voa no MESMO ambiente (vento/densidade/esteira)
     this.live.update(dt, t, this.pos, this.labelsOn, this.followHex, trafficEnv);
-    this.shipSys?.update(dt, this.pos, this.labelsOn);
+    this.shipSys?.update(dt, this.followTarget ? this.camera.position : this.pos, this.labelsOn);
     this.trailGeoT -= dt;
     if (this.trailGeoT <= 0) {
       this.trailGeoT = 1.5;
@@ -5941,7 +6153,7 @@ export class FlightEngine {
     this.scars.update(t);
     // prédios do OSM: LOD por proximidade/altitude + janelas da noite
     this.cityBuildings?.update(
-      dt, this.followHex ? (this.live?.getFollowView(this.followHex)?.pos ?? this.pos) : this.pos,
+      dt, this.followTarget ? (this.resolveFollowView()?.pos ?? this.pos) : this.pos,
       gAgl, this.world.state.dark, t,
     );
     // Santos Dumont: reserva procedural (saguão/hangares elegantes,
@@ -5983,9 +6195,9 @@ export class FlightEngine {
     // Na cabine, a chuva ambiente é excluída do volume ao redor do
     // olho (nada de gota dentro do cockpit); fora, spray normal.
     this.precip.update(dt, this.camera.position, this.camVel, {
-      insideCockpit: this.cameraMode === "cockpit" && !this.followHex && this.crashZoomK < 0.05,
+      insideCockpit: this.cameraMode === "cockpit" && !this.followTarget && this.crashZoomK < 0.05,
     });
-    const followPos = this.followHex ? this.live.getFollowView(this.followHex)?.pos ?? this.pos : this.pos;
+    const followPos = this.followTarget ? this.resolveFollowView()?.pos ?? this.pos : this.pos;
     this.world.update(dt, t, this.camera, this.cameraMode === "tower" || this.cameraMode === "flyby" ? this.pos : this.camera.position, this.windVec, followPos, this.inCloud, this.inCB, this.simMs);
     // tiles SEMPRE sob quem está sendo assistido (aeronave própria ou
     // voo ADS-B acompanhado viajando p/ outro estado): o streaming
@@ -6044,7 +6256,7 @@ export class FlightEngine {
     u.uTime.value = now / 1000;
     u.uAspect.value = this.camera.aspect;
     let count = 0;
-    if (this.heat.strength > 0.01 && !this.crashed && !this.followHex) {
+    if (this.heat.strength > 0.01 && !this.crashed && !this.followTarget) {
       const back = new THREE.Vector3(0, 0, 1).applyQuaternion(this.model.group.quaternion);
       const exList = (this.model.exhausts.length ? this.model.exhausts : [new THREE.Vector3(0, 0, this.spec.length * 0.5)]).slice(0, 4);
       const tanHalf = Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
@@ -6174,6 +6386,7 @@ export class FlightEngine {
       paused: this.paused,
       muted: this.muted,
       followHex: this.followHex,
+      followObject: this.followObjectInfo(),
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
       spoiler: this.spoilerPos,
       speedBrake: this.speedBrakePos,

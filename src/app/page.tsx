@@ -35,6 +35,7 @@ import RadioPanel, { DEFAULT_VOICE, type RadioMsg, type VoiceSettings } from "@/
 import RadarView from "@/components/RadarView";
 import MapView from "@/components/MapView";
 import AdsbFollowOverlay from "@/components/AdsbFollowOverlay";
+import FollowObjectPanel from "@/components/FollowObjectPanel";
 import VirtualControls from "@/components/VirtualControls";
 import OptionsPanel, { DEFAULT_OPTIONS, type SimOptions } from "@/components/OptionsPanel";
 import { toggleDrawerWindow } from "@/components/DrawerPanel";
@@ -1373,7 +1374,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   /** RESET — devolve todas as janelas às posições/estado originais de fábrica. */
   const resetWindows = useCallback(() => {
-    for (const key of ["radio", "adsb", "liveatc", "clock", "lights", "radar", "map"]) {
+    for (const key of ["radio", "adsb", "liveatc", "clock", "lights", "radar", "map", "follow-object"]) {
       try {
         localStorage.removeItem(`sbvs-panel:${key}`);
         localStorage.removeItem(`sbvs-drawer:panel:${key}`);
@@ -1394,6 +1395,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       // posições salvas do stick/manete/PTT/gavetas — posição inválida
       // ou fora da tela fazia os controles sumirem sem volta pelo reset
       localStorage.removeItem("sbvs-mobile-ctl-v2");
+      localStorage.removeItem("sbvs-follow-object-width");
     } catch {
       /* noop */
     }
@@ -2087,6 +2089,28 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
+      {windowsVisible && snap?.followObject && (
+        <FollowObjectPanel
+          key={`follow-object-${windowGen}-${snap.followObject.kind}-${snap.followObject.id}`}
+          info={snap.followObject}
+          myCallsign={config.callsign}
+          onExit={() => engineRef.current?.clearFollowObject()}
+        />
+      )}
+      {snap?.followObject && (
+        <div className="absolute left-1/2 top-14 z-40 flex max-w-[94vw] -translate-x-1/2 items-center gap-2 rounded-lg border border-sky-700/70 bg-slate-950/85 px-2.5 py-1.5 text-[11px] text-sky-100 shadow-[0_6px_30px_rgba(0,0,0,0.45)] backdrop-blur-md">
+          <span className="min-w-0 truncate">
+            🎥 Seguindo <b>{snap.followObject.name}</b> — controle na sua aeronave ({config.callsign})
+          </span>
+          <button
+            onClick={() => engineRef.current?.clearFollowObject()}
+            className="shrink-0 rounded bg-sky-600/80 px-2 py-0.5 text-[10px] font-bold tracking-wider text-white transition hover:bg-sky-500"
+          >
+            VOLTAR (ESC)
+          </button>
+        </div>
+      )}
+
       {windowsVisible && (
       <div className={radioOpen ? "" : "hidden"}>
       <RadioPanel
@@ -2141,6 +2165,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         labels={labelsMap}
         setLabels={setLabelsMap}
         onSelectFlight={onSelectFlight}
+        onFollowObject={(kind, id, name) => engineRef.current?.setFollowObject(kind, id, name)}
+        onFollowSelf={() => engineRef.current?.clearFollowObject()}
       />
 
       {toolbarVisible && toolbarAutoRetract && (
@@ -2323,6 +2349,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
+              ["Clique no mapa", "Navio/avião/NPC/jogador/aeroporto: a câmera segue o objeto (fichinha ao vivo; controle continua na sua aeronave); clicar na sua aeronave ou ESC volta"],
               ["Pause", "Pausar / retomar a simulação"],
               ["F9 · SLEW", "Modo SLEW: posicionar a aeronave onde quiser — abra o mapa (M), clique na posição, ajuste velocidade/altitude/rumo (controles só aparecem com o slew ativado); PgUp/PgDn sobe/desce, setas deslocam, Q/E gira o rumo, Shift rápido; F9 de novo sai voando nesse estado"],
               ["F8", "MCP: retomar o controle (pausa o MCP, telemetria continua) / liberar o MCP — seu input local sempre vence o MCP na hora"],

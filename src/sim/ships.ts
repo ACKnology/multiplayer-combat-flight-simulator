@@ -235,6 +235,30 @@ export class ShipSystem {
     });
   }
 
+  /** alvo seguido pela câmera: posição viva mesmo fora do LOD de modelo */
+  followView(id: string): { pos: THREE.Vector3; headingDeg: number; lengthM: number } | null {
+    const e = this.entries.get(id);
+    if (!e || !this.enabled) return null;
+    const p = extrapolateShip(e.contact, Date.now());
+    const w = this.frame.toWorld(p.lat, p.lon);
+    return { pos: new THREE.Vector3(w.x, this.seaY, w.z), headingDeg: e.contact.headingDeg, lengthM: e.contact.lengthM };
+  }
+
+  /** fichinha do navio seguido */
+  followInfo(id: string) {
+    const e = this.entries.get(id);
+    if (!e || !this.enabled) return null;
+    const c = e.contact;
+    const p = extrapolateShip(c, Date.now());
+    const navLabel = c.navStatus === 1 ? "ancorado" : c.navStatus === 5 ? "atracado"
+      : c.navStatus === 6 ? "encalhado" : c.sogKt > 0.5 ? "navegando" : "parado";
+    return {
+      name: c.name, real: c.real, kindLabel: SHIP_KIND_LABEL[c.kind],
+      lat: p.lat, lon: p.lon, sogKt: c.sogKt, headingDeg: c.headingDeg,
+      mmsi: c.mmsi, lengthM: c.lengthM, beamM: c.beamM, navLabel,
+    };
+  }
+
   labelSprites(): { label: THREE.Sprite; pos: THREE.Vector3 }[] {
     const out: { label: THREE.Sprite; pos: THREE.Vector3 }[] = [];
     if (!this.enabled) return out;
