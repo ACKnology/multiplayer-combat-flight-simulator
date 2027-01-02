@@ -277,6 +277,8 @@ export interface MapData {
   airports?: { ident: string; name: string; lat: number; lon: number; distKm: number; longestM: number }[];
   /** navios (AIS real identificado / sintético de porto): marcador no mapa */
   ships?: { id: string; name: string; lat: number; lon: number; hdg: number; sogKt: number; real: boolean; kind: string }[];
+  /** modo SLEW: estado p/ o painel do mapa (controles só com slew ativo) */
+  slew?: { on: boolean; altFt: number; speedKt: number; headingDeg: number };
 }
 
 export interface RemoteState {
