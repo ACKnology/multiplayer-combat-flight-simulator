@@ -5,8 +5,7 @@ import Link from "next/link";
 import {
   Plane, Radio, Crosshair, Users, Sun, Sunset, Moon, Gamepad2, Gauge, Shield, Zap, Flame, Rocket, Bomb, LogOut,
   Keyboard, X, TowerControl, Map as MapIcon, Search, PanelBottomClose, PanelBottomOpen, Radar, Tag, Cpu, MapPin, Mountain, Pause, Play, Volume2, VolumeX, Eraser, Eye, EyeOff, RotateCcw, Maximize, Minimize,
-  Clock, Wind, Smartphone, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2,
-} from "lucide-react";
+  Clock, Wind, Smartphone, Thermometer, RadioTower, CloudSun, Navigation, SatelliteDish, Headphones, SunMedium, Share2, Check, Copy, AlertCircle, Settings, Trash2, AudioLines, ScrollText } from "lucide-react";
 import { AIRCRAFT, byId, registerCustomSpecs, type AircraftSpec } from "@/sim/aircraft";
 import { AIRPORTS, airportByIcao, runwayEnds, runwayOf, windFor, tzOf, type Airport } from "@/sim/airports";
 import { MAP_PROVIDERS, tileOf, type MapProvider } from "@/sim/geo";
@@ -25,7 +24,6 @@ import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
 import { BUILD_INFO } from "@/lib/buildInfo";
 import AuxHostPanel from "@/components/AuxHostPanel";
-import AudioLab from "@/components/AudioLab";
 import { startAuxHost } from "@/lib/auxHost";
 import { startMcpBridge, loadMcpConfig, saveMcpConfig, generateMcpToken, normalizeMcpUrl, probeMcpBridge, MCP_DEFAULT_URL, type McpConfig, type McpProbe } from "@/lib/mcpBridge";
 import { classifyPhase } from "@/lib/atc/phase";
@@ -958,9 +956,18 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
           >
             <Plane size={13} /> CATÁLOGO DE AERONAVES (GLB) — INSPECTOR
           </Link>
-          <div className="mt-3">
-            <AudioLab spec={spec} />
-          </div>
+          <Link
+            href={`/audio?a=${spec.id}`}
+            className="mt-3 flex items-center justify-center gap-2 rounded border border-amber-800 bg-amber-950/40 py-2.5 text-[10px] font-bold tracking-widest text-amber-300 transition hover:border-amber-500 hover:bg-amber-950/70"
+          >
+            <AudioLines size={13} /> LABORATÓRIO DE ÁUDIO
+          </Link>
+          <Link
+            href="/pilotos"
+            className="mt-3 flex items-center justify-center gap-2 rounded border border-slate-700 bg-slate-900/60 py-2.5 text-[10px] font-bold tracking-widest text-slate-300 transition hover:border-amber-500/60 hover:text-amber-300"
+          >
+            <ScrollText size={13} /> LOG DE PILOTOS E EVENTOS
+          </Link>
         </section>
       </main>
 
@@ -1247,6 +1254,14 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const lastMsg = useRef(0);
   const lastEvent = useRef(0);
   const pendingHits = useRef<{ target: string; dmg: number; weapon: string }[]>([]);
+  const pendingLogEvents = useRef<{ kind: string; detail: Record<string, unknown>; at: number }[]>([]);
+  const logEvent = useCallback((kind: string, detail: Record<string, unknown>) => {
+    if (pendingLogEvents.current.length < 120)
+      pendingLogEvents.current.push({ kind, detail, at: Date.now() });
+  }, []);
+  const clearanceRef = useRef({ taxi: false, takeoff: false, landing: false, airspace: false });
+  const lastAtcToMeRef = useRef(0);
+  const prevOnGroundRef = useRef<boolean | null>(null);
   const localId = useRef(-1);
   const onlineKey = useRef("");
 
@@ -1602,15 +1617,20 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         const eng = engineRef.current;
         const t = norm(m.text);
         if (eng && m.kind === "atc" && !m.adsbHex && t.includes(norm(config.callsign))) {
-          if (["AUTORIZADO DECOLAR", "CLEARED FOR TAKEOFF", "AUTORIZADO A DESPEGAR"].some((k) => t.includes(k))) eng.setClearance({ takeoff: true, airspace: true });
-          if (["AUTORIZADO TAXI", "TAXI TO HOLDING POINT", "RUEDE AL PUNTO DE ESPERA"].some((k) => t.includes(k))) eng.setClearance({ taxi: true });
-          if (["AUTORIZADO POUSO", "TOQUE E ARREMETIDA", "CLEARED TO LAND", "CLEARED TOUCH AND GO", "AUTORIZADO A ATERRIZAR", "AUTORIZADO TOMA Y DESPEGUE"].some((k) => t.includes(k))) eng.setClearance({ landing: true, airspace: true });
-          if (["INGRESSO NA ZONA", "IDENTIFICADO RADAR", "CONTATO RADAR", "PASSAGEM BAIXA", "MAYDAY", "CLEARED INTO THE CONTROL ZONE", "RADAR IDENTIFIED", "RADAR CONTACT", "LOW PASS", "INGRESO A LA ZONA", "IDENTIFICADO RADAR", "CONTACTO RADAR", "PASADA BAJA"].some((k) => t.includes(k))) eng.setClearance({ airspace: true });
+          lastAtcToMeRef.current = Date.now();
+          const granted = /AUTORIZADO DECOLAR|CLEARED FOR TAKEOFF|AUTORIZADO A DESPEGAR/.test(t) ? "decolagem"
+            : /AUTORIZADO POUSO|CLEARED TO LAND|AUTORIZADO A ATERRIZAR|TOQUE E ARREMETIDA|CLEARED TOUCH AND GO/.test(t) ? "pouso"
+            : /AUTORIZADO TAXI|TAXI TO HOLDING|RUEDE AL PUNTO/.test(t) ? "taxi" : null;
+          if (granted) logEvent("clearance_granted", { clearance: granted, text: m.text.slice(0, 120) });
+          if (["AUTORIZADO DECOLAR", "CLEARED FOR TAKEOFF", "AUTORIZADO A DESPEGAR"].some((k) => t.includes(k))) eng.setClearance({ takeoff: true, airspace: true }); clearanceRef.current = { ...clearanceRef.current, takeoff: true, airspace: true };
+          if (["AUTORIZADO TAXI", "TAXI TO HOLDING POINT", "RUEDE AL PUNTO DE ESPERA"].some((k) => t.includes(k))) eng.setClearance({ taxi: true }); clearanceRef.current = { ...clearanceRef.current, taxi: true };
+          if (["AUTORIZADO POUSO", "TOQUE E ARREMETIDA", "CLEARED TO LAND", "CLEARED TOUCH AND GO", "AUTORIZADO A ATERRIZAR", "AUTORIZADO TOMA Y DESPEGUE"].some((k) => t.includes(k))) eng.setClearance({ landing: true, airspace: true }); clearanceRef.current = { ...clearanceRef.current, landing: true, airspace: true };
+          if (["INGRESSO NA ZONA", "IDENTIFICADO RADAR", "CONTATO RADAR", "PASSAGEM BAIXA", "MAYDAY", "CLEARED INTO THE CONTROL ZONE", "RADAR IDENTIFIED", "RADAR CONTACT", "LOW PASS", "INGRESO A LA ZONA", "IDENTIFICADO RADAR", "CONTACTO RADAR", "PASADA BAJA"].some((k) => t.includes(k))) eng.setClearance({ airspace: true }); clearanceRef.current = { ...clearanceRef.current, airspace: true };
         }
       }
       return [...prev, ...fresh].slice(-300);
     });
-  }, [config.callsign, speak]);
+  }, [config.callsign, speak, logEvent]);
 
   const addLocal = useCallback((callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage, voiceGender?: "male" | "female") => {
     addMsgs([{ id: localId.current--, callsign, channel: kind === "system" ? "local" : "tower", text, kind, lang, voiceGender }]);
@@ -1618,6 +1638,19 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   const sendChat = useCallback(async (channel: string, text: string, kind: "pilot" | "system" = "pilot") => {
     radioQueueRef.current.clear({ priority: "adsb" });
+    if (kind === "pilot") {
+      // comportamento no log: help, pedido de autorização, rádio, resposta ao ATC
+      const t = norm(text);
+      const req = /PRONTO PARA DECOLAGEM|READY FOR TAKEOFF|LISTO PARA DESPEGAR/.test(t) ? "decolagem"
+        : /SOLICITO POUSO|REQUEST LANDING|SOLICITO ATERRIZAJE|TOQUE E ARREMETIDA|TOUCH AND GO/.test(t) ? "pouso"
+        : /PASSAGEM BAIXA|LOW PASS|PASADA BAJA/.test(t) ? "passagem_baixa"
+        : /INGRESSO|INGRESO|ENTER|TAXI|TAXEIO|RODAJE/.test(t) ? "ingresso_taxi" : null;
+      if (/MAYDAY|EMERGENCIA|EMERGENCY|SOCORRO|HELP/.test(t)) logEvent("help", { text: text.slice(0, 120), channel });
+      else if (req) logEvent("clearance_request", { request: req, text: text.slice(0, 120), channel });
+      else logEvent("radio", { text: text.slice(0, 120), channel });
+      if (Date.now() - lastAtcToMeRef.current < 90000)
+        logEvent("protocol", { action: "respondeu_atc", text: text.slice(0, 120) });
+    }
     try {
       const r = await fetch("/api/chat", {
         method: "POST",
@@ -1634,7 +1667,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     } catch {
       addLocal("SISTEMA", "Falha de comunicação com o servidor de rádio.", "system");
     }
-  }, [config.playerId, config.callsign, config.runway, ap.icao, addMsgs, addLocal]);
+  }, [config.playerId, config.callsign, config.runway, ap.icao, addMsgs, addLocal, logEvent]);
 
   // Torre do simulador controlando o tráfego ADS-B em aproximação (item 16).
   // Módulo distinto do ATC ao vivo: desligar o ATC ao vivo não desliga isto;
@@ -1701,6 +1734,15 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onSnapshot: (s) => {
           snapRef.current = s;
           setSnap(s);
+          // protocolo: decolou/pousou com ou sem autorização da torre
+          const prev = prevOnGroundRef.current;
+          if (prev !== null && prev !== s.onGround && !s.crashed) {
+            if (prev && !s.onGround)
+              logEvent("protocol", { action: clearanceRef.current.takeoff ? "decolou_autorizado" : "decolou_sem_autorizacao" });
+            if (!prev && s.onGround && s.speedKt > 20)
+              logEvent("protocol", { action: clearanceRef.current.landing ? "pousou_autorizado" : "pousou_sem_autorizacao" });
+          }
+          prevOnGroundRef.current = s.onGround;
         },
         onRadio: addLocal,
         onLoading: (text, pct) => setLoading({ text, pct }),
@@ -1740,8 +1782,22 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);
         },
-        onRemoteHit: (target, dmg, weapon) => pendingHits.current.push({ target, dmg, weapon }),
+        onRemoteHit: (target, dmg, weapon) => {
+          pendingHits.current.push({ target, dmg, weapon });
+          logEvent("hit", { target, dmg: Math.round(dmg), weapon });
+        },
+        onEvent: (kind, detail) => {
+          // tiros agregados: rajada de canhão vira 1 evento c/ contagem
+          const q = pendingLogEvents.current;
+          const last = q[q.length - 1];
+          if (kind === "shot" && last?.kind === "shot" && last.detail.weapon === detail.weapon
+            && Date.now() - last.at < 2000) {
+            last.detail = { ...last.detail, count: Number(last.detail.count ?? 1) + 1 };
+            last.at = Date.now();
+          } else if (q.length < 120) q.push({ kind, detail, at: Date.now() });
+        },
         onKilled: (by, cause) => {
+          pendingLogEvents.current.push({ kind: "death", detail: { by, cause }, at: Date.now() });
           void sendChat("global", by ? `💥 ${config.callsign} (${spec.short}) foi abatido por ${by} em ${ap.icao}` : `💥 ${config.callsign}: ${cause} (${ap.icao})`, "system");
         },
       });
@@ -1774,13 +1830,26 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (busy || !eng || !eng.ready) return;
       busy = true;
       const hits = pendingHits.current.splice(0, 60);
+      const logEvents = pendingLogEvents.current.splice(0, 60).map(({ kind, detail }) => ({ kind, detail }));
       try {
         const r = await fetch("/api/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             id: config.playerId, callsign: config.callsign, aircraft: config.aircraftId, airport: ap.icao,
-            state: eng.getNetState(), hits, lastEvent: lastEvent.current, lastMsg: lastMsg.current,
+            state: eng.getNetState(), hits, logEvents, lastEvent: lastEvent.current, lastMsg: lastMsg.current,
+            // log de pilotos (banco): configuração do voo + clima real/simulado
+            session: {
+              config: {
+                aircraft: config.aircraftId, airport: ap.icao, runway: config.runway,
+                spawn: config.spawnLocation, arcade: config.arcade,
+                timeMode: config.timeMode, startHour: config.startHour,
+                quality: config.quality, mapProvider: config.mapProvider,
+                rudderCoupled: config.rudderCoupled, glare: config.glare,
+                importedVisual: config.importedVisual?.aircraftId ?? null,
+              },
+              weather: { live: config.liveWeather, sim: config.liveWeather ? null : (config.simWeather ?? null) },
+            },
           }),
         });
         const j = await r.json();
@@ -1806,6 +1875,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         first = false;
       } catch {
         pendingHits.current.unshift(...hits);
+        pendingLogEvents.current.unshift(...logEvents.map((e) => ({ ...e, at: Date.now() })));
       } finally {
         busy = false;
       }

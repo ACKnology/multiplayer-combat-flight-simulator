@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { events, messages, players } from "@/db/schema";
 import { and, asc, desc, eq, gt, like, lt, ne, or } from "drizzle-orm";
+import { clientIp, closeStalePilotSessions, recordPilotSession, recordSimEvents, prunePilotLog } from "@/lib/pilotSessions";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +32,21 @@ export async function POST(req: NextRequest) {
     updatedAt: new Date(),
   };
   await db.insert(players).values(row).onConflictDoUpdate({ target: players.id, set: row });
+
+  // log de pilotos (banco): abre/mantém a sessão; nunca bloqueia o sync
+  void recordPilotSession({
+    playerId: id, callsign: row.callsign, aircraft: row.aircraft, airport,
+    ip: clientIp(req), session: b.session ?? null,
+  });
+  if (Math.random() < 0.02) void closeStalePilotSessions();
+  if (Math.random() < 0.001) void prunePilotLog(); // retenção, fora do caminho quente
+  const logEvents = Array.isArray(b.logEvents) ? b.logEvents.slice(0, 60) : [];
+  if (logEvents.length) {
+    void recordSimEvents(logEvents.map((e: { kind?: unknown; detail?: unknown }) => ({
+      kind: String(e.kind ?? ""), playerId: id, callsign: row.callsign,
+      aircraft: row.aircraft, airport, detail: e.detail,
+    })));
+  }
 
   const hits = Array.isArray(b.hits) ? b.hits.slice(0, 60) : [];
   if (hits.length) {

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { players } from "@/db/schema";
 import { gt } from "drizzle-orm";
+import { closePilotSession } from "@/lib/pilotSessions";
 
 export const dynamic = "force-dynamic";
 
@@ -38,6 +39,7 @@ export async function DELETE(req: NextRequest) {
   if (id) {
     const { eq } = await import("drizzle-orm");
     await db.delete(players).where(eq(players.id, id));
+    await closePilotSession(id); // log: saiu agora, duração gravada
   }
   return NextResponse.json({ ok: true });
 }

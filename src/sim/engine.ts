@@ -355,6 +355,8 @@ export interface EngineOpts {
   onReady: () => void;
   onRemoteHit: (targetId: string, dmg: number, weapon: string) => void;
   onKilled: (by: string | null, cause: string) => void;
+  /** log/dashboard (banco): tiro, explosão, crash, splash, kill, morte */
+  onEvent?: (kind: string, detail: Record<string, unknown>) => void;
 }
 
 interface Remote {
@@ -1918,6 +1920,7 @@ export class FlightEngine {
     if (!fromMcp) this.localTakeover(["war"]);
     if (this.crashed) return;
     this.warDeclared = !this.warDeclared;
+    this.opts.onEvent?.(this.warDeclared ? "war" : "peace", { fromMcp });
     // em guerra NENHUM dano do cenário se recupera (prédios, pista,
     // crateras, SAMs, reparo no pátio): o relógio de recuperação pausa
     // e, no cessar-fogo, retoma de onde parou
@@ -2874,12 +2877,14 @@ export class FlightEngine {
     if (this.weapon === "bomb" && this.ammo.bomb > 0) {
       this.ammo.bomb--;
       this.fireT = 0.45;
+      this.opts.onEvent?.("shot", { weapon: "bomb" });
       this.weapons.fireBomb(this.mountWorld("bomb", this.ammo.bomb) ?? this.pos.clone().addScaledVector(this.up(), -1.6), this.vel);
       this.blip(160, 0.15, 0.1, "sine");
     } else if (this.weapon === "missileIR" && this.ammo.missileIR > 0) {
       if (this.lockTarget) {
         this.ammo.missileIR--;
         this.fireT = 1.0;
+      this.opts.onEvent?.("shot", { weapon: "missileIR" });
         this.weapons.fireIR(this.mountWorld("missileIR", this.ammo.missileIR) ?? nose.addScaledVector(this.up(), -1), fwd, this.vel, this.lockTarget);
         this.noiseBurst(1.2, 0.35, 900, "lowpass");
       } else {
@@ -2888,6 +2893,7 @@ export class FlightEngine {
     } else if (this.weapon === "missileRAD" && this.ammo.missileRAD > 0) {
       this.ammo.missileRAD--;
       this.fireT = 1.0;
+      this.opts.onEvent?.("shot", { weapon: "missileRAD" });
       this.weapons.fireRadio(this.mountWorld("missileRAD", this.ammo.missileRAD) ?? nose.addScaledVector(this.up(), -1), fwd, this.vel);
       this.noiseBurst(1.2, 0.35, 800, "lowpass");
     }
@@ -2917,6 +2923,7 @@ export class FlightEngine {
 
   private onDestroyed(d: Damageable, _w: WeaponType, byPlayer: boolean) {
     if (!byPlayer) return;
+    this.opts.onEvent?.("kill", { target: d.name, team: d.team, points: d.points, weapon: _w });
     this.score += d.points;
     const now = performance.now();
     if (d.team === "hostile") {
@@ -3342,6 +3349,7 @@ export class FlightEngine {
         ? `🌊 ${this.opts.callsign}: ${cause}. Aeronave na água, sem explosão. ${this.respawnHint()}`
         : `🛩 ${this.opts.callsign}: ${cause}. Aeronave despedaçada no solo, sem explosão. ${this.respawnHint()}`,
       "system");
+    this.opts.onEvent?.(water ? "splash" : "crash", { cause, by, severity: Math.round(severity * 100) / 100 });
     this.opts.onKilled(by, cause);
   }
 
@@ -3418,6 +3426,7 @@ export class FlightEngine {
     this.opts.onRadio("SISTEMA", explode
       ? `💥 ${this.opts.callsign}: ${cause}. ${this.respawnHint()}`
       : `🛩 ${this.opts.callsign}: ${cause} — estrutura falhou, caindo despedaçado sem explodir. ${this.respawnHint()}`, "system");
+    this.opts.onEvent?.(explode ? "explosion" : "crash", { cause, by });
     this.opts.onKilled(by, cause);
   }
 
@@ -4812,6 +4821,7 @@ export class FlightEngine {
         this.cannonT = 1 / (a10 ? 32 : 16);
         for (let i = 0; i < (a10 ? 2 : 1) && this.ammo.cannon > 0; i++) {
           this.ammo.cannon--;
+          this.opts.onEvent?.("shot", { weapon: "cannon" });
           this.weapons.fireCannon(this.mountWorld("cannon", 0) ?? this.pos.clone().addScaledVector(fwd, s.length * 0.48), fwd, this.vel, a10 ? 0.011 : 0.005, WEAPON_DMG[s.id] ?? 16);
         }
         this.audio?.playCannon(a10);

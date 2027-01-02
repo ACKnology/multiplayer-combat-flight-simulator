@@ -1,11 +1,11 @@
 "use client";
-// Laboratório de Áudio (Chris, 02/01/2027): no hangar, no espírito do
-// Inspector de aeronaves — ouvir e ajustar os loops, volumes,
+// Laboratório de Áudio (Chris, 02/01/2027): tela própria (/audio),
+// no espírito do Inspector de aeronaves — ouvir e ajustar os loops, volumes,
 // crossfade, pitch, associar o perfil de som à aeronave e testar
 // cada som. Ajustes persistem (localStorage), exportam/importam em
 // JSON e valem em voo (FlightAudio lê a mesma config).
 import { useEffect, useRef, useState } from "react";
-import { AudioLines, Download, Play, RotateCcw, Square, Upload, Volume2 } from "lucide-react";
+import { Download, Play, RotateCcw, Square, Upload, Volume2 } from "lucide-react";
 import type { AircraftSpec } from "@/sim/aircraft";
 import {
   DEFAULT_AUDIO_LAB, SOUND_PROFILES, loadAudioLab, normalizeAudioLab,
@@ -40,7 +40,6 @@ function Slider({ label, value, min, max, step, fmt, onChange }: {
 }
 
 export default function AudioLab({ spec }: { spec: AircraftSpec }) {
-  const [open, setOpen] = useState(false);
   const [cfg, setCfg] = useState<AudioLabConfig>(() => loadAudioLab());
   const [playing, setPlaying] = useState<string | null>(null);
   const [n1, setN1] = useState(0.25);
@@ -147,25 +146,18 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
   };
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-      <button onClick={() => setOpen(!open)} className="flex w-full items-center justify-between">
-        <span className="flex items-center gap-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400">
-          <AudioLines size={14} className="text-amber-300" /> LABORATÓRIO DE ÁUDIO
-        </span>
-        <span className="text-[10px] font-bold tracking-widest text-amber-300">{open ? "FECHAR ▴" : "ABRIR ▾"}</span>
-      </button>
-      <p className="mt-1.5 text-[10px] leading-4 text-slate-500">
+    <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 md:p-5">
+      <p className="text-[11px] leading-4 text-slate-500">
         {spec.short}: perfil <b className="text-slate-300">{profile.label}</b> — {profile.engine}.
         Loops reais CC0 + sintetizado; ajustes valem em voo.
       </p>
-      {open && (
-        <div className="mt-3 space-y-3">
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
           {/* perfil por aeronave */}
           <div>
             <div className="mb-1 text-[10px] font-bold tracking-widest text-slate-400">
               PERFIL DE SOM — {spec.short}
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
               {(Object.values(SOUND_PROFILES)).map((p) => (
                 <button key={p.id}
                   onClick={() => patch({ profileByAircraft: { ...cfg.profileByAircraft, [spec.id]: p.id } })}
@@ -241,7 +233,7 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
             </div>
           ))}
 
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1.5 md:col-span-2">
             <button onClick={exportCfg} className="flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[9px] font-bold tracking-wider text-slate-300 hover:border-amber-500/60">
               <Download size={11} /> EXPORTAR CONFIG
             </button>
@@ -255,12 +247,11 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
               <RotateCcw size={11} /> PADRÃO
             </button>
           </div>
-          <p className="text-[9px] leading-3.5 text-slate-600">
+          <p className="text-[9px] leading-3.5 text-slate-600 md:col-span-2">
             Amostras CC0 (Freesound) — fontes/licenças em public/audio/README.md.
             Partida/corte, granizo, reverso e impacto seguem sintetizados.
           </p>
         </div>
-      )}
     </section>
   );
 }

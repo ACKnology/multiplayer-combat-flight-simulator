@@ -283,3 +283,52 @@ export const auxPairAttempts = pgTable(
   },
   (t) => [index("aux_pair_attempts_ip_idx").on(t.ipHash, t.createdAt)],
 );
+
+// Log de conexão de pilotos (Chris, 02/01/2027): uma linha por sessão de
+// voo — entrou/saiu, callsign, aeronave, aeroporto, IP, configuração do
+// voo e clima (real ou simulado, preset/parâmetros). Tabela aditiva; o
+// código que grava/lê tolera a tabela ainda não existir (preview não cai).
+// IP fica só aqui e na janela /pilotos — nunca vai p/ outros pilotos.
+export const pilotSessions = pgTable(
+  "pilot_sessions",
+  {
+    id: serial("id").primaryKey(),
+    playerId: text("player_id").notNull(),
+    callsign: text("callsign").notNull(),
+    aircraft: text("aircraft").notNull().default(""),
+    airport: text("airport").notNull().default(""),
+    ip: text("ip").notNull().default(""),
+    config: jsonb("config").notNull().default({}),
+    weather: jsonb("weather").notNull().default({}),
+    connectedAt: timestamp("connected_at").notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at").notNull().defaultNow(),
+    disconnectedAt: timestamp("disconnected_at"),
+    durationSec: integer("duration_sec"),
+  },
+  (t) => [
+    index("pilot_sessions_connected_idx").on(t.connectedAt),
+    index("pilot_sessions_player_idx").on(t.playerId, t.disconnectedAt),
+  ]
+);
+
+// Linha do tempo de eventos da simulação (Chris, 02/01/2027): conexões,
+// tiros, explosões, crashes, splash, kills — dashboard em /pilotos.
+// Aditiva e tolerante a ausência, como pilot_sessions.
+export const simEvents = pgTable(
+  "sim_events",
+  {
+    id: serial("id").primaryKey(),
+    kind: text("kind").notNull(), // connect|disconnect|shot|hit|explosion|crash|splash|kill|death|war|peace|help|radio|clearance_*|protocol
+    playerId: text("player_id").notNull().default(""),
+    callsign: text("callsign").notNull().default(""),
+    aircraft: text("aircraft").notNull().default(""),
+    airport: text("airport").notNull().default(""),
+    detail: jsonb("detail").notNull().default({}),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("sim_events_created_idx").on(t.createdAt),
+    index("sim_events_kind_idx").on(t.kind, t.id),
+    index("sim_events_callsign_idx").on(t.callsign, t.id),
+  ]
+);
