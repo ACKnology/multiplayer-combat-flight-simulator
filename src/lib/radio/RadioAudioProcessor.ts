@@ -326,12 +326,15 @@ export class RadioAudioProcessor {
         const ready = () => {
           el.removeEventListener("error", fail);
           void est;
-          // cadência 2.0 × tom próprio de quem fala (masc./fem. por
-          // estação/aeronave): sem preservar pitch, rate vira tom
+          // cadência 2.0 (× leve variação de quem fala) SEMPRE com
+          // preservesPitch: desligar transformava o rate 2.0 em tom
+          // dobrado — voz fininha de bonequinho ininteligível (bug
+          // reportado pelo Chris, 02/01/2027). Timbre natural; masc./
+          // fem. vem da voz escolhida, não de deslocar o pitch.
           const pitchFactor = opts.pitchFactor ?? 1;
           const rate = 2.0 * pitchFactor;
           try {
-            el.preservesPitch = pitchFactor === 1;
+            el.preservesPitch = true;
           } catch {
             /* navegadores antigos: segue com o tom original */
           }
@@ -363,7 +366,9 @@ export class RadioAudioProcessor {
     };
 
     const runBuffer = async (buf: AudioBuffer, est: number) => {
-      void est; const rate = 2.0 * (opts.pitchFactor ?? 1); // cadência 2.0 × tom de quem fala
+      // buffer não tem preservesPitch: rate 2.0 dobraria o tom
+      // (bonequinho). Só a leve variação de quem fala, timbre natural.
+      void est; const rate = opts.pitchFactor ?? 1;
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = rate;

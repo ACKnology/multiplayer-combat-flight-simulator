@@ -56,9 +56,10 @@ export async function playFluentRadioVoice(text: string, volume: number, band: {
     const timer = window.setTimeout(() => done(true), 30000);
 
     const start = () => {
-      // tom próprio de quem fala: sem preservar pitch, o rate vira tom
-      // (masc. mais grave/lento, fem. mais agudo) sob o efeito de rádio
-      try { el.preservesPitch = voice.pitchFactor === 1; } catch { /* navegador antigo */ }
+      // SEMPRE preservesPitch: sem ele o rate 2.0 dobra o tom e a voz
+      // vira bonequinho fininho ininteligível (bug 02/01/2027).
+      // Masc./fem. vem da voz; aqui só cadência leve por quem fala.
+      try { el.preservesPitch = true; } catch { /* navegador antigo */ }
       el.defaultPlaybackRate = RADIO_RATE * voice.pitchFactor;
       el.playbackRate = RADIO_RATE * voice.pitchFactor;
       // efeito de rádio leve via Web Audio; sem ele, volume direto no elemento
