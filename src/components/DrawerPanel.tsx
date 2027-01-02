@@ -243,18 +243,18 @@ export function RollToggle({
   className?: string;
   size?: number;
 }) {
+  // encaixada: quem abre/fecha é a linguetinha FIXA na borda (mesma
+  // posição aberta/fechada) — nada de setinha duplicada no canto do
+  // título p/ procurar depois de abrir (Chris, 02/01/2027)
+  if (api.docked) return null;
   return (
     <button
-      onClick={() => (api.docked ? api.toggle() : onToggleRolled())}
-      title={api.docked
-        ? "Rolar para o lado (a linguetinha fica p/ reabrir)"
-        : rolled ? "Desenrolar a janela" : "Rolar para cima (vira uma faixa)"}
-      aria-label={api.docked ? "Rolar para o lado" : rolled ? "Desenrolar a janela" : "Rolar para cima"}
+      onClick={onToggleRolled}
+      title={rolled ? "Desenrolar a janela" : "Rolar para cima (vira uma faixa)"}
+      aria-label={rolled ? "Desenrolar a janela" : "Rolar para cima"}
       className={className}
     >
-      {api.docked
-        ? (api.state.dock === "left" ? <ChevronLeft size={size} /> : <ChevronRight size={size} />)
-        : rolled ? <ChevronDown size={size} /> : <ChevronUp size={size} />}
+      {rolled ? <ChevronDown size={size} /> : <ChevronUp size={size} />}
     </button>
   );
 }
@@ -313,7 +313,7 @@ export default function DrawerPanel({
   const tabNames = useDrawerTabNames();
   // nome escrito só na aba FECHADA e com a opção ligada; aberta não tem
   // abinha (recolhe pelo botãozinho no cantinho da própria janela)
-  const showTabName = tabNames && !state.drawerOpen;
+  const showTabName = tabNames;
 
   // responsivo: acompanha o tamanho da tela (rotação/resize/celular) e
   // traz posição salva fora da tela atual para dentro, sem perder o estado
@@ -449,16 +449,16 @@ export default function DrawerPanel({
         ref={box}
         style={{
           ...posStyle,
-          width: `min(${width}px, calc(100vw - 8px))`,
+          width: docked ? `min(${width}px, calc(100vw - ${TAB_WIDTH + 8}px))` : `min(${width}px, calc(100vw - 8px))`,
           zIndex,
-          transform: closed ? `translateX(${state.dock === "left" ? "-100%" : "100%"})` : undefined,
-          transition: dragPos ? "none" : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
         className="absolute select-none"
       >
-        {/* linguetinha: só com a gaveta recolhida; aberta, recolhe pelo
-            botãozinho no cantinho da janela, sem abinha duplicada */}
-        {closed && (
+        {/* linguetinha FIXA na borda (Chris, 02/01/2027): mesma posição
+            na tela com a gaveta aberta ou fechada — só a seta muda de
+            direção. A gaveta desliza a partir dela; clicar de novo no
+            mesmo ponto fecha. */}
+        {docked && !dragPos && (
           <button
             onClick={() => { if (!tabDrag.current?.moved) toggle(); tabDrag.current = null; }}
             onPointerDown={(e) => {
@@ -474,16 +474,21 @@ export default function DrawerPanel({
             }}
             onPointerUp={() => { /* clique tratado no onClick; arrasto já moveu */ }}
             onPointerCancel={() => { tabDrag.current = null; }}
-            aria-label={`Abrir ${title}`}
+            aria-label={state.drawerOpen ? `Fechar ${title}` : `Abrir ${title}`}
+            aria-expanded={state.drawerOpen}
+            title={state.drawerOpen ? `Fechar ${title} (a lingueta fica aqui)` : `Abrir ${title}`}
             style={{
               width: TAB_WIDTH,
-              ...(state.dock === "left" ? { right: -TAB_WIDTH } : { left: -TAB_WIDTH }),
+              zIndex: 10,
+              ...(state.dock === "left" ? { left: 0 } : { right: 0 }),
             }}
-            className={`group absolute top-3 flex ${showTabName ? "min-h-[84px]" : "min-h-[52px]"} cursor-grab touch-none flex-col items-center justify-center gap-1 border active:cursor-grabbing border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
+            className={`group absolute top-3 flex ${showTabName ? "min-h-[84px]" : "min-h-[52px]"} cursor-grab touch-none flex-col items-center justify-start gap-1 border active:cursor-grabbing border-slate-600/80 bg-slate-900/95 py-2 text-slate-200 shadow-[0_6px_24px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-800 hover:text-emerald-300 ${
               state.dock === "left" ? "rounded-r-lg border-l-0" : "rounded-l-lg border-r-0"
             }`}
           >
-            {state.dock === "left" ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
+            {state.dock === "left"
+              ? (state.drawerOpen ? <ChevronLeft size={14} /> : <ChevronRight size={14} />)
+              : (state.drawerOpen ? <ChevronRight size={14} /> : <ChevronLeft size={14} />)}
             {showTabName ? (
               <span
                 className="font-display text-[9px] font-bold tracking-[0.18em]"
@@ -515,6 +520,14 @@ export default function DrawerPanel({
           className={`overflow-x-hidden overflow-y-auto overscroll-contain ${snapHint ? "ring-2 ring-emerald-400/80" : ""} ${className}`}
           style={{
             ...(closed ? { pointerEvents: "none" as const } : {}),
+            // desliza a partir da lingueta fixa: fechada some p/ fora,
+            // aberta encosta ao lado dela (lingueta não sai do lugar)
+            transform: docked && !dragPos
+              ? closed
+                ? `translateX(${state.dock === "left" ? "-100%" : "100%"})`
+                : `translateX(${state.dock === "left" ? TAB_WIDTH : -TAB_WIDTH}px)`
+              : undefined,
+            transition: dragPos ? "none" : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)",
             // nunca mais alto que a tela: o excesso rola dentro da janela
             maxHeight: `calc(100dvh - ${Math.max(8, Math.min(state.y, vp.h - 64))}px - 8px)`,
           }}
