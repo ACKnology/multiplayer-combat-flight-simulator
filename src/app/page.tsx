@@ -1068,6 +1068,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setImpactSound(o.impactSound ?? true);
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
+    engineRef.current?.setShips(o.ships ?? true);
     engineRef.current?.setAdsbKeepMinutes(o.adsbKeepMinutes ?? 3);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setLongFlight(o.longFlight ?? true);
@@ -1131,6 +1132,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setImpactSound(next.impactSound ?? true);
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
       engineRef.current?.setAdsbRupture(next.adsbRupture ?? true);
+      engineRef.current?.setShips(next.ships ?? true);
       engineRef.current?.setAdsbKeepMinutes(next.adsbKeepMinutes ?? 3);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
       engineRef.current?.setLongFlight(next.longFlight ?? true);
@@ -1671,6 +1673,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
+          engineRef.current?.setShips(optionsRef.current.ships ?? true);
           engineRef.current?.setAdsbKeepMinutes(optionsRef.current.adsbKeepMinutes ?? 3);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
           engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);

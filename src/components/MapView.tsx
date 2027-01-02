@@ -470,6 +470,28 @@ function drawMap(
     }
   }
 
+  // navios: AIS real (verde) / sintético de porto (âmbar), casco na proa
+  for (const sh of d.ships ?? []) {
+    const [px, py] = toScreen(sh.lat, sh.lon);
+    if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+    c.save();
+    c.translate(px, py);
+    c.rotate((sh.hdg * Math.PI) / 180);
+    c.fillStyle = sh.real ? "#34d399" : "#fbbf24";
+    c.strokeStyle = "rgba(6,12,20,0.9)";
+    c.beginPath();
+    c.moveTo(0, -8); c.lineTo(3.2, 2); c.lineTo(2.4, 7); c.lineTo(-2.4, 7); c.lineTo(-3.2, 2);
+    c.closePath(); c.fill(); c.stroke();
+    c.restore();
+    if (o.labels) {
+      const tag = `${sh.name} · ${sh.real ? "AIS REAL" : "SIM"}`;
+      c.fillStyle = "rgba(6,12,20,0.75)";
+      c.fillRect(px + 9, py - 10, c.measureText(tag).width + 6, 13);
+      c.fillStyle = sh.real ? "#6ee7b7" : "#fcd34d";
+      c.fillText(tag, px + 12, py);
+    }
+  }
+
   // sua aeronave
   const [mx, my] = toScreen(d.self.lat, d.self.lon);
   drawPlane(mx, my, d.self.hdg, "#ffffff", 9);

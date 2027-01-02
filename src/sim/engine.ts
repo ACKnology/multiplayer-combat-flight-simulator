@@ -56,6 +56,7 @@ import {
   schmidtAppleman, vortexDecayTauS, wakeVisibility,
 } from "./wake";
 import { WakeSystem } from "./wakeFx";
+import { ShipSystem } from "./ships";
 import {
   blendWeather, segmentExtinction, shouldRefetchObserverWeather, weatherCellKey,
   OBSERVER_WX_CHECK_MS, type ObserverFix,
@@ -189,6 +190,9 @@ export interface Snapshot {
   /** ruptura ADS-B (Frente 8) + cópias rompidas agora */
   adsbRupture: boolean;
   adsbRuptureLabel: string;
+  /** navios AIS real + sintético de porto: ligado + resumo da área */
+  ships?: boolean;
+  shipsLabel?: string;
   /** oceano A/B (realista/fosco/espelho/satelite) + FPS médio p/ comparar
    *  o custo de cada modo na mesma cena */
   oceanMode: OceanMode;
@@ -268,6 +272,8 @@ export interface MapData {
   /** aeroportos do mundo próximos (OurAirports, streaming): marcador
    *  longe, pista pousável perto — opcional p/ não quebrar consumidores */
   airports?: { ident: string; name: string; lat: number; lon: number; distKm: number; longestM: number }[];
+  /** navios (AIS real identificado / sintético de porto): marcador no mapa */
+  ships?: { id: string; name: string; lat: number; lon: number; hdg: number; sogKt: number; real: boolean; kind: string }[];
 }
 
 export interface RemoteState {
@@ -575,6 +581,9 @@ export class FlightEngine {
   /** estado anterior por aeronave alheia (toque/reverso/aceleração) */
   private emitterPrev = new Map<string, { speed: number; onGround: boolean; phase: string; t: number; tdT: number }>();
   private wakeSys!: WakeSystem;
+  /** navios: AIS real (Open Waters) + sintético de porto sem cobertura */
+  shipsOn = true;
+  private shipSys: ShipSystem | null = null;
   /** sustentação do último passo (p/ circulação da própria esteira) */
   private liftNNow = 0;
   /** velocidade induzida da esteira alheia nos pontos aerodinâmicos
@@ -797,6 +806,8 @@ export class FlightEngine {
       return { x: w.x, z: w.z };
     });
     this.wakeSys = new WakeSystem(this.scene, q);
+    this.shipSys = new ShipSystem(this.scene, this.frame, this.terrain.seaY);
+    this.shipSys.setEnabled(this.shipsOn);
     this.scars = new Scars(this.scene, q);
     // crateras sobre pista se recompõem no prazo dos prédios (150 s);
     // fora da pista ficam no cenário (pedido do Chris, 28/12/2026)
@@ -1972,6 +1983,13 @@ export class FlightEngine {
   setContrail(on: boolean) {
     this.contrailOn = on;
     this.wakeSys?.setContrailEnabled(on);
+  }
+
+  /** Liga/desliga navios (AIS real + sintético de porto). Desligado:
+   *  sem busca nem modelos, p/ comparar FPS na mesma cena. */
+  setShips(on: boolean) {
+    this.shipsOn = on;
+    this.shipSys?.setEnabled(on);
   }
 
   /** Liga/desliga o som das outras aeronaves (Frente 5). */
@@ -3486,6 +3504,7 @@ export class FlightEngine {
       selectedHex: this.selectedHex,
       followHex: this.followHex,
       icao: this.opts.airport.icao,
+      ships: this.shipSys?.contacts(Date.now()) ?? [],
       airports: this.streamedAirports.map((a) => ({
         ident: a.icao || a.ident, name: a.name, lat: a.lat, lon: a.lon,
         distKm: a.distKm,
@@ -4886,6 +4905,7 @@ export class FlightEngine {
     for (const p of this.traffic.planes) apply(p.label, p.pos);
     for (const r of this.remotes.values()) apply(r.label, r.model.group.position);
     for (const e of this.live.labelSprites()) apply(e.label, e.pos);
+    for (const e of this.shipSys?.labelSprites() ?? []) apply(e.label, e.pos);
     if (this.playerLabel) {
       // de fora (chase/orbit/torre/flyby, ou acompanhando ADS-B) a
       // aeronave do jogador tem etiqueta como as outras; no cockpit
@@ -5668,6 +5688,7 @@ export class FlightEngine {
     this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, trafficEnv);
     // cópia ADS-B rompida voa no MESMO ambiente (vento/densidade/esteira)
     this.live.update(dt, t, this.pos, this.labelsOn, this.followHex, trafficEnv);
+    this.shipSys?.update(dt, this.pos, this.labelsOn);
     this.trailGeoT -= dt;
     if (this.trailGeoT <= 0) {
       this.trailGeoT = 1.5;
@@ -5991,6 +6012,8 @@ export class FlightEngine {
       damageSummary: damageSummary(this.partDmg),
       adsbRupture: this.adsbRuptureOn,
       adsbRuptureLabel: this.live ? this.live.ruptureLabel() : "",
+      ships: this.shipsOn,
+      shipsLabel: this.shipSys ? this.shipSys.summary() : "",
       oceanMode: this.oceanMode,
       fps: Math.round(this.fpsAvg),
       envDamage: this.envDamageOn,
@@ -6248,6 +6271,7 @@ export class FlightEngine {
     this.imported?.dispose();
     this.imported = null;
     this.live?.dispose();
+    this.shipSys?.dispose();
     this.terrain.dispose();
     setActiveTerrain(null);
     this.composer?.dispose();

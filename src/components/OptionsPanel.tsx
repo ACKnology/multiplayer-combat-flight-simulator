@@ -144,6 +144,10 @@ export interface SimOptions {
       do fantasma translúcido do voo real. Em paz, protegido. Nasce
       LIGADA; desligada = tráfego real clássico (hp agregado). */
   adsbRupture: boolean;
+  /** navios: AIS real (Open Waters, anônimo) identificado como REAL +
+   *  sintético de porto onde não há cobertura, como SIMULAÇÃO.
+   *  Nasce LIGADO; desligado = sem busca nem modelos (A/B FPS). */
+  ships?: boolean;
   /** minutos que um voo ADS-B continua existindo após parar de acompanhar
       (Chris, 31/12/2026). Acompanhado ou marcado p/ permanecer nunca some.
       Padrão 3. */
@@ -212,6 +216,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   impactSound: true,
   localizedDamage: true,
   adsbRupture: true,
+  ships: true,
   adsbKeepMinutes: 3,
   envDamage: true,
   longFlight: true,
@@ -516,6 +521,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             className="w-full accent-amber-400" aria-label="Minutos de permanência do voo ADS-B após parar de acompanhar" />
           <div className="text-[10px] leading-snug text-slate-500">Voo acompanhado nunca some (sem sinal, a posição é extrapolada). Ao parar de acompanhar, ele continua existindo por este tempo; marcado PERMANECER na janela de tráfego real, fica até desmarcar.</div>
         </div>
+        <Toggle on={options.ships ?? true} onClick={() => set({ ships: !(options.ships ?? true) })}
+          label="Navios (AIS real + sintético de porto)" hint={snap ? `O mar ganha tráfego: navios REAIS pelo AIS (Open Waters AIS, leitura anônima sem conta — o aisstream.io encerrou em 31/12/2026) num raio de ~150 km ao redor da sua aeronave, com nome, tipo e tamanho de verdade, etiqueta verde AIS REAL, modelo procedural por tipo (carga com contêineres, tanque, passageiros, pesca, rebocador, veleiro), esteira de espuma em movimento e extrapolação por rumo/velocidade entre reportes. Cobertura AIS é costeira (receptor voluntário/autoridade): onde não houver navio real e houver porto perto, entra tráfego SINTÉTICO de porto (ancorado no fundeio, entrando/saindo pelo canal), etiqueta âmbar SIMULAÇÃO p/ nunca confundir. Oceano aberto sem cobertura fica vazio, honesto. Modelo perto, longe só contato no mapa. Agora: ${snap.shipsLabel}. Desligado = sem busca nem modelos, p/ comparar FPS na mesma cena` : "AIS real identificado + sintético de porto sem cobertura. Desligado = sem navios"} />
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}
           label="Danos ambientais (granizo · CB · gelo · raio · wind shear)" hint={snap ? `O perigo mora onde a célula está (a mesma do radar WX/cortina): dentro do núcleo de granizo, bordos de ataque, canopy e superfícies apanham por peça — intensidade × velocidade² × exposição, desacelerar e sair salva. Turbulência de CB cobra estresse estrutural crescente com a velocidade (reduza p/ penetração). Em nuvem úmida perto do nível de congelamento o gelo acumula nos bordos: sustentação cai, arrasto e velocidade de estol sobem até sair da nuvem, descer p/ ar quente ou ligar o anti-gelo (F6). Raio derruba rádio/sistemas por um tempo, sem explodir ninguém. Célula convectiva perto do solo gera outflow + downdraft: wind shear/microburst na final como vento de verdade — arremeta. Vale p/ você, NPC do circuito e cópia ADS-B rompida. Clima real usa o perfil Open-Meteo (freezing level, CAPE/LI/CIN, níveis de pressão); sem perfil, estimativa por lapse rate declarada. Agora em você: ${snap.envSummary}. Desligado = clima só visual, p/ comparar na mesma cena` : "Granizo/CB/gelo/raio/wind shear localizados na célula, por peça. Desligado = clima só visual"} />
         <Toggle on={options.longFlight ?? true} onClick={() => set({ longFlight: !(options.longFlight ?? true) })}
