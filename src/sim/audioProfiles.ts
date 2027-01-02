@@ -150,15 +150,31 @@ export function normalizeAudioLab(raw: unknown): AudioLabConfig {
 
 export const AUDIO_LAB_KEY = "sbvs-audio-lab";
 
+// Cache da config do laboratório: loadAudioLab era chamado por aeronave
+// por quadro no som externo (localStorage + JSON.parse + normalize com
+// structuredClone a cada chamada). Agora lê uma vez e só invalida ao
+// salvar (mesma aba) ou por evento storage (outra aba/tela do lab).
+let audioLabCache: AudioLabConfig | null = null;
+let audioLabCacheHooked = false;
+
 export function loadAudioLab(): AudioLabConfig {
+  if (audioLabCache) return audioLabCache;
   try {
-    return normalizeAudioLab(JSON.parse(localStorage.getItem(AUDIO_LAB_KEY) ?? "null"));
+    audioLabCache = normalizeAudioLab(JSON.parse(localStorage.getItem(AUDIO_LAB_KEY) ?? "null"));
   } catch {
-    return structuredClone(DEFAULT_AUDIO_LAB);
+    audioLabCache = structuredClone(DEFAULT_AUDIO_LAB);
   }
+  if (!audioLabCacheHooked && typeof window !== "undefined") {
+    audioLabCacheHooked = true;
+    window.addEventListener("storage", (e) => {
+      if (e.key === AUDIO_LAB_KEY) audioLabCache = null;
+    });
+  }
+  return audioLabCache;
 }
 
 export function saveAudioLab(cfg: AudioLabConfig) {
+  audioLabCache = cfg;
   try {
     localStorage.setItem(AUDIO_LAB_KEY, JSON.stringify(cfg));
     window.dispatchEvent(new Event("sbvs-audio-lab-changed"));

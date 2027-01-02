@@ -183,6 +183,8 @@ export class CloudField {
   private deckUniforms: Record<string, THREE.IUniform>;
   private deckDrift = { x: 0, z: 0 }; // deslocamento integrado do vento (sem teleporte)
   private items: RenderPuff[] = [];
+  private sortScratch: RenderPuff[] = [];
+  private fieldCellsCache: { at: number; value: WxCell[] } | null = null;
   private flashPos = new THREE.Vector3();
   private flashK = 0; // 0 = sem raio; >0 acende nuvens perto da descarga
   private itemCount = 0;
@@ -565,11 +567,13 @@ export class CloudField {
 
     // população persegue o alvo devagar: nasce na borda upwind, morre longe
     const target = targetCellCount(this.quality, st.cover);
-    const alive = this.cells.filter((c) => !c.dying).length;
+    let alive = 0;
+    for (const c of this.cells) if (!c.dying) alive++;
     if (alive < target) {
       this.spawnAcc += dt * 0.5; // ~1 célula a cada 2 s
-      while (this.spawnAcc >= 1 && this.cells.filter((c) => !c.dying).length < target) {
+      while (this.spawnAcc >= 1 && alive < target) {
         this.spawnAcc -= 1;
+        alive++;
         const p = recyclePoint(px, pz, this.radius, st.wind, (rng() - 0.5) * 2.4, 0.86 + rng() * 0.12);
         this.cells.push(this.makeCell(p.x, p.z, st, rng));
       }
@@ -658,8 +662,12 @@ export class CloudField {
       }
     }
     this.itemCount = n;
-    // back-to-front p/ transparência correta (só os ativos)
-    const active = this.items.slice(0, n).sort((a, b) => b.d2 - a.d2);
+    // back-to-front p/ transparência correta (só os ativos), em array
+    // scratch reutilizado — slice() alocava até 1.900 refs por quadro
+    const active = this.sortScratch;
+    active.length = n;
+    for (let i = 0; i < n; i++) active[i] = this.items[i];
+    active.sort((a, b) => b.d2 - a.d2);
     const pos = this.aPos.array as Float32Array;
     const size = this.aSize.array as Float32Array;
     const col = this.aCol.array as Float32Array;
@@ -723,13 +731,21 @@ export class CloudField {
 
   /** Todas as células do campo (inclusive cirrus, p/ sombra véu). */
   fieldCells(): WxCell[] {
-    return this.cells
+    // cache de 200 ms: sombra/cortina pede por quadro e as células
+    // derivam devagar — reconstruir array+objetos a 60×/s era lixo de GC
+    const now = performance.now();
+    if (this.fieldCellsCache && now - this.fieldCellsCache.at < 200) {
+      return this.fieldCellsCache.value;
+    }
+    const value = this.cells
       .filter((c) => c.fade > 0.02)
       .map((c) => ({
         x: c.x, z: c.z, rx: c.rx, rz: c.rz,
         baseM: Math.max(40, c.y - c.ry), topM: c.y + c.ry,
         kind: c.kind, intensity: c.intensity, fade: c.fade, seed: c.seed,
       }));
+    this.fieldCellsCache = { at: now, value };
+    return value;
   }
 
   /** Camada stratus corrente (deck) p/ precipitação stratiforme ampla. */

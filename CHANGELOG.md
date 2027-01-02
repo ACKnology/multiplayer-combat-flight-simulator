@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.76.1 — 2027-01-02
+
+Performance: gargalos do loop corrigidos + lingueta do HUD clicável de verdade
+
+Auditoria de performance do simulador todo (render, ADS-B, mapa, tiles, modelos, UI, som, física, alocações por quadro, snapshot). Corrigidos os de maior ganho/menor risco, sem mudar comportamento nem visual: (1) loadAudioLab fazia localStorage+JSON.parse+normalize (structuredClone) por aeronave por quadro no som externo — agora cache com invalidação ao salvar/outra aba; (2) coleta do som externo montava a lista a 60x/s p/ um pool que consome a ~11 Hz — agora na mesma cadência (toque/reverso detectados ≤90 ms depois); (3) contacts() do ADS-B era reconstruído 3x no mesmo quadro (esteira/contrail, boom, som) — cache de quadro de 6 ms; (4) landingChoice fazia flatMap+spread das pistas 2x por aeronave no ar por quadro — lista achatada uma vez + saída rápida em cruzeiro; (5) passe de heat haze rodava em tela cheia mesmo sem cone (cockpit olhando p/ frente) — desligado sem cone; (6) snapshot recalculava failureFactors/skyState/horizonState/shadowRainState várias vezes — uma vez cada; (7) nuvens: contagem de células sem filter repetido, sort de puffs sem slice, fieldCells com cache de 200 ms; cortinas de chuva ordenam por distância² pré-calculada (sem hypot no comparador); (8) loop de remotos sem alocação por quadro (scratch). Lingueta do HUD: não fazia nada ao clicar porque trilho de armas dos controles de tela e gavetas da direita (z-30) cobriam a lingueta (z-20) na mesma borda — agora z-40 (acima deles, abaixo dos modais), alterna no pointerup com tolerância a tremida como as gavetas, continua visível com o HUD desligado p/ religar; tecla 0 sem repeat. Typecheck completo limpo (só bun:test pré-existente), testes vizinhos 17/17.
+
 ## v2.76.0 — 2027-01-02
 
 ADS-B em paralelo (Web Worker) + velocidade da voz do rádio funcionando em todos os caminhos

@@ -1053,6 +1053,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (localStorage.getItem("sbvs-hud-on") === "0") setHudOn(false);
     } catch { /* storage bloqueado */ }
   }, []);
+  const hudTabDownRef = useRef<{ x: number; y: number } | null>(null);
   const toggleHud = useCallback(() => {
     setHudOn((v) => {
       try { localStorage.setItem("sbvs-hud-on", v ? "0" : "1"); } catch { /* storage bloqueado */ }
@@ -2136,7 +2137,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "KeyH") setShowHelp((v) => !v);
       if (e.code === "KeyP") setPanelHidden((v) => !v);
-      if (e.code === "Digit0" || e.code === "Numpad0") toggleHud();
+      if ((e.code === "Digit0" || e.code === "Numpad0") && !e.repeat) toggleHud();
       if (e.code === "KeyR") toggleDrawerWindow("radar", radarOpen, setRadarOpen);
       if (e.code === "KeyM") toggleDrawerWindow("map", mapOpen, setMapOpen);
       if (e.code === "KeyJ") toggleDrawerWindow("panel:radio", radioOpen, setRadioOpen);
@@ -2223,10 +2224,30 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           (e com o menu recolhido) p/ religar; só em aeronave com HUD */}
       {ready && spec.gunsight && (
         <button
-          onClick={toggleHud}
+          // Alterna no pointerup (como as linguetas das gavetas): o
+          // clique comum era engolido — trilho de armas dos controles
+          // de tela e gavetas da direita (z-30) cobriam esta lingueta
+          // (z-20) na mesma borda, e tremida no clique também matava.
+          // z-40 fica acima deles e abaixo dos modais; continua visível
+          // com o HUD desligado p/ religar.
+          onPointerDown={(e) => {
+            if (e.button !== 0) return; // botão direito é mouse-controle
+            e.stopPropagation();
+            hudTabDownRef.current = { x: e.clientX, y: e.clientY };
+            try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* mouse sem captura */ }
+          }}
+          onPointerUp={(e) => {
+            const d = hudTabDownRef.current;
+            hudTabDownRef.current = null;
+            if (!d) return;
+            e.stopPropagation();
+            if (Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 12) toggleHud();
+          }}
+          onPointerCancel={() => { hudTabDownRef.current = null; }}
+          onClick={(e) => { if (e.detail === 0) toggleHud(); }}
           aria-pressed={hudOn}
           title={hudOn ? "Desligar o HUD (tecla 0) — avisos críticos continuam" : "Ligar o HUD (tecla 0)"}
-          className={`absolute right-0 top-[38%] z-20 flex min-h-[44px] touch-manipulation items-center gap-1 rounded-l-md border border-r-0 px-1.5 py-2 font-mono text-[9px] font-black tracking-[0.18em] backdrop-blur-sm transition active:scale-95 ${hudOn ? "border-emerald-500/40 bg-slate-950/45 text-emerald-300/80 hover:text-emerald-200" : "border-slate-600/60 bg-slate-950/70 text-slate-300 hover:text-emerald-200"}`}
+          className={`absolute right-0 top-[38%] z-40 flex min-h-[44px] touch-manipulation items-center gap-1 rounded-l-md border border-r-0 px-1.5 py-2 font-mono text-[9px] font-black tracking-[0.18em] backdrop-blur-sm transition active:scale-95 ${hudOn ? "border-emerald-500/40 bg-slate-950/45 text-emerald-300/80 hover:text-emerald-200" : "border-slate-600/60 bg-slate-950/70 text-slate-300 hover:text-emerald-200"}`}
           style={{ writingMode: "vertical-rl" }}
         >
           <Crosshair size={11} /> HUD {hudOn ? "ON" : "OFF"} · 0

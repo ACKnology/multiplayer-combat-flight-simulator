@@ -545,7 +545,15 @@ export class LiveTraffic {
       ctxs.push(ctx);
     }
     this.groundCtxs = ctxs;
+    // lista achatada de pistas p/ landingChoice: montada UMA vez aqui.
+    // Antes era flatMap+spread a cada chamada — 2× por aeronave no ar
+    // por quadro (assumir pouso + correção de aproximação).
+    this.landingRunways = ctxs.flatMap((ctx) =>
+      ctx.runways.map((rwy) => ({ ...rwy, ctx, rwyRef: rwy })));
+    this.groundCtxMaxLevel = ctxs.reduce((m, c) => Math.max(m, c.level), -Infinity);
   }
+  private landingRunways: (GroundRunway & { ctx: GroundCtx; rwyRef: GroundRunway })[] = [];
+  private groundCtxMaxLevel = -Infinity;
 
   /** aeroporto do catálogo cuja pista está mais perto do ponto (ou null) */
   private nearestCtx(x: number, z: number, maxDist: number): { ctx: GroundCtx; rwy: GroundRunway; along: number; across: number } | null {
@@ -565,9 +573,12 @@ export class LiveTraffic {
 
   /** pista/sentido de pouso pela trajetória entre todos os aeroportos */
   private landingChoice(e: Entry) {
-    const all = this.groundCtxs.flatMap((ctx) => ctx.runways.map((rwy) => ({ ...rwy, ctx, rwyRef: rwy })));
+    // saída rápida em cruzeiro/lento/subindo: os mesmos cortes de
+    // chooseLandingRunway, antes de varrer contextos/pistas
+    if (e.vsT > 3.5 || Math.hypot(e.vel.x, e.vel.z) < 32) return null;
+    if (e.pos.y - this.groundCtxMaxLevel > 1400) return null;
     const agl = e.pos.y - (this.nearestCtx(e.pos.x, e.pos.z, 20000)?.ctx.level ?? groundHeight(e.pos.x, e.pos.z));
-    const c = chooseLandingRunway(all, e.pos, e.vel, agl, e.vsT);
+    const c = chooseLandingRunway(this.landingRunways, e.pos, e.vel, agl, e.vsT);
     if (!c) return null;
     return { ...c, ctx: c.rwy.ctx, rwy: c.rwy.rwyRef };
   }
@@ -2539,9 +2550,17 @@ export class LiveTraffic {
     return out;
   }
 
+  private contactsCache: { at: number; value: ReturnType<LiveTraffic["contacts"]> } | null = null;
+
   contacts(): { hex: string; cs: string; type: string; lat: number; lon: number; pos: THREE.Vector3; vel: THREE.Vector3; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; specId: string; specScale: number; span: number; quat: THREE.Quaternion; ruptured: boolean; ghostPos: THREE.Vector3 | null }[] {
     if (!this.enabled) return [];
-    return [...this.entries.values()]
+    // cache de quadro (6 ms): esteira/contrail, boom e som externo
+    // pedem contacts() no MESMO quadro — reconstruir 3× era alocação
+    // pura. pos/vel são referências vivas; lat/lon de até 6 ms atrás
+    // são invisíveis. Quadro seguinte (≥8 ms) recalcula.
+    const nowMs = performance.now();
+    if (this.contactsCache && nowMs - this.contactsCache.at < 6) return this.contactsCache.value;
+    const value = [...this.entries.values()]
       .filter((e) => e.model.group.visible || (e.rupture && e.rupture.model.group.visible))
       .map((e) => {
         // rompida: o contato físico (esteira/contrail/som/boom/mapa) é
@@ -2573,6 +2592,8 @@ export class LiveTraffic {
           ghostPos: r && !e.ghostLost ? e.pos : null,
         };
       });
+    this.contactsCache = { at: nowMs, value };
+    return value;
   }
 
   /**

@@ -275,8 +275,12 @@ export class CloudShadowRain {
     const shear = this.cShear.array as Float32Array;
     let inst = 0;
     let curtains = 0;
-    const sorted = [...cells].sort((a, b) =>
-      Math.hypot(a.x - camPos.x, a.z - camPos.z) - Math.hypot(b.x - camPos.x, b.z - camPos.z));
+    // ordena por distância² pré-calculada (hypot dentro do comparador
+    // era O(n·log n) raízes por quadro)
+    const sorted = cells
+      .map((c) => ({ c, d2: (c.x - camPos.x) ** 2 + (c.z - camPos.z) ** 2 }))
+      .sort((a, b) => a.d2 - b.d2)
+      .map((e) => e.c);
     for (const c of sorted) {
       if (curtains >= MAX_CURTAIN) break;
       if (Math.hypot(c.x - camPos.x, c.z - camPos.z) > 34000) continue;

@@ -776,6 +776,14 @@ export class FlightEngine {
   private lightning = { nextIn: 4, t: -1, pos: new THREE.Vector3(), drift: new THREE.Vector3() };
   private labelTmp = new THREE.Vector3();
   private labelScaleTmp = new THREE.Vector3();
+  /** scratch do loop de remotos (sem alocação por quadro) */
+  private remoteTmpA = new THREE.Vector3();
+  private remoteTmpB = new THREE.Vector3();
+  private remoteTmpC = new THREE.Vector3();
+  private remoteTmpQ = new THREE.Quaternion();
+  /** última coleta do som externo: o pool de emissores já limita a
+   *  ~11 Hz (0,09 s) — montar a lista a 60×/s era trabalho jogado fora */
+  private otherSoundLastAt = -1e9;
   private audio: FlightAudio | null = null;
   private currentMassKg = 0;
   private currentFuelKg = 0;
@@ -5383,6 +5391,10 @@ export class FlightEngine {
   private updateOtherAircraftSound(nowMs: number) {
     if (!this.audio) return;
     if (!this.otherAircraftSoundOn) return;
+    // mesma cadência do pool de emissores (0,09 s): toque/reverso são
+    // detectados na coleta seguinte, no máximo 90 ms depois
+    if (nowMs - this.otherSoundLastAt < 90) return;
+    this.otherSoundLastAt = nowMs;
     const list: EmitterParams[] = [];
     const groundPhases = ["hold", "lineup", "takeoff", "rollout", "exit", "taxiback"];
     const accelOf = (id: string, speed: number) => {
@@ -6452,10 +6464,10 @@ export class FlightEngine {
     for (const r of this.remotes.values()) {
       if (!r.alive) continue;
       const age = Math.min(1.2, (t - r.t) / 1000);
-      const pred = new THREE.Vector3(r.st.x + r.st.vx * age, r.st.y + r.st.vy * age, r.st.z + r.st.vz * age);
+      const pred = this.remoteTmpA.set(r.st.x + r.st.vx * age, r.st.y + r.st.vy * age, r.st.z + r.st.vz * age);
       const g = r.model.group;
       g.position.lerp(pred, 1 - Math.exp(-8 * dt));
-      g.quaternion.slerp(new THREE.Quaternion(r.st.qx, r.st.qy, r.st.qz, r.st.qw), 1 - Math.exp(-8 * dt));
+      g.quaternion.slerp(this.remoteTmpQ.set(r.st.qx, r.st.qy, r.st.qz, r.st.qw), 1 - Math.exp(-8 * dt));
       r.model.gear.visible = r.st.gear;
       if (r.model.prop) r.model.prop.rotation.z += dt * 40;
       for (const st of r.model.strobes) st.visible = strobeOnAt(t);
@@ -6463,9 +6475,9 @@ export class FlightEngine {
       r.dmg.vel = r.dmg.vel ?? new THREE.Vector3();
       r.dmg.vel.set(r.st.vx, r.st.vy, r.st.vz);
       {
-        const upS = new THREE.Vector3(0, 1, 0).applyQuaternion(g.quaternion);
-        const rightS = new THREE.Vector3(1, 0, 0).applyQuaternion(g.quaternion);
-        const backS = new THREE.Vector3(0, 0, 1).applyQuaternion(g.quaternion);
+        const upS = this.remoteTmpA.set(0, 1, 0).applyQuaternion(g.quaternion);
+        const rightS = this.remoteTmpB.set(1, 0, 0).applyQuaternion(g.quaternion);
+        const backS = this.remoteTmpC.set(0, 0, 1).applyQuaternion(g.quaternion);
         const spd = Math.hypot(r.st.vx, r.st.vy, r.st.vz);
         this.fx.damageTrail(`mp-smoke-${r.st.id}`, r.st.hp < 50 ? g.position.clone() : null,
           upS, rightS, r.st.hp < 50 ? Math.min(1, 0.4 + (50 - r.st.hp) / 60) : 0,
@@ -6611,6 +6623,9 @@ export class FlightEngine {
       }
     }
     u.uCount.value = count;
+    // sem cone (cockpit olhando p/ frente, motor frio): pula o passe
+    // de tela cheia inteiro — era uma cópia fullscreen por quadro à toa
+    hp.enabled = count > 0;
   }
 
   private snapshot(now: number): Snapshot {
@@ -6637,6 +6652,10 @@ export class FlightEngine {
     const tas = this.vel.clone().sub(this.windVec).length();
     const w = this.wx;
     const trueAltFt = (this.pos.y + elev) * FT;
+    const ff = failureFactors(this.failures);
+    const skySt = this.world.skyState();
+    const horizonSt = this.world.horizonState();
+    const shadowSt = this.world.shadowRainState();
     const marks = speedMarksKt({
       stallSpeedMs: this.spec.stallSpeed * (this.envFx?.stallSpeedFactor ?? 1), massKg: this.currentMassKg, refMassKg: this.spec.mass,
       flaps: this.flaps, gearDown: this.gearDown(), gForce: this.onGroundNow ? 1 : this.gForce,
@@ -6645,8 +6664,8 @@ export class FlightEngine {
     return {
       speedKt: gs * KTS,
       ias: tas * KTS * Math.sqrt(atm.sigma)
-        * (1 - 0.85 * failureFactors(this.failures).pitot)
-        * (failureFactors(this.failures).pitot > 0 ? 1 + 0.06 * Math.sin(now / 370) * failureFactors(this.failures).pitot : 1),
+        * (1 - 0.85 * ff.pitot)
+        * (ff.pitot > 0 ? 1 + 0.06 * Math.sin(now / 370) * ff.pitot : 1),
       mach: tas / atm.a,
       altFt: indicatedAltFt(trueAltFt, w.pressureHpa, this.altimeterQnh),
       trueAltFt,
@@ -6700,7 +6719,7 @@ export class FlightEngine {
       hp: Math.max(0, this.hp),
       hpMax: this.hpMax,
       hitFlash: Math.max(0, 1 - (now - this.lastHit) / 700),
-      engineFire: !this.crashed && (failureFactors(this.failures).engineFire > 0.05 || (this.localizedDamageOn
+      engineFire: !this.crashed && (ff.engineFire > 0.05 || (this.localizedDamageOn
         ? this.partDmg.fire.engine > 0.05 || this.partDmg.fire.tank > 0.05
         : this.hp < this.hpMax * 0.3)),
       repair: this.repairT / 4,
@@ -6722,7 +6741,7 @@ export class FlightEngine {
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
       spoiler: this.spoilerPos,
       speedBrake: this.speedBrakePos,
-      lights: failureFactors(this.failures).electrical > 0.6
+      lights: ff.electrical > 0.6
         ? { nav: false, beacon: false, strobe: false, landing: false, cockpit: false }
         : { ...this.lights },
       warDeclared: this.warDeclared,
@@ -6738,16 +6757,16 @@ export class FlightEngine {
         latched: [...this.mcpArb.latched], autopilotOn: this.mcpAuto.on,
       },
       livingSky: this.livingSkyOn,
-      moonIllumPct: Math.round(this.world.skyState().moonIllum * 100),
-      moonPhase: this.world.skyState().moonPhase,
+      moonIllumPct: Math.round(skySt.moonIllum * 100),
+      moonPhase: skySt.moonPhase,
       realSatellites: this.realSatellitesOn,
-      satellitesVisible: this.world.skyState().satellitesVisible,
+      satellitesVisible: skySt.satellitesVisible,
       meteors: this.meteorsOn,
-      meteorSummary: this.world.skyState().meteorSummary,
-      meteorsPerHour: this.world.skyState().meteorsPerHour,
+      meteorSummary: skySt.meteorSummary,
+      meteorsPerHour: skySt.meteorsPerHour,
       horizonCurvature: this.horizonCurvatureOn,
-      horizonDipDeg: this.world.horizonState().dipDeg,
-      horizonDistanceKm: this.world.horizonState().distanceKm,
+      horizonDipDeg: horizonSt.dipDeg,
+      horizonDistanceKm: horizonSt.distanceKm,
       precipOptics: this.precipOpticsOn,
       wxRadarOrganic: this.wxRadarOrganicOn,
       cloudShadowRain: this.cloudShadowRainOn,
@@ -6799,18 +6818,18 @@ export class FlightEngine {
       antiIce: this.antiIceOn,
       hail01: this.envHazard.hail01,
       shear01: this.envHazard.shear01,
-      radioOut: this.envState.radioOutT > 0 || failureFactors(this.failures).radioOut,
+      radioOut: this.envState.radioOutT > 0 || ff.radioOut,
       followMode: this.followMode,
       hybridSound: this.hybridSoundOn,
       sampleBankStatus: this.audio?.sampleBankStatus ?? "procedural (áudio ainda não iniciado)",
-      cloudShadows: this.world.shadowRainState().shadows,
-      precipCurtains: this.world.shadowRainState().curtains,
+      cloudShadows: shadowSt.shadows,
+      precipCurtains: shadowSt.curtains,
       localPrecip01: this.localPrecip.intensity01,
       localPrecipKind: this.localPrecip.kind,
-      opticsPrimary: this.world.horizonState().primary,
-      opticsGlory: this.world.horizonState().glory,
-      opticsFogbow: this.world.horizonState().fogbow,
-      opticsHalo: this.world.horizonState().halo,
+      opticsPrimary: horizonSt.primary,
+      opticsGlory: horizonSt.glory,
+      opticsFogbow: horizonSt.fogbow,
+      opticsHalo: horizonSt.halo,
       shapeGeo: this.shapeGeometry ? {
         source: this.shapeGeometry.source,
         cgStationPct: Math.round(this.shapeGeometry.cgStation * 100),
