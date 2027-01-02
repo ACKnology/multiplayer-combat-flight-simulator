@@ -264,6 +264,9 @@ export interface Snapshot {
   gearCompression: number;
   inCloud: number; inCB: boolean;
   paused: boolean; muted: boolean;
+  /** audio de ambiente/aeronave bloqueado pelo navegador (autoplay):
+   *  indicador discreto ate a primeira interacao desbloquear */
+  audioLocked?: boolean;
   followHex: string | null;
   /** objeto seguido pela câmera (fichinha ao vivo); null = própria aeronave */
   followObject: FollowObjectInfo | null;
@@ -943,11 +946,25 @@ export class FlightEngine {
     // (pointer-events-none, o clique atravessava até o canvas)
     window.addEventListener("pointerdown", this.onWindowPointerDown);
     window.addEventListener("contextmenu", this.onContext);
+    // unlock do audio na PRIMEIRA interacao qualquer (Chris, 02/01/2027):
+    // tecla, clique (qualquer botao, inclusive sobre painel/gavetas/menu),
+    // toque e controles de tela — em captura, antes de qualquer overlay
+    // consumir o gesto. Sem isso o simulador abria sem som de
+    // ambiente/aeronave (o FlightAudio so nascia em acoes especificas e o
+    // AudioContext ficava suspenso pela politica de autoplay; o ATC, em
+    // outro caminho, funcionava).
+    window.addEventListener("pointerdown", this.onAnyInteraction, true);
+    window.addEventListener("keydown", this.onAnyInteraction, true);
+    window.addEventListener("touchstart", this.onAnyInteraction, { capture: true, passive: true });
     const cvs = this.renderer.domElement;
     cvs.style.touchAction = "none"; // dedo no canvas = gesto da câmera, sem scroll/zoom do navegador
     cvs.addEventListener("pointerdown", this.onPointerDown);
     cvs.addEventListener("dblclick", this.onDblClick);
     cvs.addEventListener("wheel", this.onWheel, { passive: false });
+    // cria o audio ja na abertura (amostras/ambiente prontos) e tenta
+    // desbloquear: se o navegador segurar (autoplay), o indicador avisa e
+    // a primeira interacao qualquer retoma dentro do gesto.
+    this.unlockAudio();
     void this.init();
   }
 
@@ -2892,12 +2909,23 @@ export class FlightEngine {
   }
 
   // ------------------------------------------------------------ áudio
+  private onAnyInteraction = () => {
+    this.unlockAudio();
+  };
+
+  /** Cria (se preciso) e desbloqueia o audio de ambiente/aeronave. */
+  unlockAudio() {
+    this.initAudio();
+    this.audio?.unlock();
+  }
+
   private initAudio() {
     if (this.audio || this.disposed) return;
     try {
       this.audio = new FlightAudio(this.spec);
       this.audio.setEmitterMax(this.opts.quality === "high" ? 6 : this.opts.quality === "medium" ? 4 : 3);
       this.audio.setHybrid(this.hybridSoundOn);
+      this.audio.setMuted(this.muted);
     } catch {
       /* sem áudio */
     }
@@ -6657,6 +6685,7 @@ export class FlightEngine {
       inCB: this.inCB,
       paused: this.paused,
       muted: this.muted,
+      audioLocked: !this.muted && (!this.audio || this.audio.locked),
       followHex: this.followHex,
       followObject: this.followObjectInfo(),
       followed: this.followHex ? this.live.getFollowView(this.followHex)?.info ?? null : null,
@@ -7304,6 +7333,9 @@ export class FlightEngine {
     window.removeEventListener("pointercancel", this.onPointerUp);
     window.removeEventListener("pointerdown", this.onWindowPointerDown);
     window.removeEventListener("contextmenu", this.onContext);
+    window.removeEventListener("pointerdown", this.onAnyInteraction, true);
+    window.removeEventListener("keydown", this.onAnyInteraction, true);
+    window.removeEventListener("touchstart", this.onAnyInteraction, true);
     const cvs = this.renderer.domElement;
     cvs.removeEventListener("pointerdown", this.onPointerDown);
     cvs.removeEventListener("dblclick", this.onDblClick);

@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.73.1 — 2027-01-02
+
+Som de ambiente/aeronave desde a abertura: unlock do áudio na primeira interação qualquer + indicador enquanto bloqueado
+
+Causa: o FlightAudio só nascia em ações específicas (tecla fora de campo, clique no canvas, botão direito que alterna) e o AudioContext ficava suspenso pela política de autoplay do navegador — clicar em botões/painel/gavetas/controles de tela não desbloqueava; o ATC, em outro caminho, funcionava. Agravante: no update do som, o throttle por ctx.currentTime retornava antes do ensureRunning, e com o contexto suspenso o currentTime congela em 0, então nunca tentava retomar. Correção: áudio criado já na abertura do voo, unlock em captura na primeira interação qualquer (pointerdown qualquer botão inclusive sobre overlays, keydown, touchstart), ensureRunning antes do throttle, mudo existente respeitado na criação. Indicador discreto 'CLIQUE OU TECLE PARA ATIVAR O SOM' enquanto o navegador segurar o contexto (some ao desbloquear; não aparece com mudo ligado), clicável para desbloquear. ATC, rádio, laboratório e perfis intocados.
+
 ## v2.73.0 — 2027-01-02
 
 Botão direito em qualquer lugar da tela de voo alterna mouse-controle ⇄ cursor livre + HUD ligável/desligável (tecla 0 e botão)

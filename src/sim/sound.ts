@@ -638,6 +638,19 @@ export class FlightAudio {
     void this.ctx.resume().catch(() => undefined).finally(() => { this.resumePending = false; });
   }
 
+  /** true enquanto o navegador segura o contexto (autoplay): sem som de
+   *  ambiente/aeronave ate um gesto do usuario retomar o contexto. */
+  get locked() {
+    return this.ctx.state !== "running";
+  }
+
+  /** Unlock na primeira interacao qualquer (tecla/clique/toque): retoma o
+   *  contexto dentro do gesto. Idempotente e barato se ja estiver rodando. */
+  unlock() {
+    if (this.disposed) return;
+    this.ensureRunning();
+  }
+
   /**
    * Colidiu/explodiu, acabou: turbina (procedural + amostras), vento da
    * fuselagem, buffet, rolagem e aviônica silenciam com rampa curta e
@@ -678,9 +691,12 @@ export class FlightAudio {
     // Parâmetros a 20 Hz com rampas + cache (setP): 60 Hz × dezenas de
     // setTargetAtTime/frame acumulava eventos de automação e cortava o
     // áudio (mau contato). O dt de rolagem/juntas continua correto.
+    // ensureRunning ANTES do throttle: com o contexto suspenso (autoplay)
+    // o currentTime congela em 0 e o throttle retornaria para sempre sem
+    // nunca tentar retomar — o som de ambiente/aeronave nao entrava.
+    this.ensureRunning();
     if (this.ctx.currentTime - this.lastParamT < 1 / 14) return;
     this.lastParamT = this.ctx.currentTime;
-    this.ensureRunning();
     if (p.engineDead !== undefined && p.engineDead !== this.engineDead) {
       this.setEngineDead(p.engineDead);
     }
