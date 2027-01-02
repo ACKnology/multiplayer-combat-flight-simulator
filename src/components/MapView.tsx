@@ -5,10 +5,11 @@ import { loadImage, merc, mercDeltaX, tileUrls, unmerc } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
   Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X, Crosshair,
-  GripVertical, GripHorizontal, PanelLeft, PictureInPicture2,
+  GripVertical, GripHorizontal, PanelLeft, PictureInPicture2, RadioTower,
 } from "lucide-react";
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import { initialMapCenter, panCenter, type LatLon } from "@/lib/mapPan";
+import { formatNavaidFreq, navaidsForZoom, type Navaid } from "@/lib/navaidData";
 
 type MapStyle = "esri" | "osm";
 
@@ -25,7 +26,11 @@ interface Props {
   onFollowSelf?: () => void;
 }
 
-export interface MapHit { kind: FollowKind | "self"; id: string; name: string; px: number; py: number }
+export interface MapHit {
+  kind: FollowKind | "self" | "navaid"; id: string; name: string; px: number; py: number;
+  /** auxílio da camada de aviação (clique/passar mostra a ficha) */
+  navaid?: Navaid & { distKm?: number };
+}
 
 const tileCache = new Map<string, HTMLImageElement | "err" | "loading">();
 
@@ -55,7 +60,9 @@ function getTile(style: MapStyle, z: number, x: number, y: number, onLoad: () =>
 
 /**
  * Janela de Mapa Real (tecla M) — visão aérea de cima com alternância entre
- * Satélite e Mapa de Ruas, zoom, pan, seguir aeronave e camada de tráfego ADS-B.
+ * Satélite e Mapa de Ruas, zoom, pan, seguir aeronave, camada de tráfego
+ * ADS-B e camada de aviação ligável/desligável (aeroportos + radiofaróis
+ * VOR/NDB/DME/TACAN do OurAirports, domínio público).
  */
 export default function MapView({ engineRef, open, onClose, labels, setLabels, onSelectFlight, onFollowObject, onFollowSelf }: Props) {
   const [geo, setGeo] = useState({ x: 420, y: 215, w: 420, h: 360 });
@@ -64,6 +71,13 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const [zoom, setZoom] = useState(12);
   const [follow, setFollow] = useState(true);
   const [showAdsb, setShowAdsb] = useState(true);
+  // camada de aviação: aeroportos (marcadores já existentes, sem
+  // duplicar) + radiofaróis/auxílios OurAirports (VOR/NDB/DME/TACAN).
+  // Ligada por padrão (preserva os aeroportos de sempre), persistente.
+  const [showAviation, setShowAviation] = useState(true);
+  const navaidsRef = useRef<(Navaid & { distKm?: number })[]>([]);
+  const [selectedNavaid, setSelectedNavaid] = useState<(Navaid & { distKm?: number }) | null>(null);
+  const [hoverNavaid, setHoverNavaid] = useState<(Navaid & { distKm?: number }) | null>(null);
   // centro nasce na aeronave ao abrir (nunca numa cidade fixa — era o bug
   // do salto para São Paulo ao arrastar); null até o motor responder
   const [center, setCenter] = useState<LatLon | null>(null);
@@ -76,8 +90,14 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   // era isso que resetava o centro p/ a cidade inicial e fazia o arrasto
   // saltar para São Paulo (o estado só guardava o centro velho).
   const centerRef = useRef<LatLon | null>(null);
-  const optsRef = useRef({ style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h });
-  optsRef.current = { style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h };
+  const optsRef = useRef({
+    style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h,
+    showAviation, navaids: navaidsRef.current, selectedNavaidId: selectedNavaid?.id ?? null,
+  });
+  optsRef.current = {
+    style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h,
+    showAviation, navaids: navaidsRef.current, selectedNavaidId: selectedNavaid?.id ?? null,
+  };
   const lastHits = useRef<MapHit[]>([]);
   // modo SLEW: fora dele o mapa fica normal (só o botão discreto no
   // cabeçalho); os controles de posição/velocidade/altitude/rumo só
@@ -117,6 +137,7 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       if (s?.style === "esri" || s?.style === "osm") setStyle(s.style);
       if (typeof s?.zoom === "number") setZoom(s.zoom);
       if (typeof s?.showAdsb === "boolean") setShowAdsb(s.showAdsb);
+      if (typeof s?.showAviation === "boolean") setShowAviation(s.showAviation);
     } catch {
       /* ignore */
     }
@@ -124,8 +145,8 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   }, []);
 
   useEffect(() => {
-    if (loaded.current) localStorage.setItem("sbvs-map", JSON.stringify({ geo, style, zoom, showAdsb }));
-  }, [geo, style, zoom, showAdsb]);
+    if (loaded.current) localStorage.setItem("sbvs-map", JSON.stringify({ geo, style, zoom, showAdsb, showAviation }));
+  }, [geo, style, zoom, showAdsb, showAviation]);
 
   // abrir o mapa = partir de onde a aeronave (ou o voo acompanhado) está
   const wasOpen = useRef(false);
@@ -143,6 +164,47 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
     }
     wasOpen.current = open;
   }, [open, engineRef]);
+
+  // auxílios da camada de aviação: busca só o entorno da vista em
+  // /api/navaids (servidor indexa o mundo; cliente nunca baixa tudo).
+  // Raio acompanha o zoom; refaz ao afastar do último centro ou ao
+  // mudar muito o zoom. Desligar a camada limpa a ficha.
+  const navaidFetchRef = useRef<{ lat: number; lon: number; radiusKm: number; busy: boolean }>(
+    { lat: 999, lon: 999, radiusKm: 0, busy: false },
+  );
+  useEffect(() => {
+    if (!showAviation) {
+      setSelectedNavaid(null);
+      setHoverNavaid(null);
+      return;
+    }
+    if (!open) return;
+    const check = () => {
+      const c = centerRef.current;
+      const f = navaidFetchRef.current;
+      if (!c || f.busy) return;
+      const tileKm = (40075 * Math.max(0.2, Math.cos((c.lat * Math.PI) / 180))) / 2 ** zoom;
+      const radiusKm = Math.round(Math.max(40, Math.min(400,
+        tileKm * (Math.max(geo.w, geo.h) / 256) * 0.75)));
+      const movedKm = Math.hypot(
+        (c.lat - f.lat) * 111.32,
+        (c.lon - f.lon) * 111.32 * Math.cos((c.lat * Math.PI) / 180),
+      );
+      if (movedKm < radiusKm * 0.35 && radiusKm < f.radiusKm * 1.5 && f.radiusKm > 0) return;
+      f.busy = true;
+      f.lat = c.lat; f.lon = c.lon; f.radiusKm = radiusKm;
+      void fetch(`/api/navaids?lat=${c.lat.toFixed(4)}&lon=${c.lon.toFixed(4)}&distKm=${radiusKm}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (j && Array.isArray(j.navaids)) navaidsRef.current = j.navaids;
+        })
+        .catch(() => { /* camada some, voo segue */ })
+        .finally(() => { f.busy = false; });
+    };
+    check();
+    const id = window.setInterval(check, 1500);
+    return () => window.clearInterval(id);
+  }, [open, showAviation, zoom, geo.w, geo.h]);
 
   useEffect(() => {
     if (!open || collapsed) return;
@@ -204,7 +266,24 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   };
   const onCanvasMove = (e: React.PointerEvent) => {
     const p = panRef.current;
-    if (!p.active || !p.start) return;
+    if (!p.active) {
+      // passar sobre um auxílio da camada de aviação mostra a ficha
+      if (showAviation && canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const px = (e.clientX - rect.left) * (geo.w / Math.max(1, rect.width));
+        const py = (e.clientY - rect.top) * (geo.h / Math.max(1, rect.height));
+        let best: MapHit | null = null, bestD = 16;
+        for (const h of lastHits.current) {
+          if (h.kind !== "navaid") continue;
+          const d = Math.hypot(h.px - px, h.py - py);
+          if (d < bestD) { bestD = d; best = h; }
+        }
+        const nv = best?.navaid ?? null;
+        setHoverNavaid((prev) => (prev?.id === nv?.id ? prev : nv));
+      }
+      return;
+    }
+    if (!p.start) return;
     const dx = e.clientX - p.sx, dy = e.clientY - p.sy;
     if (Math.hypot(dx, dy) > 3) p.moved = true;
     if (!p.moved) return;
@@ -240,7 +319,8 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
         if (d < bestD) { bestD = d; best = h; }
       }
       if (best) {
-        if (best.kind === "self") onFollowSelf?.();
+        if (best.kind === "navaid") { if (best.navaid) setSelectedNavaid(best.navaid); }
+        else if (best.kind === "self") onFollowSelf?.();
         else {
           if (best.kind === "adsb") onSelectFlight?.(best.id);
           onFollowObject?.(best.kind, best.id, best.name);
@@ -299,6 +379,13 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
             className={`${btn} ${showAdsb ? "bg-amber-500/25 text-amber-300 ring-1 ring-amber-500/70" : "bg-slate-800 text-slate-500"}`}
           >
             <Plane size={11} /> ADS-B
+          </button>
+          <button
+            onClick={() => setShowAviation(!showAviation)}
+            title="Camada de aviação: aeroportos e radiofaróis/auxílios (VOR, NDB, DME, TACAN — OurAirports). Clique num auxílio p/ ver identificador e frequência"
+            className={`${btn} ${showAviation ? "bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-500/70" : "bg-slate-800 text-slate-500"}`}
+          >
+            <RadioTower size={11} /> AVIAÇÃO
           </button>
           <button
             onClick={() => setLabels(!labels)}
@@ -386,6 +473,39 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
               setZoom((z) => Math.max(7, Math.min(17, z + (e.deltaY < 0 ? 1 : -1))));
             }}
           />
+          {showAviation && (hoverNavaid ?? selectedNavaid) && (() => {
+            const nv = (hoverNavaid ?? selectedNavaid)!;
+            return (
+              <div className="absolute left-1 top-1 max-w-[85%] rounded border border-cyan-700/70 bg-slate-950/90 px-2 py-1 text-[10px] leading-tight text-slate-200 shadow-lg">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono text-[12px] font-black text-cyan-200">{nv.ident}</span>
+                  <span className="rounded bg-cyan-900/70 px-1 py-px font-mono text-[8px] font-bold text-cyan-100">{nv.type}</span>
+                  <span className="font-mono font-bold text-amber-200">{formatNavaidFreq(nv)}</span>
+                  {selectedNavaid && !hoverNavaid && (
+                    <button onClick={() => setSelectedNavaid(null)} title="Fechar ficha" className="ml-auto text-slate-500 hover:text-red-400">
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+                <div className="truncate text-slate-300">{nv.name}{nv.country ? ` · ${nv.country}` : ""}</div>
+                <div className="font-mono text-[8px] text-slate-400">
+                  {[
+                    nv.associatedAirport ? `aeroporto ${nv.associatedAirport}` : "",
+                    nv.dmeChannel ? `canal ${nv.dmeChannel}` : "",
+                    nv.usage ? `uso ${nv.usage}` : "",
+                    nv.elevFt ? `${nv.elevFt} ft` : "",
+                    typeof nv.distKm === "number" ? `${nv.distKm} km do centro` : "",
+                  ].filter(Boolean).join(" · ")}
+                </div>
+              </div>
+            );
+          })()}
+          {showAviation && (
+            <div className="pointer-events-none absolute bottom-7 right-6 rounded bg-slate-950/55 px-1.5 py-0.5 font-mono text-[8px] leading-none text-slate-300">
+              <span className="text-cyan-300">⬡</span> VOR · <span className="text-pink-300">◎</span> NDB ·{" "}
+              <span className="text-violet-300">▢</span> DME/TACAN · ○ aeroporto · OurAirports
+            </div>
+          )}
           <div className="pointer-events-none absolute bottom-1 left-1 rounded bg-slate-950/45 px-1 py-0.5 opacity-80">
             <div className="h-1 w-24 rounded" style={{ background: ALT_GRADIENT_CSS }} />
             <div className="mt-0.5 font-mono text-[7px] leading-none text-slate-400">ALT {ALT_LEGEND}</div>
@@ -409,7 +529,11 @@ function drawMap(
   cv: HTMLCanvasElement,
   d: MapData,
   center: { lat: number; lon: number },
-  o: { style: MapStyle; zoom: number; follow: boolean; showAdsb: boolean; labels: boolean; w: number; h: number },
+  o: {
+    style: MapStyle; zoom: number; follow: boolean; showAdsb: boolean; labels: boolean;
+    w: number; h: number; showAviation: boolean;
+    navaids: (Navaid & { distKm?: number })[]; selectedNavaidId: string | null;
+  },
   t: number,
   onTileLoad: () => void
 ): MapHit[] {
@@ -523,6 +647,59 @@ function drawMap(
 
   c.font = "bold 10px 'IBM Plex Mono', monospace";
 
+  // camada de aviação — radiofaróis/auxílios (OurAirports), símbolos
+  // aeronáuticos: VOR hexágono, VOR-DME/VORTAC hexágono em quadrado,
+  // DME/TACAN quadrado, NDB círculo pontilhado. Densidade por zoom.
+  if (o.showAviation) {
+    const poly = (px: number, py: number, r: number, sides: number, rot = 0) => {
+      c.beginPath();
+      for (let i = 0; i < sides; i++) {
+        const a = rot + (i / sides) * Math.PI * 2;
+        const x = px + Math.cos(a) * r, y = py + Math.sin(a) * r;
+        if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+      }
+      c.closePath();
+    };
+    for (const nv of navaidsForZoom(o.navaids, z)) {
+      const [px, py] = toScreen(nv.lat, nv.lon);
+      if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
+      hits.push({
+        kind: "navaid", id: nv.id,
+        name: `${nv.ident} — ${nv.name} (${nv.type} ${formatNavaidFreq(nv)})`,
+        px, py, navaid: nv,
+      });
+      const isNdb = nv.type === "NDB" || nv.type === "NDB-DME";
+      const isDmeOnly = nv.type === "DME" || nv.type === "TACAN";
+      const color = isNdb ? "#f472b6" : isDmeOnly ? "#a78bfa" : "#22d3ee";
+      if (o.selectedNavaidId === nv.id) ring(px, py);
+      c.strokeStyle = color;
+      c.fillStyle = "rgba(6,12,20,0.55)";
+      c.lineWidth = 1.6;
+      if (nv.type === "VOR-DME" || nv.type === "VORTAC" || nv.type === "NDB-DME") {
+        poly(px, py, 9.5, 4, Math.PI / 4); c.fill(); c.stroke();
+      }
+      if (isNdb) {
+        c.setLineDash([2, 2]);
+        c.beginPath(); c.arc(px, py, 6, 0, Math.PI * 2); c.stroke();
+        c.setLineDash([]);
+      } else if (isDmeOnly) {
+        poly(px, py, 7, 4, Math.PI / 4); c.fill(); c.stroke();
+      } else {
+        poly(px, py, 7, 6); c.fill(); c.stroke();
+      }
+      c.fillStyle = color;
+      c.beginPath(); c.arc(px, py, 1.6, 0, Math.PI * 2); c.fill();
+      c.lineWidth = 1;
+      if (o.labels || z >= 11) {
+        const tag = z >= 12 ? `${nv.ident} ${formatNavaidFreq(nv)}` : nv.ident;
+        c.fillStyle = "rgba(6,12,20,0.75)";
+        c.fillRect(px + 11, py - 10, c.measureText(tag).width + 6, 13);
+        c.fillStyle = color;
+        c.fillText(tag, px + 14, py);
+      }
+    }
+  }
+
   // tráfego IA
   for (const tr of d.traffic) {
     const [px, py] = toScreen(tr.lat, tr.lon);
@@ -609,8 +786,10 @@ function drawMap(
     }
   }
 
-  // aeroportos do mundo (OurAirports): marcador clicável p/ seguir
-  for (const ap of d.airports ?? []) {
+  // aeroportos do mundo (OurAirports): marcador clicável p/ seguir —
+  // fazem parte da camada de aviação (mesmos marcadores de sempre,
+  // sem duplicar); desligar a camada esconde aeroportos e auxílios
+  for (const ap of o.showAviation ? d.airports ?? [] : []) {
     const [px, py] = toScreen(ap.lat, ap.lon);
     if (px < -30 || px > W + 30 || py < -30 || py > H + 30) continue;
     hits.push({ kind: "airport", id: ap.ident, name: `${ap.ident} — ${ap.name}`, px, py });
@@ -651,7 +830,10 @@ function drawMap(
   );
   c.textAlign = "right";
   c.fillStyle = o.style === "esri" ? "#7dd3fc" : "#86efac";
-  c.fillText(o.style === "esri" ? "Esri Satélite" : "OpenStreetMap", W - 8, H - 7);
+  c.fillText(
+    `${o.style === "esri" ? "Esri Satélite" : "OpenStreetMap"}${o.showAviation ? " · OurAirports" : ""}`,
+    W - 8, H - 7,
+  );
   c.textAlign = "left";
   return hits;
 }

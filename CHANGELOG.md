@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.72.0 — 2027-01-02
+
+Camada de aviação no mapa: aeroportos e radiofaróis/auxílios (VOR, NDB, DME, TACAN) ligável/desligável
+
+Fonte OurAirports navaids.csv (domínio público/Unlicense, sem chave; ~11 mil auxílios em ~231 países: VOR, VOR-DME, VORTAC, TACAN, DME, NDB, NDB-DME — a fonte não tem ILS, waypoints/fixes nem aerovias; OpenAIP ficou de fora por ser CC BY-NC e exigir conta/chave). Servidor indexa e responde só o entorno em /api/navaids (mesmo padrão de /api/airports). No mapa: botão AVIAÇÃO persistente (ligado por padrão, preservando os marcadores de aeroporto existentes sem duplicar), símbolos aeronáuticos por tipo, densidade por zoom, ficha com identificador/frequência/aeroporto associado ao clicar ou passar, legenda e atribuição. Testes navaids 4/4, typecheck completo limpo (só bun:test pré-existente).
+
 ## v2.71.0 — 2027-01-02
 
 Log de atualizações no hangar: histórico completo de versões desde o início do projeto, com busca e filtro
