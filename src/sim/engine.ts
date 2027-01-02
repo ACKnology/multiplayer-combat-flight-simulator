@@ -88,6 +88,7 @@ import {
 } from "./envDamage";
 import type { WxCell } from "./wxField";
 import type { StreamedAirport } from "@/lib/airportData";
+import { slewExitState, type SlewRequest } from "./slew";
 
 export type CameraMode = "chase" | "cockpit" | "tower" | "orbit" | "flyby";
 
@@ -228,6 +229,8 @@ export interface Snapshot {
   inCloud: number; inCB: boolean;
   paused: boolean; muted: boolean;
   followHex: string | null;
+  /** modo SLEW (F9/botão no mapa): posicionar no mapa/altitude e sair voando */
+  slew?: { on: boolean; altFt: number; speedKt: number; headingDeg: number };
   followed: LiveFollowState["info"] | null;
   simMs: number; timeScale: number; sunEl: number;
   wx: { summary: string; tempC: number; wind: string; windKt: number; windDir: number; visKm: number; cloud: number; qnh: number; precip: number; live: boolean; simulated: boolean };
@@ -439,6 +442,10 @@ export class FlightEngine {
   /** hex do voo ADS-B selecionado no radar/mapa e hex sendo acompanhado em câmera 3D */
   selectedHex: string | null = null;
   followHex: string | null = null;
+  /** modo SLEW: física do jogador suspensa, posição/altitude/velocidade/
+   *  rumo editáveis (mapa + teclas); sair aplica o estado consistente */
+  slewOn = false;
+  private slewReq: SlewRequest = { speedKt: 250, altFt: 5000, headingDeg: 0 };
 
   // ---- controles virtuais (mobile): mesmas entradas que teclado/mouse ----
   /** pitch positivo = nariz para cima; roll positivo = asa direita para baixo */
@@ -1331,6 +1338,8 @@ export class FlightEngine {
     if (!this.ready) return;
     // F8: retomar controle / liberar MCP (telemetria nunca desconecta)
     if (c === "F8") { e.preventDefault(); this.toggleMcpControl(); return; }
+    // F9: modo SLEW (posicionar no mapa/altitude; sair voando)
+    if (c === "F9") { e.preventDefault(); this.setSlew(!this.slewOn); return; }
     // prioridade absoluta do jogador: tecla local trava o canal do MCP
     {
       const stickKeys = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyQ", "KeyE", "Comma", "Period"];
@@ -3193,7 +3202,179 @@ export class FlightEngine {
     return (this.spawnLocation === "runway" ? L.spawn : L.apron).clone();
   }
 
+
+  // ------------------------------------------------------------ modo SLEW
+  /** Estado p/ a UI (controles só aparecem com o slew ATIVADO). */
+  getSlewState() {
+    const fwd = this.forward();
+    const hdg = ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360;
+    return {
+      on: this.slewOn,
+      speedKt: Math.round(this.slewReq.speedKt),
+      altFt: Math.round((this.pos.y + this.opts.airport.elevM) * FT),
+      headingDeg: Math.round(this.slewOn ? this.slewReq.headingDeg : hdg),
+      minSpeedKt: Math.round(this.spec.stallSpeed * 1.3 * KTS),
+      maxSpeedKt: Math.round(this.spec.maxSpeed * 0.95 * KTS),
+      ceilingFt: this.spec.ceilingFt,
+    };
+  }
+
+  /** Entra/sai do slew. Entrar congela a física do jogador no estado
+   *  atual; sair aplica velocidade/altitude/rumo consistentes (motor
+   *  ligado, trem/flaps/manete coerentes, sem estol instantâneo). */
+  setSlew(on: boolean) {
+    if (on === this.slewOn || this.crashed) return;
+    const say = (t: string) => this.opts.onRadio("SISTEMA", t, "system");
+    if (on) {
+      if (this.followHex) this.setFollowAdsb(null);
+      const fwd = this.forward();
+      this.slewReq = {
+        speedKt: Math.max(0, Math.round(this.vel.length() * KTS)),
+        altFt: Math.round((this.pos.y + this.opts.airport.elevM) * FT),
+        headingDeg: ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360,
+      };
+      this.slewOn = true;
+      this.mcpAuto.on = false;
+      this.keys.clear(); this.brakeKeyCode = null;
+      say("🧭 SLEW ativado — abra o mapa (M) e clique na posição; PgUp/PgDn sobe/desce, setas deslocam, Q/E gira o rumo, Shift acelera. Ajuste velocidade/altitude/rumo no mapa e saia com F9 voando nesse estado.");
+    } else {
+      this.slewOn = false;
+      const st = this.applySlewExit();
+      say(`🧭 SLEW desligado — voando a ${Math.round(st.speedKt)} kt, ${Math.round(st.altFt).toLocaleString("pt-BR")} ft, rumo ${String(Math.round(st.headingDeg)).padStart(3, "0")}°${st.speedAdjusted ? " (velocidade ajustada p/ não sair estolando)" : ""}.`);
+    }
+  }
+
+  /** Clique no mapa com o slew ativo: posiciona lá (teleporte limpo —
+   *  rastro apagado, proteção breve, tiles/clima/navios recarregam pela
+   *  proximidade como em qualquer voo longo). */
+  slewTo(lat: number, lon: number) {
+    if (!this.slewOn) return;
+    const w = this.frame.toWorld(lat, lon);
+    this.pos.x = w.x;
+    this.pos.z = w.z;
+    this.clampSlewAltitude();
+    this.prevPos.copy(this.pos);
+    this.trailGeo = [];
+    this.spawnProtectUntil = performance.now() + 4000;
+    this.model.group.position.copy(this.pos);
+  }
+
+  /** Ajustes dos controles do mapa (só com slew ativo). */
+  slewAdjust(patch: Partial<SlewRequest>) {
+    if (!this.slewOn) return;
+    if (typeof patch.speedKt === "number" && Number.isFinite(patch.speedKt)) this.slewReq.speedKt = patch.speedKt;
+    if (typeof patch.headingDeg === "number" && Number.isFinite(patch.headingDeg)) {
+      this.slewReq.headingDeg = ((patch.headingDeg % 360) + 360) % 360;
+      this.quat.setFromAxisAngle(UP, -(this.slewReq.headingDeg * Math.PI) / 180);
+    }
+    if (typeof patch.altFt === "number" && Number.isFinite(patch.altFt)) {
+      this.slewReq.altFt = patch.altFt;
+      this.pos.y = patch.altFt / FT - this.opts.airport.elevM;
+      this.clampSlewAltitude();
+      this.prevPos.copy(this.pos);
+      this.model.group.position.copy(this.pos);
+    }
+    this.syncSlewVelocity();
+  }
+
+  private clampSlewAltitude() {
+    const groundY = groundHeight(this.pos.x, this.pos.z) + this.spec.gearHeight;
+    const ceilY = this.spec.ceilingFt / FT - this.opts.airport.elevM;
+    this.pos.y = clamp(this.pos.y, groundY, Math.max(groundY, ceilY));
+  }
+
+  /** Durante o slew a velocidade reportada (multiplayer/snapshot) já é a
+   *  de saída: quem vê de fora vê a aeronave no estado escolhido. */
+  private syncSlewVelocity() {
+    const st = slewExitState(
+      { ...this.slewReq, altFt: (this.pos.y + this.opts.airport.elevM) * FT },
+      this.slewLimits(),
+    );
+    this.vel.set(st.vx, 0, st.vz);
+  }
+
+  private slewLimits() {
+    return {
+      stallSpeedMs: this.spec.stallSpeed,
+      maxSpeedMs: this.spec.maxSpeed,
+      ceilingFt: this.spec.ceilingFt,
+      groundAltFt: (groundHeight(this.pos.x, this.pos.z) + this.spec.gearHeight + this.opts.airport.elevM) * FT,
+      fixedGear: this.spec.fixedGear,
+    };
+  }
+
+  private applySlewExit() {
+    const st = slewExitState(
+      { ...this.slewReq, altFt: (this.pos.y + this.opts.airport.elevM) * FT },
+      this.slewLimits(),
+    );
+    this.pos.y = st.altFt / FT - this.opts.airport.elevM;
+    this.prevPos.copy(this.pos);
+    this.vel.set(st.vx, 0, st.vz);
+    this.omega = { x: 0, y: 0, z: 0 };
+    this.quat.setFromAxisAngle(UP, st.yawRad);
+    this.engineOn = true;
+    this.throttle = st.throttle;
+    this.eng = st.throttle;
+    this.rpm = Math.max(0.18, st.throttle);
+    this.audio?.setEngineDead(false);
+    this.gear = st.gearDown;
+    this.gearPos = st.gearDown ? 1 : 0;
+    resetGearLegs(this.gearLegs, st.gearDown);
+    this.flaps = st.flaps;
+    this.brake = st.onGround && st.speedKt < 5;
+    this.spoiler = false; this.spoilerPos = 0;
+    this.speedBrake = false; this.speedBrakePos = 0;
+    this.trimState = -0.085;
+    this.onGroundNow = st.onGround;
+    this.wasTouching = st.onGround;
+    this.leftGroundAt = st.onGround ? null : performance.now();
+    // como no respawn: pendentes MCP limpos, proteção breve contra
+    // colisão/míssil ao materializar; guerra NÃO é resetada (sem trava
+    // anti-teleporte — decisão registrada no relatório)
+    spawnBarrier(this.mcpArb, Date.now());
+    this.mcpStick.active = false; this.mcpThrottle = null; this.mcpAuto.on = false;
+    this.keys.clear(); this.brakeKeyCode = null;
+    this.spawnProtectUntil = performance.now() + 4000;
+    this.missileGrace = true;
+    this.trailGeo = [];
+    this.model.group.position.copy(this.pos);
+    this.model.group.quaternion.copy(this.quat);
+    return st;
+  }
+
+  /** Física suspensa no slew: só deslocamento fino pelas teclas.
+   *  Setas = frente/trás/lados no rumo · PgUp/PgDn = sobe/desce ·
+   *  Q/E = gira o rumo · Shift = rápido. O resto do mundo segue. */
+  private slewStep(dt: number) {
+    const k = this.keys;
+    const fast = k.has("ShiftLeft") || k.has("ShiftRight") ? 10 : 1;
+    const h = (this.slewReq.headingDeg * Math.PI) / 180;
+    const fwdX = Math.sin(h), fwdZ = -Math.cos(h);
+    const rightX = Math.cos(h), rightZ = Math.sin(h);
+    const move = 60 * fast * dt;
+    const f = ((k.has("ArrowUp") ? 1 : 0) - (k.has("ArrowDown") ? 1 : 0)) * move;
+    const r = ((k.has("ArrowRight") ? 1 : 0) - (k.has("ArrowLeft") ? 1 : 0)) * move;
+    this.pos.x += fwdX * f + rightX * r;
+    this.pos.z += fwdZ * f + rightZ * r;
+    const vert = ((k.has("PageUp") ? 1 : 0) - (k.has("PageDown") ? 1 : 0)) * 30 * fast * dt;
+    if (vert !== 0) this.pos.y += vert;
+    const turn = ((k.has("KeyE") ? 1 : 0) - (k.has("KeyQ") ? 1 : 0)) * 30 * (fast > 1 ? 3 : 1) * dt;
+    if (turn !== 0) {
+      this.slewReq.headingDeg = ((this.slewReq.headingDeg + turn) % 360 + 360) % 360;
+      this.quat.setFromAxisAngle(UP, -(this.slewReq.headingDeg * Math.PI) / 180);
+    }
+    this.clampSlewAltitude();
+    this.slewReq.altFt = (this.pos.y + this.opts.airport.elevM) * FT;
+    this.prevPos.copy(this.pos);
+    this.omega = { x: 0, y: 0, z: 0 };
+    this.syncSlewVelocity();
+    this.model.group.position.copy(this.pos);
+    this.model.group.quaternion.copy(this.quat);
+  }
+
   respawn() {
+    this.slewOn = false;
     if (this.wreckFalling) { this.fx.cancelWreck(this.model.group); this.wreckFalling = false; }
     // voo longo: renascer é voltar ao aeroporto de partida — o mapeamento
     // geográfico volta ao original exato (âncora/escala da partida) e os
@@ -3502,6 +3683,7 @@ export class FlightEngine {
         return { lat1, lon1, lat2, lon2, id1: r.leId, id2: r.heId, active: r === this.layout.active };
       }),
       selectedHex: this.selectedHex,
+      slew: { on: this.slewOn, altFt: Math.round((this.pos.y + elev) * FT), speedKt: Math.round(this.slewReq.speedKt), headingDeg: Math.round(this.slewReq.headingDeg) },
       followHex: this.followHex,
       icao: this.opts.airport.icao,
       ships: this.shipSys?.contacts(Date.now()) ?? [],
@@ -3515,6 +3697,7 @@ export class FlightEngine {
 
   // ------------------------------------------------------------ física
   private physics(dt: number, now: number) {
+    if (this.slewOn && !this.crashed) { this.slewStep(dt); return; }
     if (this.crashed) {
       this.crashTimer -= dt;
       if (this.crashKind === "water") {

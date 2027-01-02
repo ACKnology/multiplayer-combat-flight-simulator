@@ -1,10 +1,10 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { FlightEngine, MapData } from "@/sim/engine";
-import { loadImage, merc, mercDeltaX, tileUrls } from "@/sim/geo";
+import { loadImage, merc, mercDeltaX, tileUrls, unmerc } from "@/sim/geo";
 import { altColor, ALT_GRADIENT_CSS, ALT_LEGEND } from "@/sim/altColor";
 import {
-  Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X,
+  Map as MapIcon, Satellite, MapPin, Plus, Minus, LocateFixed, Plane, Tag, X, Crosshair,
   GripVertical, GripHorizontal, PanelLeft, PictureInPicture2,
 } from "lucide-react";
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
@@ -73,6 +73,28 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const optsRef = useRef({ style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h });
   optsRef.current = { style, zoom, follow, showAdsb, labels, w: geo.w, h: geo.h };
   const lastHits = useRef<{ hex: string; px: number; py: number }[]>([]);
+  // modo SLEW: fora dele o mapa fica normal (só o botão discreto no
+  // cabeçalho); os controles de posição/velocidade/altitude/rumo só
+  // aparecem com o slew ATIVADO (pedido do Chris, 02/01/2027)
+  const [slew, setSlew] = useState<{ on: boolean; speedKt: number; altFt: number; headingDeg: number; minSpeedKt: number; maxSpeedKt: number; ceilingFt: number } | null>(null);
+  const slewPanelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const tick = () => {
+      const st = engineRef.current?.getSlewState();
+      if (!st) return;
+      const editing = slewPanelRef.current?.contains(document.activeElement);
+      setSlew((prev) => {
+        if (!st.on) return prev?.on ? { ...st } : prev;
+        if (editing && prev?.on) return prev;
+        return { ...st };
+      });
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [open, engineRef]);
+  const slewOn = slew?.on ?? false;
   const loaded = useRef(false);
 
   useEffect(() => {
@@ -188,6 +210,17 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
   const onCanvasUp = (e: React.PointerEvent) => {
     const wasMoved = panRef.current.moved;
     panRef.current.active = false;
+    if (!wasMoved && slewOn && canvasRef.current && centerRef.current) {
+      // SLEW ativo: clique posiciona a aeronave no ponto clicado
+      const rect = canvasRef.current.getBoundingClientRect();
+      const px = (e.clientX - rect.left) * (geo.w / Math.max(1, rect.width));
+      const py = (e.clientY - rect.top) * (geo.h / Math.max(1, rect.height));
+      const n = 2 ** zoom;
+      const [cmx, cmy] = merc(centerRef.current.lat, centerRef.current.lon);
+      const [lat, lon] = unmerc(cmx + (px - geo.w / 2) / (n * 256), cmy + (py - geo.h / 2) / (n * 256));
+      engineRef.current?.slewTo(lat, lon);
+      return;
+    }
     if (!wasMoved && onSelectFlight && canvasRef.current) {
       const rect = canvasRef.current.getBoundingClientRect();
       const px = e.clientX - rect.left, py = e.clientY - rect.top;
@@ -262,6 +295,13 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
             {api.docked ? <PictureInPicture2 size={12} /> : <PanelLeft size={12} />}
           </button>
           <RollToggle api={api} rolled={collapsed} onToggleRolled={() => setCollapsed(!collapsed)} className={`${btn} text-sky-500 hover:text-sky-200`} />
+          <button
+            onClick={() => engineRef.current?.setSlew(!slewOn)}
+            title={slewOn ? "Sair do SLEW voando no estado escolhido (F9)" : "Modo SLEW: posicionar a aeronave no mapa/altitude (F9)"}
+            className={`${btn} ${slewOn ? "bg-amber-500/30 text-amber-200 ring-1 ring-amber-400" : "bg-slate-800/80 text-slate-400 hover:text-amber-200"}`}
+          >
+            <Crosshair size={11} /> SLEW
+          </button>
           <button onClick={onClose} title="Fechar (M)" className={`${btn} text-sky-600 hover:text-red-400`}>
             <X size={12} />
           </button>
@@ -269,10 +309,58 @@ export default function MapView({ engineRef, open, onClose, labels, setLabels, o
       </div>
 
       <RollUp rolled={collapsed}>
+        {slewOn && slew && (
+          <div ref={slewPanelRef} className="border-b border-amber-500/40 bg-amber-950/40 px-2 py-1.5 text-amber-100">
+            <div className="mb-1 flex items-center gap-1 text-[9px] font-bold tracking-widest">
+              <Crosshair size={11} /> SLEW — clique no mapa p/ posicionar · PgUp/PgDn sobe/desce · setas deslocam · Q/E rumo · Shift rápido
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex flex-col gap-0.5 text-[8px] font-bold tracking-wider text-amber-300/80">
+                VELOCIDADE (kt)
+                <span className="flex items-center gap-0.5">
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} onClick={() => engineRef.current?.slewAdjust({ speedKt: slew.speedKt - 10 })}>−10</button>
+                  <input type="number" value={slew.speedKt} min={0} max={slew.maxSpeedKt}
+                    onChange={(e) => engineRef.current?.slewAdjust({ speedKt: Number(e.target.value) })}
+                    className="h-6 w-16 rounded bg-slate-950/80 px-1 text-center font-mono text-[11px] text-amber-100 outline-none ring-1 ring-amber-500/50" />
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} onClick={() => engineRef.current?.slewAdjust({ speedKt: slew.speedKt + 10 })}>+10</button>
+                </span>
+              </label>
+              <label className="flex flex-col gap-0.5 text-[8px] font-bold tracking-wider text-amber-300/80">
+                ALTITUDE (ft)
+                <span className="flex items-center gap-0.5">
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} title="Descer 1.000 ft (PgDn)" onClick={() => engineRef.current?.slewAdjust({ altFt: slew.altFt - 1000 })}>▼</button>
+                  <input type="number" value={slew.altFt} min={0} max={slew.ceilingFt} step={500}
+                    onChange={(e) => engineRef.current?.slewAdjust({ altFt: Number(e.target.value) })}
+                    className="h-6 w-20 rounded bg-slate-950/80 px-1 text-center font-mono text-[11px] text-amber-100 outline-none ring-1 ring-amber-500/50" />
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} title="Subir 1.000 ft (PgUp)" onClick={() => engineRef.current?.slewAdjust({ altFt: slew.altFt + 1000 })}>▲</button>
+                </span>
+              </label>
+              <label className="flex flex-col gap-0.5 text-[8px] font-bold tracking-wider text-amber-300/80">
+                RUMO (°)
+                <span className="flex items-center gap-0.5">
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} title="Girar p/ esquerda (Q)" onClick={() => engineRef.current?.slewAdjust({ headingDeg: slew.headingDeg - 10 })}>−10</button>
+                  <input type="number" value={slew.headingDeg} min={0} max={359}
+                    onChange={(e) => engineRef.current?.slewAdjust({ headingDeg: Number(e.target.value) })}
+                    className="h-6 w-14 rounded bg-slate-950/80 px-1 text-center font-mono text-[11px] text-amber-100 outline-none ring-1 ring-amber-500/50" />
+                  <button className={`${btn} bg-amber-900/60 text-amber-100`} title="Girar p/ direita (E)" onClick={() => engineRef.current?.slewAdjust({ headingDeg: slew.headingDeg + 10 })}>+10</button>
+                </span>
+              </label>
+              <button
+                onClick={() => engineRef.current?.setSlew(false)}
+                className="flex h-7 items-center gap-1 rounded bg-amber-400 px-2 text-[10px] font-black tracking-wider text-amber-950 transition hover:bg-amber-300"
+              >
+                <Plane size={11} /> SAIR VOANDO (F9)
+              </button>
+            </div>
+            <div className="mt-1 text-[8px] text-amber-200/70">
+              No ar, velocidade abaixo de {slew.minSpeedKt} kt é ajustada p/ cima ao sair (sem estol). Teto {slew.ceilingFt.toLocaleString("pt-BR")} ft.
+            </div>
+          </div>
+        )}
         <div className="relative">
           <canvas
             ref={canvasRef}
-            style={{ width: "100%", height: `min(${geo.h}px, calc(100dvh - 150px))`, display: "block", cursor: panRef.current.active ? "grabbing" : "grab", touchAction: "none" }}
+            style={{ width: "100%", height: `min(${geo.h}px, calc(100dvh - 150px))`, display: "block", cursor: slewOn ? "crosshair" : panRef.current.active ? "grabbing" : "grab", touchAction: "none" }}
             onPointerDown={onCanvasDown}
             onPointerMove={onCanvasMove}
             onPointerUp={onCanvasUp}

@@ -2015,6 +2015,22 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         />
       )}
 
+      {snap?.slew?.on && (
+        <div className="absolute left-1/2 top-14 z-30 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-xl border border-amber-400/70 bg-slate-950/85 px-4 py-2 text-center shadow-2xl backdrop-blur-md">
+          <span className="font-display text-[11px] font-black tracking-[0.25em] text-amber-300">🧭 SLEW</span>
+          <span className="font-mono text-[11px] text-amber-100">
+            {snap.slew.speedKt} kt · {snap.slew.altFt.toLocaleString("pt-BR")} ft · rumo {String(snap.slew.headingDeg).padStart(3, "0")}°
+          </span>
+          <span className="text-[10px] text-slate-300">Mapa (M) + clique posiciona · PgUp/PgDn sobe/desce · setas deslocam · Q/E rumo</span>
+          <button
+            onClick={() => engineRef.current?.setSlew(false)}
+            className="rounded bg-amber-400 px-2 py-1 text-[10px] font-black tracking-wider text-amber-950 transition hover:bg-amber-300"
+          >
+            SAIR VOANDO (F9)
+          </button>
+        </div>
+      )}
+
       {snap?.followed && (
         <AdsbFollowOverlay
           key={`follow-${windowGen}`}
@@ -2262,6 +2278,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
               ["Pause", "Pausar / retomar a simulação"],
+              ["F9 · SLEW", "Modo SLEW: posicionar a aeronave onde quiser — abra o mapa (M), clique na posição, ajuste velocidade/altitude/rumo (controles só aparecem com o slew ativado); PgUp/PgDn sobe/desce, setas deslocam, Q/E gira o rumo, Shift rápido; F9 de novo sai voando nesse estado"],
               ["F8", "MCP: retomar o controle (pausa o MCP, telemetria continua) / liberar o MCP — seu input local sempre vence o MCP na hora"],
               ["` (backquote)", "Mutar todos os áudios do simulador"],
               ["F7", "Silenciar SÓ o rádio/voz ATC (motor e ambiente continuam)"],
