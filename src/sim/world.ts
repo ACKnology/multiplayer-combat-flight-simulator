@@ -186,6 +186,9 @@ export interface World {
   /** Posição do observador (aeronave/ADS-B acompanhado/torre): âncora
    *  do céu vivo e dos satélites, como já é da meteorologia (etapa 4). */
   setObserver(lat: number, lon: number, altMslM: number): void;
+  /** Escala dinâmica de resolução (fração do teto do preset): tamanho
+      dos pontos de estrelas/satélites/meteoros acompanha o buffer. */
+  setRenderScale(fraction: number): void;
   /** Estado do céu p/ Opções/snapshot: fase da Lua e satélites visíveis. */
   skyState(): { moonIllum: number; moonAltDeg: number; moonPhase: string; satellitesVisible: number; satellitesLoaded: number; meteorSummary: string; meteorsPerHour: number };
   /** Estado p/ extinção de aeronaves/luzes no motor (params + altitude do observador). */
@@ -1765,6 +1768,11 @@ export function buildWorld(c: {
     },
     setObserver(lat: number, lon: number, altMslM: number) {
       observer = { lat, lon, altM: altMslM };
+    },
+    setRenderScale(fraction: number) {
+      nightSky.setPointScale(fraction);
+      satellites.setPointScale(fraction);
+      meteors.setPointScale(fraction);
     },
     skyState() {
       return {

@@ -29,6 +29,7 @@ import { startMcpBridge, loadMcpConfig, saveMcpConfig, generateMcpToken, normali
 import { classifyPhase } from "@/lib/atc/phase";
 import type { AtcAircraft } from "@/lib/atc/types";
 import type { Quality } from "@/sim/terrain";
+import { labelModeLabel, nextLabelMode, normalizeLabelMode } from "@/sim/labelMode";
 import Cockpit from "@/components/Cockpit";
 import RadioPanel, { DEFAULT_VOICE, type RadioMsg, type VoiceSettings } from "@/components/RadioPanel";
 import RadarView from "@/components/RadarView";
@@ -1127,6 +1128,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
+    engineRef.current?.setDynamicResolution(o.dynamicResolution ?? true);
+    engineRef.current?.setLabelMode(normalizeLabelMode(o.labels3dMode));
     try {
       localStorage.setItem("sbvs-options", JSON.stringify(o));
     } catch {
@@ -1194,6 +1197,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
       engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
+      engineRef.current?.setDynamicResolution(next.dynamicResolution ?? true);
+      engineRef.current?.setLabelMode(normalizeLabelMode(next.labels3dMode));
       const g = Number(localStorage.getItem("sbvs-glare"));
       if (Number.isFinite(g) && localStorage.getItem("sbvs-glare")) {
         setGlareState(g);
@@ -1204,7 +1209,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     }
   }, []);
 
-  const [labels3d, setLabels3dState] = useState(true);
   const [labelsRadar, setLabelsRadar] = useState(true);
   const [labelsMap, setLabelsMap] = useState(true);
   const [showHelp, setShowHelp] = useState(false);
@@ -1271,8 +1275,6 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   mutedRef.current = muted;
   const radioMutedRef = useRef(radioMuted);
   radioMutedRef.current = radioMuted;
-  const labelsRef = useRef({ labels3d, labelsRadar, labelsMap });
-  labelsRef.current = { labels3d, labelsRadar, labelsMap };
   const snapRef = useRef<Snapshot | null>(null);
   const [radioStatus, setRadioStatus] = useState<string>("idle");
   const radioMgrRef = useRef<RadioCommunicationManager | null>(null);
@@ -1357,10 +1359,13 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       setVoice({ ...cur, ttsOn: false });
     }
   };
-  const setLabels3d = useCallback((v: boolean) => {
-    setLabels3dState(v);
-    engineRef.current?.setLabels(v);
-  }, []);
+  /** Tecla T / botão TAGS: cicla as etiquetas do cenário 3D
+      (desligadas → ambos → aviões → navios), persistindo a escolha.
+      Mapa e radar continuam com os toggles próprios. */
+  const cycleLabels3d = useCallback(() => {
+    const next = nextLabelMode(normalizeLabelMode(optionsRef.current.labels3dMode));
+    setOptions({ ...optionsRef.current, labels3dMode: next });
+  }, [setOptions]);
 
   const pausedRef = useRef(false);
   const togglePause = useCallback(() => {
@@ -1819,7 +1824,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         onLoading: (text, pct) => setLoading({ text, pct }),
         onReady: () => {
           setReady(true);
-          engineRef.current?.setLabels(labelsRef.current.labels3d);
+          engineRef.current?.setLabelMode(normalizeLabelMode(optionsRef.current.labels3dMode));
+          engineRef.current?.setDynamicResolution(optionsRef.current.dynamicResolution ?? true);
           engineRef.current?.setOceanOffset(optionsRef.current.oceanOffset);
           engineRef.current?.setOceanMode(optionsRef.current.oceanMode ?? "realista");
           engineRef.current?.setDepthOptions(optionsRef.current);
@@ -2145,12 +2151,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (e.code === "KeyM") toggleDrawerWindow("map", mapOpen, setMapOpen);
       if (e.code === "KeyJ") toggleDrawerWindow("panel:radio", radioOpen, setRadioOpen);
       if (e.code === "KeyY" && optionsRef.current.liveAtc) toggleDrawerWindow("panel:liveatc", atcOpen, setAtcOpen);
-      if (e.code === "KeyT") {
-        const on = !(labelsRef.current.labels3d || labelsRef.current.labelsRadar || labelsRef.current.labelsMap);
-        setLabels3d(on);
-        setLabelsRadar(on);
-        setLabelsMap(on);
-      }
+      if (e.code === "KeyT") cycleLabels3d();
       if (e.code === "Pause" || e.code === "ScrollLock") { e.preventDefault(); togglePause(); }
       if (e.code === "Backquote") { e.preventDefault(); toggleMute(); }
       if (e.code === "F7") { e.preventDefault(); toggleRadioMute(); }
@@ -2160,7 +2161,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen, toggleHud, radarOpen, mapOpen, radioOpen, atcOpen]);
+  }, [cycleLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen, toggleHud, radarOpen, mapOpen, radioOpen, atcOpen]);
 
   const testVoice = () => {
     window.speechSynthesis?.cancel();
@@ -2438,7 +2439,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         <button onClick={toggleRadioMute} className={topBtn(radioMuted)} title="Silenciar só o rádio/voz ATC (F7) — motor e ambiente continuam">
           {radioMuted ? <VolumeX size={12} /> : <Volume2 size={12} />} {radioMuted ? "RÁDIO MUDO (F7)" : "RÁDIO SOM (F7)"}
         </button>
-        <button onClick={() => setLabels3d(!labels3d)} className={topBtn(labels3d)} title="Tags/indicativos na tela, radar e mapa (T alterna)"><Tag size={12} /> TAGS (T)</button>
+        <button onClick={cycleLabels3d} className={topBtn(normalizeLabelMode(options.labels3dMode) !== "off")} title={`Etiquetas no cenário 3D: ${labelModeLabel(normalizeLabelMode(options.labels3dMode))} — T cicla desligadas → ambos → aviões → navios (mapa/radar têm toggles próprios)`}><Tag size={12} /> TAGS{normalizeLabelMode(options.labels3dMode) !== "off" ? `: ${labelModeLabel(normalizeLabelMode(options.labels3dMode))}` : ""} (T)</button>
         <button onClick={() => toggleDrawerWindow("options", optionsOpen, setOptionsOpen)} className={topBtn(optionsOpen)} title="Opções: hora, brilho, barra e controles virtuais">
           <Settings size={12} /> OPÇÕES
         </button>
@@ -2528,7 +2529,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["1 · 2 · 3 · 4", "Canhão · Bomba · Míssil IR · Míssil rádio"], ["ESPAÇO", "Disparar arma selecionada"],
               ["5 · 6 · 7 · 8", "Luzes: NAV · BEACON · STROBE · POUSO/TÁXI"], ["/ ou 9 · N", "SPOILER (mata sustentação) · FREIO AERODINÂMICO (arrasto forte)"],
               ["P", "Mostrar / ocultar painel"], ["R", "Janela do Radar (+ camada meteorológica WX)"],
-              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["T", "Tags/indicativos na tela, no radar e no mapa (tamanho constante)"],
+              ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["T", "Etiquetas no cenário 3D: cicla desligadas → ambos → aviões → navios (padrão desligadas; mapa/radar têm toggles próprios)"],
               ["L", "Luz do cockpit (interna)"], ["F3 / F4", "QNH do altímetro −/+ 1 hPa (Shift = ±10)"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / Enter", "Falar no rádio (voz pt-BR) / Chat (Enter envia e fecha; vazio fecha)"],
               ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal em qualquer lugar da tela de voo (zero do manche onde o cursor está; nos destroços o botão direito é pan da câmera)"], ["0", "Liga/desliga o HUD (simbologia verde; avisos críticos, painel e armamento continuam) — botão HUD na borda direita também"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],

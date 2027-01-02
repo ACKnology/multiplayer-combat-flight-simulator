@@ -6,6 +6,7 @@ import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerP
 import type { OceanMode } from "@/sim/ocean";
 import type { AtcLanguageMode } from "@/lib/atc/language";
 import type { HeadTrackingStatus } from "@/sim/headTracking";
+import { labelModeLabel, normalizeLabelMode, type LabelMode } from "@/sim/labelMode";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -223,6 +224,17 @@ export interface SimOptions {
   headTrackingYawLimitDeg?: number;
   headTrackingPitchLimitDeg?: number;
   headTrackingZoom?: number;
+  /** escala dinâmica de resolução (Chris, 02/01/2027): nasce LIGADA.
+      Só o canvas 3D escala pelo tempo de quadro, entre o piso de
+      qualidade (50% do teto do preset) e o teto do preset; HUD,
+      painéis e textos ficam nítidos na resolução nativa. Desligado =
+      resolução fixa do preset. */
+  dynamicResolution?: boolean;
+  /** etiquetas/tags no cenário 3D (Chris, 02/01/2027): padrão
+      DESLIGADO, opção navios/aviões/ambos. Só cenário 3D; mapa e
+      radar continuam com os toggles próprios. Antes o estado não era
+      persistido, então ninguém tem escolha salva p/ preservar. */
+  labels3dMode?: LabelMode;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -282,6 +294,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   headTrackingYawLimitDeg: 64,
   headTrackingPitchLimitDeg: 43,
   headTrackingZoom: 1,
+  dynamicResolution: true,
+  labels3dMode: "off",
 };
 
 interface Props {
@@ -627,6 +641,28 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="Dashboard compacto (IAS · altitude · QNH · V/S)" hint="Ligado (padrão): com o painel de instrumentos oculto (P), a faixa compacta embaixo mostra IAS, Mach, altitude, QNH, velocidade vertical, proa, motor, G, trem, flap e o resto. Desligado: a faixa some e a tela fica limpa — avisos críticos (estol, pull up, míssil, fogo) continuam aparecendo" />
         <Toggle on={options.showWeaponsList ?? true} onClick={() => set({ showWeaponsList: !(options.showWeaponsList ?? true) })}
           label="Listagem de armamentos embaixo" hint="Ligado (padrão): a faixa embaixo lista canhão, bomba, míssil IR, míssil radar, flare/chaff e pontos, com a arma selecionada destacada. Desligado: a faixa some — seleção e disparo pelas teclas/botões continuam iguais, e avisos críticos não somem" />
+        <Toggle on={options.dynamicResolution ?? true} onClick={() => set({ dynamicResolution: !(options.dynamicResolution ?? true) })}
+          label="Escala dinâmica de resolução" hint={snap ? `Ligada (padrão): se o quadro estourar o orçamento de 60 fps, a resolução do cenário 3D desce em degraus até o piso de qualidade (50% do teto do preset: high até 1,0, medium até 0,75, low até 0,5 de pixelRatio) e volta a subir com folga sustentada, sem oscilar. Só o canvas 3D escala — HUD, painéis, janelas e textos ficam nítidos na resolução nativa. Agora: ${snap.renderScalePct}% do teto (pixelRatio ${snap.renderPixelRatio.toFixed(2)}), ${snap.fps} fps. Desligada: resolução fixa do preset de qualidade, como antes` : "Ligada (padrão): o cenário 3D desce de resolução se o quadro estourar e volta com folga; a interface fica nítida. Desligada = resolução fixa do preset"} />
+        <div title={!showHints ? "Etiquetas sobre navios e/ou aviões no cenário 3D. Padrão desligado. Mapa e radar continuam como estão, com os toggles próprios. Tecla T cicla os modos" : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="text-[10px] font-bold tracking-widest text-slate-400">ETIQUETAS 3D (TAGS)</span>
+            <span className="font-mono text-[10px] text-amber-300">{labelModeLabel(normalizeLabelMode(options.labels3dMode))}</span>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5">
+            {([
+              ["off", "DESLIG."],
+              ["ships", "NAVIOS"],
+              ["planes", "AVIÕES"],
+              ["both", "AMBOS"],
+            ] as const).map(([mode, label]) => (
+              <button key={mode} onClick={() => set({ labels3dMode: mode })}
+                className={`rounded-lg border py-2 text-[9px] font-bold ${normalizeLabelMode(options.labels3dMode) === mode ? "border-sky-400/70 bg-sky-500/15 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {showHints && <div className="mt-1.5 text-[10px] leading-snug text-slate-500">Etiquetas sobre navios e/ou aviões no cenário 3D, desligadas por padrão. Mapa e radar continuam como estão, com os toggles próprios deles. Tecla T (ou botão TAGS) cicla: desligadas → ambos → aviões → navios.</div>}
+        </div>
         <Toggle on={options.autoRespawn ?? true} onClick={() => set({ autoRespawn: !(options.autoRespawn ?? true) })}
           label="Respawn automático ao morrer" hint="Ligado (padrão): ao morrer/explodir, renasce sozinho após alguns segundos (ENTER renasce antes). Desligado: a aeronave fica onde caiu, sem timer forçando, e a câmera fica livre em torno dos destroços — arrastar orbita, roda do mouse/pinch dá zoom, botão direito/meio ou Shift+arrastar faz pan, clique duplo reenquadra. Explore a cena o tempo que quiser e respawne manualmente com ENTER ou o botão RENASCER AGORA na tarja" />
         <Toggle on={options.ships ?? true} onClick={() => set({ ships: !(options.ships ?? true) })}

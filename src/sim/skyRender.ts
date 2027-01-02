@@ -224,6 +224,12 @@ export class NightSky {
    * integração com o sistema de nuvens — pode ser chamada a qualquer
    * momento, independente de setEnvironment.
    */
+  /** Escala dinâmica de resolução: tamanho do ponto acompanha a
+      fração do render p/ a estrela não engordar quando o buffer cai. */
+  setPointScale(fraction: number) {
+    this.material.uniforms.uScale.value = Math.min(2, window.devicePixelRatio || 1) * fraction;
+  }
+
   setCloudCover(cloudCover01: number) {
     this.material.uniforms.uVisibility.value = cloudVisibility(cloudCover01);
   }
@@ -403,6 +409,12 @@ export class SkyDome {
   }
 
   /** Cobertura de nuvens 0..1: puxa o degradê para o cinza (item 12). */
+  /** Escala dinâmica de resolução: tamanho do ponto acompanha a
+      fração do render p/ a estrela não engordar quando o buffer cai. */
+  setPointScale(fraction: number) {
+    this.material.uniforms.uScale.value = Math.min(2, window.devicePixelRatio || 1) * fraction;
+  }
+
   setCloudCover(cloudCover01: number) {
     this.material.uniforms.uCloudCover.value = Math.max(0, Math.min(1, cloudCover01));
   }
@@ -521,6 +533,12 @@ export class SatelliteLayer {
     this.points.frustumCulled = false;
     this.points.renderOrder = -1;
     this.points.visible = false;
+  }
+
+  /** Escala dinâmica de resolução: ponto acompanha a fração do render. */
+  setPointScale(fraction: number) {
+    (this.points.material as THREE.ShaderMaterial).uniforms.uScale.value =
+      Math.min(2, window.devicePixelRatio || 1) * fraction;
   }
 
   /** Ambiente p/ visibilidade: observador, escuridão, nuvens e τ
@@ -757,6 +775,12 @@ export class MeteorLayer {
     this.points.frustumCulled = false;
     this.points.renderOrder = -1;
     this.points.visible = false;
+  }
+
+  /** Escala dinâmica de resolução: ponto acompanha a fração do render. */
+  setPointScale(fraction: number) {
+    (this.points.material as THREE.ShaderMaterial).uniforms.uScale.value =
+      Math.min(2, window.devicePixelRatio || 1) * fraction;
   }
 
   /** Ambiente vigente (mundo chama no setEnvironment, ~3 s): recalcula

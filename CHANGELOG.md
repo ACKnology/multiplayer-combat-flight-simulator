@@ -19,6 +19,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.78.0 — 2027-01-02
+
+Escala dinâmica de resolução (padrão ligada, piso de qualidade, UI nítida) + etiquetas 3D desligadas por padrão (navios/aviões/ambos)
+
+Escala dinâmica de resolução como opção persistente nas Opções, ATIVADA por padrão (Chris, 02/01/2027): controlador por tempo de quadro com histerese (EMA, avaliação a cada ~0,5 s, cooldown após troca p/ o engasgo da realocação não contar como lentidão, aquecimento inicial ignorado) desce a resolução em degraus (100/90/80/70/60/50%) quando o quadro estoura o orçamento de 60 fps e sobe um degrau só com folga sustentada (~2 s), sem oscilar. TETO = pixelRatio do preset de qualidade escolhido (high 2, medium 1,5, low 1, limitado pelo devicePixelRatio): nunca passa do preset. PISO de qualidade = 50% do teto, nunca abaixo de 0,5 de pixelRatio absoluto (high desce até 1,0; medium até 0,75; low até 0,5). Só o canvas 3D escala (renderer + composer + tamanho dos pontos de estrelas/satélites/meteoros acompanhando); HUD, painéis, janelas e textos DOM ficam na resolução nativa, sempre nítidos, e as etiquetas 3D mantêm o tamanho de tela. Indicador discreto nas Opções com a escala atual (% do teto, pixelRatio e fps, via snapshot); desligar volta na hora à resolução fixa do preset. Etiquetas/tags no cenário 3D DESABILITADAS por padrão, com opção persistente nas Opções: desligadas / navios / aviões / ambos (segmentado nas Opções; tecla T e botão TAGS ciclam desligadas → ambos → aviões → navios, persistindo a escolha). Vale só p/ as etiquetas do cenário 3D (NPC, ADS-B, multiplayer, própria aeronave nas vistas externas e navios AIS/sintéticos, cada categoria pelo modo); mapa e radar continuam como estão, com os toggles próprios. Quem já tinha etiqueta ligada: antes o estado das tags 3D não era persistido (nascia ligado a cada sessão), então ninguém tem escolha salva p/ preservar — o padrão novo desligado vale p/ todo mundo até escolher nas Opções ou apertar T. Testes dynamicResolution+labelMode 8/8 e labels 4/4; typecheck completo limpo (só bun:test pré-existente).
+
 ## v2.77.2 — 2027-01-02
 
 Changelog passa a listar bug corrigido com a causa raiz de onde estava o bug

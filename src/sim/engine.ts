@@ -29,6 +29,8 @@ import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { loadAudioLab, profileForAircraft } from "./audioProfiles";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import { allowContextMenu, classifyPointerTarget, decideRightClick } from "./rightClick";
+import { DynamicResolution, dynResPixelRatio, qualityPixelRatioCap } from "./dynamicResolution";
+import { normalizeLabelMode, planeLabelsOn, shipLabelsOn, type LabelMode } from "./labelMode";
 import { classifyCameraDragTarget, decideCameraDrag } from "./cameraDrag";
 import {
   wreckCamStart, wreckOrbit, wreckWheelZoom, wreckPinchZoom, wreckPan,
@@ -237,6 +239,13 @@ export interface Snapshot {
    *  o custo de cada modo na mesma cena */
   oceanMode: OceanMode;
   fps: number;
+  /** escala dinâmica de resolução ligada + fração atual do teto do
+      preset (1 = cheia) e pixelRatio efetivo, p/ indicador nas Opções */
+  dynamicResolution: boolean;
+  renderScalePct: number;
+  renderPixelRatio: number;
+  /** etiquetas 3D: desligadas (padrão) / navios / aviões / ambos */
+  labelMode: LabelMode;
   /** danos ambientais (Frente 9) + estado local agora */
   envDamage: boolean;
   envSummary: string;
@@ -464,7 +473,16 @@ export class FlightEngine {
   airspaceWarning = false;
   score = 0;
   kills = 0;
-  labelsOn = true;
+  /** etiquetas 3D por categoria (Chris, 02/01/2027): padrão DESLIGADO,
+      opção persistente navios/aviões/ambos; mapa/radar não mudam */
+  labelMode: LabelMode = "off";
+  get planeLabelsOn(): boolean { return planeLabelsOn(this.labelMode); }
+  get shipLabelsOn(): boolean { return shipLabelsOn(this.labelMode); }
+  /** escala dinâmica de resolução (Chris, 02/01/2027): nasce LIGADA;
+      só o canvas 3D escala, UI DOM fica nítida na resolução nativa */
+  dynamicResolutionOn = true;
+  private dynRes = new DynamicResolution();
+  private renderCap = 1; // teto de pixelRatio do preset de qualidade
   /** etiqueta da PRÓPRIA aeronave (vistas externas; cockpit não polui) */
   private playerLabel: THREE.Sprite | null = null;
   wx: Weather = { ...DEFAULT_WX };
@@ -881,7 +899,14 @@ export class FlightEngine {
     this.flightParams = deriveParams(this.spec);
     const q = opts.quality;
     let logDepth = false;
-    try { logDepth = Boolean(JSON.parse(localStorage.getItem("sbvs-options") ?? "null")?.logDepthBuffer); } catch { /* storage bloqueado */ }
+    try {
+      const saved = JSON.parse(localStorage.getItem("sbvs-options") ?? "null");
+      logDepth = Boolean(saved?.logDepthBuffer);
+      // escala dinâmica nasce LIGADA; etiquetas 3D nascem DESLIGADAS
+      // (antes não eram persistidas: ninguém tem escolha salva)
+      this.dynamicResolutionOn = saved?.dynamicResolution !== false;
+      this.labelMode = normalizeLabelMode(saved?.labels3dMode);
+    } catch { /* storage bloqueado */ }
     // Flickering do oceano (z-fighting plano×terreno a km de distância
     // com near de cabine): reverse-Z é a solução dos simuladores/mapas
     // modernos — precisão de profundidade quase uniforme até o
@@ -896,7 +921,8 @@ export class FlightEngine {
     // sinal do polygonOffset segue o modo REAL de profundidade
     // (reverse-Z inverte; sem EXT_clip_control o three cai p/ clássico)
     setPolygonOffsetSign(Boolean((this.renderer.capabilities as { reversedDepthBuffer?: boolean }).reversedDepthBuffer));
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, q === "high" ? 2 : q === "medium" ? 1.5 : 1));
+    this.renderCap = qualityPixelRatioCap(q, window.devicePixelRatio);
+    this.renderer.setPixelRatio(this.renderCap);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = q !== "low";
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -1260,6 +1286,7 @@ export class FlightEngine {
       this.opts.onRadio(c, t, k);
     });
     this.traffic.setEnabled(this.npcsOn);
+    this.traffic.setLabels(this.planeLabelsOn); // etiquetas 3D: padrão desligado
     this.traffic.localizedDamageOn = this.localizedDamageOn;
     this.traffic.envDamageOn = this.envDamageOn;
     this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout, {
@@ -2989,12 +3016,35 @@ export class FlightEngine {
     }
   }
 
-  setLabels(on: boolean) {
-    this.labelsOn = on;
+  /** Etiquetas 3D por categoria: desligado (padrão) / navios / aviões /
+      ambos. Mapa e radar têm toggles próprios e não mudam. */
+  setLabelMode(mode: LabelMode) {
+    this.labelMode = normalizeLabelMode(mode);
     if (!this.ready) return;
-    this.traffic.setLabels(on);
-    for (const r of this.remotes.values()) r.label.visible = on && r.alive;
-    if (this.playerLabel) this.playerLabel.visible = on && this.cameraMode !== "cockpit";
+    this.traffic.setLabels(this.planeLabelsOn);
+    for (const r of this.remotes.values()) r.label.visible = this.planeLabelsOn && r.alive;
+    if (this.playerLabel) this.playerLabel.visible = this.planeLabelsOn && this.cameraMode !== "cockpit";
+    // ADS-B e navios leem o modo a cada update (live/shipSys): some já
+  }
+
+  /** Escala dinâmica de resolução: ligado (padrão) o controlador desce/
+      sobe a resolução do canvas 3D pelo tempo de quadro, entre o piso
+      de qualidade (50% do teto do preset) e o teto; desligado volta
+      na hora à resolução fixa do preset. UI DOM nunca escala. */
+  setDynamicResolution(on: boolean) {
+    if (on === this.dynamicResolutionOn && this.dynRes.fraction === 1) return;
+    this.dynamicResolutionOn = on;
+    this.dynRes.reset();
+    this.applyRenderScale();
+  }
+
+  private applyRenderScale() {
+    const pr = dynResPixelRatio(this.renderCap, this.dynamicResolutionOn ? this.dynRes.fraction : 1);
+    if (Math.abs(this.renderer.getPixelRatio() - pr) < 0.001) return;
+    this.renderer.setPixelRatio(pr);
+    this.composer?.setPixelRatio(pr);
+    this.onResize(); // realoca canvas/composer no tamanho novo
+    this.world?.setRenderScale(this.dynamicResolutionOn ? this.dynRes.fraction : 1);
   }
 
   // ------------------------------------------------------------ áudio
@@ -3989,7 +4039,7 @@ export class FlightEngine {
         const spec = byId(r.aircraft);
         const model = buildAircraft(spec);
         const label = makeLabel(r.callsign, "#7dd3fc", spec.short);
-        label.visible = this.labelsOn;
+        label.visible = this.planeLabelsOn;
         attachSingleLabel(model.group, label);
         model.group.position.set(r.x, r.y, r.z);
         model.group.quaternion.set(r.qx, r.qy, r.qz, r.qw);
@@ -4066,7 +4116,7 @@ export class FlightEngine {
       }
       e.alive = r.alive;
       e.dmg.alive = r.alive;
-      e.label.visible = this.labelsOn && r.alive;
+      e.label.visible = this.planeLabelsOn && r.alive;
       e.st = r;
       e.t = now;
     }
@@ -5641,10 +5691,10 @@ export class FlightEngine {
   private updateLabelScales() {
     const hPx = Math.max(100, this.renderer.domElement.height);
     const fov = this.camera.fov;
-    const apply = (label: THREE.Sprite, worldPos: THREE.Vector3) => {
+    const apply = (label: THREE.Sprite, worldPos: THREE.Vector3, on: boolean) => {
       const dist = this.camera.position.distanceTo(worldPos);
       const extK = this.physicalAtmosphereOn ? 0.2 + 0.8 * (this.labelExtinction.get(label) ?? 1) : 1;
-      const op = this.labelsOn ? labelOpacity(dist) * extK : 0;
+      const op = on ? labelOpacity(dist) * extK : 0;
       const mat = label.material as THREE.SpriteMaterial;
       mat.opacity = op;
       if (op <= 0) return;
@@ -5657,17 +5707,17 @@ export class FlightEngine {
       }
       label.scale.set((worldH * 4) / parentK, worldH / parentK, 1);
     };
-    for (const p of this.traffic.planes) if (this.npcActive(p)) apply(p.label, p.pos);
-    for (const r of this.remotes.values()) apply(r.label, r.model.group.position);
-    for (const e of this.live.labelSprites()) apply(e.label, e.pos);
-    for (const e of this.shipSys?.labelSprites() ?? []) apply(e.label, e.pos);
+    for (const p of this.traffic.planes) if (this.npcActive(p)) apply(p.label, p.pos, this.planeLabelsOn);
+    for (const r of this.remotes.values()) apply(r.label, r.model.group.position, this.planeLabelsOn);
+    for (const e of this.live.labelSprites()) apply(e.label, e.pos, this.planeLabelsOn);
+    for (const e of this.shipSys?.labelSprites() ?? []) apply(e.label, e.pos, this.shipLabelsOn);
     if (this.playerLabel) {
       // de fora (chase/orbit/torre/flyby, ou acompanhando ADS-B) a
       // aeronave do jogador tem etiqueta como as outras; no cockpit
       // ela some p/ não poluir a cabine
       const external = this.cameraMode !== "cockpit" || !!this.followTarget;
-      this.playerLabel.visible = this.labelsOn && external && this.model.group.visible;
-      if (this.playerLabel.visible) apply(this.playerLabel, this.pos);
+      this.playerLabel.visible = this.planeLabelsOn && external && this.model.group.visible;
+      if (this.playerLabel.visible) apply(this.playerLabel, this.pos, true);
     }
   }
 
@@ -6459,6 +6509,11 @@ export class FlightEngine {
       const fps = 1 / rawDt;
       this.fpsAvg = this.fpsAvg > 0 ? this.fpsAvg + (fps - this.fpsAvg) * 0.05 : fps;
     }
+    // escala dinâmica: tempo de quadro real (rAF) alimenta o controlador
+    // com histerese; troca de nível reescala só o canvas 3D
+    if (this.dynamicResolutionOn && this.dynRes.update(rawDt * 1000, t)) {
+      this.applyRenderScale();
+    }
 
     if (this.paused) {
       // mantém o render e o HUD vivos, mas congela física, tráfego, relógio e áudio
@@ -6518,8 +6573,8 @@ export class FlightEngine {
     };
     this.traffic.update(dt, t, { pos: this.pos, vel: this.vel, onGround: gAgl < this.spec.gearHeight + 1, onRunway }, trafficEnv);
     // cópia ADS-B rompida voa no MESMO ambiente (vento/densidade/esteira)
-    this.live.update(dt, t, this.pos, this.labelsOn, this.followHex, trafficEnv);
-    this.shipSys?.update(dt, this.followTarget ? this.camera.position : this.pos, this.labelsOn);
+    this.live.update(dt, t, this.pos, this.planeLabelsOn, this.followHex, trafficEnv);
+    this.shipSys?.update(dt, this.followTarget ? this.camera.position : this.pos, this.shipLabelsOn);
     this.trailGeoT -= dt;
     if (this.trailGeoT <= 0) {
       this.trailGeoT = 1.5;
@@ -6864,6 +6919,10 @@ export class FlightEngine {
       shipsLabel: this.shipSys ? this.shipSys.summary() : "",
       oceanMode: this.oceanMode,
       fps: Math.round(this.fpsAvg),
+      dynamicResolution: this.dynamicResolutionOn,
+      renderScalePct: Math.round((this.dynamicResolutionOn ? this.dynRes.fraction : 1) * 100),
+      renderPixelRatio: Math.round(this.renderer.getPixelRatio() * 100) / 100,
+      labelMode: this.labelMode,
       envDamage: this.envDamageOn,
       envSummary: envSummary(this.envHazard, this.envState, this.antiIceOn),
       longFlight: this.longFlightOn,
