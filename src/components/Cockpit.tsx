@@ -883,7 +883,7 @@ function EngineColumn({ snap, spec, armed }: { snap: Snapshot; spec: AircraftSpe
 
 /* ============================ painel principal ============================ */
 export default function Cockpit({
-  snap, spec, panelHidden = false, hudOn = true, gEffects = true, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
+  snap, spec, panelHidden = false, hudOn = true, gEffects = true, showDashboard = true, showWeaponsList = true, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
 }: {
   snap: Snapshot;
   spec: AircraftSpec;
@@ -893,6 +893,10 @@ export default function Cockpit({
   hudOn?: boolean;
   /** blackout (+G) / red-out (−G) visuais; desligado nas Opções = tela limpa */
   gEffects?: boolean;
+  /** dashboard compacto (IAS/ALT/QNH/V/S) com painel oculto */
+  showDashboard?: boolean;
+  /** faixa de armamentos embaixo */
+  showWeaponsList?: boolean;
   onToggleLight?: (key: keyof Snapshot["lights"]) => void;
   onToggleSpoiler?: () => void;
   onToggleRudder?: () => void;
@@ -943,7 +947,7 @@ export default function Cockpit({
       {snap.hitFlash > 0 && (
         <div className="pointer-events-none absolute inset-0 z-20" style={{ boxShadow: `inset 0 0 180px rgba(255,30,20,${snap.hitFlash * 0.8})` }} />
       )}
-      {panelHidden && <CompactStrip snap={snap} spec={spec} />}
+      {panelHidden && showDashboard && <CompactStrip snap={snap} spec={spec} />}
 
       {/* joystick virtual do mouse (tecla O) */}
       {snap.mouse.on && !snap.crashed && (
@@ -961,7 +965,7 @@ export default function Cockpit({
       )}
 
       {/* faixa de armamento (somente militares) */}
-      {armed && (
+      {armed && showWeaponsList && (
         <div className={`pointer-events-none absolute ${panelHidden ? "bottom-3" : "bottom-[min(252px,60dvh)]"} left-1/2 z-20 flex max-w-[98vw] -translate-x-1/2 flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-md px-2 py-1.5 font-mono text-[10px] text-emerald-300 sm:px-3`}
           style={{ background: "linear-gradient(180deg,rgba(10,20,14,.92),rgba(4,12,8,.92))", boxShadow: "inset 0 1px 0 rgba(255,255,255,.08), 0 4px 14px rgba(0,0,0,.5), 0 0 0 1px #1a2a20" }}>
           {(["cannon", "bomb", "missileIR", "missileRAD"] as const).map((w, i) => (

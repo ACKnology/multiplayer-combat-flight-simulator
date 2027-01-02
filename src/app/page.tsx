@@ -2208,6 +2208,8 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           panelHidden={panelHidden}
           hudOn={hudOn}
           gEffects={options.gEffects ?? true}
+          showDashboard={options.showDashboard ?? true}
+          showWeaponsList={options.showWeaponsList ?? true}
           onToggleLight={(key) => engineRef.current?.toggleLight(key)}
           onToggleSpoiler={() => engineRef.current?.toggleSpoiler()}
           onToggleRudder={() => engineRef.current?.toggleRudderCoupled()}

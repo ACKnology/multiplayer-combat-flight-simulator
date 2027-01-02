@@ -189,6 +189,13 @@ export interface SimOptions {
    *  = tela limpa em qualquer manobra — física e dano estrutural
    *  por G não mudam. */
   gEffects?: boolean;
+  /** dashboard compacto (IAS, altitude, QNH, V/S etc.) quando o painel
+   *  está oculto: nasce LIGADO; desligado some só a faixa — avisos
+   *  críticos continuam */
+  showDashboard?: boolean;
+  /** listagem de armamentos embaixo (canhão, bomba, mísseis, flare/chaff):
+   *  nasce LIGADA; desligada some só a faixa */
+  showWeaponsList?: boolean;
   /** idioma do ATC (Chris, 02/01/2027): pt (padrão) / en / es /
    *  mixed — no misturado cada estação e aeronave tem seu idioma
    *  consistente e o tráfego alterna pt/en/es; a fala ao jogador vem
@@ -256,6 +263,8 @@ export const DEFAULT_OPTIONS: SimOptions = {
   drawerTabNames: false,
   trafficGlbOnly: false,
   gEffects: true,
+  showDashboard: true,
+  showWeaponsList: true,
   atcLanguage: "pt",
   autoRespawn: true,
   headTracking: false,
@@ -605,6 +614,10 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         </div>
         <Toggle on={options.gEffects ?? true} onClick={() => set({ gEffects: !(options.gEffects ?? true) })}
           label="Efeito de G no piloto (blackout · red-out)" hint="Ligado (padrão): manobra forte escurece as bordas da tela até o blackout em +G e avermelha no red-out em −G, como o corpo sente. Desligado: nem blackout nem red-out — a tela fica limpa em qualquer manobra. Só o efeito visual muda; física, limite estrutural e dano por excesso de G continuam iguais" />
+        <Toggle on={options.showDashboard ?? true} onClick={() => set({ showDashboard: !(options.showDashboard ?? true) })}
+          label="Dashboard compacto (IAS · altitude · QNH · V/S)" hint="Ligado (padrão): com o painel de instrumentos oculto (P), a faixa compacta embaixo mostra IAS, Mach, altitude, QNH, velocidade vertical, proa, motor, G, trem, flap e o resto. Desligado: a faixa some e a tela fica limpa — avisos críticos (estol, pull up, míssil, fogo) continuam aparecendo" />
+        <Toggle on={options.showWeaponsList ?? true} onClick={() => set({ showWeaponsList: !(options.showWeaponsList ?? true) })}
+          label="Listagem de armamentos embaixo" hint="Ligado (padrão): a faixa embaixo lista canhão, bomba, míssil IR, míssil radar, flare/chaff e pontos, com a arma selecionada destacada. Desligado: a faixa some — seleção e disparo pelas teclas/botões continuam iguais, e avisos críticos não somem" />
         <Toggle on={options.autoRespawn ?? true} onClick={() => set({ autoRespawn: !(options.autoRespawn ?? true) })}
           label="Respawn automático ao morrer" hint="Ligado (padrão): ao morrer/explodir, renasce sozinho após alguns segundos (ENTER renasce antes). Desligado: a aeronave fica onde caiu, sem timer forçando, e a câmera fica livre em torno dos destroços — arrastar orbita, roda do mouse/pinch dá zoom, botão direito/meio ou Shift+arrastar faz pan, clique duplo reenquadra. Explore a cena o tempo que quiser e respawne manualmente com ENTER ou o botão RENASCER AGORA na tarja" />
         <Toggle on={options.ships ?? true} onClick={() => set({ ships: !(options.ships ?? true) })}

@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.75.0 — 2027-01-02
+
+Opções de tela: ligar/desligar dashboard compacto e listagem de armamentos
+
+Duas opções persistentes novas nas Opções, padrão ligado como hoje: dashboard compacto (faixa IAS, Mach, altitude, QNH, velocidade vertical, proa, motor, G, trem, flap etc. com o painel oculto) e listagem de armamentos embaixo (canhão, bomba, míssil IR/radar, flare/chaff, pontos). Desligar some só a faixa respectiva — avisos críticos, seleção/disparo de armas e o resto da tela continuam iguais.
+
 ## v2.74.1 — 2027-01-02
 
 Handle da janela ADS-B (acompanhando) preso na lateral: gesto da linguetinha corrigido
