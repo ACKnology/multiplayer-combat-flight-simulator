@@ -8,11 +8,16 @@ import { useEffect, useRef, useState } from "react";
 import { Download, Play, RotateCcw, Square, Upload, Volume2 } from "lucide-react";
 import type { AircraftSpec } from "@/sim/aircraft";
 import {
-  DEFAULT_AUDIO_LAB, SOUND_PROFILES, loadAudioLab, normalizeAudioLab,
+  crossoverScale, DEFAULT_AUDIO_LAB, SOUND_PROFILES, loadAudioLab, normalizeAudioLab,
   profileForAircraft, saveAudioLab,
-  type AudioChannelId, type AudioLabConfig, type SoundProfileId,
+  type AudioChannelId, type AudioLabConfig,
 } from "@/sim/audioProfiles";
 import { sampleBytes } from "@/sim/sound";
+import {
+  exportCustomSamples, importCustomSamples, listCustomSamples,
+  type CustomTarget,
+} from "@/sim/customAudio";
+import CustomAudioImport from "@/components/CustomAudioImport";
 
 const CHANNELS: { id: AudioChannelId; label: string; file?: string }[] = [
   { id: "engine", label: "Motor (perfil da aeronave)" },
@@ -21,7 +26,26 @@ const CHANNELS: { id: AudioChannelId; label: string; file?: string }[] = [
   { id: "rain", label: "Chuva", file: "/audio/env/rain.mp3.b64.txt" },
   { id: "ambient", label: "Ambiente (vento/turbulência)" },
   { id: "chirp", label: "Chirp do pneu no toque", file: "/audio/env/chirp.mp3.b64.txt" },
+  { id: "impact", label: "Impacto no toque" },
+  { id: "gear", label: "Trem de pouso (mover/travar)" },
+  { id: "canopy", label: "Canopy (abrir/fechar + ambiente)" },
+  { id: "actuators", label: "Atuadores (flap/spoiler/freio)" },
+  { id: "tower", label: "Ambiente de torre" },
+  { id: "cannon", label: "Canhão" },
+  { id: "explosion", label: "Explosão / boom sônico" },
+  { id: "thunder", label: "Trovão" },
+  { id: "splash", label: "Splash (água)" },
+  { id: "break", label: "Metal quebrando" },
+  { id: "alerts", label: "Alertas (bips)" },
+  { id: "radio", label: "Rádio (squelch)" },
+  { id: "hail", label: "Granizo" },
+  { id: "avionics", label: "Aviônica (zumbido 400 Hz)" },
 ];
+/** alvo do corte próprio que alimenta o canal (motor é por perfil) */
+const LOOP_CHANNELS = new Set(["wind", "roll", "rain", "ambient", "canopy", "tower", "hail", "avionics"]);
+const customTargetFor = (ch: AudioChannelId): CustomTarget | null =>
+  ch === "engine" ? null
+    : LOOP_CHANNELS.has(ch) ? `env:${ch}` : `event:${ch}`;
 
 function Slider({ label, value, min, max, step, fmt, onChange }: {
   label: string; value: number; min: number; max: number; step: number;
@@ -45,7 +69,7 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
   const [n1, setN1] = useState(0.25);
   const [ab, setAb] = useState(false);
   const ctxRef = useRef<AudioContext | null>(null);
-  const nodesRef = useRef<{ src: AudioBufferSourceNode; gain: GainNode; kind: string }[]>([]);
+  const nodesRef = useRef<{ src: AudioBufferSourceNode; gain: GainNode; kind: string; ch?: AudioChannelId }[]>([]);
   const bufCache = useRef(new Map<string, AudioBuffer>());
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -97,6 +121,7 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
     if (playing === "engine") { stopAll(); return; }
     stopAll();
     setPlaying("engine");
+    playProcedural("engine");
     const base = `/audio/engine/${profile.classKey}`;
     await playLoop("idle", `${base}-idle.mp3.b64.txt`, 0, 1);
     await playLoop("military", `${base}-military.mp3.b64.txt`, 0, 1);
@@ -118,23 +143,106 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
       * cfg.profileTuning[profile.id].volume;
     const rate = (0.72 + 0.5 * n1) * cfg.pitch.engine * profile.pitch
       * cfg.profileTuning[profile.id].pitch;
+    const mix = cfg.sampleOn.engine
+      ? crossoverScale(cfg.sampleMix.engine, DEFAULT_AUDIO_LAB.sampleMix.engine, 0.38)
+      : { procedural: 1, sample: 0 };
     for (const n of nodesRef.current) {
-      n.gain.gain.setTargetAtTime((weights[n.kind] ?? 0) * vol, ctx().currentTime, 0.08);
+      if (n.kind === "proc") {
+        n.gain.gain.setTargetAtTime(vol * 0.7 * mix.procedural * (0.3 + 0.7 * n1), ctx().currentTime, 0.08);
+        n.src.playbackRate.setTargetAtTime(rate, ctx().currentTime, 0.05);
+        continue;
+      }
+      n.gain.gain.setTargetAtTime((weights[n.kind] ?? 0) * vol * mix.sample, ctx().currentTime, 0.08);
       n.src.playbackRate.setTargetAtTime(rate, ctx().currentTime, 0.05);
     }
   }, [playing, n1, ab, cfg, profile]);
 
+  // camada procedural da prévia do crossover (ruído filtrado por canal;
+  // chirp/impacto viram one-shot sintetizado, como em voo)
+  const playProcedural = (ch: AudioChannelId) => {
+    const c = ctx();
+    const len = c.sampleRate * 2;
+    const buf = c.createBuffer(1, len, c.sampleRate);
+    const d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      last = (last + 0.04 * w) / 1.04;
+      d[i] = ["rain", "chirp", "hail", "splash", "break"].includes(ch) ? w * 0.5 : last * 3;
+    }
+    const src = c.createBufferSource();
+    src.buffer = buf;
+    const oneShot = !LOOP_CHANNELS.has(ch);
+    src.loop = !oneShot;
+    const f = c.createBiquadFilter();
+    const cfgF: Record<AudioChannelId, [BiquadFilterType, number]> = {
+      engine: ["bandpass", 700], wind: ["lowpass", 520], roll: ["lowpass", 320],
+      rain: ["highpass", 1400], ambient: ["lowpass", 420],
+      chirp: ["bandpass", 2200], impact: ["lowpass", 220],
+      gear: ["bandpass", 320], canopy: ["bandpass", 900], actuators: ["bandpass", 950],
+      tower: ["lowpass", 300], cannon: ["lowpass", 420], explosion: ["lowpass", 160],
+      thunder: ["lowpass", 220], splash: ["bandpass", 1200], break: ["bandpass", 1400],
+      alerts: ["bandpass", 1200], radio: ["bandpass", 2000], hail: ["highpass", 3400],
+      avionics: ["bandpass", 400],
+    };
+    [f.type, f.frequency.value] = cfgF[ch];
+    const g = c.createGain();
+    g.gain.value = 0;
+    src.connect(f).connect(g).connect(c.destination);
+    src.start();
+    if (oneShot) src.stop(c.currentTime + 0.8);
+    nodesRef.current.push({ src, gain: g, kind: "proc", ch });
+  };
+
   const playChannel = async (ch: AudioChannelId, file?: string) => {
     if (playing === ch) { stopAll(); return; }
     stopAll();
-    if (!file) return;
     setPlaying(ch);
-    await playLoop(ch, file, 0.45 * cfg.master * cfg.volume[ch],
-      cfg.pitch[ch], ch !== "chirp");
+    playProcedural(ch);
+    // arquivo: corte próprio do canal vence a amostra CC0
+    const target = customTargetFor(ch);
+    const custom = target
+      ? (await listCustomSamples()).find((x) => x.meta.target === target)
+      : undefined;
+    if (custom) {
+      const c = ctx();
+      const buf = await c.decodeAudioData(await custom.blob.arrayBuffer());
+      const src = c.createBufferSource();
+      src.buffer = buf;
+      src.loop = LOOP_CHANNELS.has(ch);
+      src.playbackRate.value = cfg.pitch[ch];
+      const g = c.createGain(); g.gain.value = 0;
+      src.connect(g).connect(c.destination);
+      src.start();
+      nodesRef.current.push({ src, gain: g, kind: "sample", ch });
+    } else if (file) {
+      await playLoop("sample", file, 0, cfg.pitch[ch], LOOP_CHANNELS.has(ch));
+      const n = nodesRef.current[nodesRef.current.length - 1];
+      if (n) n.ch = ch;
+    }
   };
 
-  const exportCfg = () => {
-    const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+  // crossover ao vivo na prévia: mexer no slider mistura na hora
+  useEffect(() => {
+    if (!playing) return;
+    const c = ctx();
+    for (const n of nodesRef.current) {
+      if (!n.ch || n.ch === "engine") continue;
+      const hist = n.ch === "wind" ? 0.55 : n.ch === "rain" ? 0.4 : 1;
+      const mix = cfg.sampleOn[n.ch]
+        ? crossoverScale(cfg.sampleMix[n.ch], DEFAULT_AUDIO_LAB.sampleMix[n.ch], hist)
+        : { procedural: 1, sample: 0 };
+      const base = 0.45 * cfg.master * cfg.volume[n.ch];
+      n.gain.gain.setTargetAtTime(
+        n.kind === "sample" ? base * mix.sample : base * 0.7 * mix.procedural,
+        c.currentTime, 0.05);
+    }
+  }, [cfg, playing]);
+
+  const exportCfg = async () => {
+    // decisão: o JSON leva os cortes próprios junto (base64), p/ portar
+    const payload = { ...cfg, customSamples: await exportCustomSamples() };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "sbvs-audio-lab.json";
@@ -142,7 +250,11 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
     URL.revokeObjectURL(a.href);
   };
   const importCfg = async (f: File) => {
-    try { update(normalizeAudioLab(JSON.parse(await f.text()))); } catch { /* arquivo inválido */ }
+    try {
+      const raw = JSON.parse(await f.text()) as { customSamples?: unknown };
+      update(normalizeAudioLab(raw));
+      await importCustomSamples(raw.customSamples);
+    } catch { /* arquivo inválido */ }
   };
 
   return (
@@ -213,7 +325,7 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
                       onChange={(e) => patch({ sampleOn: { ...cfg.sampleOn, [ch.id]: e.target.checked } })}
                       className="accent-amber-400" /> AMOSTRA
                   </label>
-                  {ch.file && (
+                  {ch.id !== "engine" && (
                     <button onClick={() => void playChannel(ch.id, ch.file)}
                       className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[9px] font-black tracking-wider text-amber-300 hover:bg-slate-700">
                       {playing === ch.id ? <Square size={10} /> : <Play size={10} />}
@@ -221,6 +333,12 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
                     </button>
                   )}
                 </span>
+              </div>
+              <div className="mt-1.5">
+                <Slider label="CROSSOVER: SINTETIZADO ⟷ ARQUIVO" value={cfg.sampleMix[ch.id]}
+                  min={0} max={1} step={0.01}
+                  fmt={(v) => v <= 0.01 ? "só sintetizado" : v >= 0.99 ? "só arquivo" : `${Math.round((1 - v) * 100)}% sint · ${Math.round(v * 100)}% arq`}
+                  onChange={(v) => patch({ sampleMix: { ...cfg.sampleMix, [ch.id]: v } })} />
               </div>
               <div className="mt-1.5 grid grid-cols-2 gap-3">
                 <Slider label="VOLUME" value={cfg.volume[ch.id]} min={0} max={1.5} step={0.01}
@@ -233,8 +351,9 @@ export default function AudioLab({ spec }: { spec: AircraftSpec }) {
             </div>
           ))}
 
+          <CustomAudioImport profile={profile.id} aircraftId={spec.id} aircraftShort={spec.short} />
           <div className="flex flex-wrap gap-1.5 md:col-span-2">
-            <button onClick={exportCfg} className="flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[9px] font-bold tracking-wider text-slate-300 hover:border-amber-500/60">
+            <button onClick={() => void exportCfg()} className="flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[9px] font-bold tracking-wider text-slate-300 hover:border-amber-500/60">
               <Download size={11} /> EXPORTAR CONFIG
             </button>
             <button onClick={() => fileRef.current?.click()} className="flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-[9px] font-bold tracking-wider text-slate-300 hover:border-amber-500/60">

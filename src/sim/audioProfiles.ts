@@ -67,7 +67,10 @@ export function defaultProfileFor(spec: SpecLike): SoundProfileId {
 
 // ---- Laboratório de Áudio: ajustes persistentes --------------------
 
-export type AudioChannelId = "engine" | "wind" | "roll" | "rain" | "ambient" | "chirp";
+export type AudioChannelId =
+  | "engine" | "wind" | "roll" | "rain" | "ambient" | "chirp" | "impact"
+  | "gear" | "canopy" | "actuators" | "tower" | "cannon" | "explosion"
+  | "thunder" | "splash" | "break" | "alerts" | "radio" | "hail" | "avionics";
 
 export interface AudioLabConfig {
   version: 1;
@@ -81,6 +84,9 @@ export interface AudioLabConfig {
   crossfade: number;
   /** amostra real ligada por canal (desligado = só sintetizado) */
   sampleOn: Record<AudioChannelId, boolean>;
+  /** crossover procedural x arquivo por canal: 0 = só sintetizado,
+   *  1 = só arquivo; padrão = mistura histórica de cada canal */
+  sampleMix: Record<AudioChannelId, number>;
   /** perfil escolhido por aeronave (id -> perfil); ausente = padrão */
   profileByAircraft: Record<string, SoundProfileId>;
   /** ajuste fino por perfil */
@@ -90,10 +96,14 @@ export interface AudioLabConfig {
 export const DEFAULT_AUDIO_LAB: AudioLabConfig = {
   version: 1,
   master: 1,
-  volume: { engine: 1, wind: 1, roll: 1, rain: 1, ambient: 1, chirp: 1 },
-  pitch: { engine: 1, wind: 1, roll: 1, rain: 1, ambient: 1, chirp: 1 },
+  volume: { engine: 1, wind: 1, roll: 1, rain: 1, ambient: 1, chirp: 1, impact: 1, gear: 1, canopy: 1, actuators: 1, tower: 1, cannon: 1, explosion: 1, thunder: 1, splash: 1, break: 1, alerts: 1, radio: 1, hail: 1, avionics: 1 },
+  pitch: { engine: 1, wind: 1, roll: 1, rain: 1, ambient: 1, chirp: 1, impact: 1, gear: 1, canopy: 1, actuators: 1, tower: 1, cannon: 1, explosion: 1, thunder: 1, splash: 1, break: 1, alerts: 1, radio: 1, hail: 1, avionics: 1 },
   crossfade: 1,
-  sampleOn: { engine: true, wind: true, roll: true, rain: true, ambient: true, chirp: true },
+  sampleOn: { engine: true, wind: true, roll: true, rain: true, ambient: true, chirp: true, impact: true, gear: true, canopy: true, actuators: true, tower: true, cannon: true, explosion: true, thunder: true, splash: true, break: true, alerts: true, radio: true, hail: true, avionics: true },
+  // mistura histórica: motor amostra vira corpo (0,72), vento/rolagem
+  // amostra por cima do procedural, chuva amostra domina, chirp/
+  // impacto amostra somada ao sintetizado, ambiente sem arquivo CC0
+  sampleMix: { engine: 0.72, wind: 0.55, roll: 0.6, rain: 0.7, ambient: 0.5, chirp: 0.6, impact: 0.6, gear: 0.6, canopy: 0.6, actuators: 0.6, tower: 0.6, cannon: 0.6, explosion: 0.6, thunder: 0.6, splash: 0.6, break: 0.6, alerts: 0.6, radio: 0.6, hail: 0.6, avionics: 0.6 },
   profileByAircraft: {},
   profileTuning: {
     fighter: { volume: 1, pitch: 1 },
@@ -107,7 +117,7 @@ export const DEFAULT_AUDIO_LAB: AudioLabConfig = {
 const clampN = (v: unknown, a: number, b: number, dflt: number) =>
   typeof v === "number" && Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : dflt;
 
-const CHANNELS: AudioChannelId[] = ["engine", "wind", "roll", "rain", "ambient", "chirp"];
+const CHANNELS: AudioChannelId[] = ["engine", "wind", "roll", "rain", "ambient", "chirp", "impact", "gear", "canopy", "actuators", "tower", "cannon", "explosion", "thunder", "splash", "break", "alerts", "radio", "hail", "avionics"];
 const PROFILES: SoundProfileId[] = ["fighter", "attack", "airliner", "turboprop", "piston"];
 
 /** saneia config vinda do localStorage/import (nunca quebra o voo) */
@@ -122,6 +132,7 @@ export function normalizeAudioLab(raw: unknown): AudioLabConfig {
     out.volume[ch] = clampN(r.volume?.[ch], 0, 1.5, 1);
     out.pitch[ch] = clampN(r.pitch?.[ch], 0.7, 1.4, 1);
     out.sampleOn[ch] = r.sampleOn?.[ch] !== false;
+    out.sampleMix[ch] = clampN(r.sampleMix?.[ch], 0, 1, d.sampleMix[ch]);
   }
   if (r.profileByAircraft && typeof r.profileByAircraft === "object") {
     for (const [id, p] of Object.entries(r.profileByAircraft)) {
@@ -158,4 +169,29 @@ export function saveAudioLab(cfg: AudioLabConfig) {
 export function profileForAircraft(cfg: AudioLabConfig, spec: SpecLike): SoundProfileInfo {
   const id = cfg.profileByAircraft[spec.id] ?? defaultProfileFor(spec);
   return SOUND_PROFILES[id];
+}
+
+/** ganhos do crossover: equal-power, 0=só procedural, 1=só arquivo */
+export function crossoverGains(mix: number): { procedural: number; sample: number } {
+  const m = Math.min(1, Math.max(0, Number.isFinite(mix) ? mix : 0.5));
+  return { procedural: Math.cos(m * Math.PI / 2), sample: Math.sin(m * Math.PI / 2) };
+}
+
+/**
+ * Escala do crossover em voo, relativa à mistura histórica do canal:
+ * no padrão devolve exatamente o comportamento de sempre (procedural
+ * recuado em `histProc`, arquivo em 1); em 0 só procedural no nível
+ * natural, em 1 só arquivo. Sem arquivo/sem amostra ligada, o
+ * chamador usa procedural 1 / arquivo 0.
+ */
+export function crossoverScale(
+  mix: number, defaultMix: number, histProc: number,
+): { procedural: number; sample: number } {
+  const m = Math.min(1, Math.max(0, Number.isFinite(mix) ? mix : defaultMix));
+  const d = Math.min(0.99, Math.max(0.01, defaultMix));
+  const sample = Math.sin(m * Math.PI / 2) / Math.sin(d * Math.PI / 2);
+  const procedural = m <= d
+    ? 1 + (histProc - 1) * (m / d)
+    : histProc * Math.cos(m * Math.PI / 2) / Math.cos(d * Math.PI / 2);
+  return { procedural, sample };
 }

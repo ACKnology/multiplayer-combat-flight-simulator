@@ -415,3 +415,30 @@ export const aggPilotDaily = pgTable(
   },
   (t) => [primaryKey({ columns: [t.day, t.callsign] })]
 );
+
+/**
+ * Histórico de sons aprovados no Laboratório de Áudio (Chris,
+ * 02/01/2027), no espírito do Inspector: cada corte salvo p/ uma
+ * aeronave/canal é uma versão imutável com o WAV do loop; reativar
+ * uma anterior cria NOVA versão ativa (histórico nunca reescrito);
+ * apagar remove só aquela versão. Aditiva e tolerante a ausência.
+ */
+export const audioSampleVersions = pgTable(
+  "audio_sample_versions",
+  {
+    id: serial("id").primaryKey(),
+    aircraftId: text("aircraft_id").notNull(),
+    /** canal/alvo: engine-idle|engine-military|engine-ab|env:wind|…|event:chirp|event:impact */
+    channel: text("channel").notNull(),
+    name: text("name").notNull().default(""),
+    /** meta do corte (trecho, crossfade, duração do loop) */
+    meta: jsonb("meta").notNull().default({}),
+    wav: bytea("wav").notNull(),
+    bytes: integer("bytes").notNull().default(0),
+    active: boolean("active").notNull().default(true),
+    /** versão de origem quando nasceu de um "reativar" */
+    restoredFrom: integer("restored_from"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("audio_sample_versions_aircraft_channel_idx").on(t.aircraftId, t.channel, t.id)],
+);

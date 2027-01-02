@@ -5,9 +5,10 @@ import {
   regimePitch, regimeWeights, selectEmitters, type EngineRegime,
 } from "./soundField";
 import {
-  loadAudioLab, profileForAircraft,
-  type AudioLabConfig, type SoundProfileInfo,
+  crossoverScale, DEFAULT_AUDIO_LAB, loadAudioLab, profileForAircraft,
+  type AudioChannelId, type AudioLabConfig, type SoundProfileInfo,
 } from "./audioProfiles";
+import { activeAudioVersions, base64ToBytes, listCustomSamples, targetForChannelKey } from "./customAudio";
 
 const clamp = THREE.MathUtils.clamp;
 
@@ -51,6 +52,10 @@ export interface AudioParams {
   tempC?: number;
   /** aeronave-fonte destruída: turbina/vento/rolagem acabam de vez */
   engineDead?: boolean;
+  /** canopy aberto 0..1 (ambiente + desabafa a cabine) */
+  canopyOpen01?: number;
+  /** câmera na torre: ambiente de torre (sala, rádio longe, vento) */
+  towerView?: boolean;
 }
 
 /** Uma aeronave alheia candidata a emissor (NPC/multiplayer/ADS-B). */
@@ -205,6 +210,8 @@ export class FlightAudio {
 
   // clima ao redor do ouvinte (camadas contínuas reutilizadas)
   private rainGain: GainNode;
+  private canopyGain: GainNode;
+  private towerGain: GainNode;
   private hailGain: GainNode;
   private ambWindGain: GainNode;
   private ambWindFilter: BiquadFilterNode;
@@ -228,6 +235,18 @@ export class FlightAudio {
   private profile: SoundProfileInfo;
   private envLayers = new Map<string, { src: AudioBufferSourceNode; gain: GainNode }>();
   private chirpBuf: AudioBuffer | null = null;
+  private impactBuf: AudioBuffer | null = null;
+  /** cortes próprios one-shot por canal (gear/canopy/atuadores/…) */
+  private eventBufs = new Map<string, AudioBuffer>();
+  /** originais CC0 p/ restaurar quando um corte próprio é apagado */
+  private pristineBank: Map<string, Map<EngineRegime, AudioBuffer>> | null = null;
+  private pristineEnv = new Map<string, AudioBuffer>();
+  private pristineChirp: AudioBuffer | null = null;
+  private customLoadGen = 0;
+  private onLabChanged = () => {
+    this.lab = loadAudioLab();
+    void this.loadCustomSamples();
+  };
   private prevEng01 = 0;
   private lastBoomCtxT = -1e9;
   private lastHullCtxT = -1e9;
@@ -238,6 +257,7 @@ export class FlightAudio {
   private whiteBuf: AudioBuffer;
   private isProp: boolean;
   private specClassKey: string;
+  private specId: string;
   private disposed = false;
   private engineDead = false;
   private resumePending = false;
@@ -249,6 +269,9 @@ export class FlightAudio {
     this.lab = loadAudioLab();
     this.profile = profileForAircraft(this.lab, spec);
     this.specClassKey = this.profile.classKey;
+    this.specId = spec.id;
+    // laboratório aberto em outra aba/tela vale em voo sem recarregar
+    window.addEventListener("sbvs-audio-lab-changed", this.onLabChanged);
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     // Buffer de saída generoso (250 ms): o quadro gráfico/streaming pode
     // engasgar sem a thread de áudio ficar sem amostras p/ entregar —
@@ -485,6 +508,9 @@ export class FlightAudio {
       return { f, g };
     };
     this.rainGain = mkLayer(this.pinkBuf, "bandpass", 1900, 0.45).g;
+    // canopy aberto: vento direto na cabine; torre: tom de sala + vento longe
+    this.canopyGain = mkLayer(this.pinkBuf, "bandpass", 900, 0.5).g;
+    this.towerGain = mkLayer(this.brownBuf, "lowpass", 300, 0.7).g;
     this.hailGain = mkLayer(this.whiteBuf, "highpass", 3400).g;
     const amb = mkLayer(this.brownBuf, "lowpass", 420, 0.8);
     this.ambWindGain = amb.g;
@@ -640,7 +666,7 @@ export class FlightAudio {
       ramp(this.rollGrainGain.gain, 0, 0.04);
       ramp(this.reflGain.gain, 0, 0.06);
     } else {
-      ramp(this.planeBus.gain, this.sampleLayers.length && this.hybridOn ? 0.38 : 1, 0.12);
+      ramp(this.planeBus.gain, this.mix("engine", this.sampleLayers.length > 0, 0.38).procedural, 0.12);
       if (this.sampleBus) ramp(this.sampleBus.gain, 0.9, 0.12);
     }
   }
@@ -683,8 +709,11 @@ export class FlightAudio {
     const rearFactor = p.cockpit ? 0.55 : clamp(0.65 + 0.55 * u.dot(p.srcFwd), 0.45, 1.25);
 
     // 2. Cabine vs. Externo
-    this.sp(this.cabinFilter.frequency, p.cockpit ? 920 : 18000, t, 0.08);
-    this.sp(this.avionicsGain.gain, (p.cockpit ? 0.012 : 0) * deadK, t, 0.15);
+    this.sp(this.cabinFilter.frequency, p.cockpit ? 920 + clamp(p.canopyOpen01 ?? 0, 0, 1) * 9000 : 18000, t, 0.08);
+    const avMix = this.mix("avionics", this.envLayers.has("avionics"), 1);
+    this.sp(this.avionicsGain.gain, (p.cockpit ? 0.012 : 0) * deadK * this.chVol("avionics") * avMix.procedural, t, 0.15);
+    this.setEnvLayer("avionics", (p.cockpit ? 0.05 : 0) * deadK * this.chVol("avionics") * avMix.sample,
+      this.chPitch("avionics"), t);
 
     // 3. Reflexão sonora do terreno (perto do chão / pista / torre / passagem baixa)
     const groundRefl = p.cockpit
@@ -695,7 +724,7 @@ export class FlightAudio {
     // corpo híbrido: com amostras carregadas elas viram o corpo da
     // turbina e o procedural recua p/ camada física (vento/buffet/etc.)
     this.updateSampleBody(p, doppler, distAtt, t);
-    this.sp(this.planeBus.gain, (this.sampleLayers.length && this.hybridOn ? 0.38 : 1) * deadK, t, 0.2);
+    this.sp(this.planeBus.gain, this.mix("engine", this.sampleLayers.length > 0, 0.38).procedural * deadK, t, 0.2);
 
     // 4. Motores
     const propMode = p.isJetOverride !== undefined ? !p.isJetOverride : this.isProp;
@@ -756,14 +785,14 @@ export class FlightAudio {
 
     this.sp(this.windLowSrc.playbackRate, (0.75 + 0.55 * speedFrac) * doppler * this.lab.pitch.wind, t, 0.06);
     this.sp(this.windLowFilter.frequency, clamp((120 + p.speed * 1.4 + spoilerWind * 200) * doppler, 90, 1200), t, 0.1);
-    const windSampleOn = this.lab.sampleOn.wind && this.envLayers.has("wind");
-    this.sp(this.windLowGain.gain, clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18 + gBuffet * gBuffet * 0.3) * windAudible, 0, 0.55) * this.lab.volume.wind * (windSampleOn ? 0.55 : 1), t, 0.1);
-    this.setEnvLayer("wind", windSampleOn ? clamp(windQ * 0.5 + aoaDrag * 0.2, 0, 0.6) * windAudible * this.lab.volume.wind : 0,
+    const windMix = this.mix("wind", this.envLayers.has("wind"), 0.55);
+    this.sp(this.windLowGain.gain, clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18 + gBuffet * gBuffet * 0.3) * windAudible, 0, 0.55) * this.lab.volume.wind * windMix.procedural, t, 0.1);
+    this.setEnvLayer("wind", clamp(windQ * 0.5 + aoaDrag * 0.2, 0, 0.6) * windAudible * this.lab.volume.wind * windMix.sample,
       (0.7 + 0.7 * speedFrac) * this.lab.pitch.wind, t);
 
     this.sp(this.windAirSrc.playbackRate, (0.8 + 0.6 * speedFrac) * doppler * this.lab.pitch.wind, t, 0.06);
     this.sp(this.windAirFilter.frequency, clamp((480 + p.speed * 4.5 + p.spoilerPos * 420) * doppler, 300, 3800), t, 0.1);
-    this.sp(this.windAirGain.gain, clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5) * this.lab.volume.wind, t, 0.1);
+    this.sp(this.windAirGain.gain, clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5) * this.lab.volume.wind * this.mix("wind", this.envLayers.has("wind"), 1).procedural, t, 0.1);
 
     // buffet aerodinâmico: dentro de nuvem densa / spoiler aberto / trem baixado em alta / alto AoA
     const buffetAmt = deadK * clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
@@ -781,8 +810,8 @@ export class FlightAudio {
     const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
     // pneu rolando SÓ dentro do cockpit (torre/externa não ouvem rolagem)
     const rollVol = (p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 * deadK : 0) * this.lab.volume.roll;
-    const rollSampleOn = this.lab.sampleOn.roll && this.envLayers.has("roll") && surf === "asphalt";
-    this.setEnvLayer("roll", rollSampleOn ? rollVol * 0.85 : 0,
+    const rollMix = this.mix("roll", this.envLayers.has("roll") && surf === "asphalt", 1);
+    this.setEnvLayer("roll", rollVol * 0.85 * rollMix.sample,
       clamp(0.55 + gs / 55, 0.55, 1.9) * this.lab.pitch.roll, t);
     const jitter = 1; // sem sorteio a 20 Hz nos ganhos: modulava/cortava o som
     // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
@@ -794,15 +823,15 @@ export class FlightAudio {
     // ganhos/filtros por superfície (crossfade curto, sem clique)
     const cfg = ROLL_CFG[surf];
     const irregular = surf === "asphalt" ? 1 : jitter;
-    this.sp(this.rollPavedGain.gain, rollVol * cfg.main * irregular, t, 0.08);
+    this.sp(this.rollPavedGain.gain, rollVol * cfg.main * irregular * rollMix.procedural, t, 0.08);
     this.sp(this.rollPavedFilter.frequency, cfg.mainF(gs) * doppler, t, 0.08);
     this.sp(this.rollPavedFilter.Q, cfg.mainQ, t, 0.08);
     this.sp(this.rollPavedSrc.playbackRate, clamp(0.85 + gs / 80, 0.85, 1.8) * doppler, t, 0.08);
-    this.sp(this.rollRoughGain.gain, rollVol * cfg.rough * irregular, t, 0.06);
+    this.sp(this.rollRoughGain.gain, rollVol * cfg.rough * irregular * rollMix.procedural, t, 0.06);
     this.sp(this.rollRoughFilter.frequency, cfg.roughF(gs) * doppler, t, 0.08);
     this.sp(this.rollRoughSrc.playbackRate, clamp(0.65 + gs / 65, 0.65, 1.9) * doppler, t, 0.06);
-    this.sp(this.rollToneGain.gain, rollVol * cfg.tone, t, 0.07);
-    this.sp(this.rollGrainGain.gain, rollVol * cfg.grain * irregular, t, 0.06);
+    this.sp(this.rollToneGain.gain, rollVol * cfg.tone * rollMix.procedural, t, 0.07);
+    this.sp(this.rollGrainGain.gain, rollVol * cfg.grain * irregular * rollMix.procedural, t, 0.06);
     this.sp(this.rollGrainFilter.frequency, cfg.grainF * doppler, t, 0.08);
     this.sp(this.rollGrainSrc.playbackRate, clamp(0.9 + gs / 60, 0.9, 2.0) * doppler, t, 0.06);
 
@@ -810,13 +839,30 @@ export class FlightAudio {
     // chuva chiando (mais forte no cockpit/solo), granizo tiquetando,
     // vento ambiente subindo com o vento e a turbulência
     const rainK = clamp((p.rainMmH ?? 0) / 18, 0, 1);
-    const rainSampleOn = this.lab.sampleOn.rain && this.envLayers.has("rain");
-    this.setP("rain", this.rainGain.gain, rainK * (p.cockpit ? 0.16 : 0.11) * this.lab.volume.rain * (rainSampleOn ? 0.4 : 1), t, 0.25);
-    this.setEnvLayer("rain", rainSampleOn ? rainK * (p.cockpit ? 0.34 : 0.24) * this.lab.volume.rain : 0,
+    const rainMix = this.mix("rain", this.envLayers.has("rain"), 0.4);
+    this.setP("rain", this.rainGain.gain, rainK * (p.cockpit ? 0.16 : 0.11) * this.lab.volume.rain * rainMix.procedural, t, 0.25);
+    this.setEnvLayer("rain", rainK * (p.cockpit ? 0.34 : 0.24) * this.lab.volume.rain * rainMix.sample,
       (0.85 + rainK * 0.3) * this.lab.pitch.rain, t);
-    this.setP("hail", this.hailGain.gain, clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.13 : 0.08) * this.lab.volume.rain, t, 0.2);
+    const hailMix = this.mix("hail", this.envLayers.has("hail"), 1);
+    this.setP("hail", this.hailGain.gain, clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.13 : 0.08) * this.chVol("hail") * hailMix.procedural, t, 0.2);
+    this.setEnvLayer("hail", clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.16 : 0.1) * this.chVol("hail") * hailMix.sample,
+      this.chPitch("hail"), t);
+    // canopy aberto: vento na cabine + cabine desabafada; torre: sala
+    const canopy01 = clamp(p.canopyOpen01 ?? 0, 0, 1);
+    const canMix = this.mix("canopy", this.envLayers.has("canopy"), 1);
+    const canK = canopy01 * clamp(0.25 + p.speed / 90, 0.25, 1.2) * (p.cockpit ? 1 : 0.4) * deadK;
+    this.setP("canopy", this.canopyGain.gain, clamp(canK * 0.22, 0, 0.4) * this.chVol("canopy") * canMix.procedural, t, 0.2);
+    this.setEnvLayer("canopy", clamp(canK * 0.3, 0, 0.5) * this.chVol("canopy") * canMix.sample,
+      (0.8 + p.speed / 160) * this.chPitch("canopy"), t);
+    const towMix = this.mix("tower", this.envLayers.has("tower"), 1);
+    this.setP("tower", this.towerGain.gain, (p.towerView ? 0.05 : 0) * this.chVol("tower") * towMix.procedural, t, 0.4);
+    this.setEnvLayer("tower", (p.towerView ? 0.12 : 0) * this.chVol("tower") * towMix.sample,
+      this.chPitch("tower"), t);
     const ambK = clamp((p.ambientWindMs ?? 0) / 26, 0, 1.3) + clamp(p.turbulence ?? 0, 0, 1) * 0.35;
-    this.setP("ambWind", this.ambWindGain.gain, clamp(ambK * ambK * 0.34, 0, 0.5) * (p.cockpit ? 0.55 : 1) * this.lab.volume.ambient, t, 0.3);
+    const ambMix = this.mix("ambient", this.envLayers.has("ambient"), 1);
+    this.setP("ambWind", this.ambWindGain.gain, clamp(ambK * ambK * 0.34, 0, 0.5) * (p.cockpit ? 0.55 : 1) * this.lab.volume.ambient * ambMix.procedural, t, 0.3);
+    this.setEnvLayer("ambient", clamp(ambK * ambK * 0.4, 0, 0.55) * (p.cockpit ? 0.55 : 1) * this.lab.volume.ambient * ambMix.sample,
+      (0.8 + ambK * 0.25) * this.lab.pitch.ambient, t);
     this.setP("ambWindF", this.ambWindFilter.frequency, 320 + ambK * 620, t, 0.3);
 
     // juntas/frisos do pavimento: a cada 7,5 m, ataque percussivo audível
@@ -856,19 +902,88 @@ export class FlightAudio {
     o.stop(t + 0.15);
   }
 
+  /** volume do canal no laboratório */
+  private chVol(ch: AudioChannelId) { return this.lab.volume[ch]; }
+  private chPitch(ch: AudioChannelId) { return this.lab.pitch[ch]; }
+  /** crossover do canal p/ one-shot (arquivo próprio x procedural) */
+  private chMix(ch: AudioChannelId) {
+    const has = ch === "chirp" ? Boolean(this.chirpBuf)
+      : ch === "impact" ? Boolean(this.impactBuf)
+      : this.eventBufs.has(ch) || this.envLayers.has(ch);
+    return this.mix(ch, has, 1);
+  }
+  /** toca o corte próprio do canal, se houver, na escala do crossover */
+  private playCustomEvent(ch: AudioChannelId, vol: number) {
+    const buf = ch === "chirp" ? this.chirpBuf : ch === "impact" ? this.impactBuf : this.eventBufs.get(ch);
+    const mix = this.chMix(ch);
+    if (!buf || mix.sample <= 0 || this.disposed) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = this.chPitch(ch);
+    const g = this.ctx.createGain();
+    g.gain.value = clamp(vol, 0, 1) * this.chVol(ch) * mix.sample;
+    src.connect(g).connect(this.master);
+    src.start();
+    src.onended = () => { src.disconnect(); g.disconnect(); };
+  }
+
+  /** Canopy abrindo/fechando: motorzinho + vedação + trava */
+  playCanopy(opening: boolean) {
+    if (this.disposed) return;
+    this.playCustomEvent("canopy", 0.6);
+    const m = this.chMix("canopy").procedural * this.chVol("canopy");
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    o.type = "triangle";
+    o.frequency.setValueAtTime((opening ? 180 : 240) * this.chPitch("canopy"), t);
+    o.frequency.linearRampToValueAtTime((opening ? 260 : 170) * this.chPitch("canopy"), t + 1.1);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.05 * m, t + 0.12);
+    g.gain.setValueAtTime(0.045 * m, t + 1.0);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 1.25);
+    o.connect(g).connect(this.master);
+    o.start(t); o.stop(t + 1.3);
+    this.noiseBurst(0.5, 0.07 * m, 700 * this.chPitch("canopy"), "bandpass", 0.05);
+    this.noiseBurst(0.08, 0.16 * m, 1100 * this.chPitch("canopy"), "bandpass", 1.12);
+  }
+
+  /** Atuador de controle (flap/spoiler/freio aerodinâmico/trim): servo */
+  playActuator(opening = true) {
+    if (this.disposed) return;
+    this.playCustomEvent("actuators", 0.5);
+    const m = this.chMix("actuators").procedural * this.chVol("actuators");
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    o.type = "sawtooth";
+    o.frequency.setValueAtTime((opening ? 320 : 430) * this.chPitch("actuators"), t);
+    o.frequency.linearRampToValueAtTime((opening ? 460 : 300) * this.chPitch("actuators"), t + 0.55);
+    const f = this.ctx.createBiquadFilter();
+    f.type = "bandpass"; f.frequency.value = 950 * this.chPitch("actuators"); f.Q.value = 4;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.035 * m, t + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.65);
+    o.connect(f).connect(g).connect(this.master);
+    o.start(t); o.stop(t + 0.7);
+    this.noiseBurst(0.4, 0.05 * m, 800 * this.chPitch("actuators"), "bandpass");
+  }
+
   /** Som mecânico: trem de pouso abrindo/fechando (bomba hidráulica + fluxo) */
   playGearMove(opening: boolean) {
     if (this.disposed) return;
+    this.playCustomEvent("gear", 0.6);
+    const gm = this.chMix("gear").procedural * this.chVol("gear");
     const t = this.ctx.currentTime;
     // motor hidráulico (zumbido crescente/decrescente de ~2.0s)
     const o = this.ctx.createOscillator();
     o.type = "triangle";
-    o.frequency.setValueAtTime(opening ? 130 : 175, t);
-    o.frequency.linearRampToValueAtTime(opening ? 185 : 140, t + 2.0);
+    o.frequency.setValueAtTime((opening ? 130 : 175) * this.chPitch("gear"), t);
+    o.frequency.linearRampToValueAtTime((opening ? 185 : 140) * this.chPitch("gear"), t + 2.0);
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.001, t);
-    g.gain.linearRampToValueAtTime(0.075, t + 0.15);
-    g.gain.setValueAtTime(0.07, t + 1.8);
+    g.gain.linearRampToValueAtTime(0.075 * gm, t + 0.15);
+    g.gain.setValueAtTime(0.07 * gm, t + 1.8);
     g.gain.exponentialRampToValueAtTime(0.001, t + 2.3);
     const f = this.ctx.createBiquadFilter();
     f.type = "bandpass";
@@ -879,24 +994,25 @@ export class FlightAudio {
     o.stop(t + 2.35);
 
     // sopro das portas do trem
-    this.noiseBurst(0.65, 0.11, 520, "bandpass", 0.05);
+    this.noiseBurst(0.65, 0.11 * gm, 520 * this.chPitch("gear"), "bandpass", 0.05);
   }
 
   /** Tranca mecânica ("CLUNK") quando o trem trava em cima ou embaixo */
   playGearLock() {
     if (this.disposed) return;
+    const gm = this.chMix("gear").procedural * this.chVol("gear");
     const t = this.ctx.currentTime;
     const o = this.ctx.createOscillator();
     o.type = "sine";
-    o.frequency.setValueAtTime(115, t);
-    o.frequency.exponentialRampToValueAtTime(38, t + 0.16);
+    o.frequency.setValueAtTime(115 * this.chPitch("gear"), t);
+    o.frequency.exponentialRampToValueAtTime(38 * this.chPitch("gear"), t + 0.16);
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.26, t);
+    g.gain.setValueAtTime(0.26 * gm, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
     o.connect(g).connect(this.master);
     o.start(t);
     o.stop(t + 0.2);
-    this.noiseBurst(0.09, 0.14, 900, "bandpass");
+    this.noiseBurst(0.09, 0.14 * gm, 900 * this.chPitch("gear"), "bandpass");
   }
 
   /** Impacto das rodas + amortecedores + chiado curto de pneu na pista */
@@ -906,31 +1022,44 @@ export class FlightAudio {
     const sev = clamp(-vyImpact / 6.5, 0.2, 1.3);
     const massFactor = clamp(Math.log10(Math.max(500, massKg)) / 4.8, 0.55, 1.15);
 
+    const impactMix = this.mix("impact", Boolean(this.impactBuf), 1);
+    const chirpMix = this.mix("chirp", Boolean(this.chirpBuf), 1);
+    // impacto de arquivo do laboratório (crossover com o sintetizado)
+    if (this.impactBuf && impactMix.sample > 0) {
+      const is = this.ctx.createBufferSource();
+      is.buffer = this.impactBuf;
+      is.playbackRate.value = this.lab.pitch.impact;
+      const ig = this.ctx.createGain();
+      ig.gain.value = clamp(0.7 * sev * massFactor, 0, 0.9) * this.lab.volume.impact * impactMix.sample;
+      is.connect(ig).connect(this.master);
+      is.start(t);
+      is.onended = () => { is.disconnect(); ig.disconnect(); };
+    }
     // thump grave dos amortecedores comprimindo
     const o = this.ctx.createOscillator();
     o.type = "sine";
     o.frequency.setValueAtTime(88, t);
     o.frequency.exponentialRampToValueAtTime(32, t + 0.22);
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.45 * sev * massFactor, t);
+    g.gain.setValueAtTime(0.45 * sev * massFactor * impactMix.procedural * this.lab.volume.impact, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
     o.connect(g).connect(this.master);
     o.start(t);
     o.stop(t + 0.28);
 
     // golpe estrutural
-    this.noiseBurst(0.24, 0.34 * sev, 240, "lowpass");
+    this.noiseBurst(0.24, 0.34 * sev * impactMix.procedural * this.lab.volume.impact, 240, "lowpass");
 
     if (!cockpit) return; // fora: só o baque estrutural acima; chiado de pneu é do cockpit
     // chirp amostrado (pneu real) por cima do sintetizado, conforme
     // razão de descida/peso/velocidade; sem amostra, só o sintetizado
-    if (this.chirpBuf && this.lab.sampleOn.chirp) {
+    if (this.chirpBuf && chirpMix.sample > 0) {
       const cs = this.ctx.createBufferSource();
       cs.buffer = this.chirpBuf;
       cs.playbackRate.value = clamp(0.8 + groundSpeed / 220, 0.8, 1.25) * this.lab.pitch.chirp;
       const cg = this.ctx.createGain();
       cg.gain.value = clamp(0.55 * sev * massFactor * clamp(groundSpeed / 70, 0.35, 1.1), 0, 0.8)
-        * this.lab.volume.chirp;
+        * this.lab.volume.chirp * chirpMix.sample;
       cs.connect(cg).connect(this.master);
       cs.start(t);
       cs.onended = () => { cs.disconnect(); cg.disconnect(); };
@@ -945,7 +1074,7 @@ export class FlightAudio {
     sf.Q.value = 5.5;
     const sg = this.ctx.createGain();
     sg.gain.setValueAtTime(0.001, t);
-    sg.gain.linearRampToValueAtTime(0.26 * clamp(sev, 0.35, 1) * clamp(groundSpeed / 70, 0.4, 1.1), t + 0.02);
+    sg.gain.linearRampToValueAtTime(0.26 * clamp(sev, 0.35, 1) * clamp(groundSpeed / 70, 0.4, 1.1) * chirpMix.procedural, t + 0.02);
     sg.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
     sq.connect(sf).connect(sg).connect(this.master);
     sq.start(t);
@@ -953,7 +1082,7 @@ export class FlightAudio {
     // segundo chiado, um tiquinho depois (outro trem pegando), mais agudo e
     // proporcional à velocidade no toque — o "chirp" característico da borracha
     const chirpVol = 0.1 * clamp(groundSpeed / 75, 0.3, 1.15) * clamp(sev, 0.4, 1);
-    this.noiseBurst(0.22, chirpVol, 2650, "bandpass", 0.07);
+    this.noiseBurst(0.22, chirpVol * chirpMix.procedural, 2650, "bandpass", 0.07);
     // barulhinho agudo e fininho do pneu tocando o solo (chirp tonal curto):
     // varredura aguda descendente, volume conforme intensidade/velocidade
     const squeal = (delay: number, f0: number, f1: number, vol: number) => {
@@ -969,7 +1098,7 @@ export class FlightAudio {
       so.start(t + delay);
       so.stop(t + delay + 0.17);
     };
-    const squealVol = 0.11 * clamp(groundSpeed / 70, 0.35, 1.1) * clamp(sev, 0.45, 1) * this.lab.volume.chirp;
+    const squealVol = 0.11 * clamp(groundSpeed / 70, 0.35, 1.1) * clamp(sev, 0.45, 1) * this.lab.volume.chirp * chirpMix.procedural;
     squeal(0, 3450, 2350, squealVol);
     squeal(0.055, 3950, 2750, squealVol * 0.55);
   }
@@ -982,26 +1111,32 @@ export class FlightAudio {
   /** batida estrutural (colisão/pouso forte): baque grave + metal amassando */
   playImpact(severity: number) {
     if (this.disposed) return;
+    this.playCustomEvent("impact", 0.7);
+    const cm = this.chMix("impact").procedural * this.chVol("impact");
+    const cp = this.chPitch("impact");
     const sev = clamp(severity, 0.1, 1);
-    this.noiseBurst(0.35 + sev * 0.4, 0.25 + sev * 0.45, 190, "lowpass");
-    this.noiseBurst(0.22, 0.12 + sev * 0.25, 750, "bandpass", 0.02);
-    this.noiseBurst(0.5, 0.08 + sev * 0.16, 320, "bandpass", 0.09);
+    this.noiseBurst(0.35 + sev * 0.4, (0.25 + sev * 0.45) * cm, 190 * cp, "lowpass");
+    this.noiseBurst(0.22, (0.12 + sev * 0.25) * cm, 750 * cp, "bandpass", 0.02);
+    this.noiseBurst(0.5, (0.08 + sev * 0.16) * cm, 320 * cp, "bandpass", 0.09);
   }
 
   /** metal quebrando / peça se desprendendo: estalo + rangido descendente */
   playBreak() {
     if (this.disposed) return;
+    this.playCustomEvent("break", 0.7);
+    const cm = this.chMix("break").procedural * this.chVol("break");
+    const cp = this.chPitch("break");
     const t = this.ctx.currentTime;
-    this.noiseBurst(0.14, 0.34, 2100, "bandpass");
-    this.noiseBurst(0.3, 0.2, 620, "bandpass", 0.05);
+    this.noiseBurst(0.14, 0.34 * cm, 2100 * cp, "bandpass");
+    this.noiseBurst(0.3, 0.2 * cm, 620 * cp, "bandpass", 0.05);
     const o = this.ctx.createOscillator();
     o.type = "sawtooth";
-    o.frequency.setValueAtTime(420, t);
-    o.frequency.exponentialRampToValueAtTime(95, t + 0.42);
+    o.frequency.setValueAtTime(420 * cp, t);
+    o.frequency.exponentialRampToValueAtTime(95 * cp, t + 0.42);
     const f = this.ctx.createBiquadFilter();
     f.type = "bandpass"; f.frequency.value = 900; f.Q.value = 3;
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.16, t);
+    g.gain.setValueAtTime(0.16 * cm, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
     o.connect(f).connect(g).connect(this.master);
     o.start(t); o.stop(t + 0.48);
@@ -1010,22 +1145,28 @@ export class FlightAudio {
   /** splash de amerissagem/queda na água: jorro de ruído filtrado descendo */
   playSplash(intensity: number) {
     if (this.disposed) return;
+    this.playCustomEvent("splash", 0.7);
+    const cm = this.chMix("splash").procedural * this.chVol("splash");
+    const cp = this.chPitch("splash");
     const k = clamp(intensity, 0.1, 1);
-    this.noiseBurst(0.9 + k * 0.9, 0.3 + k * 0.45, 1400, "bandpass");
-    this.noiseBurst(1.4 + k, 0.2 + k * 0.3, 520, "lowpass", 0.12);
-    this.noiseBurst(0.5, 0.18 + k * 0.2, 2600, "highpass", 0.03);
+    this.noiseBurst(0.9 + k * 0.9, (0.3 + k * 0.45) * cm, 1400 * cp, "bandpass");
+    this.noiseBurst(1.4 + k, (0.2 + k * 0.3) * cm, 520 * cp, "lowpass", 0.12);
+    this.noiseBurst(0.5, (0.18 + k * 0.2) * cm, 2600 * cp, "highpass", 0.03);
   }
 
   playCannon(a10: boolean) {
     if (this.disposed) return;
+    this.playCustomEvent("cannon", 0.7);
+    const cm = this.chMix("cannon").procedural * this.chVol("cannon");
+    const cp = this.chPitch("cannon");
     const t = this.ctx.currentTime;
     // impacto grave (o "baque" no peito)
     const o = this.ctx.createOscillator();
     o.type = a10 ? "sawtooth" : "triangle";
-    o.frequency.setValueAtTime(a10 ? 62 : 118, t);
-    o.frequency.exponentialRampToValueAtTime(a10 ? 38 : 52, t + (a10 ? 0.09 : 0.07));
+    o.frequency.setValueAtTime((a10 ? 62 : 118) * cp, t);
+    o.frequency.exponentialRampToValueAtTime((a10 ? 38 : 52) * cp, t + (a10 ? 0.09 : 0.07));
     const og = this.ctx.createGain();
-    og.gain.setValueAtTime(a10 ? 0.5 : 0.42, t);
+    og.gain.setValueAtTime((a10 ? 0.5 : 0.42) * cm, t);
     og.gain.exponentialRampToValueAtTime(0.001, t + (a10 ? 0.11 : 0.09));
     const of = this.ctx.createBiquadFilter();
     of.type = "lowpass";
@@ -1034,15 +1175,14 @@ export class FlightAudio {
     o.start(t);
     o.stop(t + 0.13);
     // estalo/rajada: ruído grave-médio; no A-10 mais longo e fechado (rosnado)
-    this.noiseBurst(a10 ? 0.1 : 0.07, a10 ? 0.4 : 0.34, a10 ? 300 : 520, "lowpass");
-    this.noiseBurst(0.035, a10 ? 0.12 : 0.2, 1900, "bandpass");
-    if (a10) this.noiseBurst(0.08, 0.22, 150, "lowpass", 0.015); // corpo do brrrt
+    this.noiseBurst(a10 ? 0.1 : 0.07, (a10 ? 0.4 : 0.34) * cm, (a10 ? 300 : 520) * cp, "lowpass");
+    this.noiseBurst(0.035, (a10 ? 0.12 : 0.2) * cm, 1900 * cp, "bandpass");
+    if (a10) this.noiseBurst(0.08, 0.22 * cm, 150 * cp, "lowpass", 0.015); // corpo do brrrt
   }
 
   /** Atuador do spoiler (freio aerodinâmico) */
   playSpoiler(opening: boolean) {
-    if (this.disposed) return;
-    this.noiseBurst(0.32, 0.14, opening ? 620 : 420, "bandpass");
+    this.playActuator(opening);
   }
 
   blip(freq: number, dur: number, vol = 0.12, type: OscillatorType = "square") {
@@ -1051,8 +1191,9 @@ export class FlightAudio {
     const o = this.ctx.createOscillator();
     const g = this.ctx.createGain();
     o.type = type;
-    o.frequency.value = freq;
-    g.gain.setValueAtTime(vol, t);
+    o.frequency.value = freq * this.chPitch("alerts");
+    g.gain.setValueAtTime(vol * this.chVol("alerts") * this.chMix("alerts").procedural, t);
+    this.playCustomEvent("alerts", vol);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
     o.connect(g).connect(this.master);
     o.start(t);
@@ -1086,8 +1227,10 @@ export class FlightAudio {
 
   /** Trovão com atraso real (distância/343 já aplicado pelo chamador). */
   thunder(distM: number, delaySec: number) {
-    const vol = clamp(1.15 - distM / 6500, 0.12, 1) * 0.85;
-    const cut = clamp(320 - distM * 0.035, 70, 320);
+    this.playCustomEvent("thunder", 0.8);
+    const vol = clamp(1.15 - distM / 6500, 0.12, 1) * 0.85
+      * this.chVol("thunder") * this.chMix("thunder").procedural;
+    const cut = clamp(320 - distM * 0.035, 70, 320) * this.chPitch("thunder");
     this.noiseBurst(2.6, vol, cut, "lowpass", delaySec, 2);
     this.noiseBurst(1.4, vol * 0.55, cut * 1.8, "lowpass", delaySec + 0.12, 2);
     if (distM < 2200) this.noiseBurst(0.35, vol * 0.8, 1600, "bandpass", delaySec, 2); // estalo perto
@@ -1103,7 +1246,8 @@ export class FlightAudio {
     if (this.ctx.currentTime - this.lastBoomCtxT < 5) return;
     this.lastBoomCtxT = this.ctx.currentTime;
     const t = this.ctx.currentTime + Math.max(0, delaySec);
-    const vol = clamp(1.05 - distM / 5200, 0.12, 0.82) * clamp(0.75 + (mach - 1) * 0.5, 0.75, 1.1);
+    const vol = clamp(1.05 - distM / 5200, 0.12, 0.82) * clamp(0.75 + (mach - 1) * 0.5, 0.75, 1.1)
+      * this.chVol("explosion") * this.chMix("explosion").procedural;
     const sep = clamp(0.085 + distM / 45000, 0.085, 0.16);
     const crack = (at: number, v: number) => {
       if (!this.takeVoice(2, 1.2)) return;
@@ -1143,12 +1287,16 @@ export class FlightAudio {
   }
 
   boom(dist: number, size: number) {
-    const vol = Math.min(0.95, size * 0.036) * clamp(1 - dist / 7000, 0.04, 1);
-    this.noiseBurst(1.0 + size * 0.02, vol, Math.max(85, 320 - dist * 0.03), "lowpass", Math.min(6, dist / 343), 1);
+    this.playCustomEvent("explosion", 0.85);
+    const vol = Math.min(0.95, size * 0.036) * clamp(1 - dist / 7000, 0.04, 1)
+      * this.chVol("explosion") * this.chMix("explosion").procedural;
+    this.noiseBurst(1.0 + size * 0.02, vol, Math.max(85, 320 - dist * 0.03) * this.chPitch("explosion"), "lowpass", Math.min(6, dist / 343), 1);
   }
 
   squelch() {
-    this.noiseBurst(0.12, 0.1, 2000, "bandpass");
+    this.playCustomEvent("radio", 0.4);
+    this.noiseBurst(0.12, 0.1 * this.chVol("radio") * this.chMix("radio").procedural,
+      2000 * this.chPitch("radio"), "bandpass");
   }
 
   // ============================================================ Frente 5
@@ -1215,25 +1363,119 @@ export class FlightAudio {
           if (!r.ok) continue;
           const buf = await this.ctx.decodeAudioData(sampleBytes(await r.arrayBuffer(), file));
           loaded++;
-          if (name === "chirp") { this.chirpBuf = buf; continue; }
-          if (!this.envLayers.has(name)) {
-            const src = this.ctx.createBufferSource();
-            src.buffer = buf;
-            src.loop = true;
-            const gain = this.ctx.createGain();
-            gain.gain.value = 0;
-            src.connect(gain).connect(this.master);
-            src.start(0, Math.random() * buf.duration);
-            this.envLayers.set(name, { src, gain });
-          }
+          if (name === "chirp") { this.chirpBuf = buf; this.pristineChirp = buf; continue; }
+          this.pristineEnv.set(name, buf);
+          if (!this.envLayers.has(name)) this.setEnvBuffer(name, buf);
         } catch { /* ambiente cai p/ sintetizado */ }
       }
       if (loaded === 0) throw new Error("manifesto sem amostras legíveis");
       this.sampleStatus = `híbrido ativo (${this.profile.label}; amostras CC0)`;
+      this.snapshotPristine();
+      await this.loadCustomSamples();
       this.buildPlayerSampleLayers();
     } catch {
-      // sem manifesto/amostras de licença livre: procedural assume
+      // sem manifesto: procedural + cortes próprios do laboratório
       this.sampleStatus = "procedural (híbrido armado, sem amostras em public/audio/engine)";
+      this.snapshotPristine();
+      await this.loadCustomSamples();
+      this.buildPlayerSampleLayers();
+    }
+  }
+
+  private snapshotPristine() {
+    if (this.pristineBank) return;
+    this.pristineBank = new Map(
+      [...this.sampleBank].map(([k, v]) => [k, new Map(v)]),
+    );
+  }
+
+  private setEnvBuffer(name: string, buf: AudioBuffer | null) {
+    const old = this.envLayers.get(name);
+    if (old) {
+      try { old.src.stop(); } catch { /* já parado */ }
+      old.src.disconnect(); old.gain.disconnect();
+      this.envLayers.delete(name);
+    }
+    if (!buf || this.disposed) return;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const gain = this.ctx.createGain();
+    gain.gain.value = 0;
+    src.connect(gain).connect(this.master);
+    src.start(0, Math.random() * buf.duration);
+    this.envLayers.set(name, { src, gain });
+  }
+
+  /**
+   * Cortes próprios do Laboratório (IndexedDB) por cima das CC0:
+   * motor por perfil/regime, ambiente por canal, chirp/impacto.
+   * Apagar o corte restaura o original. Vale em voo (evento do lab).
+   */
+  private async loadCustomSamples() {
+    const gen = ++this.customLoadGen;
+    const list = await listCustomSamples();
+    if (gen !== this.customLoadGen || this.disposed) return;
+    // restaura originais antes de aplicar os cortes atuais
+    if (this.pristineBank) {
+      this.sampleBank = new Map([...this.pristineBank].map(([k, v]) => [k, new Map(v)]));
+    }
+    this.chirpBuf = this.pristineChirp;
+    this.impactBuf = null;
+    this.eventBufs.clear();
+    const envNames = new Set([...this.pristineEnv.keys(), ...this.envLayers.keys(), "ambient"]);
+    for (const name of envNames) this.setEnvBuffer(name, this.pristineEnv.get(name) ?? null);
+    let applied = 0;
+    for (const { meta, blob } of list) {
+      try {
+        const buf = await this.ctx.decodeAudioData(await blob.arrayBuffer());
+        if (gen !== this.customLoadGen || this.disposed) return;
+        const [kind, a, b] = meta.target.split(":");
+        if (kind === "engine" && a && b) {
+          const bank = this.sampleBank.get(a) ?? new Map<EngineRegime, AudioBuffer>();
+          bank.set(b as EngineRegime, buf);
+          this.sampleBank.set(a, bank);
+        } else if (kind === "env" && a) {
+          this.setEnvBuffer(a, buf);
+        } else if (meta.target === "event:chirp") this.chirpBuf = buf;
+        else if (meta.target === "event:impact") this.impactBuf = buf;
+        else continue;
+        applied++;
+      } catch { /* corte ilegível: original/procedural assume */ }
+    }
+    // sons aprovados p/ ESTA aeronave no banco vencem o corte local
+    for (const v of await activeAudioVersions(this.specId)) {
+      if (gen !== this.customLoadGen || this.disposed) return;
+      const target = v.wavBase64 ? targetForChannelKey(v.channel, this.profile.id) : null;
+      if (!target || !v.wavBase64) continue;
+      try {
+        const bytes = base64ToBytes(v.wavBase64);
+        const buf = await this.ctx.decodeAudioData(bytes.buffer as ArrayBuffer);
+        const [kind, a, b] = target.split(":");
+        if (kind === "engine" && a && b) {
+          const bank = this.sampleBank.get(a) ?? new Map<EngineRegime, AudioBuffer>();
+          bank.set(b as EngineRegime, buf);
+          this.sampleBank.set(a, bank);
+        } else if (kind === "env" && a) this.setEnvBuffer(a, buf);
+        else if (target === "event:chirp") this.chirpBuf = buf;
+        else if (target === "event:impact") this.impactBuf = buf;
+        else if (kind === "event" && a) this.eventBufs.set(a, buf);
+        applied++;
+      } catch { /* versão ilegível: corte local/CC0 assume */ }
+    }
+    if (applied > 0) {
+      this.sampleStatus = `híbrido ativo (${this.profile.label}; ${applied} corte(s) próprio(s) do laboratório)`;
+    }
+    // camadas do jogador reconstruídas com o banco efetivo
+    if (this.sampleLayers.length > 0) {
+      for (const l of this.sampleLayers) {
+        try { l.src.stop(); } catch { /* já parado */ }
+        l.src.disconnect(); l.gain.disconnect();
+      }
+      this.sampleLayers = [];
+      this.sampleBus?.disconnect();
+      this.sampleBus = null;
+      this.buildPlayerSampleLayers();
     }
   }
 
@@ -1253,6 +1495,14 @@ export class FlightAudio {
     if (!layer) return;
     this.sp(layer.gain.gain, this.hybridOn ? gain : 0, t, 0.18);
     this.sp(layer.src.playbackRate, clamp(rate, 0.3, 2.4), t, 0.1);
+  }
+
+  /** crossover procedural x arquivo do canal (relativo ao histórico) */
+  private mix(ch: AudioChannelId, hasSample: boolean, histProc: number) {
+    if (!hasSample || !this.lab.sampleOn[ch] || !this.hybridOn) {
+      return { procedural: 1, sample: 0 };
+    }
+    return crossoverScale(this.lab.sampleMix[ch], DEFAULT_AUDIO_LAB.sampleMix[ch], histProc);
   }
 
   private buildPlayerSampleLayers() {
@@ -1292,9 +1542,10 @@ export class FlightAudio {
       * this.lab.profileTuning[this.profile.id].pitch;
     for (const layer of this.sampleLayers) {
       const weight = layer.regime === "idle" ? w.idle : layer.regime === "military" ? w.military : w.ab;
-      this.sp(layer.gain.gain, this.hybridOn && this.lab.sampleOn.engine && !this.engineDead
+      this.sp(layer.gain.gain, !this.engineDead
         ? weight * distAtt * this.lab.volume.engine * this.profile.vol
-          * this.lab.profileTuning[this.profile.id].volume : 0, t, 0.14);
+          * this.lab.profileTuning[this.profile.id].volume
+          * this.mix("engine", true, 0.38).sample : 0, t, 0.14);
       this.sp(layer.src.playbackRate, pitch, t, 0.06);
     }
   }
@@ -1622,6 +1873,7 @@ export class FlightAudio {
 
   dispose() {
     this.disposed = true;
+    window.removeEventListener("sbvs-audio-lab-changed", this.onLabChanged);
     try {
       void this.ctx.close();
     } catch {

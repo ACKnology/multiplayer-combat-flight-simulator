@@ -422,6 +422,9 @@ export class FlightEngine {
   rpm = 0.18;
   gear = true;
   gearPos = 1;
+  /** canopy aberto/fechado (tecla K): som + vento na cabine */
+  canopyOpen = false;
+  private canopyPos = 0;
   flaps = 0;
   brake = true;
   /** freio progressivo (tecla ; segurada): 0..1, sobe/desce paulatinamente */
@@ -1456,7 +1459,17 @@ export class FlightEngine {
           say(this.gear ? "Baixando trem de pouso…" : "Recolhendo trem de pouso…");
         }
         break;
-      case "KeyF": this.localTakeover(["flaps"]); this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5; break;
+      case "KeyF":
+        this.localTakeover(["flaps"]);
+        this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5;
+        this.audio?.playActuator(this.flaps > 0);
+        break;
+      case "KeyK":
+        this.canopyOpen = !this.canopyOpen;
+        this.initAudio();
+        this.audio?.playCanopy(this.canopyOpen);
+        say(this.canopyOpen ? "Canopy ABERTO (K fecha) — vento na cabine." : "Canopy FECHADO e travado (K abre).");
+        break;
       case "F2":
       case "Semicolon": {
         e.preventDefault();
@@ -1845,6 +1858,7 @@ export class FlightEngine {
   cycleFlapsVirtual() {
     this.localTakeover(["flaps"]);
     this.flaps = this.flaps >= 1 ? 0 : this.flaps + 0.5;
+    this.audio?.playActuator(this.flaps > 0);
   }
   toggleBrakeVirtual() {
     this.localTakeover(["brake"]);
@@ -5144,6 +5158,9 @@ export class FlightEngine {
           rainMmH: this.wx.precip, hail: this.wx.hail ?? 0,
           humidity01: this.wx.humidity / 100, tempC: this.wx.tempC,
           ambientWindMs: this.wx.windMs, turbulence: this.wx.turbulence ?? 0,
+          canopyOpen01: this.canopyPos = Math.max(0, Math.min(1,
+            this.canopyPos + ((this.canopyOpen ? 1 : 0) - this.canopyPos) * 0.04)),
+          towerView: this.cameraMode === "tower",
           engineDead: this.crashed,
           rollSpeed: contactNow && this.gearPos > 0.5 && !this.crashed ? Math.hypot(this.vel.x, this.vel.z) : 0,
           rollSurface: this.surfaceAt(this.pos.x, this.pos.z),
