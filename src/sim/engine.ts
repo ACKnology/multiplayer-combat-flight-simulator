@@ -5658,6 +5658,7 @@ export class FlightEngine {
       this.live?.setObserver(obsLat, obsLon);
       this.maybeFetchAirports(obsLat, obsLon);
       this.world.setEnvironment(new Date(this.simMs), this.wx);
+      this.wakeSys.setDaylight(this.world.state.daylight);
       this.hemiBase = this.world.hemi.intensity;
       this.applyWeather0();
     }

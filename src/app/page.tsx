@@ -1999,6 +1999,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           snap={snap}
           spec={spec}
           panelHidden={panelHidden}
+          gEffects={options.gEffects ?? true}
           onToggleLight={(key) => engineRef.current?.toggleLight(key)}
           onToggleSpoiler={() => engineRef.current?.toggleSpoiler()}
           onToggleRudder={() => engineRef.current?.toggleRudderCoupled()}

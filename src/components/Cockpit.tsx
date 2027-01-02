@@ -879,11 +879,13 @@ function EngineColumn({ snap, spec, armed }: { snap: Snapshot; spec: AircraftSpe
 
 /* ============================ painel principal ============================ */
 export default function Cockpit({
-  snap, spec, panelHidden = false, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
+  snap, spec, panelHidden = false, gEffects = true, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
 }: {
   snap: Snapshot;
   spec: AircraftSpec;
   panelHidden?: boolean;
+  /** blackout (+G) / red-out (−G) visuais; desligado nas Opções = tela limpa */
+  gEffects?: boolean;
   onToggleLight?: (key: keyof Snapshot["lights"]) => void;
   onToggleSpoiler?: () => void;
   onToggleRudder?: () => void;
@@ -916,7 +918,7 @@ export default function Cockpit({
         </div>
       )}
       {/* efeito de G: grey-out/blackout (+G) e red-out (-G), bordas primeiro */}
-      {(() => {
+      {gEffects && (() => {
         const g = snap.gForce;
         const pos = Math.min(1, Math.max(0, (g - 4) / 4.5));
         const neg = Math.min(1, Math.max(0, (-g - 1.2) / 2.3));

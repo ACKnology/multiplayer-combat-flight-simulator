@@ -83,6 +83,7 @@ interface EmitState {
 /** Fita de quads com alpha por vértice + queda por curvatura (etapa 8). */
 class SegmentRibbon {
   readonly mesh: THREE.Mesh;
+  private baseColor: [number, number, number];
   private posAttr: THREE.BufferAttribute;
   private alphaAttr: THREE.BufferAttribute;
   private edgeAttr: THREE.BufferAttribute;
@@ -91,6 +92,7 @@ class SegmentRibbon {
 
   constructor(maxQuads: number, color: [number, number, number], renderOrder: number, vapor = false) {
     this.maxQuads = maxQuads;
+    this.baseColor = color;
     const geo = new THREE.BufferGeometry();
     this.posAttr = new THREE.BufferAttribute(new Float32Array(maxQuads * 4 * 3), 3).setUsage(THREE.DynamicDrawUsage);
     this.alphaAttr = new THREE.BufferAttribute(new Float32Array(maxQuads * 4), 1).setUsage(THREE.DynamicDrawUsage);
@@ -111,6 +113,12 @@ class SegmentRibbon {
     geo.setDrawRange(0, 0);
     const mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      // saída PREMULTIPLICADA (rgb já × alpha): com NormalBlending o
+      // canal alpha do RT do composer/canvas escurecia a borda da
+      // fita — as linhas pretas fininhas ao longo da esteira
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
       uniforms: {
         uColor: { value: new THREE.Vector3(...color) },
         uVapor: { value: vapor ? 1 : 0 },
@@ -138,17 +146,20 @@ class SegmentRibbon {
         void main(){
           #include <logdepthbuf_fragment>
           float edge = 1.0 - abs(vE);
-          float a = vA * edge * edge;
+          // perfil que DISSOLVE: alpha e derivada zero na borda
+          // (smoothstep) — sem degrau que vire linha de contorno
+          float prof = edge * edge * (3.0 - 2.0 * edge);
+          float a = vA * prof;
           if (uVapor > 0.5) {
             // vapor gasoso: perfil macio + ondulação contínua no
             // ESPAÇO DO MUNDO (sem costura entre trechos/segmentos)
-            float soft = pow(edge, 1.35);
             float billow = 0.84
               + 0.10 * sin(vW.x * 0.021 + vW.y * 0.013)
               + 0.06 * sin(vW.z * 0.017 - vW.x * 0.009 + vW.y * 0.021);
-            a = vA * soft * billow;
+            a = vA * pow(prof, 1.15) * billow;
           }
-          gl_FragColor = vec4(uColor, a);
+          if (a < 0.003) discard;
+          gl_FragColor = vec4(uColor * a, a);
         }`,
     });
     this.mesh = new THREE.Mesh(geo, mat);
@@ -158,6 +169,18 @@ class SegmentRibbon {
   }
 
   begin() { this.quads = 0; }
+
+  /** Cor HDR conforme a luz do dia: a cena é HDR (ACES, exposição
+   *  ~0,45) e o céu diurno tem luminância >> 1 — fita com cor ~1,0
+   *  misturava P/ BAIXO e a borda de alpha baixo virava linha
+   *  escura sobre o céu. De dia o vapor iluminado pelo Sol fica
+   *  acima do céu; à noite quase apaga (só luar). */
+  setLight(daylight01: number) {
+    const gain = 0.05 + 2.85 * Math.max(0, Math.min(1, daylight01));
+    const u = (this.mesh.material as THREE.ShaderMaterial).uniforms;
+    (u.uColor.value as THREE.Vector3).set(
+      this.baseColor[0] * gain, this.baseColor[1] * gain, this.baseColor[2] * gain);
+  }
 
   /** Quad entre dois centros (a→b) com largura/alpha nas pontas, virado p/ a câmera. */
   quad(
@@ -223,6 +246,7 @@ export class WakeSystem {
     this.contrailRibbon = new SegmentRibbon(this.contrailCap * 2 + 128, [0.98, 1.0, 1.05], 4, true);
     scene.add(this.wakeRibbon.mesh);
     scene.add(this.contrailRibbon.mesh);
+    this.setDaylight(1); // até o primeiro setEnvironment do motor
   }
 
   get wakeCount() { return this.wakeSegs.length; }
@@ -231,6 +255,12 @@ export class WakeSystem {
   setWakeEnabled(on: boolean) {
     this.wakeEnabled = on;
     if (!on) { this.wakeSegs.length = 0; this.wakeRibbon.begin(); this.wakeRibbon.end(); }
+  }
+
+  /** Luz do dia 0..1 (world.state.daylight) p/ cor HDR das fitas. */
+  setDaylight(daylight01: number) {
+    this.wakeRibbon.setLight(daylight01);
+    this.contrailRibbon.setLight(daylight01);
   }
 
   setContrailEnabled(on: boolean) {
@@ -444,9 +474,11 @@ export class WakeSystem {
         ax: number, ay: number, az: number, bx: number, by: number, bz: number,
         wA: number, wB: number, aA: number, aB: number,
       ) => {
-        rib.quad(ax, ay, az, bx, by, bz, wA * 1.9, wB * 1.9, aA * 0.34, aB * 0.34,
+        // halo estreito e tênue + núcleo: as duas bordas dissolvem
+        // (perfil smoothstep no shader), sem as 4 linhas de contorno
+        rib.quad(ax, ay, az, bx, by, bz, wA * 1.55, wB * 1.55, aA * 0.2, aB * 0.2,
           cameraPos.x, cameraPos.y, cameraPos.z);
-        rib.quad(ax, ay, az, bx, by, bz, wA * 0.58, wB * 0.58, aA, aB,
+        rib.quad(ax, ay, az, bx, by, bz, wA * 0.72, wB * 0.72, aA, aB,
           cameraPos.x, cameraPos.y, cameraPos.z);
       };
       for (const s of segs) {

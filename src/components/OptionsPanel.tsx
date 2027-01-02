@@ -178,6 +178,12 @@ export interface SimOptions {
       procedural aparece e troca pelo GLB quando ele chega. Ligar
       quando o catálogo de GLBs estiver completo. */
   trafficGlbOnly?: boolean;
+  /** efeito visual de G no piloto (Chris, 02/01/2027): grey-out/
+   *  blackout em +G e red-out em -G escurecendo/avermelhando as
+   *  bordas da tela. Nasce LIGADO (comportamento atual); desligado
+   *  = tela limpa em qualquer manobra — física e dano estrutural
+   *  por G não mudam. */
+  gEffects?: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -223,6 +229,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   hybridSound: true,
   drawerTabNames: false,
   trafficGlbOnly: false,
+  gEffects: true,
 };
 
 interface Props {
@@ -521,6 +528,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             className="w-full accent-amber-400" aria-label="Minutos de permanência do voo ADS-B após parar de acompanhar" />
           <div className="text-[10px] leading-snug text-slate-500">Voo acompanhado nunca some (sem sinal, a posição é extrapolada). Ao parar de acompanhar, ele continua existindo por este tempo; marcado PERMANECER na janela de tráfego real, fica até desmarcar.</div>
         </div>
+        <Toggle on={options.gEffects ?? true} onClick={() => set({ gEffects: !(options.gEffects ?? true) })}
+          label="Efeito de G no piloto (blackout · red-out)" hint="Ligado (padrão): manobra forte escurece as bordas da tela até o blackout em +G e avermelha no red-out em −G, como o corpo sente. Desligado: nem blackout nem red-out — a tela fica limpa em qualquer manobra. Só o efeito visual muda; física, limite estrutural e dano por excesso de G continuam iguais" />
         <Toggle on={options.ships ?? true} onClick={() => set({ ships: !(options.ships ?? true) })}
           label="Navios (AIS real + sintético de porto)" hint={snap ? `O mar ganha tráfego: navios REAIS pelo AIS (Open Waters AIS, leitura anônima sem conta — o aisstream.io encerrou em 31/12/2026) num raio de ~150 km ao redor da sua aeronave, com nome, tipo e tamanho de verdade, etiqueta verde AIS REAL, modelo procedural por tipo (carga com contêineres, tanque, passageiros, pesca, rebocador, veleiro), esteira de espuma em movimento e extrapolação por rumo/velocidade entre reportes. Cobertura AIS é costeira (receptor voluntário/autoridade): onde não houver navio real e houver porto perto, entra tráfego SINTÉTICO de porto (ancorado no fundeio, entrando/saindo pelo canal), etiqueta âmbar SIMULAÇÃO p/ nunca confundir. Oceano aberto sem cobertura fica vazio, honesto. Modelo perto, longe só contato no mapa. Agora: ${snap.shipsLabel}. Desligado = sem busca nem modelos, p/ comparar FPS na mesma cena` : "AIS real identificado + sintético de porto sem cobertura. Desligado = sem navios"} />
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}

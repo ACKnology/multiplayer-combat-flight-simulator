@@ -278,10 +278,13 @@ class CondensationRibbon {
     geo.setDrawRange(0, 0);
     const mat = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide,
-      blending: o.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      // premultiplicado (igual ao wakeFx): borda sem linha escura
+      blending: o.additive ? THREE.AdditiveBlending : THREE.CustomBlending,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
       vertexShader: "attribute float aAlpha; attribute float aEdge; attribute float aS; attribute float aK; varying float vA; varying float vE; varying float vS; varying float vK;\n#include <logdepthbuf_pars_vertex>\nvoid main(){ vA=aAlpha; vE=aEdge; vS=aS; vK=aK; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);\n#include <logdepthbuf_vertex>\n}",
       uniforms: { uColor: { value: new THREE.Vector3(...o.color) }, uColorTail: { value: new THREE.Vector3(...(o.colorTail ?? o.color)) }, uNoise: { value: o.noise01 ?? 0.35 } },
-      fragmentShader: "uniform vec3 uColor; uniform vec3 uColorTail; uniform float uNoise; varying float vA; varying float vE; varying float vS; varying float vK;\n#include <logdepthbuf_pars_fragment>\nfloat hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); float n = vnoise(vec2(vS, vE * 1.6)) * 0.65 + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35; float a = vA * edge * edge * mix(1.0, 0.35 + 0.95 * n, uNoise); gl_FragColor=vec4(mix(uColor, uColorTail, vK), a); }",
+      fragmentShader: "uniform vec3 uColor; uniform vec3 uColorTail; uniform float uNoise; varying float vA; varying float vE; varying float vS; varying float vK;\n#include <logdepthbuf_pars_fragment>\nfloat hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }\nvoid main(){\n#include <logdepthbuf_fragment>\nfloat edge=1.0-abs(vE); float n = vnoise(vec2(vS, vE * 1.6)) * 0.65 + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35; float prof = edge * edge * (3.0 - 2.0 * edge); float a = vA * prof * mix(1.0, 0.35 + 0.95 * n, uNoise); if (a < 0.003) discard; gl_FragColor=vec4(mix(uColor, uColorTail, vK) * a, a); }",
     });
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.frustumCulled = false;
