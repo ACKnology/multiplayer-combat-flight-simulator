@@ -1,0 +1,15 @@
+{
+  "classes": {
+    "fighter":   { "idle": "fighter-idle.mp3.b64.txt", "military": "fighter-military.mp3.b64.txt", "ab": "fighter-ab.mp3.b64.txt" },
+    "attack":    { "idle": "attack-idle.mp3.b64.txt", "military": "attack-military.mp3.b64.txt" },
+    "airliner":  { "idle": "airliner-idle.mp3.b64.txt", "military": "airliner-military.mp3.b64.txt" },
+    "turboprop": { "idle": "turboprop-idle.mp3.b64.txt", "military": "turboprop-military.mp3.b64.txt" },
+    "piston":    { "idle": "piston-idle.mp3.b64.txt", "military": "piston-military.mp3.b64.txt" }
+  },
+  "env": {
+    "wind": "../env/wind.mp3.b64.txt",
+    "rain": "../env/rain.mp3.b64.txt",
+    "roll": "../env/roll.mp3.b64.txt",
+    "chirp": "../env/chirp.mp3.b64.txt"
+  }
+}

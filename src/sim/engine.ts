@@ -26,6 +26,7 @@ import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic"
 import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
+import { loadAudioLab, profileForAircraft } from "./audioProfiles";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import {
   wreckCamStart, wreckOrbit, wreckWheelZoom, wreckPinchZoom, wreckPan,
@@ -5190,7 +5191,8 @@ export class FlightEngine {
   }
 
   private classKeyFor(spec: AircraftSpec): string {
-    return spec.propeller ? "prop" : spec.afterburner ? "jet" : "bypass";
+    // perfil de som por modelo/turbina (Laboratório de Áudio pode trocar)
+    return profileForAircraft(loadAudioLab(), spec).classKey;
   }
 
   /**

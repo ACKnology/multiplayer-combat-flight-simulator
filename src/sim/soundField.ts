@@ -177,10 +177,12 @@ export interface RegimeWeights { idle: number; military: number; ab: number }
  * motor girando). É a mesma conta p/ amostra real (ganho de cada loop)
  * e p/ camada procedural (timbre acompanha o regime).
  */
-export function regimeWeights(eng01: number, afterburner: boolean, engineOn: boolean): RegimeWeights {
+export function regimeWeights(eng01: number, afterburner: boolean, engineOn: boolean, crossfade = 1): RegimeWeights {
   if (!engineOn || eng01 <= 0.015) return { idle: 0, military: 0, ab: 0 };
-  const ab = afterburner ? smooth01(0.88, 0.99, eng01) : 0;
-  const mil = smooth01(0.34, 0.86, eng01) * (1 - ab);
+  // largura do crossfade (Laboratório de Áudio): 1 = padrão histórico
+  const w = Math.min(2, Math.max(0.2, crossfade));
+  const ab = afterburner ? smooth01(0.935 - 0.055 * w, 0.935 + 0.055 * w, eng01) : 0;
+  const mil = smooth01(0.6 - 0.26 * w, 0.6 + 0.26 * w, eng01) * (1 - ab);
   return { idle: Math.max(0, 1 - mil - ab), military: mil, ab };
 }
 

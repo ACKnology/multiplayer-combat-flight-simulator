@@ -4,6 +4,10 @@ import {
   absorptionCutoffHz, directivity, dopplerFactor, emitterGain, impactTimbre,
   regimePitch, regimeWeights, selectEmitters, type EngineRegime,
 } from "./soundField";
+import {
+  loadAudioLab, profileForAircraft,
+  type AudioLabConfig, type SoundProfileInfo,
+} from "./audioProfiles";
 
 const clamp = THREE.MathUtils.clamp;
 
@@ -89,6 +93,18 @@ export interface ListenerParams {
  */
 export interface EngineSampleManifest {
   classes: Record<string, Partial<Record<EngineRegime, string>>>;
+  /** loops de ambiente/evento: vento, chuva, rolagem, chirp */
+  env?: Partial<Record<"wind" | "rain" | "roll" | "chirp", string>>;
+}
+
+/** decodifica amostra .mp3.b64.txt (texto) ou binário direto */
+export function sampleBytes(buf: ArrayBuffer, file: string): ArrayBuffer {
+  if (!file.endsWith(".b64.txt")) return buf;
+  const text = new TextDecoder().decode(buf).replace(/\s+/g, "");
+  const bin = atob(text);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
 }
 
 /** Configuração de rolagem por superfície (tabela estática: zero alocação/frame). */
@@ -207,6 +223,11 @@ export class FlightAudio {
   private sampleLoadTried = false;
   private sampleBus: GainNode | null = null;
   private sampleLayers: { regime: EngineRegime; src: AudioBufferSourceNode; gain: GainNode }[] = [];
+  /** Laboratório de Áudio: ajustes + perfil da aeronave (vale em voo) */
+  private lab: AudioLabConfig;
+  private profile: SoundProfileInfo;
+  private envLayers = new Map<string, { src: AudioBufferSourceNode; gain: GainNode }>();
+  private chirpBuf: AudioBuffer | null = null;
   private prevEng01 = 0;
   private lastBoomCtxT = -1e9;
   private lastHullCtxT = -1e9;
@@ -225,7 +246,9 @@ export class FlightAudio {
 
   constructor(spec: AircraftSpec) {
     this.isProp = spec.propeller;
-    this.specClassKey = spec.propeller ? "prop" : spec.afterburner ? "jet" : "bypass";
+    this.lab = loadAudioLab();
+    this.profile = profileForAircraft(this.lab, spec);
+    this.specClassKey = this.profile.classKey;
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     // Buffer de saída generoso (250 ms): o quadro gráfico/streaming pode
     // engasgar sem a thread de áudio ficar sem amostras p/ entregar —
@@ -236,8 +259,8 @@ export class FlightAudio {
     this.ctx = ctx;
 
     const master = ctx.createGain();
-    master.gain.value = 0.46;
-    this.baseVolume = 0.46;
+    master.gain.value = 0.46 * this.lab.master;
+    this.baseVolume = 0.46 * this.lab.master;
     // compressor suave para evitar distorção em pós-combustão + explosões
     const comp = ctx.createDynamicsCompressor();
     // Só rede de segurança contra clipping, NÃO limitador agressivo: o
@@ -680,10 +703,14 @@ export class FlightAudio {
     // Sem piso de ganho: motor desligado/destruído = silêncio de turbina.
     // Antes rumble/roar/assovio mantinham 0,09/0,03/frontBias mesmo com
     // eng=0 — a turbina nunca acabava depois da colisão.
-    const engK = clamp((e - 0.015) / 0.06, 0, 1) * deadK;
+    const engK = clamp((e - 0.015) / 0.06, 0, 1) * deadK
+      * this.lab.volume.engine * this.profile.vol
+      * this.lab.profileTuning[this.profile.id].volume;
+    const engPitch = this.lab.pitch.engine * this.profile.pitch
+      * this.lab.profileTuning[this.profile.id].pitch;
 
     if (propMode) {
-      const rpmHz = (28 + e * 52) * doppler;
+      const rpmHz = (28 + e * 52) * doppler * engPitch;
       if (this.propOsc && this.propGain) {
         this.sp(this.propOsc.frequency, rpmHz, t, 0.05);
         this.sp(this.propGain.gain, (p.cockpit ? 0.16 : 0.22) * (0.35 + 0.65 * e) * distAtt * engK, t, 0.08);
@@ -697,12 +724,12 @@ export class FlightAudio {
     } else {
       if (this.propGain) this.sp(this.propGain.gain, 0, t, 0.1);
       const extMul = p.cockpit ? 0.55 : 1.0;
-      this.sp(this.jetRumbleSrc.playbackRate, (0.8 + 0.35 * e) * doppler, t, 0.04);
-      this.sp(this.jetRumbleFilter.frequency, (140 + 280 * e + (p.ab ? 160 : 0)) * doppler, t, 0.08);
+      this.sp(this.jetRumbleSrc.playbackRate, (0.8 + 0.35 * e) * doppler * engPitch, t, 0.04);
+      this.sp(this.jetRumbleFilter.frequency, (140 + 280 * e + (p.ab ? 160 : 0)) * doppler * this.profile.bright, t, 0.08);
       this.sp(this.jetRumbleGain.gain, (0.09 + 0.36 * e + (p.ab ? 0.22 : 0)) * rearFactor * distAtt * engK, t, 0.08);
 
-      this.sp(this.jetRoarSrc.playbackRate, (0.75 + 0.45 * e) * doppler, t, 0.04);
-      this.sp(this.jetRoarFilter.frequency, (240 + 1150 * e) * doppler, t, 0.08);
+      this.sp(this.jetRoarSrc.playbackRate, (0.75 + 0.45 * e) * doppler * engPitch, t, 0.04);
+      this.sp(this.jetRoarFilter.frequency, (240 + 1150 * e) * doppler * this.profile.bright, t, 0.08);
       this.sp(this.jetRoarGain.gain, (0.03 + 0.26 * e) * extMul * rearFactor * distAtt * engK, t, 0.08);
 
       // pós-combustão: rugido/estalo de plasma
@@ -710,7 +737,7 @@ export class FlightAudio {
       this.sp(this.abGain.gain, p.ab ? (p.cockpit ? 0.09 : 0.28) * rearFactor * distAtt * engK : 0, t, 0.06);
 
       // assovio de turbina (mais audível em marcha lenta/média e de frente/cabine)
-      const n1 = (240 + 580 * Math.pow(e, 0.75)) * doppler;
+      const n1 = (240 + 580 * Math.pow(e, 0.75)) * doppler * engPitch;
       this.sp(this.turbineOsc1.frequency, n1, t, 0.05);
       this.sp(this.turbineOsc2.frequency, n1 * 2.04, t, 0.05);
       const frontBias = p.cockpit ? 0.045 : clamp(0.035 - 0.02 * u.dot(p.srcFwd), 0.008, 0.045);
@@ -727,13 +754,16 @@ export class FlightAudio {
     const gBuffet = clamp((Math.abs(p.gForce ?? 1) - 3) / 5.5, 0, 1) * clamp(speedFrac, 0, 1);
     const windAudible = (p.cockpit ? 1.0 : distAtt * 0.65) * deadK; // distAtt já inclui o cone
 
-    this.sp(this.windLowSrc.playbackRate, (0.75 + 0.55 * speedFrac) * doppler, t, 0.06);
+    this.sp(this.windLowSrc.playbackRate, (0.75 + 0.55 * speedFrac) * doppler * this.lab.pitch.wind, t, 0.06);
     this.sp(this.windLowFilter.frequency, clamp((120 + p.speed * 1.4 + spoilerWind * 200) * doppler, 90, 1200), t, 0.1);
-    this.sp(this.windLowGain.gain, clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18 + gBuffet * gBuffet * 0.3) * windAudible, 0, 0.55), t, 0.1);
+    const windSampleOn = this.lab.sampleOn.wind && this.envLayers.has("wind");
+    this.sp(this.windLowGain.gain, clamp((windQ * 0.24 + aoaDrag * 0.14 + spoilerWind * 0.18 + gBuffet * gBuffet * 0.3) * windAudible, 0, 0.55) * this.lab.volume.wind * (windSampleOn ? 0.55 : 1), t, 0.1);
+    this.setEnvLayer("wind", windSampleOn ? clamp(windQ * 0.5 + aoaDrag * 0.2, 0, 0.6) * windAudible * this.lab.volume.wind : 0,
+      (0.7 + 0.7 * speedFrac) * this.lab.pitch.wind, t);
 
-    this.sp(this.windAirSrc.playbackRate, (0.8 + 0.6 * speedFrac) * doppler, t, 0.06);
+    this.sp(this.windAirSrc.playbackRate, (0.8 + 0.6 * speedFrac) * doppler * this.lab.pitch.wind, t, 0.06);
     this.sp(this.windAirFilter.frequency, clamp((480 + p.speed * 4.5 + p.spoilerPos * 420) * doppler, 300, 3800), t, 0.1);
-    this.sp(this.windAirGain.gain, clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5), t, 0.1);
+    this.sp(this.windAirGain.gain, clamp((windQ * 0.16 + gearWind * 0.11 + spoilerWind * 0.2 + gBuffet * 0.22) * windAudible, 0, 0.5) * this.lab.volume.wind, t, 0.1);
 
     // buffet aerodinâmico: dentro de nuvem densa / spoiler aberto / trem baixado em alta / alto AoA
     const buffetAmt = deadK * clamp((p.inCloud * 0.35 + spoilerWind * 0.5 + aoaDrag * 0.55 + gearWind * 0.3 + gBuffet * 0.85) * (p.cockpit ? 0.26 : 0.14 * distAtt), 0, 0.35);
@@ -750,7 +780,10 @@ export class FlightAudio {
     const surf: RollSurface = p.rollSurface ?? "asphalt";
     const rollFrac = clamp((gs - 0.8) / 45, 0, 1);
     // pneu rolando SÓ dentro do cockpit (torre/externa não ouvem rolagem)
-    const rollVol = p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 * deadK : 0;
+    const rollVol = (p.cockpit ? Math.pow(rollFrac, 1.15) * 0.3 * deadK : 0) * this.lab.volume.roll;
+    const rollSampleOn = this.lab.sampleOn.roll && this.envLayers.has("roll") && surf === "asphalt";
+    this.setEnvLayer("roll", rollSampleOn ? rollVol * 0.85 : 0,
+      clamp(0.55 + gs / 55, 0.55, 1.9) * this.lab.pitch.roll, t);
     const jitter = 1; // sem sorteio a 20 Hz nos ganhos: modulava/cortava o som
     // rotação da roda (raio ~0,55 m) -> fundamental do tom de borracha
     const wheelHz = gs / (2 * Math.PI * 0.55);
@@ -777,10 +810,13 @@ export class FlightAudio {
     // chuva chiando (mais forte no cockpit/solo), granizo tiquetando,
     // vento ambiente subindo com o vento e a turbulência
     const rainK = clamp((p.rainMmH ?? 0) / 18, 0, 1);
-    this.setP("rain", this.rainGain.gain, rainK * (p.cockpit ? 0.16 : 0.11), t, 0.25);
-    this.setP("hail", this.hailGain.gain, clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.13 : 0.08), t, 0.2);
+    const rainSampleOn = this.lab.sampleOn.rain && this.envLayers.has("rain");
+    this.setP("rain", this.rainGain.gain, rainK * (p.cockpit ? 0.16 : 0.11) * this.lab.volume.rain * (rainSampleOn ? 0.4 : 1), t, 0.25);
+    this.setEnvLayer("rain", rainSampleOn ? rainK * (p.cockpit ? 0.34 : 0.24) * this.lab.volume.rain : 0,
+      (0.85 + rainK * 0.3) * this.lab.pitch.rain, t);
+    this.setP("hail", this.hailGain.gain, clamp(p.hail ?? 0, 0, 1) * (p.cockpit ? 0.13 : 0.08) * this.lab.volume.rain, t, 0.2);
     const ambK = clamp((p.ambientWindMs ?? 0) / 26, 0, 1.3) + clamp(p.turbulence ?? 0, 0, 1) * 0.35;
-    this.setP("ambWind", this.ambWindGain.gain, clamp(ambK * ambK * 0.34, 0, 0.5) * (p.cockpit ? 0.55 : 1), t, 0.3);
+    this.setP("ambWind", this.ambWindGain.gain, clamp(ambK * ambK * 0.34, 0, 0.5) * (p.cockpit ? 0.55 : 1) * this.lab.volume.ambient, t, 0.3);
     this.setP("ambWindF", this.ambWindFilter.frequency, 320 + ambK * 620, t, 0.3);
 
     // juntas/frisos do pavimento: a cada 7,5 m, ataque percussivo audível
@@ -886,6 +922,19 @@ export class FlightAudio {
     this.noiseBurst(0.24, 0.34 * sev, 240, "lowpass");
 
     if (!cockpit) return; // fora: só o baque estrutural acima; chiado de pneu é do cockpit
+    // chirp amostrado (pneu real) por cima do sintetizado, conforme
+    // razão de descida/peso/velocidade; sem amostra, só o sintetizado
+    if (this.chirpBuf && this.lab.sampleOn.chirp) {
+      const cs = this.ctx.createBufferSource();
+      cs.buffer = this.chirpBuf;
+      cs.playbackRate.value = clamp(0.8 + groundSpeed / 220, 0.8, 1.25) * this.lab.pitch.chirp;
+      const cg = this.ctx.createGain();
+      cg.gain.value = clamp(0.55 * sev * massFactor * clamp(groundSpeed / 70, 0.35, 1.1), 0, 0.8)
+        * this.lab.volume.chirp;
+      cs.connect(cg).connect(this.master);
+      cs.start(t);
+      cs.onended = () => { cs.disconnect(); cg.disconnect(); };
+    }
     // chiado curto dos pneus acelerando no asfalto (chirp)
     const sq = this.ctx.createBufferSource();
     sq.buffer = this.pinkBuf;
@@ -920,7 +969,7 @@ export class FlightAudio {
       so.start(t + delay);
       so.stop(t + delay + 0.17);
     };
-    const squealVol = 0.11 * clamp(groundSpeed / 70, 0.35, 1.1) * clamp(sev, 0.45, 1);
+    const squealVol = 0.11 * clamp(groundSpeed / 70, 0.35, 1.1) * clamp(sev, 0.45, 1) * this.lab.volume.chirp;
     squeal(0, 3450, 2350, squealVol);
     squeal(0.055, 3950, 2750, squealVol * 0.55);
   }
@@ -1152,14 +1201,35 @@ export class FlightAudio {
           try {
             const r = await fetch(base + file);
             if (!r.ok) continue;
-            bank.set(regime as EngineRegime, await this.ctx.decodeAudioData(await r.arrayBuffer()));
+            bank.set(regime as EngineRegime, await this.ctx.decodeAudioData(sampleBytes(await r.arrayBuffer(), file)));
             loaded++;
           } catch { /* amostra ilegível: regime cai p/ procedural */ }
         }
         if (bank.size > 0) this.sampleBank.set(cls, bank);
       }
+      // loops de ambiente/evento (vento/chuva/rolagem/chirp)
+      for (const [name, file] of Object.entries(manifest.env ?? {})) {
+        if (!file) continue;
+        try {
+          const r = await fetch(base + file);
+          if (!r.ok) continue;
+          const buf = await this.ctx.decodeAudioData(sampleBytes(await r.arrayBuffer(), file));
+          loaded++;
+          if (name === "chirp") { this.chirpBuf = buf; continue; }
+          if (!this.envLayers.has(name)) {
+            const src = this.ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+            const gain = this.ctx.createGain();
+            gain.gain.value = 0;
+            src.connect(gain).connect(this.master);
+            src.start(0, Math.random() * buf.duration);
+            this.envLayers.set(name, { src, gain });
+          }
+        } catch { /* ambiente cai p/ sintetizado */ }
+      }
       if (loaded === 0) throw new Error("manifesto sem amostras legíveis");
-      this.sampleStatus = `híbrido ativo (${[...this.sampleBank.keys()].join(", ")})`;
+      this.sampleStatus = `híbrido ativo (${this.profile.label}; amostras CC0)`;
       this.buildPlayerSampleLayers();
     } catch {
       // sem manifesto/amostras de licença livre: procedural assume
@@ -1168,10 +1238,21 @@ export class FlightAudio {
   }
 
   private bankFor(classKey: string): Map<EngineRegime, AudioBuffer> | null {
+    // chaves legadas do manifesto antigo (jet/bypass/prop)
+    const legacy: Record<string, string> = { jet: "fighter", bypass: "airliner", prop: "piston" };
     return this.sampleBank.get(classKey)
-      ?? this.sampleBank.get("jet")
+      ?? this.sampleBank.get(legacy[classKey] ?? "")
+      ?? this.sampleBank.get("fighter")
       ?? this.sampleBank.values().next().value
       ?? null;
+  }
+
+  /** ganho/pitch de um loop de ambiente amostrado */
+  private setEnvLayer(name: string, gain: number, rate: number, t: number) {
+    const layer = this.envLayers.get(name);
+    if (!layer) return;
+    this.sp(layer.gain.gain, this.hybridOn ? gain : 0, t, 0.18);
+    this.sp(layer.src.playbackRate, clamp(rate, 0.3, 2.4), t, 0.1);
   }
 
   private buildPlayerSampleLayers() {
@@ -1205,11 +1286,15 @@ export class FlightAudio {
     }
     this.prevEng01 = eng;
     if (this.sampleLayers.length === 0) return;
-    const w = regimeWeights(eng, p.ab, eng > 0.015);
-    const pitch = regimePitch(eng, p.cockpit ? 1 : doppler);
+    const w = regimeWeights(eng, p.ab, eng > 0.015, this.lab.crossfade);
+    const pitch = regimePitch(eng, p.cockpit ? 1 : doppler)
+      * this.lab.pitch.engine * this.profile.pitch
+      * this.lab.profileTuning[this.profile.id].pitch;
     for (const layer of this.sampleLayers) {
       const weight = layer.regime === "idle" ? w.idle : layer.regime === "military" ? w.military : w.ab;
-      this.sp(layer.gain.gain, this.hybridOn && !this.engineDead ? weight * distAtt : 0, t, 0.14);
+      this.sp(layer.gain.gain, this.hybridOn && this.lab.sampleOn.engine && !this.engineDead
+        ? weight * distAtt * this.lab.volume.engine * this.profile.vol
+          * this.lab.profileTuning[this.profile.id].volume : 0, t, 0.14);
       this.sp(layer.src.playbackRate, pitch, t, 0.06);
     }
   }
@@ -1432,7 +1517,7 @@ export class FlightAudio {
       }
     }
     if (voice.sampleLayers.length === 0) return false;
-    const w = regimeWeights(e.eng01, Boolean(e.afterburner), e.eng01 > 0.015);
+    const w = regimeWeights(e.eng01, Boolean(e.afterburner), e.eng01 > 0.015, this.lab.crossfade);
     const pitch = regimePitch(e.eng01, doppler);
     for (const l of voice.sampleLayers) {
       const weight = l.regime === "idle" ? w.idle : l.regime === "military" ? w.military : w.ab;

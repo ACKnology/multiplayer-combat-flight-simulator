@@ -25,6 +25,7 @@ import LiveAtcPanel, { type AtcTarget } from "@/components/LiveAtcPanel";
 import { AtcAudioMixer } from "@/lib/atc/audioMixer";
 import { BUILD_INFO } from "@/lib/buildInfo";
 import AuxHostPanel from "@/components/AuxHostPanel";
+import AudioLab from "@/components/AudioLab";
 import { startAuxHost } from "@/lib/auxHost";
 import { startMcpBridge, loadMcpConfig, saveMcpConfig, generateMcpToken, normalizeMcpUrl, probeMcpBridge, MCP_DEFAULT_URL, type McpConfig, type McpProbe } from "@/lib/mcpBridge";
 import { classifyPhase } from "@/lib/atc/phase";
@@ -956,6 +957,9 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
           >
             <Plane size={13} /> CATÁLOGO DE AERONAVES (GLB) — INSPECTOR
           </Link>
+          <div className="mt-3">
+            <AudioLab spec={spec} />
+          </div>
         </section>
       </main>
 
