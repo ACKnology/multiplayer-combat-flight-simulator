@@ -29,6 +29,7 @@ import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { loadAudioLab, profileForAircraft } from "./audioProfiles";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
 import { allowContextMenu, classifyPointerTarget, decideRightClick } from "./rightClick";
+import { classifyCameraDragTarget, decideCameraDrag } from "./cameraDrag";
 import {
   wreckCamStart, wreckOrbit, wreckWheelZoom, wreckPinchZoom, wreckPan,
   wreckCamOffset, type WreckCam,
@@ -959,9 +960,9 @@ export class FlightEngine {
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("pointercancel", this.onPointerUp);
-    // botão direito em QUALQUER lugar da tela de voo (Chris, 02/01/2027):
-    // global, porque painel/gavetas/menu/janelas por cima do canvas
-    // capturavam o clique e ele só alternava perto do HUD
+    // botão direito E arrasto de câmera em QUALQUER lugar da tela de voo
+    // (Chris, 02/01/2027): global, porque painel/gavetas/menu/janelas por
+    // cima do canvas capturavam o clique e só funcionava perto do HUD
     // (pointer-events-none, o clique atravessava até o canvas)
     window.addEventListener("pointerdown", this.onWindowPointerDown);
     window.addEventListener("contextmenu", this.onContext);
@@ -1658,7 +1659,37 @@ export class FlightEngine {
    * o hangar não têm engine vivo, então lá nada muda.
    */
   private onWindowPointerDown = (e: PointerEvent) => {
-    if (e.button !== 2) return;
+    if (e.button !== 2) {
+      // arrasto da câmera do objeto observado em qualquer ponto da tela
+      // de voo (fundo de painel/gaveta/menu/janela incluído), sem roubar
+      // clique de botão/campo/slider/alça, gesto do mapa/radar (canvas),
+      // rolagem por toque, controles de tela nem seleção de objetos —
+      // exceções em cameraDrag.ts
+      const t = classifyCameraDragTarget(e.target);
+      const drag = decideCameraDrag({
+        button: e.button, shiftKey: e.shiftKey, pointerType: e.pointerType,
+        ...t,
+        mouseMode: this.mouseMode,
+        wreckCam: this.wreckCamActive(),
+        followOrExternal: !!this.followTarget || this.cameraMode === "chase" || this.cameraMode === "orbit",
+        slew: this.slewOn,
+      });
+      if (drag === "ignore") return;
+      e.preventDefault();
+      this.initAudio();
+      this.cursor = { x: e.clientX, y: e.clientY };
+      if (drag !== "orbit" && !this.wreckCam) this.wreckCam = wreckCamStart(this.spec.span, 0.6);
+      this.wreckPanDrag = drag === "wreck-pan";
+      this.camOrbit.dragging = true;
+      this.camOrbit.lx = e.clientX;
+      this.camOrbit.ly = e.clientY;
+      this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.camPointers.size === 2) {
+        const pts = [...this.camPointers.values()];
+        this.pinchPrev = touchDist(pts[0], pts[1]);
+      }
+      return;
+    }
     const { editable, link } = classifyPointerTarget(e.target);
     const action = decideRightClick({
       button: e.button, editable, link,

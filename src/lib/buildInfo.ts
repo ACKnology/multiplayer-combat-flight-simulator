@@ -18,7 +18,7 @@
 // da raiz. Instrucoes completas no cabecalho de src/lib/changelog.ts.
 
 /** Versao semantica atual do simulador. */
-export const APP_VERSION = "2.77.0";
+export const APP_VERSION = "2.77.1";
 
 export interface BuildInfo {
   /** Rotulo curto exibido ao lado do nome, ex.: "v2.2.0 · 722514d · teste". */

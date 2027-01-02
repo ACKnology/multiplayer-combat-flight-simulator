@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.77.1 — 2027-01-02
+
+Arrasto da câmera do objeto observado em qualquer lugar da tela de voo
+
+Antes o arrasto de órbita só nascia no canvas WebGL: painel, gavetas, menu e janelas por cima capturavam o clique e só dava para arrastar onde ele atravessava até o canvas (centro/HUD). Agora, como o botão direito, o pointerdown é global na tela de voo (decisão pura em cameraDrag.ts, teste 6/6): arrastar sobre fundo de painel/gaveta/menu/janela orbita a câmera do objeto seguido (e chase/orbit; destroços esquerdo orbita e meio/Shift faz pan também sobre overlays). Exceções que preservam tudo: elemento interativo (botão, link, campo, slider, radio, alça de arrastar janela/controle de tela, diálogo) fica com o clique; canvas do mapa/radar mantém pan/seleção próprios e o canvas 3D mantém o gesto dele sem duplicar; área rolável com toque continua rolando a lista; SLEW e mouse-controle sem arrasto de câmera. Typecheck completo limpo (só bun:test pré-existente).
+
 ## v2.77.0 — 2027-01-02
 
 Opção NPCs: ligar/desligar o tráfego IA do circuito (padrão ligado, persistente nas Opções)
