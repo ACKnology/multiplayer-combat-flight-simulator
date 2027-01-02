@@ -1092,7 +1092,9 @@ export default function Cockpit({
           <TriangleAlert size={20} className="shrink-0 text-red-400" />
           <div className="min-w-0">
             <div className="font-display text-base font-black tracking-widest text-red-400">AERONAVE PERDIDA</div>
-            <div className="font-mono text-[11px] text-red-200/90">Renascimento automático… ou pressione <kbd className="rounded bg-red-900 px-1.5 text-red-100">ENTER</kbd></div>
+            <div className="font-mono text-[11px] text-red-200/90">{snap.autoRespawn
+              ? <>Renascimento automático… ou pressione <kbd className="rounded bg-red-900 px-1.5 text-red-100">ENTER</kbd></>
+              : <>Câmera livre nos destroços: arrastar orbita · roda zoom · botão direito pan — <kbd className="rounded bg-red-900 px-1.5 text-red-100">ENTER</kbd> renasce quando quiser</>}</div>
           </div>
           {onRespawn && (
             <button onClick={onRespawn} className="pointer-events-auto shrink-0 rounded bg-red-600/90 px-3 py-1.5 text-[11px] font-bold tracking-wider text-white hover:bg-red-500">

@@ -27,6 +27,10 @@ import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
+import {
+  wreckCamStart, wreckOrbit, wreckWheelZoom, wreckPinchZoom, wreckPan,
+  wreckCamOffset, type WreckCam,
+} from "./wreckCam";
 import { inferEngine01, phaseEngine01, reverseEnvelope, shouldBoom } from "./soundField";
 import { deriveParams, stepFlight, collisionDamage, jetThrustFactor, type FlightParams, type FlightState } from "./flightModel";
 import {
@@ -127,6 +131,9 @@ export interface Snapshot {
   gearLegsOn: boolean;
   gearLegs: Record<GearLegId, { pos: number; locked: boolean; health: number; collapsed: boolean; ind: GearIndicator }>;
   stall: boolean; overspeed: boolean; onGround: boolean; crashed: boolean;
+  /** respawn automático ao morrer (padrão ligado); desligado, fica
+      nos destroços com câmera livre até respawnar manualmente */
+  autoRespawn: boolean;
   /** compensador de arfagem do piloto −100..100 (+ = nariz p/ cima) */
   trimPct: number;
   /** peças desprendidas (asa/flap/profundor/leme) e esforço de overspeed 0..1 */
@@ -412,6 +419,15 @@ export class FlightEngine {
   private brakeKeyCode: string | null = null;
   crashed = false;
   crashTimer = 0;
+  /** respawn automático (Chris, 02/01/2027): nasce LIGADO
+      (comportamento atual — renasce sozinho após a espera). Desligado
+      nas Opções, ao morrer/explodir a aeronave fica onde caiu, sem
+      timer forçando, com câmera livre orbit/zoom/pan em torno dos
+      destroços, até ele respawnar manualmente (ENTER/botão). */
+  private autoRespawn = true;
+  /** estado da câmera livre dos destroços (respawn manual) */
+  private wreckCam: WreckCam | null = null;
+  private wreckPanDrag = false;
   /** 0..1: zoom-out da câmera após colisão/explosão (sobe suave, volta ao renascer) */
   private crashZoomK = 0;
   /** modelo do jogador caindo como destroço em chamas após a destruição no céu */
@@ -1520,6 +1536,26 @@ export class FlightEngine {
     const prev = this.camPointers.get(e.pointerId)!;
     this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const pts = [...this.camPointers.values()];
+    if (this.wreckCamActive() && this.wreckCam) {
+      // câmera livre dos destroços: 1 dedo/mouse orbita (ou pan com
+      // botão direito/meio/Shift), 2 dedos pinch zoom + órbita
+      const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+      if (pts.length >= 2) {
+        const d = touchDist(pts[0], pts[1]);
+        if (this.pinchPrev > 0) this.wreckCam = wreckPinchZoom(this.wreckCam!, this.pinchPrev, d);
+        this.pinchPrev = d;
+        this.wreckCam = wreckOrbit(this.wreckCam!, dx / 2, dy / 2);
+      } else if (this.wreckPanDrag) {
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+        const upv = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+        this.wreckCam = wreckPan(this.wreckCam!, dx, dy, right, upv);
+      } else {
+        this.wreckCam = wreckOrbit(this.wreckCam!, dx, dy);
+      }
+      this.camOrbit.lx = e.clientX;
+      this.camOrbit.ly = e.clientY;
+      return;
+    }
     if (pts.length >= 2) {
       // pinch: aproxima/afasta; ponto médio também orbita
       const d = touchDist(pts[0], pts[1]);
@@ -1535,6 +1571,23 @@ export class FlightEngine {
   private onPointerDown = (e: PointerEvent) => {
     this.initAudio();
     this.cursor = { x: e.clientX, y: e.clientY };
+    if (this.wreckCamActive() && (e.button === 0 || e.button === 1 || e.button === 2)) {
+      // destroços: esquerdo orbita; direito/meio/Shift+esquerdo = pan
+      // (botão direito aqui NÃO alterna o mouse-controle)
+      e.preventDefault();
+      if (!this.wreckCam) this.wreckCam = wreckCamStart(this.spec.span, 0.6);
+      this.wreckPanDrag = e.button !== 0 || e.shiftKey;
+      this.camOrbit.dragging = true;
+      this.camOrbit.lx = e.clientX;
+      this.camOrbit.ly = e.clientY;
+      this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.camPointers.size === 2) {
+        const pts = [...this.camPointers.values()];
+        this.pinchPrev = touchDist(pts[0], pts[1]);
+      }
+      try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* mouse sem captura */ }
+      return;
+    }
     // botão direito alterna mouse-controle / mouse normal (não lança mais contramedida)
     if (e.button === 2) {
       e.preventDefault();
@@ -1567,6 +1620,11 @@ export class FlightEngine {
     if (this.camPointers.size === 0) this.camOrbit.dragging = false;
   };
   private onDblClick = () => {
+    if (this.wreckCamActive() && this.wreckCam) {
+      // volta ao enquadramento inicial dos destroços
+      this.wreckCam = wreckCamStart(this.spec.span, this.wreckCam!.yaw);
+      return;
+    }
     if (!this.mouseMode && (this.followTarget || this.cameraMode === "chase" || this.cameraMode === "orbit")) {
       this.camOrbit.yaw = 0;
       this.camOrbit.pitch = 0.2;
@@ -1574,6 +1632,11 @@ export class FlightEngine {
     }
   };
   private onWheel = (e: WheelEvent) => {
+    if (this.wreckCamActive() && this.wreckCam) {
+      e.preventDefault();
+      this.wreckCam = wreckWheelZoom(this.wreckCam!, e.deltaY);
+      return;
+    }
     if (this.mouseMode) {
       e.preventDefault();
       this.localTakeover(["throttle", "autopilot"]);
@@ -2234,6 +2297,7 @@ export class FlightEngine {
 
   /** Liga/desliga navios (AIS real + sintético de porto). Desligado:
    *  sem busca nem modelos, p/ comparar FPS na mesma cena. */
+  setAutoRespawn(on: boolean) { this.autoRespawn = on; }
   setShips(on: boolean) {
     this.shipsOn = on;
     this.shipSys?.setEnabled(on);
@@ -3253,8 +3317,8 @@ export class FlightEngine {
     }
     this.opts.onRadio("SISTEMA",
       water
-        ? `🌊 ${this.opts.callsign}: ${cause}. Aeronave na água, sem explosão. Renascendo na pista ${this.layout.activeIdent}… (R)`
-        : `🛩 ${this.opts.callsign}: ${cause}. Aeronave despedaçada no solo, sem explosão. Renascendo na pista ${this.layout.activeIdent}… (R)`,
+        ? `🌊 ${this.opts.callsign}: ${cause}. Aeronave na água, sem explosão. ${this.respawnHint()}`
+        : `🛩 ${this.opts.callsign}: ${cause}. Aeronave despedaçada no solo, sem explosão. ${this.respawnHint()}`,
       "system");
     this.opts.onKilled(by, cause);
   }
@@ -3330,8 +3394,8 @@ export class FlightEngine {
       this.vel.set(0, 0, 0);
     }
     this.opts.onRadio("SISTEMA", explode
-      ? `💥 ${this.opts.callsign}: ${cause}. Renascendo na pista ${this.layout.activeIdent}… (R)`
-      : `🛩 ${this.opts.callsign}: ${cause} — estrutura falhou, caindo despedaçado sem explodir. Renascendo na pista ${this.layout.activeIdent}… (R)`, "system");
+      ? `💥 ${this.opts.callsign}: ${cause}. ${this.respawnHint()}`
+      : `🛩 ${this.opts.callsign}: ${cause} — estrutura falhou, caindo despedaçado sem explodir. ${this.respawnHint()}`, "system");
     this.opts.onKilled(by, cause);
   }
 
@@ -3611,8 +3675,15 @@ export class FlightEngine {
     this.model.group.quaternion.copy(this.quat);
   }
 
+  private respawnHint(): string {
+    return this.autoRespawn
+      ? `Renascendo na pista ${this.layout.activeIdent}… (ENTER renasce antes)`
+      : "Respawn automático desligado: câmera livre nos destroços (arrastar orbita, roda zoom, botão direito pan). ENTER renasce quando quiser.";
+  }
+
   respawn() {
     this.slewOn = false;
+    this.wreckCam = null;
     if (this.wreckFalling) { this.fx.cancelWreck(this.model.group); this.wreckFalling = false; }
     // voo longo: renascer é voltar ao aeroporto de partida — o mapeamento
     // geográfico volta ao original exato (âncora/escala da partida) e os
@@ -3938,7 +4009,9 @@ export class FlightEngine {
   private physics(dt: number, now: number) {
     if (this.slewOn && !this.crashed) { this.slewStep(dt); return; }
     if (this.crashed) {
-      this.crashTimer -= dt;
+      // respawn manual: o timer nem anda — fica nos destroços o
+      // tempo que quiser (religar a opção retoma a espera de onde parou)
+      if (this.autoRespawn) this.crashTimer -= dt;
       if (this.crashKind === "water") {
         // física da água pós-impacto: segue pela inércia deslizando, com
         // arrasto hidrodinâmico (cresce com a velocidade), spray enquanto
@@ -3973,7 +4046,7 @@ export class FlightEngine {
         this.model.group.position.copy(this.pos);
         this.model.group.quaternion.copy(this.quat);
       }
-      if (this.crashTimer <= 0) this.respawn();
+      if (this.autoRespawn && this.crashTimer <= 0) this.respawn();
       return;
     }
     const s = this.spec, k = this.keys, arcade = this.opts.arcade;
@@ -5793,7 +5866,45 @@ export class FlightEngine {
       : 46000;
   }
 
+  /** câmera livre dos destroços ativa: caiu e respawn é manual */
+  private wreckCamActive(): boolean {
+    return this.crashed && !this.autoRespawn;
+  }
+
   private updateCamera(dt: number, now: number) {
+    // 0. Destroços com respawn manual (Chris, 02/01/2027): câmera
+    // livre em torno do local do acidente — orbit/zoom/pan pelo
+    // tempo que quiser, sem véu/tela travada — até ENTER/botão.
+    if (this.wreckCamActive()) {
+      if (!this.wreckCam) {
+        // nasce olhando os destroços do lado de onde a câmera já está
+        const d = this.camera.position.clone().sub(this.model.group.position);
+        const yaw = Math.atan2(d.x, d.z);
+        this.wreckCam = wreckCamStart(this.spec.span, Number.isFinite(yaw) ? yaw : 0.6);
+      }
+      // âncora acompanha o destroço (caindo em chamas, deslizando/
+      // afundando na água) até ele assentar; pan é relativo a ela
+      const anchor = this.model.group.position;
+      const target = anchor.clone().add(new THREE.Vector3(
+        this.wreckCam.pan.x, this.wreckCam.pan.y, this.wreckCam.pan.z));
+      const off = wreckCamOffset(this.wreckCam);
+      const camPos = target.clone().add(new THREE.Vector3(off.x, off.y, off.z));
+      const gy = groundHeight(camPos.x, camPos.z) + 1.5;
+      if (camPos.y < gy) camPos.y = gy;
+      this.camera.position.lerp(camPos, 1 - Math.exp(-10 * dt));
+      this.camera.up.copy(UP);
+      this.camera.lookAt(target);
+      this.camera.fov = 55;
+      this.applyDynamicNearFar(target, this.spec.span);
+      this.camera.updateProjectionMatrix();
+      this.model.group.visible = true;
+      if (this.imported) {
+        this.imported.setCockpitView(false);
+        this.imported.updateLod(this.camera.position);
+      }
+      return;
+    }
+    if (!this.crashed) this.wreckCam = null;
     // 1. Seguir objeto (ADS-B/navio/NPC/multiplayer/aeroporto) em
     // câmera externa orbital: arrastar gira ao redor, roda dá zoom.
     // O controle da aeronave continua com o jogador.
@@ -6355,6 +6466,7 @@ export class FlightEngine {
       overspeedStress: this.overspeedSt.warning,
       onGround: this.onGroundNow,
       crashed: this.crashed,
+      autoRespawn: this.autoRespawn,
       score: this.score, callsign: this.opts.callsign,
       kills: this.kills,
       weapon: this.weapon,

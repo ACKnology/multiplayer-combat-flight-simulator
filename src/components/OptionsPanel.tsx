@@ -190,6 +190,11 @@ export interface SimOptions {
    *  consistente e o tráfego alterna pt/en/es; a fala ao jogador vem
    *  no idioma da estação. Fraseologia, texto e voz acompanham. */
   atcLanguage?: AtcLanguageMode;
+  /** respawn automático ao morrer/explodir (Chris, 02/01/2027):
+   *  nasce LIGADO (comportamento atual). Desligado, fica nos
+   *  destroços com câmera livre orbit/zoom/pan, sem timer, até
+   *  respawnar manualmente (ENTER/botão). */
+  autoRespawn?: boolean;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -237,6 +242,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   trafficGlbOnly: false,
   gEffects: true,
   atcLanguage: "pt",
+  autoRespawn: true,
 };
 
 interface Props {
@@ -537,6 +543,8 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
         </div>
         <Toggle on={options.gEffects ?? true} onClick={() => set({ gEffects: !(options.gEffects ?? true) })}
           label="Efeito de G no piloto (blackout · red-out)" hint="Ligado (padrão): manobra forte escurece as bordas da tela até o blackout em +G e avermelha no red-out em −G, como o corpo sente. Desligado: nem blackout nem red-out — a tela fica limpa em qualquer manobra. Só o efeito visual muda; física, limite estrutural e dano por excesso de G continuam iguais" />
+        <Toggle on={options.autoRespawn ?? true} onClick={() => set({ autoRespawn: !(options.autoRespawn ?? true) })}
+          label="Respawn automático ao morrer" hint="Ligado (padrão): ao morrer/explodir, renasce sozinho após alguns segundos (ENTER renasce antes). Desligado: a aeronave fica onde caiu, sem timer forçando, e a câmera fica livre em torno dos destroços — arrastar orbita, roda do mouse/pinch dá zoom, botão direito/meio ou Shift+arrastar faz pan, clique duplo reenquadra. Explore a cena o tempo que quiser e respawne manualmente com ENTER ou o botão RENASCER AGORA na tarja" />
         <Toggle on={options.ships ?? true} onClick={() => set({ ships: !(options.ships ?? true) })}
           label="Navios (AIS real + sintético de porto)" hint={snap ? `O mar ganha tráfego: navios REAIS pelo AIS (Open Waters AIS, leitura anônima sem conta — o aisstream.io encerrou em 31/12/2026) num raio de ~150 km ao redor da sua aeronave, com nome, tipo e tamanho de verdade, etiqueta verde AIS REAL, modelo procedural por tipo (carga com contêineres, tanque, passageiros, pesca, rebocador, veleiro), esteira de espuma em movimento e extrapolação por rumo/velocidade entre reportes. Cobertura AIS é costeira (receptor voluntário/autoridade): onde não houver navio real e houver porto perto, entra tráfego SINTÉTICO de porto (ancorado no fundeio, entrando/saindo pelo canal), etiqueta âmbar SIMULAÇÃO p/ nunca confundir. Oceano aberto sem cobertura fica vazio, honesto. Modelo perto, longe só contato no mapa. Agora: ${snap.shipsLabel}. Desligado = sem busca nem modelos, p/ comparar FPS na mesma cena` : "AIS real identificado + sintético de porto sem cobertura. Desligado = sem navios"} />
         <Toggle on={options.envDamage ?? true} onClick={() => set({ envDamage: !(options.envDamage ?? true) })}
