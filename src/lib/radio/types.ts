@@ -56,6 +56,8 @@ export interface RadioTxOptions {
   voiceGender?: "male" | "female";
   /** tom próprio de quem fala, aplicado no DSP de rádio */
   pitchFactor?: number;
+  /** velocidade da voz do slider do usuário (0,8–1,35×, tom preservado) */
+  rate?: number;
   /** Blocos exatos enviados ao provedor (para estimar a cadência de cada parte). */
   chunks?: string[];
   profile: RadioProfileId;

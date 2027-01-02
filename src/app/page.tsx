@@ -54,7 +54,7 @@ import type { VisualDiagnostics } from "@/lib/aircraft/factory";
 import { profileForMessage } from "@/lib/radio/profiles";
 import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
 import { AdsbTowerDirector } from "@/lib/atc/adsbTower";
-import { RadioQueue, RADIO_RATE, pilotVoiceProfile } from "@/lib/atc/radioQueue";
+import { RadioQueue, clampVoiceRate, pilotVoiceProfile } from "@/lib/atc/radioQueue";
 import { playFluentRadioVoice, stopPilotAudio } from "@/lib/atc/pilotAudio";
 import {
   atcLangTag, atcStationLabel, atcStationName, normalizeAtcLanguageMode,
@@ -1312,9 +1312,9 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         // exclusividade: preferência antiga com os dois ligados normaliza para
         // sintetização ligada + TTS desligado; escolha já exclusiva é preservada
         const savedTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : true;
-        setVoiceState({ ...DEFAULT_VOICE, ...v, rate: Math.min(1.35, Math.max(0.8, (v.rate ?? RADIO_RATE) > 1.35 ? RADIO_RATE : (v.rate ?? RADIO_RATE))), pitch: 1, radioFx: fx, ttsOn: savedTts });
+        setVoiceState({ ...DEFAULT_VOICE, ...v, rate: clampVoiceRate(v.rate), pitch: 1, radioFx: fx, ttsOn: savedTts });
         setTtsOnState(savedTts);
-        voiceRef.current = { ...DEFAULT_VOICE, ...v, rate: Math.min(1.35, Math.max(0.8, (v.rate ?? RADIO_RATE) > 1.35 ? RADIO_RATE : (v.rate ?? RADIO_RATE))), pitch: 1, radioFx: fx, ttsOn: savedTts };
+        voiceRef.current = { ...DEFAULT_VOICE, ...v, rate: clampVoiceRate(v.rate), pitch: 1, radioFx: fx, ttsOn: savedTts };
       }
       const ui = JSON.parse(localStorage.getItem("sbvs-ui") ?? "null");
       if (ui) {
@@ -1334,7 +1334,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     // mutuamente exclusivas: sintetização ligada => TTS desligado
     const nextTts = fx.enabled ? false : typeof v.ttsOn === "boolean" ? v.ttsOn : ttsRef.current;
     if (fx.enabled) window.speechSynthesis?.cancel();
-    const normalized: VoiceSettings = { ...v, rate: Math.min(1.35, Math.max(0.8, (v.rate ?? RADIO_RATE) > 1.35 ? RADIO_RATE : (v.rate ?? RADIO_RATE))), pitch: 1, radioFx: fx, ttsOn: nextTts };
+    const normalized: VoiceSettings = { ...v, rate: clampVoiceRate(v.rate), pitch: 1, radioFx: fx, ttsOn: nextTts };
     setTtsOnState(nextTts);
     setVoiceState(normalized);
     localStorage.setItem("sbvs-voice", JSON.stringify(normalized));
@@ -1497,7 +1497,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       const v = voiceRef.current;
       const u = new SpeechSynthesisUtterance(text);
       u.lang = atcLangTag(lang);
-      u.rate = Math.min(1.35, Math.max(0.8, (v.rate ?? RADIO_RATE) > 1.35 ? RADIO_RATE : (v.rate ?? RADIO_RATE)));
+      u.rate = clampVoiceRate(v.rate);
       const muteK = mutedRef.current || radioMutedRef.current ? 0 : 1;
       u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
       // SEM pitch shift nenhum (Chris, 02/01/2027: voz de gente
@@ -1570,7 +1570,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     // fallback quando a voz fluida falha — preferindo voz Natural.
     if (m.adsbHex) {
       const band = isAtc ? { hp: 180, lp: 4200 } : { hp: 200, lp: 3800 };
-      if (await playFluentRadioVoice(text, gain, band, lang, urgency, speaker)) return;
+      if (await playFluentRadioVoice(text, gain, band, lang, urgency, speaker, v.rate)) return;
       const voices = window.speechSynthesis?.getVoices() ?? [];
       const profile = pilotVoiceProfile(m.callsign, voices, lang);
       await speakNative(text, isAtc, m.kind === "pilot" ? profile : undefined, lang, { ...speaker, urgency });
@@ -1584,6 +1584,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       urgency,
       voiceGender: speaker.gender,
       pitchFactor: speaker.pitchFactor,
+      rate: v.rate, // slider VELOCIDADE DA VOZ vale também aqui
       profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
       gain,
       staticIntensity: fx.staticIntensity,

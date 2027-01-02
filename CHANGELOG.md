@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.76.0 — 2027-01-02
+
+ADS-B em paralelo (Web Worker) + velocidade da voz do rádio funcionando em todos os caminhos
+
+Carregamento paralelo do ADS-B: fetch, parse do JSON (~900 aeronaves) e ordenação por distância rodam numa Web Worker inline (Blob, sem build novo), fora da thread da janela — a lista próxima e a manipulação das janelas não esperam o conjunto de 500 km baixar/parsear/ordenar; a thread principal só ingere (modelo perto, contato só-dado longe). Worker indisponível (navegador/CSP) ou travada cai p/ o fetch na thread principal, comportamento de antes; resposta de rede de verdade (erro HTTP) não duplica a ida à fonte. Contatos distantes do mapa com cache de 500 ms (mapa a 10×/s + mcpState reusam o mesmo array, sem ~1.500 objetos novos por chamada). Captação, lista próxima, mapa de 500 km, clique em voo distante e pouso assumido intactos. Velocidade da voz: o slider VELOCIDADE DA VOZ só era lido pelo TTS nativo de fallback — a voz fluida dos pilotos ADS-B usava cadência fixa e o processador de rádio tinha 1,15 fixo no código, então regular não mudava nada no caminho principal. Agora o valor do slider (0,8–1,35×, tom sempre preservado, urgência +8% sem pitch shift) vale nos três caminhos: fluida, processador e nativo; o botão Testar fala pelo caminho principal e serve de prévia. Valor salvo antigo fora da faixa (2,0) volta à cadência normal. Testes adsbWorker 2/2 e clampVoiceRate novos.
+
 ## v2.75.1 — 2027-01-02
 
 Lista ADS-B separada dos 500 km do mapa: coleção próxima própria, painel sem processar o alcance inteiro

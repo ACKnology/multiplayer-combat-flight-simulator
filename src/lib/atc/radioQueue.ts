@@ -86,6 +86,24 @@ export class RadioQueue<T> {
  * preservesPitch — time-stretch forte afina o timbre. */
 export const RADIO_RATE = 1.15;
 
+/** Faixa do controle VELOCIDADE DA VOZ (slider do painel de rádio). */
+export const VOICE_RATE_MIN = 0.8;
+export const VOICE_RATE_MAX = 1.35;
+
+/**
+ * Normaliza a velocidade da voz escolhida pelo usuário. Valor salvo
+ * antigo fora da faixa (o 2.0 da era da voz fininha) volta p/ a
+ * cadência normal em vez de ficar preso no teto; dentro da faixa,
+ * respeita o slider. Vale p/ TODOS os caminhos de fala (fluida,
+ * processador de rádio e TTS nativo) — antes só o fallback nativo
+ * lia o slider e o controle parecia não funcionar (Chris, 02/01/2027).
+ */
+export function clampVoiceRate(v: unknown): number {
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n) || n > VOICE_RATE_MAX) return RADIO_RATE;
+  return Math.min(VOICE_RATE_MAX, Math.max(VOICE_RATE_MIN, n));
+}
+
 export interface VoiceLike {
   name: string;
   lang: string;

@@ -334,7 +334,9 @@ export class RadioAudioProcessor {
           // cadência normal de pessoa, sem pitch shift nenhum: o
           // antigo 2.0× (× pitchFactor até 1,14) afinava a voz mesmo
           // com preservesPitch (Chris, 02/01/2027).
-          const rate = 1.15;
+          // velocidade do slider do usuário (antes era 1,15 fixo e o
+          // controle VELOCIDADE DA VOZ não mudava nada neste caminho)
+          const rate = Math.min(1.35, Math.max(0.8, Number.isFinite(opts.rate) ? (opts.rate as number) : 1.15));
           try {
             el.preservesPitch = true;
           } catch {
@@ -408,7 +410,7 @@ export class RadioAudioProcessor {
 
     // agenda interferências pela duração estimada da fala (antes de tocar)
     const estTotal = items.reduce((acc, _it, i) => acc + estimateSpeechSeconds(chunks[Math.min(i, chunks.length - 1)] ?? opts.text), 0);
-    scheduleInterference(estTotal / 1.15); // fala em cadência normal
+    scheduleInterference(estTotal / Math.min(1.35, Math.max(0.8, Number.isFinite(opts.rate) ? (opts.rate as number) : 1.15))); // interferência acompanha a cadência escolhida
 
     this.onStatus?.("transmitting");
     // guarda de segurança: nunca deixa a transmissão presa

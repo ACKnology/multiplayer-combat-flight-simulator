@@ -5,7 +5,7 @@ import {
   AdsbTowerDirector, detectPhase, onGlideSlope,
   type AdsbTowerContact, type AdsbTowerContext,
 } from "../adsbTower";
-import { RadioQueue, RADIO_RATE, pilotVoiceProfile, callsignHash } from "../radioQueue";
+import { RadioQueue, RADIO_RATE, clampVoiceRate, pilotVoiceProfile, callsignHash } from "../radioQueue";
 import { icaoCallsign, icaoSpeech } from "../phonetic";
 
 const ELEV = 2461; // SBGR
@@ -176,4 +176,14 @@ test("pista com lado e matrícula faladas direito", () => {
   assert.equal(icaoSpeech("pista 10L"), "pista um zero esquerda");
   assert.equal(icaoSpeech("pista 28R"), "pista dois oito direita");
   assert.equal(icaoCallsign("PT-SOL"), "Papa Tango Sierra Oscar Lima");
+});
+
+test("velocidade da voz: slider respeitado, valor antigo 2.0 volta ao normal", () => {
+  assert.equal(clampVoiceRate(0.8), 0.8);
+  assert.equal(clampVoiceRate(1.0), 1.0);
+  assert.equal(clampVoiceRate(1.35), 1.35);
+  assert.equal(clampVoiceRate(0.5), 0.8); // abaixo da faixa: piso
+  assert.equal(clampVoiceRate(2.0), RADIO_RATE); // salvo antigo: cadência normal
+  assert.equal(clampVoiceRate(undefined), RADIO_RATE);
+  assert.equal(clampVoiceRate(Number.NaN), RADIO_RATE);
 });

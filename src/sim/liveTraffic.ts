@@ -45,6 +45,7 @@ import {
 import {
   noteListContact, pruneListIndex, type AdsbListIndex,
 } from "./adsbListIndex";
+import { AdsbFetchWorker, sortByDistance } from "./adsbWorker";
 
 export interface LiveFlightInfo {
   hex: string; cs: string; type: string; reg: string; desc: string; squawk: string;
@@ -409,6 +410,12 @@ export class LiveTraffic {
   /** contatos distantes só-dado (LOD longe): sem modelo/etiqueta */
   private far = new Map<string, FarContact>();
   private fetching = false;
+  /** fetch+parse+ordenação dos 500 km fora da thread da janela */
+  private fetchWorker = new AdsbFetchWorker();
+  /** cache dos contatos distantes do mapa (500 ms): o mapa redesenha
+   *  a 10×/s e o mcpState pede junto — sem cache eram ~1.500 objetos
+   *  novos por chamada, lixo de GC na thread da janela */
+  private farCache: { at: number; value: ReturnType<LiveTraffic["farContacts"]> } | null = null;
   private announced = false;
   private playerPos = new THREE.Vector3();
   private followHex: string | null = null;
@@ -714,12 +721,27 @@ export class LiveTraffic {
           (111.32 * Math.max(0.2, Math.cos((this.lat * Math.PI) / 180)));
         qLon = ((qLon + 540) % 360) - 180;
       }
-      const r = await fetch(
-        `/api/adsb?lat=${qLat.toFixed(4)}&lon=${qLon.toFixed(4)}&dist=${ADSB_DIST_NM}`,
-        { signal: AbortSignal.timeout(15000) },
-      );
-      if (!r.ok) throw new Error(`adsb ${r.status}`);
-      const j = await r.json();
+      // carregamento paralelo: fetch + parse + ordenação por distância
+      // na Web Worker; a thread da janela só ingere. Worker indisponível
+      // (navegador/CSP) = fetch aqui mesmo, comportamento de antes.
+      const [pLatW, pLonW] = this.frame.toLatLon(this.playerPos.x, this.playerPos.z);
+      const viaWorker = await this.fetchWorker.fetch({
+        url: `${window.location.origin}/api/adsb?lat=${qLat.toFixed(4)}&lon=${qLon.toFixed(4)}&dist=${ADSB_DIST_NM}`,
+        playerLat: pLatW, playerLon: pLonW,
+      });
+      let j: { ageMs?: unknown; source?: string; stale?: boolean; t?: unknown; retryAfterMs?: unknown; total?: number; aircraft?: AdsbAircraft[] };
+      if (viaWorker) {
+        if (!viaWorker.ok) throw new Error(`adsb ${viaWorker.status}`);
+        j = viaWorker.payload as typeof j;
+      } else {
+        const r = await fetch(
+          `/api/adsb?lat=${qLat.toFixed(4)}&lon=${qLon.toFixed(4)}&dist=${ADSB_DIST_NM}`,
+          { signal: AbortSignal.timeout(15000) },
+        );
+        if (!r.ok) throw new Error(`adsb ${r.status}`);
+        j = await r.json();
+        if (Array.isArray(j.aircraft)) j.aircraft = sortByDistance(j.aircraft, pLatW, pLonW);
+      }
       if (this.disposed) return;
       // Snapshot repetido (cache stale re-servido) ou offline NÃO é dado
       // novo: reingerir era o bug que congelava o tráfego — o alvo de
@@ -1263,11 +1285,10 @@ export class LiveTraffic {
     const seen = new Set<string>();
     // LOD: mais perto do jogador primeiro — os modelos (teto) vão p/
     // quem está perto; o resto vira contato distante só-dado.
-    const pLatLon = this.frame.toLatLon(this.playerPos.x, this.playerPos.z);
-    const kx = Math.cos((pLatLon[0] * Math.PI) / 180);
-    const sorted = [...list].sort((a, b) =>
-      ((a.lat - pLatLon[0]) ** 2 + ((a.lon - pLatLon[1]) * kx) ** 2) -
-      ((b.lat - pLatLon[0]) ** 2 + ((b.lon - pLatLon[1]) * kx) ** 2));
+    // lista já vem ordenada por distância (worker ou fallback):
+    // mais perto do jogador primeiro — os modelos (teto) vão p/ quem
+    // está perto; o resto vira contato distante só-dado.
+    const sorted = list;
     for (const a of sorted) {
       if (!a.hex || this.downed.has(a.hex)) continue;
       seen.add(a.hex);
@@ -2562,6 +2583,9 @@ export class LiveTraffic {
   farContacts(): { hex: string; cs: string; type: string; lat: number; lon: number; altFt: number; gsKt: number; trackDeg: number; onGround: boolean; ageSec: number }[] {
     if (!this.enabled) return [];
     const now = performance.now();
+    // cache curto: mapa (10×/s) e mcpState reusam o MESMO array;
+    // extrapolação de 500 ms de atraso é invisível nessa escala
+    if (this.farCache && now - this.farCache.at < 500) return this.farCache.value;
     const out: ReturnType<LiveTraffic["farContacts"]> = [];
     for (const f of this.far.values()) {
       const a = f.data;
@@ -2579,6 +2603,7 @@ export class LiveTraffic {
         onGround: a.onGround, ageSec,
       });
     }
+    this.farCache = { at: now, value: out };
     return out;
   }
 
@@ -2773,6 +2798,7 @@ export class LiveTraffic {
 
   dispose() {
     this.disposed = true;
+    this.fetchWorker.dispose();
     window.clearTimeout(this.timer);
     for (const e of [...this.entries.values()]) this.release(e);
     this.pool.clear();
