@@ -217,6 +217,8 @@ export interface Snapshot {
   /** NPC com física e inteligência (Frente 6) + LOD atual dos NPC */
   npcPhysics: boolean;
   npcPhysicsLabel: string;
+  /** NPCs do circuito ligados (Opções; padrão ligado) */
+  npcsOn: boolean;
   emittersActive: number;
   emittersLabel: string;
   /** som de impacto/crack (Frente 5/7) ligado */
@@ -618,6 +620,15 @@ export class FlightEngine {
    *  (circuito, separação, arremetida, táxi por física, LOD por
    *  distância). Nasce LIGADO; desligado = NPC cinemático clássico. */
   npcPhysicsOn = true;
+  /** NPCs do circuito ligados (Opções, Chris 02/01/2027; padrão ligado).
+      Desligado some modelo/física/som/radar/mapa/colisão/rádio do
+      circuito; ADS-B, multiplayer, navios e NPC via MCP intactos. */
+  npcsOn = true;
+
+  /** NPC ativo agora (circuito só ligado; MCP sempre). */
+  private npcActive(p: TrafficPlane): boolean {
+    return this.npcsOn || !!p.mcpCreated;
+  }
   /** som de impacto (Frente 5/7): tiro no casco (cockpit), estalo na
    *  outra aeronave e crack do projétil que passa perto. Nasce LIGADO. */
   impactSoundOn = true;
@@ -1247,6 +1258,7 @@ export class FlightEngine {
       if (failureFactors(this.failures).radioOut) return; // pane de rádio/elétrica injetada
       this.opts.onRadio(c, t, k);
     });
+    this.traffic.setEnabled(this.npcsOn);
     this.traffic.localizedDamageOn = this.localizedDamageOn;
     this.traffic.envDamageOn = this.envDamageOn;
     this.live = new LiveTraffic(this.scene, this.frame, this.registry, this.fx, ap.elevM, ap.lat, ap.lon, (t) => this.opts.onRadio("SISTEMA", t, "system"), this.layout, {
@@ -2091,7 +2103,7 @@ export class FlightEngine {
         return { pos: sh.pos, headingRad: Math.PI - (sh.headingDeg * Math.PI) / 180, span: Math.max(20, sh.lengthM) };
       }
       case "npc": {
-        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok");
+        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok" && this.npcActive(x));
         if (!pl) return null;
         const f = new THREE.Vector3(0, 0, -1).applyQuaternion(pl.quat);
         return { pos: pl.pos.clone(), headingRad: Math.atan2(f.x, f.z), span: pl.spec.span };
@@ -2173,7 +2185,7 @@ export class FlightEngine {
         };
       }
       case "npc": {
-        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok");
+        const pl = this.traffic.planes.find((x) => x.id === t.id && x.state === "ok" && this.npcActive(x));
         if (!pl) return null;
         const [lat, lon] = this.frame.toLatLon(pl.pos.x, pl.pos.z);
         return {
@@ -2436,6 +2448,33 @@ export class FlightEngine {
     this.traffic?.setPhysics(on);
   }
 
+  /** Liga/desliga os NPCs do circuito (Opções; padrão ligado).
+      Desligado: somem modelo/etiqueta/física/som/radar/mapa/colisão/
+      armas/rádio/esteira do circuito e param de custar performance;
+      ADS-B real, multiplayer, navios e NPC criado via MCP intactos.
+      Guerra declarada não quebra: lock some, míssil em voo perde o alvo
+      (alive falso), seguir um NPC do circuito é encerrado; religar
+      retoma cada um de onde parou, com o dano que tinha. */
+  setNpcs(on: boolean) {
+    this.npcsOn = on;
+    this.traffic?.setEnabled(on);
+    if (!on && this.traffic) {
+      if (this.followTarget?.kind === "npc") {
+        const pl = this.traffic.planes.find((x) => x.id === this.followTarget!.id);
+        if (pl && !pl.mcpCreated) this.clearFollowObject();
+      }
+      if (this.lockTarget && this.traffic.planes.some((p) => !p.mcpCreated && p.dmg === this.lockTarget)) {
+        this.lockTarget = null;
+      }
+      for (const p of this.traffic.planes) {
+        if (p.mcpCreated) continue;
+        this.emitterPrev.delete(p.id);
+        this.boomTrack.delete(p.id);
+        this.npcWakeOff.delete(p.id);
+      }
+    }
+  }
+
   /** Liga/desliga som de impacto/crack (Frente 5/7). */
   setImpactSound(on: boolean) {
     this.impactSoundOn = on;
@@ -2575,7 +2614,7 @@ export class FlightEngine {
     // ---- NPC do circuito: sustentação = peso/cos(banco), flap pela fase
     if (this.traffic) {
       for (const p of this.traffic.planes) {
-        if (p.state !== "ok") continue;
+        if (p.state !== "ok" || !this.npcActive(p)) continue;
         const phase = p.wps[p.wpIndex].phase;
         const flaps01 = this.npcPhysicsOn ? p.flapsPos
           : phase === "final" || phase === "flare" ? 1
@@ -2659,7 +2698,7 @@ export class FlightEngine {
     // entra no flightModel do NPC como velocidade induzida por ponto)
     if (this.wakeTurbulenceOn && this.traffic && !this.npcPhysicsOn) {
       for (const p of this.traffic.planes) {
-        if (p.state !== "ok") continue;
+        if (p.state !== "ok" || !this.npcActive(p)) continue;
         const agl = p.pos.y - groundHeight(p.pos.x, p.pos.z);
         if (agl < p.spec.gearHeight + 2 || p.vel.length() < 18) continue;
         const right = new THREE.Vector3(1, 0, 0).applyQuaternion(p.quat);
@@ -2805,7 +2844,7 @@ export class FlightEngine {
         for (const mat of list as THREE.Material[]) if (mat) applyCurvature(mat);
       });
     };
-    for (const pl of this.traffic.planes) sweep(pl.model.group);
+    for (const pl of this.traffic.planes) if (this.npcActive(pl)) sweep(pl.model.group);
     for (const r of this.remotes.values()) sweep(r.model.group);
     if (this.live) for (const e of this.live.aircraftGroups()) sweep(e.group);
   }
@@ -2848,7 +2887,7 @@ export class FlightEngine {
           base[2] * k * ext.transmittance[2]);
       }
     };
-    for (const pl of this.traffic.planes) if (pl.state === "ok") visit(pl.model.group, pl.pos, pl.label);
+    for (const pl of this.traffic.planes) if (pl.state === "ok" && this.npcActive(pl)) visit(pl.model.group, pl.pos, pl.label);
     for (const r of this.remotes.values()) if (r.alive) visit(r.model.group, r.model.group.position, r.label);
     if (this.live) for (const e of this.live.aircraftGroups()) visit(e.group, e.pos, e.label);
   }
@@ -3630,7 +3669,7 @@ export class FlightEngine {
       busy.push({ x: d.center.x, z: d.center.z, r: foot + span / 2 + 6 });
     }
     for (const p of this.traffic.planes) {
-      if (p.state !== "ok") continue;
+      if (p.state !== "ok" || !this.npcActive(p)) continue;
       busy.push({ x: p.pos.x, z: p.pos.z, r: clearance });
     }
     let best: THREE.Vector3 | null = null;
@@ -4028,7 +4067,7 @@ export class FlightEngine {
     const elev = this.opts.airport.elevM;
     const contacts: RadarContact[] = [];
     for (const p of this.traffic.planes) {
-      if (p.state !== "ok") continue;
+      if (p.state !== "ok" || !this.npcActive(p)) continue;
       contacts.push({ id: p.id, x: p.pos.x, z: p.pos.z, altFt: (p.pos.y + elev) * FT, gsKt: p.vel.length() * KTS, hdg: hdgOf(p.vel.x, p.vel.z), vx: p.vel.x, vz: p.vel.z, callsign: p.callsign, type: p.spec.short, kind: "traffic" });
     }
     for (const c of this.live.contacts()) {
@@ -4128,7 +4167,7 @@ export class FlightEngine {
         altFt: c.altFt, gsKt: Math.round(c.gsKt), trackDeg: c.trackDeg,
         onGround: c.onGround,
       }))),
-      traffic: this.traffic.planes.filter((p) => p.state === "ok").map((p) => {
+      traffic: this.traffic.planes.filter((p) => p.state === "ok" && this.npcActive(p)).map((p) => {
         const [lat, lon] = this.frame.toLatLon(p.pos.x, p.pos.z);
         return { id: p.id, cs: p.callsign, lat, lon, hdg: hdgOf(p.vel.x, p.vel.z) };
       }),
@@ -5359,7 +5398,7 @@ export class FlightEngine {
     for (const [id, r] of this.remotes) {
       if (r.alive) this.trackBoom(`remote-${id}`, r.model.group.position, new THREE.Vector3(r.st.vx, r.st.vy, r.st.vz), nowMs);
     }
-    for (const p of this.traffic.planes) if (p.state === "ok") this.trackBoom(p.id, p.pos, p.vel, nowMs);
+    for (const p of this.traffic.planes) if (p.state === "ok" && this.npcActive(p)) this.trackBoom(p.id, p.pos, p.vel, nowMs);
     for (const c of this.live.contacts()) this.trackBoom(`adsb-${c.hex}`, c.pos, c.vel, nowMs);
     if (this.boomTrack.size > 100) {
       for (const [k, v] of this.boomTrack) if (nowMs - v.seenAt > 30000) this.boomTrack.delete(k);
@@ -5421,7 +5460,7 @@ export class FlightEngine {
 
     if (this.traffic) {
       for (const p of this.traffic.planes) {
-        if (p.state !== "ok") continue;
+        if (p.state !== "ok" || !this.npcActive(p)) continue;
         const phase = p.wps[p.wpIndex].phase;
         const { eng01, reverse01 } = this.npcPhysicsOn
           ? { eng01: p.eng, reverse01: phase === "rollout" && p.vel.length() > 20 ? 0.7 : 0 }
@@ -5587,7 +5626,7 @@ export class FlightEngine {
       }
       label.scale.set((worldH * 4) / parentK, worldH / parentK, 1);
     };
-    for (const p of this.traffic.planes) apply(p.label, p.pos);
+    for (const p of this.traffic.planes) if (this.npcActive(p)) apply(p.label, p.pos);
     for (const r of this.remotes.values()) apply(r.label, r.model.group.position);
     for (const e of this.live.labelSprites()) apply(e.label, e.pos);
     for (const e of this.shipSys?.labelSprites() ?? []) apply(e.label, e.pos);
@@ -5900,7 +5939,7 @@ export class FlightEngine {
   /** NPC×NPC do circuito (são poucos): mesma geometria, separação pela
    *  massa e dano mútuo em guerra; em paz só se empurram */
   private npcNpcCollisions(now: number, dt: number) {
-    const planes = this.traffic.planes.filter((p) => p.state === "ok" && p.dmg.volumes?.length);
+    const planes = this.traffic.planes.filter((p) => p.state === "ok" && this.npcActive(p) && p.dmg.volumes?.length);
     for (let i = 0; i < planes.length; i++) {
       for (let j = i + 1; j < planes.length; j++) {
         const a = planes[i], b = planes[j];
@@ -6644,7 +6683,7 @@ export class FlightEngine {
       const rx = dx * cosH - dz * sinH, ry = dx * sinH + dz * cosH;
       if (Math.abs(rx) < range && Math.abs(ry) < range) radar.push({ x: rx / range, y: -ry / range, kind });
     };
-    for (const p of this.traffic.planes) if (p.state === "ok") push(p.pos.x, p.pos.z, "traffic");
+    for (const p of this.traffic.planes) if (p.state === "ok" && this.npcActive(p)) push(p.pos.x, p.pos.z, "traffic");
     for (const c of this.live.contacts()) push(c.pos.x, c.pos.z, "traffic");
     for (const d of this.registry.items) if (d.alive && d.team === "hostile") push(d.center.x, d.center.z, "hostile");
     for (const r of this.remotes.values()) if (r.alive) push(r.model.group.position.x, r.model.group.position.z, "player");
@@ -6782,6 +6821,7 @@ export class FlightEngine {
       otherAircraftSound: this.otherAircraftSoundOn,
       npcPhysics: this.npcPhysicsOn,
       npcPhysicsLabel: this.traffic ? this.traffic.lodLabel() : "",
+      npcsOn: this.npcsOn,
       emittersActive: this.audio?.emitterStats.active ?? 0,
       emittersLabel: this.audio?.emitterStats.labels ?? "",
       impactSound: this.impactSoundOn,
@@ -7062,13 +7102,14 @@ export class FlightEngine {
       return { ok: false, message: `mode inválido: ${mode} (circuit|takeoff|position|route)` };
     }
     this.opts.onRadio("SISTEMA", `✈ NPC criado via MCP: ${callsign} (${aircraftId}, ${mode}).`, "system");
-    return { ok: true, message: `NPC ${callsign} criado (id ${plane.id}, ${aircraftId}, modo ${mode}) — ${total + 1}/12 no tráfego` };
+    return { ok: true, message: `NPC ${callsign} criado (id ${plane.id}, ${aircraftId}, modo ${mode}) — ${total + 1}/12 no tráfego${this.npcsOn ? "" : " (NPCs do circuito estão DESLIGADOS nas Opções, mas NPC criado via MCP continua ativo)"}` };
   }
 
   /** command_npc: rota, rumo/altitude/velocidade, pouso, decolagem, circuito. */
   private mcpCommandNpc(a: Record<string, unknown>): { ok: boolean; message: string } {
     const plane = this.findNpc(a);
     if (!plane) return { ok: false, message: "NPC não encontrado (id/callsign)" };
+    if (!this.npcActive(plane)) return { ok: false, message: `${plane.callsign} é NPC do circuito e os NPCs estão DESLIGADOS nas Opções — religue a opção NPCs para comandá-lo (NPC criado via MCP continua ativo mesmo desligado)` };
     const cmd = typeof a.command === "string" ? a.command : "";
     const now = performance.now();
     switch (cmd) {
@@ -7225,7 +7266,7 @@ export class FlightEngine {
           throttle: pl.throttleCmd, gForce: pl.gForce, fuelFrac: pl.fuelFrac,
           goAround: pl.goAround, holdTimerS: pl.holdTimer,
           headingDeg: ((Math.atan2(pl.vel.x, -pl.vel.z) * 180) / Math.PI + 360) % 360,
-          mcpCreated: !!pl.mcpCreated, aircraft: pl.spec.id,
+          mcpCreated: !!pl.mcpCreated, aircraft: pl.spec.id, active: this.npcActive(pl),
         };
       }),
       players: [...this.remotes.values()].map((r) => ({ ...r.st, alive: r.alive })),
@@ -7239,6 +7280,7 @@ export class FlightEngine {
       trafficLimits: {
         npc: this.traffic?.planes.length ?? 0, npcMax: 12,
         npcMcp: this.traffic?.planes.filter((x) => x.mcpCreated).length ?? 0, npcMcpMax: 8,
+        npcsOn: this.npcsOn,
       },
       adsb: this.live ? this.live.info() : null,
       radar: this.getRadarData(),
@@ -7338,6 +7380,7 @@ export class FlightEngine {
       case "traffic_command": {
         const pl = this.traffic?.planes.find((x) => x.id === str("id") || x.callsign === str("callsign"));
         if (!pl) return { ok: false, message: "tráfego NPC não encontrado" };
+        if (!this.npcActive(pl)) return { ok: false, message: `${pl.callsign} é NPC do circuito e os NPCs estão DESLIGADOS nas Opções — religue a opção NPCs para comandá-lo (NPC criado via MCP continua ativo mesmo desligado)` };
         const cmd = str("command");
         if (cmd === "go_around") { pl.goAround = true; pl.goAroundFrom = pl.pos.clone(); }
         else if (cmd === "hold") pl.holdTimer = Math.max(pl.holdTimer, num("seconds", 60));

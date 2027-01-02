@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.77.0 — 2027-01-02
+
+Opção NPCs: ligar/desligar o tráfego IA do circuito (padrão ligado, persistente nas Opções)
+
+Desligado, os NPCs do circuito somem de verdade — modelo e etiqueta ocultos, física e rádio parados (fila de rádio do circuito descartada), fora de som, radar, mapa, colisão, armas/lock, esteira/contrail e do spawn — e param de custar performance; religar retoma cada um de onde parou, com o dano que tinha, sem teleporte nem respawn forçado (morto continua morto até o respawn dele). Não afeta tráfego real ADS-B, multiplayer, navios nem NPC criado via MCP: esse continua ativo mesmo com a opção desligada, e o MCP responde com clareza — spawn_npc avisa que o circuito está desligado mas o NPC MCP voa, command_npc/traffic_command num NPC do circuito desligado retornam erro explicando, get_traffic marca active por NPC e npcsOn nos limites. Guerra declarada não quebra: lock some, míssil em voo perde o alvo, seguir um NPC do circuito é encerrado ao desligar. Typecheck completo limpo (só bun:test pré-existente).
+
 ## v2.76.1 — 2027-01-02
 
 Performance: gargalos do loop corrigidos + lingueta do HUD clicável de verdade

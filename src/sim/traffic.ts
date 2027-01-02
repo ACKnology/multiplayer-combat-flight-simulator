@@ -133,6 +133,46 @@ export class TrafficSystem {
   private labels = true;
   /** Frente 6: NPC voa pelo flightModel (ligado) ou cinemático clássico */
   physicsOn = true;
+  /** NPCs do circuito ligados (Opções, Chris 02/01/2027; padrão ligado).
+      Desligado: NPC do circuito some de verdade — modelo/etiqueta
+      ocultos, física/rádio parados, fora de colisão/armas (dmg.alive
+      falso) — e para de custar performance. NPC criado via MCP NÃO é
+      afetado: continua ativo (isActive). Religar retoma de onde parou,
+      sem teleporte nem respawn forçado. */
+  enabled = true;
+
+  /** NPC ativo agora: circuito só com a opção ligada; MCP sempre. */
+  isActive(p: TrafficPlane): boolean {
+    return this.enabled || !!p.mcpCreated;
+  }
+
+  /** Liga/desliga os NPCs do circuito (Opções). Guerra declarada não
+      quebra: alvo some do registro vivo (lock/míssil perdem o alvo pelo
+      alive falso) e volta ao religar; estado/dano de cada um preservados. */
+  setEnabled(on: boolean) {
+    if (this.enabled === on) return;
+    this.enabled = on;
+    if (!on) {
+      // rádio enfileirado do circuito não fala depois de desligado
+      const circuit = new Set(this.planes.filter((p) => !p.mcpCreated).map((p) => p.callsign));
+      this.queue = this.queue.filter((r) => !circuit.has(r.callsign));
+    }
+    for (const p of this.planes) {
+      if (p.mcpCreated) continue;
+      if (!on) {
+        p.model.group.visible = false;
+        p.label.visible = false;
+        p.dmg.alive = false;
+        p.dmg.deadUntil = Infinity; // registro não revive sozinho
+      } else {
+        p.model.group.visible = p.state !== "dead";
+        p.label.visible = this.labels && p.state === "ok";
+        p.dmg.alive = p.state === "ok";
+        p.dmg.deadUntil = p.state === "ok" ? 0 : Infinity;
+        if (p.state === "ok") this.syncPhysics(p);
+      }
+    }
+  }
   /** Frente 7: dano localizado por peça (ligado) ou estágios clássicos */
   localizedDamageOn = true;
   /** Frente 9: danos ambientais localizados (granizo/CB/gelo/raio/shear) */
@@ -227,6 +267,12 @@ export class TrafficSystem {
         onDestroyed: () => this.shotDown(plane),
       });
       plane.dmg.onHit = (amount, at, _w, part) => this.onNpcHit(plane, amount, at, part);
+      if (!this.isActive(plane)) {
+        plane.model.group.visible = false;
+        plane.label.visible = false;
+        plane.dmg.alive = false;
+        plane.dmg.deadUntil = Infinity;
+      }
       if (vel.lengthSq() > 1) this.orient(plane, 1, true);
       this.planes.push(plane);
       if (this.glbCands.length) this.upgradeGlb(plane, this.glbCands);
@@ -308,7 +354,7 @@ export class TrafficSystem {
 
   setLabels(on: boolean) {
     this.labels = on;
-    for (const p of this.planes) p.label.visible = on && p.state === "ok";
+    for (const p of this.planes) p.label.visible = on && p.state === "ok" && this.isActive(p);
   }
 
   circuitWps(spec: AircraftSpec): TrafficWP[] {
@@ -469,7 +515,7 @@ export class TrafficSystem {
     const playerFinal = !player.onGround && along < 0 && along > -5000 && lateral < 400 && player.pos.y < 450;
     if (playerFinal) return true;
     return this.planes.some((o) => {
-      if (o === except || o.state !== "ok") return false;
+      if (o === except || o.state !== "ok" || !this.isActive(o)) return false;
       const ph = o.wps[o.wpIndex].phase;
       if (RUNWAY_USE.includes(ph)) return true;
       return ph === "final" && o.pos.distanceTo(this.L.thr) < 5200;
@@ -488,7 +534,7 @@ export class TrafficSystem {
     };
     if (player.onRunway && blockedBy(player.pos)) return true;
     return this.planes.some((o) => {
-      if (o === p || o.state !== "ok") return false;
+      if (o === p || o.state !== "ok" || !this.isActive(o)) return false;
       const ph = o.wps[o.wpIndex].phase;
       return (ph === "rollout" || ph === "exit" || ph === "takeoff" || ph === "flare") && blockedBy(o.pos);
     });
@@ -534,7 +580,7 @@ export class TrafficSystem {
     const now = performance.now();
     let yielded = 0;
     for (const p of this.planes) {
-      if (p.state !== "ok") continue;
+      if (p.state !== "ok" || !this.isActive(p)) continue;
       const phase = p.wps[p.wpIndex].phase;
       if ((phase === "final" || phase === "flare") && !p.goAround) {
         this.startGoAround(p, now, [
@@ -582,7 +628,7 @@ export class TrafficSystem {
   /** Resumo LOD p/ Opções: quantos NPC em cada cadência agora. */
   lodLabel(): string {
     const n = { perto: 0, medio: 0, longe: 0 } as Record<string, number>;
-    for (const p of this.planes) if (p.state === "ok") n[p.lodTier] = (n[p.lodTier] ?? 0) + 1;
+    for (const p of this.planes) if (p.state === "ok" && this.isActive(p)) n[p.lodTier] = (n[p.lodTier] ?? 0) + 1;
     return `${n.perto} perto · ${n.medio} médio · ${n.longe} longe`;
   }
 
@@ -719,7 +765,7 @@ export class TrafficSystem {
 
     // ---- torre/separação: arremetida (pista ocupada, tráfego, instável)
     const others: NpcTrafficInfo[] = this.planes
-      .filter((o) => o !== p && o.state === "ok")
+      .filter((o) => o !== p && o.state === "ok" && this.isActive(o))
       .map((o) => ({
         pos: { x: o.pos.x, y: o.pos.y, z: o.pos.z },
         vel: { x: o.vel.x, y: o.vel.y, z: o.vel.z },
@@ -1029,6 +1075,7 @@ export class TrafficSystem {
     }
 
     for (const p of this.planes) {
+      if (!this.isActive(p)) continue; // circuito desligado: congelado, sem custo
       if (p.state === "dead") {
         if (now >= p.respawnAt) {
           p.state = "ok";

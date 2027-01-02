@@ -1114,6 +1114,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setWakeTurbulence(o.wakeTurbulence ?? true);
     engineRef.current?.setContrail(o.contrail ?? true);
     engineRef.current?.setOtherAircraftSound(o.otherAircraftSound ?? true);
+    engineRef.current?.setNpcs(o.npcs ?? true);
     engineRef.current?.setNpcPhysics(o.npcPhysics ?? true);
     engineRef.current?.setImpactSound(o.impactSound ?? true);
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
@@ -1181,6 +1182,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setWakeTurbulence(next.wakeTurbulence ?? true);
       engineRef.current?.setContrail(next.contrail ?? true);
       engineRef.current?.setOtherAircraftSound(next.otherAircraftSound ?? true);
+      engineRef.current?.setNpcs(next.npcs ?? true);
       engineRef.current?.setNpcPhysics(next.npcPhysics ?? true);
       engineRef.current?.setImpactSound(next.impactSound ?? true);
       engineRef.current?.setLocalizedDamage(next.localizedDamage ?? true);
@@ -1840,6 +1842,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setWakeTurbulence(optionsRef.current.wakeTurbulence ?? true);
           engineRef.current?.setContrail(optionsRef.current.contrail ?? true);
           engineRef.current?.setOtherAircraftSound(optionsRef.current.otherAircraftSound ?? true);
+          engineRef.current?.setNpcs(optionsRef.current.npcs ?? true);
           engineRef.current?.setNpcPhysics(optionsRef.current.npcPhysics ?? true);
           engineRef.current?.setImpactSound(optionsRef.current.impactSound ?? true);
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
