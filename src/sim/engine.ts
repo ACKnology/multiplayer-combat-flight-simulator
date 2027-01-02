@@ -28,6 +28,7 @@ import { Precip } from "./precip";
 import { FlightAudio, type EmitterParams, type RollSurface } from "./sound";
 import { loadAudioLab, profileForAircraft } from "./audioProfiles";
 import { orbitDrag, pinchZoom, touchDist } from "./touchCam";
+import { allowContextMenu, classifyPointerTarget, decideRightClick } from "./rightClick";
 import {
   wreckCamStart, wreckOrbit, wreckWheelZoom, wreckPinchZoom, wreckPan,
   wreckCamOffset, type WreckCam,
@@ -936,12 +937,17 @@ export class FlightEngine {
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("pointercancel", this.onPointerUp);
+    // botão direito em QUALQUER lugar da tela de voo (Chris, 02/01/2027):
+    // global, porque painel/gavetas/menu/janelas por cima do canvas
+    // capturavam o clique e ele só alternava perto do HUD
+    // (pointer-events-none, o clique atravessava até o canvas)
+    window.addEventListener("pointerdown", this.onWindowPointerDown);
+    window.addEventListener("contextmenu", this.onContext);
     const cvs = this.renderer.domElement;
     cvs.style.touchAction = "none"; // dedo no canvas = gesto da câmera, sem scroll/zoom do navegador
     cvs.addEventListener("pointerdown", this.onPointerDown);
     cvs.addEventListener("dblclick", this.onDblClick);
     cvs.addEventListener("wheel", this.onWheel, { passive: false });
-    cvs.addEventListener("contextmenu", this.onContext);
     void this.init();
   }
 
@@ -1607,12 +1613,47 @@ export class FlightEngine {
     this.camOrbit.lx = e.clientX;
     this.camOrbit.ly = e.clientY;
   };
+  /**
+   * Botão direito global na tela de voo: alterna mouse-controle ⇄ cursor
+   * livre em qualquer ponto (painel, gavetas, menu, janelas incluídos).
+   * Exceções em rightClick.ts: campo editável/link mantém o menu do
+   * navegador, destroços mantém o pan, SLEW não alterna. O Inspector e
+   * o hangar não têm engine vivo, então lá nada muda.
+   */
+  private onWindowPointerDown = (e: PointerEvent) => {
+    if (e.button !== 2) return;
+    const { editable, link } = classifyPointerTarget(e.target);
+    const action = decideRightClick({
+      button: e.button, editable, link,
+      wreckCam: this.wreckCamActive(), slew: this.slewOn,
+    });
+    if (action === "browser-menu") return;
+    e.preventDefault();
+    this.cursor = { x: e.clientX, y: e.clientY };
+    if (action === "toggle-mouse") {
+      this.initAudio();
+      this.setMouseMode(!this.mouseMode);
+    } else if (action === "wreck-pan") {
+      // pan da câmera dos destroços também sobre os overlays
+      if (!this.wreckCam) this.wreckCam = wreckCamStart(this.spec.span, 0.6);
+      this.wreckPanDrag = true;
+      this.camOrbit.dragging = true;
+      this.camOrbit.lx = e.clientX;
+      this.camOrbit.ly = e.clientY;
+      this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.camPointers.size === 2) {
+        const pts = [...this.camPointers.values()];
+        this.pinchPrev = touchDist(pts[0], pts[1]);
+      }
+    }
+    // SLEW ("ignore"): só o preventDefault acima — sem menu, sem alternar
+  };
   private onPointerDown = (e: PointerEvent) => {
     this.initAudio();
     this.cursor = { x: e.clientX, y: e.clientY };
-    if (this.wreckCamActive() && (e.button === 0 || e.button === 1 || e.button === 2)) {
-      // destroços: esquerdo orbita; direito/meio/Shift+esquerdo = pan
-      // (botão direito aqui NÃO alterna o mouse-controle)
+    if (this.wreckCamActive() && (e.button === 0 || e.button === 1)) {
+      // destroços: esquerdo orbita; meio/Shift+esquerdo = pan
+      // (botão direito = pan global em onWindowPointerDown)
       e.preventDefault();
       if (!this.wreckCam) this.wreckCam = wreckCamStart(this.spec.span, 0.6);
       this.wreckPanDrag = e.button !== 0 || e.shiftKey;
@@ -1627,12 +1668,8 @@ export class FlightEngine {
       try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* mouse sem captura */ }
       return;
     }
-    // botão direito alterna mouse-controle / mouse normal (não lança mais contramedida)
-    if (e.button === 2) {
-      e.preventDefault();
-      this.setMouseMode(!this.mouseMode);
-      return;
-    }
+    // botão direito é global (onWindowPointerDown) — aqui só esquerdo/meio
+    if (e.button === 2) return;
     if (this.mouseMode) {
       if (e.button === 0) { this.mouseFire = true; this.localTakeover(["fire"]); }
       e.preventDefault();
@@ -1689,7 +1726,11 @@ export class FlightEngine {
       this.camOrbit.distMul = clamp(this.camOrbit.distMul * factor, 0.3, 5.5);
     }
   };
-  private onContext = (e: Event) => e.preventDefault();
+  /** Menu de contexto suprimido na tela de voo inteira, exceto onde ele
+   *  faz sentido: campo editável (colar) e link (abrir em nova guia). */
+  private onContext = (e: Event) => {
+    if (!allowContextMenu(classifyPointerTarget(e.target))) e.preventDefault();
+  };
   private onResize = () => {
     const el = this.renderer.domElement.parentElement;
     if (!el) return;
@@ -7261,11 +7302,12 @@ export class FlightEngine {
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     window.removeEventListener("pointercancel", this.onPointerUp);
+    window.removeEventListener("pointerdown", this.onWindowPointerDown);
+    window.removeEventListener("contextmenu", this.onContext);
     const cvs = this.renderer.domElement;
     cvs.removeEventListener("pointerdown", this.onPointerDown);
     cvs.removeEventListener("dblclick", this.onDblClick);
     cvs.removeEventListener("wheel", this.onWheel);
-    cvs.removeEventListener("contextmenu", this.onContext);
     this.audio?.dispose();
     this.imported?.dispose();
     this.imported = null;

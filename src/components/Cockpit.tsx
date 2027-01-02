@@ -883,11 +883,14 @@ function EngineColumn({ snap, spec, armed }: { snap: Snapshot; spec: AircraftSpe
 
 /* ============================ painel principal ============================ */
 export default function Cockpit({
-  snap, spec, panelHidden = false, gEffects = true, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
+  snap, spec, panelHidden = false, hudOn = true, gEffects = true, onToggleLight, onToggleSpoiler, onToggleRudder, onToggleWar, onRespawn,
 }: {
   snap: Snapshot;
   spec: AircraftSpec;
   panelHidden?: boolean;
+  /** simbologia verde do HUD (tecla 0/botão HUD); avisos críticos,
+   *  painel, armamento e status NÃO somem com o HUD desligado */
+  hudOn?: boolean;
   /** blackout (+G) / red-out (−G) visuais; desligado nas Opções = tela limpa */
   gEffects?: boolean;
   onToggleLight?: (key: keyof Snapshot["lights"]) => void;
@@ -910,7 +913,7 @@ export default function Cockpit({
   const green = spec.panel === "mfd";
   return (
     <>
-      <GunsightHUD snap={snap} spec={spec} />
+      {hudOn && <GunsightHUD snap={snap} spec={spec} />}
       <LightsPanel snap={snap} onToggleLight={onToggleLight} onToggleSpoiler={onToggleSpoiler} onToggleRudder={onToggleRudder} />
       <Warnings snap={snap} />
       {snap.brakeProg > 0.02 && snap.onGround && (

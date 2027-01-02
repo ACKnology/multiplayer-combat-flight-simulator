@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.73.0 — 2027-01-02
+
+Botão direito em qualquer lugar da tela de voo alterna mouse-controle ⇄ cursor livre + HUD ligável/desligável (tecla 0 e botão)
+
+Causa: pointerdown/contextmenu viviam só no canvas WebGL; painel, gavetas, menu e janelas por cima capturavam o clique, e o botão direito só alternava onde o clique atravessava até o canvas — perto do HUD (pointer-events-none). Agora o tratamento é global na tela de voo, sem menu de contexto, preservando: pan da câmera dos destroços com botão direito, SLEW sem alternar, campo editável e link com menu do navegador, Inspector/hangar intactos (sem engine vivo). Cursor some no mouse-controle e volta no cursor livre, como antes; toque no celular intocado. HUD: tecla 0 (todas as letras já têm função; 0 livre ao lado do 9/spoiler) e botão HUD no menu + lingueta discreta na borda direita que continua visível com o HUD desligado; estado persistente (sbvs-hud-on, padrão ligado, reset End religa). Desliga só a simbologia verde do HUD — avisos críticos (estol, pull up, míssil, fogo etc.), painel, faixa de armamento e status continuam. Botão só aparece em aeronave com HUD. Ajuda (H) documenta os dois. Testes rightClick 6/6.
+
 ## v2.72.0 — 2027-01-02
 
 Camada de aviação no mapa: aeroportos e radiofaróis/auxílios (VOR, NDB, DME, TACAN) ligável/desligável

@@ -1045,6 +1045,20 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const [ttsOn, setTtsOnState] = useState(false); // padrão: sintetização ligada, TTS desligado
   const [voice, setVoiceState] = useState<VoiceSettings>(DEFAULT_VOICE);
   const [panelHidden, setPanelHidden] = useState(true); // painel começa oculto (desktop e mobile); P/botão PAINEL mostra
+  // HUD (simbologia verde): tecla 0 ou botão HUD; persistente, padrão ligado.
+  // Todas as letras já têm função, por isso o 0 (livre, ao lado do 9/spoiler).
+  const [hudOn, setHudOn] = useState(true);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem("sbvs-hud-on") === "0") setHudOn(false);
+    } catch { /* storage bloqueado */ }
+  }, []);
+  const toggleHud = useCallback(() => {
+    setHudOn((v) => {
+      try { localStorage.setItem("sbvs-hud-on", v ? "0" : "1"); } catch { /* storage bloqueado */ }
+      return !v;
+    });
+  }, []);
   const [radioOpen, setRadioOpen] = useState(true);
   const [radarOpen, setRadarOpen] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
@@ -1436,6 +1450,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         localStorage.removeItem(`sbvs-drawer:${key}`);
       }
       localStorage.removeItem("sbvs-hud-status-pos");
+      localStorage.removeItem("sbvs-hud-on"); // HUD volta ligado no reset
       localStorage.removeItem("sbvs-hud-adsb-follow");
       // controles de tela também voltam (Chris, 02/01/2027): limpa as
       // posições salvas do stick/manete/PTT/gavetas — posição inválida
@@ -1453,6 +1468,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     setAdsbPanelOpen(true);
     setShowHelp(false);
     setPanelHidden(true); // padrão de fábrica: painel oculto
+    setHudOn(true); // padrão de fábrica: HUD ligado
     // controles de tela visíveis de novo (o resetGen remonta/abre o
     // VirtualControls nas posições padrão, dentro do viewport)
     if (!optionsRef.current.showVirtualControls) setOptions({ ...optionsRef.current, showVirtualControls: true });
@@ -2115,6 +2131,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "KeyH") setShowHelp((v) => !v);
       if (e.code === "KeyP") setPanelHidden((v) => !v);
+      if (e.code === "Digit0" || e.code === "Numpad0") toggleHud();
       if (e.code === "KeyR") toggleDrawerWindow("radar", radarOpen, setRadarOpen);
       if (e.code === "KeyM") toggleDrawerWindow("map", mapOpen, setMapOpen);
       if (e.code === "KeyJ") toggleDrawerWindow("panel:radio", radioOpen, setRadioOpen);
@@ -2134,7 +2151,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen, radarOpen, mapOpen, radioOpen, atcOpen]);
+  }, [setLabels3d, togglePause, toggleMute, toggleRadioMute, toggleViews, toggleToolbar, resetWindows, toggleFullscreen, toggleHud, radarOpen, mapOpen, radioOpen, atcOpen]);
 
   const testVoice = () => {
     window.speechSynthesis?.cancel();
@@ -2185,6 +2202,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           snap={snap}
           spec={spec}
           panelHidden={panelHidden}
+          hudOn={hudOn}
           gEffects={options.gEffects ?? true}
           onToggleLight={(key) => engineRef.current?.toggleLight(key)}
           onToggleSpoiler={() => engineRef.current?.toggleSpoiler()}
@@ -2192,6 +2210,20 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           onToggleWar={() => engineRef.current?.toggleWar()}
           onRespawn={() => engineRef.current?.respawn()}
         />
+      )}
+
+      {/* botão HUD discreto na borda: continua visível com o HUD desligado
+          (e com o menu recolhido) p/ religar; só em aeronave com HUD */}
+      {ready && spec.gunsight && (
+        <button
+          onClick={toggleHud}
+          aria-pressed={hudOn}
+          title={hudOn ? "Desligar o HUD (tecla 0) — avisos críticos continuam" : "Ligar o HUD (tecla 0)"}
+          className={`absolute right-0 top-[38%] z-20 flex min-h-[44px] touch-manipulation items-center gap-1 rounded-l-md border border-r-0 px-1.5 py-2 font-mono text-[9px] font-black tracking-[0.18em] backdrop-blur-sm transition active:scale-95 ${hudOn ? "border-emerald-500/40 bg-slate-950/45 text-emerald-300/80 hover:text-emerald-200" : "border-slate-600/60 bg-slate-950/70 text-slate-300 hover:text-emerald-200"}`}
+          style={{ writingMode: "vertical-rl" }}
+        >
+          <Crosshair size={11} /> HUD {hudOn ? "ON" : "OFF"} · 0
+        </button>
       )}
 
       {snap?.slew?.on && (
@@ -2320,6 +2352,11 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         <button onClick={() => setPanelHidden((v) => !v)} className={topBtn(!panelHidden)} title="Mostrar/ocultar painel (P)">
           {panelHidden ? <PanelBottomOpen size={12} /> : <PanelBottomClose size={12} />} PAINEL (P)
         </button>
+        {spec.gunsight && (
+          <button onClick={toggleHud} className={topBtn(hudOn)} aria-pressed={hudOn} title="Ligar/desligar a simbologia do HUD (tecla 0) — avisos críticos continuam">
+            <Crosshair size={12} /> HUD (0)
+          </button>
+        )}
         <button onClick={togglePause} className={topBtn(paused)} title="Pausar / retomar a simulação (tecla Pause)">
           {paused ? <Play size={12} /> : <Pause size={12} />} {paused ? "RETOMAR" : "PAUSA"}
         </button>
@@ -2453,7 +2490,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               ["M", "Janela do Mapa Real (Satélite / Ruas + zoom + ADS-B)"], ["T", "Tags/indicativos na tela, no radar e no mapa (tamanho constante)"],
               ["L", "Luz do cockpit (interna)"], ["F3 / F4", "QNH do altímetro −/+ 1 hPa (Shift = ±10)"],
               ["[ / ]", "Alcance do radar"], ["V (segurar) / Enter", "Falar no rádio (voz pt-BR) / Chat (Enter envia e fecha; vazio fecha)"],
-              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal (zero do manche onde o cursor está)"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
+              ["J / Y / U", "Janela do rádio / Live ATC (se ligado nas Opções) / Tráfego ADS-B"], ["Botão direito / O", "Alterna mouse-controle ⇄ mouse normal em qualquer lugar da tela de voo (zero do manche onde o cursor está; nos destroços o botão direito é pan da câmera)"], ["0", "Liga/desliga o HUD (simbologia verde; avisos críticos, painel e armamento continuam) — botão HUD na borda direita também"], ["W / S / A / D (cabine)", "Cabeça do piloto: W olhar p/ cima · S chegar a cabeça p/ frente (aproximar do painel) · A/D olhar p/ esquerda/direita (combináveis; soltar volta)"], ["I", "Inverter profundor"], ["Insert / Home", "TRIM de arfagem: Insert cabra · Home pica (PgUp/PgDn idem; segurar ajusta, Shift+Insert/Home zera) — mãos fora o FBW segura a trajetória compensada"],
               ["Z / X (segurar)", "Flares (engana IR) / Chaff (engana radar)"], ["; (segurar) · Backspace", "Freio progressivo: segurar aperta, soltar alivia · Backspace freio total"],
               ["ENTER", "Renascer após queda"], ["F6", "Anti-gelo (bordos aquecidos: corta formação de gelo e derrete o acumulado)"], ["H", "Esta ajuda"],
               ["Clique num voo", "ADS-B: escolher Acompanhar 3D (ESC sai) ou Ouvir ATC (se ligado nas Opções)"],
