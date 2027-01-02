@@ -78,3 +78,75 @@ export function approachCorrection01(aglM: number, distToTouch: number): number 
   const byDist = clamp((5200 - Math.max(0, distToTouch)) / 4200, 0, 1);
   return clamp(0.12 + 0.88 * Math.max(byAlt, byDist * 0.8), 0, 1);
 }
+
+// ------------------------------------------ comportamento assumido (Chris)
+// Desenho 02/01/2027: na aproximação final o SIMULADOR assume o pouso
+// e o táxi (alinhado, toque, desaceleração, saída, táxi plausíveis) e
+// para de seguir o ADS-B cru — mas continua OUVINDO o feed para
+// detectar arremetida/decolagem/abandono e devolver o controle ao
+// dado real, com transição suave nos dois sentidos, sem salto.
+
+/**
+ * Hora de assumir a aproximação: pista escolhida pela trajetória,
+ * baixo e perto do toque o bastante p/ a lógica própria pousar
+ * melhor que o feed cru, ainda longe o bastante p/ convergir suave.
+ */
+export function assumeLandingApproach(o: {
+  distToTouchM: number; acrossM: number; aglM: number;
+  gsMs: number; vsMs: number;
+}): boolean {
+  return o.distToTouchM > -250 && o.distToTouchM < 6200
+    && Math.abs(o.acrossM) < 850
+    && o.aglM < 520
+    && o.gsMs > 34 && o.gsMs < 105
+    && o.vsMs < 2.5;
+}
+
+export type FeedReturn = "goaround" | "abandon" | null;
+
+/**
+ * O feed real manda de volta? Arremetida/decolagem: fix fresco, fora
+ * do solo, rápido e subindo (ou já alto). Abandono: fresco, no ar e
+ * longe demais do comportamento assumido (desviou p/ outro lugar).
+ * Fix velho ou no solo nunca devolve — o assumido completa.
+ */
+export function feedReturnDecision(o: {
+  seenAgeSec: number; onGround: boolean; gsMs: number; vsMs: number;
+  altAboveLevelM: number; distFromAssumedM: number;
+}): FeedReturn {
+  if (o.seenAgeSec >= 6 || o.onGround) return null;
+  if (o.gsMs > 42 && ((o.vsMs > 2.2 && o.altAboveLevelM > 55)
+    || (o.altAboveLevelM > 170 && o.vsMs > -1))) return "goaround";
+  if (o.distFromAssumedM > 9000 && o.altAboveLevelM > 300) return "abandon";
+  return null;
+}
+
+/**
+ * Rejeita salto implausível de posição: o alvo do fix não pode estar
+ * mais longe da posição renderizada do que a aeronave andaria no
+ * intervalo entre fixes (com folga). Salto maior é truncado na
+ * direção do fix — converge nos próximos polls, sem teleporte nem
+ * vai-e-volta. Vale no solo (táxi) e na aproximação.
+ */
+export function gateFixJump(o: {
+  dx: number; dz: number; dtSec: number; gsMs: number; onGround: boolean;
+}): { dx: number; dz: number; gated: boolean } {
+  const dt = clamp(o.dtSec, 1, 30);
+  const capSpeed = o.onGround
+    ? Math.max(17, o.gsMs * 1.4 + 6)
+    : Math.max(95, o.gsMs * 1.45 + 15);
+  const allowed = capSpeed * dt + 35;
+  const d = Math.hypot(o.dx, o.dz);
+  if (d <= allowed || d < 1e-6) return { dx: o.dx, dz: o.dz, gated: false };
+  const k = allowed / d;
+  return { dx: o.dx * k, dz: o.dz * k, gated: true };
+}
+
+/**
+ * Teto de razão de giro no solo (rad/s): táxi vira devagar, corrida
+ * de decolagem/rollout quase não vira. Rumo ruidoso do feed em baixa
+ * velocidade não gira a aeronave feito maluca.
+ */
+export function groundTurnRateCap(gsMs: number): number {
+  return clamp(4.5 / Math.max(gsMs, 9), 0.08, 0.5);
+}

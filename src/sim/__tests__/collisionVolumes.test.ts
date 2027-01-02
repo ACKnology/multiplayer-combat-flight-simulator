@@ -186,3 +186,15 @@ test("escala ADS-B e tipo desconhecido geram volumes coerentes", () => {
   const c = contactBetweenVolumes(vols, pose(0, 0, 0), vols, pose(0, 4, 0));
   assert.ok(c && !c.touching, "4 m acima não encosta");
 });
+
+test("solo: jato taxiando por cima do caça parado encosta na geometria", () => {
+  // alturas reais de trem: F-16 origem a 1,75 m, B737/A320 a ~2,8 m
+  const f16 = volsOf(F16);
+  const a320 = volsOf(B737, 0.95);
+  let hit = null;
+  for (let z = 40; z >= -40 && !hit; z -= 1) {
+    const c = contactBetweenVolumes(f16, pose(0, 1.75, 0), a320, pose(0, 2.8, z));
+    if (c?.touching) hit = c;
+  }
+  assert.ok(hit, "fuselagem do jato tem que encostar no caça no solo");
+});

@@ -2616,7 +2616,7 @@ export class FlightEngine {
             lengthM: spec.length * c.specScale,
             liftN: massKg * 9.81,
             flaps01: c.altFt < 6000 && c.gsKt < 190 ? 0.8 : 0,
-            airborne: true,
+            airborne: c.pos.y - groundHeight(c.pos.x, c.pos.z) > 6,
           });
         }
         if (c.pos.distanceTo(this.camera.position) < 80000) {
@@ -2723,6 +2723,11 @@ export class FlightEngine {
     const spacing = clamp(o.speedMs * spacingS, 26, 380);
     this.wakeSys.emitContrail(o.src, o.pos, spacing, () => {
       if (!o.engineOn || o.speedMs < 95) return null;
+      // contrail é fenômeno de altitude: no solo/táxi/rollout e em
+      // baixa altitude não forma, mesmo que o perfil estimado de
+      // temperatura engane o Schmidt–Appleman (AZU4007 soltando
+      // contrail no chão, 02/01/2027). A fumaça do motor não muda.
+      if (o.pos.y - groundHeight(o.pos.x, o.pos.z) < 1200) return null;
       const elev = this.opts.airport.elevM;
       const upper = estimateUpperAir({
         altMslM: o.pos.y + elev, surfaceTempC: this.wx.tempC,
@@ -5625,7 +5630,13 @@ export class FlightEngine {
     const poseNow: Pose = { pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }, quat: this.quat };
     const posePrev: Pose = { pos: { x: this.prevPos.x, y: this.prevPos.y, z: this.prevPos.z }, quat: this.quat };
     const protectedNow = now < this.spawnProtectUntil;
-    let narrow = 0;
+    // Candidatos da fase fina ORDENADOS por distância: antes o teto de
+    // pares era consumido na ordem do registro — num pátio movimentado
+    // 6 aeronaves próximas (sem tocar) comiam o teto todo quadro e a
+    // que estava passando por cima do jogador no solo (AZU4007,
+    // 02/01/2027) nunca era testada. Quem está mais perto testa antes.
+    const candidates: { d: Damageable; distSq: number; relStep: number }[] = [];
+    let buildingHit: Damageable | null = null;
     for (const d of this.registry.items) {
       if (!d.alive) continue;
       if (d.kind === "aircraft" || d.kind === "remote" || d.kind === "drone") {
@@ -5634,9 +5645,22 @@ export class FlightEngine {
         const relStep = this.vel.clone().sub(otherVel).length() * dt;
         // broad phase: esferas envolventes + distância varrida no passo
         const broad = boundP + (d.boundingRadius ?? d.radius) + relStep + 0.5;
-        if (d.center.distanceToSquared(this.pos) > broad * broad) continue;
-        if (narrow >= 6) continue; // teto de pares na fase fina por quadro
+        const distSq = d.center.distanceToSquared(this.pos);
+        if (distSq > broad * broad) continue;
+        candidates.push({ d, distSq, relStep });
+      } else if (!buildingHit
+        && d.center.distanceToSquared(this.pos) < (d.radius + this.spec.span) ** 2
+        && this.registry.distanceTo(d, this.pos) < this.spec.span * 0.42 * 0.3) {
+        buildingHit = d;
+      }
+    }
+    candidates.sort((a, b) => a.distSq - b.distSq);
+    let narrow = 0;
+    for (const { d, relStep } of candidates) {
+      {
+        if (narrow >= 12) break; // teto de pares na fase fina por quadro
         narrow++;
+        const otherVel = d.vel ?? ZERO_VEL;
         // sem volumes (drone/SAM): esfera vira cápsula pontual do raio dela
         const otherVols = d.volumes?.length ? d.volumes
           : [{ part: "fuselage" as const, a: { x: 0, y: 0, z: 0 }, b: { x: 0, y: 0, z: 0 }, radius: d.radius }];
@@ -5657,11 +5681,12 @@ export class FlightEngine {
         );
         if (!hit) continue; // perto na esfera, livre na geometria
         if (this.handleAircraftContact(d, hit.contact, now, dt)) return;
-      } else if (d.center.distanceToSquared(this.pos) < (d.radius + this.spec.span) ** 2
-        && this.registry.distanceTo(d, this.pos) < this.spec.span * 0.42 * 0.3) {
-        // prédios/estruturas/veículos (incl. OSM destrutíveis, etapa 6):
-        // rejeição barata por esfera antes da distância à caixa — com
-        // centenas de prédios ativos o loop não pode custar trig/prédio
+      }
+    }
+    if (buildingHit) {
+      {
+        // prédios/estruturas/veículos (incl. OSM destrutíveis, etapa 6)
+        const d = buildingHit;
         const name = d.name;
         const speed = this.vel.length();
         const rI = classifyImpact({ normalSpeed: speed * 0.85, tangentialSpeed: speed * 0.4, surface: "structure", contact: "nose", fuelKg: this.fuelKgNow(), span: this.spec.span });

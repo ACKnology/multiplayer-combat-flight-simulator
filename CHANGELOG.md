@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.74.0 — 2027-01-02
+
+ADS-B: simulador assume pouso/táxi ouvindo arremetida + colisão no solo sem inanição + contrail só em altitude
+
+Desenho do Chris: na aproximação final alinhada/baixa/perto do toque o simulador ASSUME o comportamento (pouso no eixo, toque, desaceleração, saída, táxi até estacionar) e para de seguir o ADS-B cru, mas continua ouvindo o feed: arremetida/decolagem/abandono de verdade devolvem o controle ao dado real sem salto (posição/velocidade/rumo renderizados ficam, só alvo/metas mudam e a correção converge suave); feed sumido completa pouso/táxi e estaciona plausível. Táxi do feed (quem não pousou aqui) suavizado: salto de posição implausível truncado ao que andaria entre fixes (sem teleporte/vai-e-volta), rumo ignorado em baixa velocidade, teto físico de giro no solo, aceleração plausível entre fixes, correção contida; corrida de decolagem alinhada com rumo preso ao eixo da pista (decolagem assumida parcial: velocidade/subida seguem o feed). Colisão no solo (AZU4007 passou por cima sem colidir): causa provável no teto de pares da fase fina consumido na ordem do registro — pátio movimentado comia o teto todo quadro e quem passava por cima nunca era testado; candidatos agora ordenados por distância e teto 12, geometria no solo testada (jato taxiando encosta no caça parado). Contrail no chão: emissão agora exige altitude real (>1200 m AGL) além do Schmidt–Appleman, contatos ADS-B reportam onGround também nas fases sintéticas de solo e a esteira ADS-B só nasce airborne de verdade; fumaça do motor intocada. Testes adsbLanding 8/8, collisionVolumes 11/11, typecheck completo limpo (só bun:test pré-existente).
+
 ## v2.73.1 — 2027-01-02
 
 Som de ambiente/aeronave desde a abertura: unlock do áudio na primeira interação qualquer + indicador enquanto bloqueado

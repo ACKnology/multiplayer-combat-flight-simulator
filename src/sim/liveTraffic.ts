@@ -24,7 +24,10 @@ import {
   divergenceM, type FollowMode, type RuptureSeverity,
 } from "./adsbRupture";
 import { explosionSize, explosionThreshold, fireIntensity, PART_LABEL } from "./damageModel";
-import { chooseLandingRunway, approachCorrection01, touchdownAlong } from "./adsbLanding";
+import {
+  chooseLandingRunway, approachCorrection01, touchdownAlong,
+  assumeLandingApproach, feedReturnDecision, gateFixJump, groundTurnRateCap,
+} from "./adsbLanding";
 import {
   boundingRadius, buildAircraftVolumes, buildHelicopterVolumes, dimsForSpec,
   type VolumePart,
@@ -222,6 +225,9 @@ interface Entry {
       rollout/taxi/parked = sequência sintética no solo até estacionar e sumir */
   phase: "live" | "synthetic" | "rollout" | "taxi" | "parked";
   phaseT: number; // início da fase atual (ms)
+  /** comportamento assumido pelo simulador (pouso/táxi próprios);
+      o feed só é ouvido p/ arremetida/decolagem/abandono */
+  assumed: boolean;
   taxiDist: number; // metros taxiados na fase taxi
   /** sequência sintética no solo: velocidade e nível são estado próprio,
       integrados diretamente (sem o lerp de suavização do feed) */
@@ -1269,7 +1275,7 @@ export class LiveTraffic {
         });
         e = {
           hex: a.hex, model, identity, poolKey: key, label, dmg, data: a, pos, target: pos.clone(), vel,
-          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, taxiDist: 0,
+          vsMs: a.vsFpm / 196.85, vsT: a.vsFpm / 196.85, velT: vel.clone(), trackRad, trackT: trackRad, bank: 0, pitch: 0, lastFix: now - Math.min(120, Math.max(0, a.seenSec || 0)) * 1000, prevTrack: trackRad, prevFixT: now, trailT: 0, phase: "live", phaseT: now, assumed: false, taxiDist: 0,
           gndSpd: 0, gndY: 0, gndDirX: 0, gndDirZ: -1, taxiPts: [], taxiIdx: 0,
           wasAirborne: !a.onGround, gndCtx: null, gndRwy: null, landDirX: 0, landDirZ: 0,
           specId: identity.proceduralSpec, specScale: scale, glbTried: false, glbRetryAt: 0, glbModel: "", glbApprox: false,
@@ -1383,38 +1389,52 @@ export class LiveTraffic {
         if (!a.onGround && (altY > 50 || gsMs > 45)) e.wasAirborne = true;
         const synthGround = e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked";
         if (synthGround) {
-          // A sequência sintética no solo é dona da aeronave: fix novo NÃO
-          // devolve para "live" (era isso que fazia seguir direto). Só volta
-          // se o feed mostrar voo de verdade de novo (arremetida/decolagem).
-          if (!a.onGround && seenAge < 5 && altY > (e.gndCtx?.level ?? 0) + 150 && gsMs > 50) {
-            e.phase = "live"; e.phaseT = now; e.wasAirborne = true;
-            e.pos.set(w.x, altY, w.z); e.target.copy(e.pos);
-            e.vel.copy(vel); e.velT.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+          // Comportamento assumido é dono do pouso/táxi: fix novo NÃO
+          // devolve p/ "live" nem teleporta. Só arremetida/decolagem/
+          // abandono de verdade no feed devolvem — e sem salto
+          // (returnToFeed mistura a partir de onde o modelo está).
+          const ret = feedReturnDecision({
+            seenAgeSec: seenAge, onGround: a.onGround, gsMs,
+            vsMs: a.vsFpm / 196.85,
+            altAboveLevelM: altY - (e.gndCtx?.level ?? groundHeight(w.x, w.z)),
+            distFromAssumedM: Math.hypot(w.x - e.pos.x, w.z - e.pos.z),
+          });
+          if (ret) this.returnToFeed(e, now, w, altY, vel, trackRad, a.vsFpm / 196.85, seenAge);
+          continue;
+        }
+        if (e.phase === "synthetic") {
+          // Aproximação assumida: o feed cru não manda mais na posição.
+          // Ouvimos só p/ arremetida/abandono (devolve sem salto) e
+          // toque confirmado (sequência no solo a partir de onde o
+          // modelo está, sem teleporte p/ a coordenada do fix).
+          if (a.onGround && seenAge < 8
+            && e.pos.y - (e.gndCtx?.level ?? groundHeight(e.pos.x, e.pos.z)) < 70) {
+            this.beginGround(e, now, e.gndCtx ?? undefined, e.gndRwy ?? undefined);
+            continue;
           }
+          const ret = feedReturnDecision({
+            seenAgeSec: seenAge, onGround: a.onGround, gsMs,
+            vsMs: a.vsFpm / 196.85,
+            altAboveLevelM: altY - (e.gndCtx?.level ?? groundHeight(w.x, w.z)),
+            distFromAssumedM: Math.hypot(w.x - e.pos.x, w.z - e.pos.z),
+          });
+          if (ret) this.returnToFeed(e, now, w, altY, vel, trackRad, a.vsFpm / 196.85, seenAge);
           continue;
         }
-        if (e.phase === "synthetic" && a.onGround) {
-          // toque confirmado pelo feed: assume a sequência no solo já
-          e.pos.set(w.x, altY + e.model.gearH, w.z);
-          e.vel.copy(vel); e.trackRad = trackRad;
-          this.beginGround(e, now);
-          continue;
-        }
-        if (e.phase === "synthetic" && seenAge >= 5) continue; // posição velha não cancela o pouso sintético
-        if (e.phase !== "live") { e.phase = "live"; e.phaseT = now; }
+        if (e.phase !== "live") { e.phase = "live"; e.phaseT = now; e.assumed = false; }
         // TOQUE com feed vivo: pousou (estava voando, agora onGround rápido
         // na área de um aeroporto do catálogo) → a sequência sintética
         // assume na hora: freia, sai da pista, taxia ao pátio, estaciona e
         // some. Seguir o feed no solo era o bug: gs/track do rollout vêm
         // espaçados/velhos e a extrapolação seguia reta para fora.
         if (a.onGround && e.wasAirborne && gsMs > 12) {
-          e.pos.set(w.x, e.pos.y, w.z);
-          e.vel.copy(vel); e.trackRad = trackRad; e.trackT = trackRad;
+          // sem teleporte p/ a coordenada do fix: a sequência no solo
+          // nasce de onde o modelo está (beginGround alinha ao eixo)
           const choice = this.landingChoice(e);
-          const near = choice ?? this.nearestCtx(w.x, w.z, 900);
+          const near = choice ?? this.nearestCtx(e.pos.x, e.pos.z, 900);
           if (near) {
             if (choice) { e.landDirX = choice.dirX; e.landDirZ = choice.dirZ; }
-            e.pos.y = near.ctx.level + e.model.gearH;
+            e.assumed = true;
             this.beginGround(e, now, near.ctx, near.rwy);
             continue;
           }
@@ -1425,7 +1445,15 @@ export class LiveTraffic {
         // virar uma reta longa para fora do aeroporto.
         const age = a.onGround ? Math.min(2, seenAge) : Math.min(45, seenAge);
         e.target.set(w.x + vel.x * age, altY + (a.onGround ? e.model.gearH : (a.vsFpm / 196.85) * age), w.z + vel.z * age);
-        if (e.pos.distanceToSquared(e.target) > 2500 * 2500) e.pos.copy(e.target);
+        // salto implausível (coordenada poluída, troca de fonte) não
+        // teleporta nem faz vai-e-volta: o alvo é truncado ao que a
+        // aeronave andaria entre fixes e converge nos próximos polls
+        const dtFixGate = Math.max(1, (now - e.prevFixT) / 1000);
+        const gated = gateFixJump({
+          dx: e.target.x - e.pos.x, dz: e.target.z - e.pos.z,
+          dtSec: dtFixGate, gsMs, onGround: a.onGround,
+        });
+        if (gated.gated) e.target.set(e.pos.x + gated.dx, e.target.y, e.pos.z + gated.dz);
         // inclinação em curva a partir da razão de guinada reportada
         let dT = trackRad - e.prevTrack;
         while (dT > Math.PI) dT -= 2 * Math.PI;
@@ -1436,8 +1464,18 @@ export class LiveTraffic {
         e.prevTrack = trackRad;
         e.prevFixT = now;
         e.velT.copy(vel);
+        if (a.onGround) {
+          // táxi: aceleração plausível entre fixes (gs ruidoso não
+          // vira tranco) e rumo só muda com velocidade de verdade —
+          // parado/devagar, o track do feed é ruído puro
+          const dv = e.velT.clone().sub(e.vel);
+          const dvMax = 3.2 * dtFixGate + 6;
+          if (dv.length() > dvMax) e.velT.copy(e.vel).addScaledVector(dv.normalize(), dvMax);
+          if (gsMs >= 3.5) e.trackT = trackRad;
+        } else {
+          e.trackT = trackRad;
+        }
         e.vsT = a.onGround ? 0 : a.vsFpm / 196.85;
-        e.trackT = trackRad;
         this.maybeUpgradeGlb(e);
       }
     }
@@ -1475,6 +1513,20 @@ export class LiveTraffic {
     while (d < -Math.PI) d += 2 * Math.PI;
     e.trackRad += clamp(d, -maxRate * dt, maxRate * dt);
     return d;
+  }
+
+  /**
+   * Devolve o controle ao feed real (arremetida/decolagem/abandono)
+   * SEM salto: posição/velocidade/rumo renderizados ficam onde estão;
+   * só o alvo e as metas de velocidade/rumo passam a ser os do feed —
+   * a correção exponencial converge suave nos próximos segundos.
+   */
+  private returnToFeed(e: Entry, now: number, w: { x: number; z: number }, altY: number,
+    vel: THREE.Vector3, trackRad: number, vsMs: number, seenAgeSec: number) {
+    e.phase = "live"; e.phaseT = now; e.assumed = false; e.wasAirborne = true;
+    const age = Math.min(10, Math.max(0, seenAgeSec));
+    e.target.set(w.x + vel.x * age, altY + vsMs * age, w.z + vel.z * age);
+    e.velT.copy(vel); e.trackT = trackRad; e.vsT = vsMs;
   }
 
   /**
@@ -2062,14 +2114,14 @@ export class LiveTraffic {
             : false;
           const choice = !e.data.onGround ? this.landingChoice(e) : null;
           if (choice && aglCtx < 900) {
-            e.phase = "synthetic"; e.phaseT = now;
+            e.phase = "synthetic"; e.phaseT = now; e.assumed = true;
             e.gndCtx = choice.ctx; e.gndRwy = choice.rwy;
             e.landDirX = choice.dirX; e.landDirZ = choice.dirZ;
           } else if (!e.data.onGround && near && aglCtx < 900 && e.vel.length() > 30
             && (e.vsT < -0.5 || aglCtx < 350 || aligned)) {
             // aproximação a aeroporto do catálogo (ativo ou vizinho):
             // completa o pouso sintético em vez de seguir reto/sumir
-            e.phase = "synthetic"; e.phaseT = now;
+            e.phase = "synthetic"; e.phaseT = now; e.assumed = true;
             e.gndCtx = near.ctx; e.gndRwy = near.rwy;
           } else if (e.data.onGround && e.wasAirborne && e.vel.length() > 5) {
             this.beginGround(e, now);
@@ -2136,6 +2188,23 @@ export class LiveTraffic {
           : clamp(-spd * 0.0524 + (wantAgl - aglL) * 0.08, -6.5, -0.7);
         e.bank *= Math.max(0, 1 - dt);
         if (aglL <= e.model.gearH + 0.5) this.beginGround(e, now, e.gndCtx ?? undefined, e.gndRwy ?? undefined);
+      }
+      // ASSUME a aproximação final (desenho do Chris): alinhado, baixo
+      // e perto do toque, o simulador pousa/taxia pela lógica própria
+      // e para de seguir o ADS-B cru; o feed continua ouvido no ingest
+      // só p/ arremetida/decolagem/abandono (devolve sem salto). Se o
+      // feed sumir, o assumido completa pouso/táxi e estaciona.
+      if (e.phase === "live" && e.wasAirborne && !e.data.onGround && !e.rupture) {
+        const choice = this.landingChoice(e);
+        if (choice && assumeLandingApproach({
+          distToTouchM: choice.distToTouch, acrossM: choice.across,
+          aglM: e.pos.y - choice.ctx.level,
+          gsMs: e.vel.length(), vsMs: e.vsT,
+        })) {
+          e.phase = "synthetic"; e.phaseT = now; e.assumed = true;
+          e.gndCtx = choice.ctx; e.gndRwy = choice.rwy;
+          e.landDirX = choice.dirX; e.landDirZ = choice.dirZ;
+        }
       }
       // correção de aproximação com feed vivo: mesmo com coordenada
       // poluída, converge p/ o eixo e p/ a rampa de 3° do ponto de
@@ -2252,13 +2321,31 @@ export class LiveTraffic {
       const ground = e.data.onGround || synthGround;
       if (!synthGround) {
         // velocidade, razão vertical e rumo transitam suave (sem tranco a cada fix)
-        const kv = 1 - Math.exp(-0.8 * dt);
+        // no solo do feed (táxi/decolagem de quem não pousou aqui) a
+        // transição é mais lenta e o giro tem teto físico: rumo ruidoso
+        // em baixa velocidade não vira giro maluco nem vai-e-volta
+        const kv = 1 - Math.exp(-(ground ? 0.45 : 0.8) * dt);
         e.vel.lerp(e.velT, kv);
         e.vsMs += (e.vsT - e.vsMs) * kv;
+        // corrida de decolagem alinhada: rumo preso ao eixo da pista
+        // (mesmo desenho do pouso assumido, na parte que cabe: o feed
+        // continua mandando em velocidade/subida, sem zig-zag)
+        if (ground && e.vel.length() > 22) {
+          const near = this.nearestCtx(e.pos.x, e.pos.z, 120);
+          if (near && Math.abs(near.across) < near.rwy.wid) {
+            const dirSign = Math.sin(e.trackRad) * near.rwy.ux - Math.cos(e.trackRad) * near.rwy.uz >= 0 ? 1 : -1;
+            e.trackT = Math.atan2(near.rwy.ux * dirSign, -near.rwy.uz * dirSign);
+          }
+        }
         let dTr = e.trackT - e.trackRad;
         while (dTr > Math.PI) dTr -= 2 * Math.PI;
         while (dTr < -Math.PI) dTr += 2 * Math.PI;
-        e.trackRad += dTr * (1 - Math.exp(-0.8 * dt));
+        if (ground) {
+          const cap = groundTurnRateCap(e.vel.length()) * dt;
+          e.trackRad += clamp(dTr, -cap, cap);
+        } else {
+          e.trackRad += dTr * (1 - Math.exp(-0.8 * dt));
+        }
       }
       // dead-reckoning entre transmissões
       e.target.addScaledVector(e.vel, dt);
@@ -2267,8 +2354,12 @@ export class LiveTraffic {
       if (!ground) e.pos.y += e.vsMs * dt;
       if (e.phase === "live") {
         // correção lenta quando o erro é grande (volta do sinal após
-        // extrapolar): converge em ~10–15 s, sem teleporte
-        const rate = correctionRate(e.pos.distanceTo(e.target));
+        // extrapolar): converge em ~10–15 s, sem teleporte. No solo a
+        // correção é ainda mais contida (táxi não desliza de lado).
+        const rate = Math.min(
+          correctionRate(e.pos.distanceTo(e.target)),
+          ground ? 0.22 : 0.55,
+        );
         e.pos.lerp(e.target, 1 - Math.exp(-rate * dt));
       }
       else e.target.copy(e.pos);
@@ -2379,12 +2470,13 @@ export class LiveTraffic {
           lat: la, lon: lo,
           pos,
           vel,
-          altFt: (r ? r.contact : e.data.onGround) ? this.elevM * FT : (pos.y + this.elevM) * FT,
+          altFt: (r ? r.contact : e.data.onGround || e.phase !== "live") ? this.elevM * FT : (pos.y + this.elevM) * FT,
           gsKt: Math.hypot(vel.x, vel.z) * 1.94384,
           trackDeg: fwd
             ? ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360
             : ((e.trackRad * 180) / Math.PI + 360) % 360,
-          onGround: r ? r.contact : e.data.onGround,
+          onGround: r ? r.contact
+          : e.data.onGround || e.phase === "rollout" || e.phase === "taxi" || e.phase === "parked",
           specId: e.specId,
           specScale: e.specScale,
           span: r ? r.model.span : e.model.span,
