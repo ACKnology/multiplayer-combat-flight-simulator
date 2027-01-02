@@ -36,7 +36,7 @@ export async function POST(req: NextRequest) {
   // log de pilotos (banco): abre/mantém a sessão; nunca bloqueia o sync
   void recordPilotSession({
     playerId: id, callsign: row.callsign, aircraft: row.aircraft, airport,
-    ip: clientIp(req), session: b.session ?? null,
+    ip: clientIp(req), session: b.session ?? null, speedKt: num(s.speed) * 1.94384,
   });
   if (Math.random() < 0.02) void closeStalePilotSessions();
   if (Math.random() < 0.001) void prunePilotLog(); // retenção, fora do caminho quente

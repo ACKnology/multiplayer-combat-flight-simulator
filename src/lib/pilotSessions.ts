@@ -22,6 +22,7 @@ export function clientIp(req: Request): string {
 export async function recordPilotSession(args: {
   playerId: string; callsign: string; aircraft: string; airport: string;
   ip: string; session?: { config?: unknown; weather?: unknown } | null;
+  speedKt?: number;
 }): Promise<void> {
   try {
     const now = new Date();
@@ -31,8 +32,14 @@ export async function recordPilotSession(args: {
       .orderBy(desc(pilotSessions.id)).limit(1);
     if (open.length) {
       if (now.getTime() - new Date(open[0].lastSeenAt).getTime() >= 10_000) {
-        await db.update(pilotSessions).set({ lastSeenAt: now })
-          .where(eq(pilotSessions.id, open[0].id));
+        const kt = Math.max(0, Math.min(2000, args.speedKt ?? 0));
+        await db.update(pilotSessions).set({
+          lastSeenAt: now,
+          maxSpeedKt: sql`GREATEST(${pilotSessions.maxSpeedKt}, ${kt})`,
+          speedSamples: sql`${pilotSessions.speedSamples} + 1`,
+          speedSumKt: sql`${pilotSessions.speedSumKt} + ${kt}`,
+        }).where(eq(pilotSessions.id, open[0].id));
+        if (kt > 0) void bumpAgg(args.callsign, "sessions", 0, kt).catch(() => undefined);
       }
       return;
     }
@@ -42,6 +49,7 @@ export async function recordPilotSession(args: {
       config: clean(args.session?.config), weather: clean(args.session?.weather),
       connectedAt: now, lastSeenAt: now,
     });
+    void touchDims(args.callsign, args.aircraft, args.airport).catch(() => undefined);
     void recordSimEvents([{ kind: "connect", playerId: args.playerId, callsign: args.callsign,
       aircraft: args.aircraft, airport: args.airport, detail: { ip: args.ip } }]);
   } catch { /* tabela ausente/banco fora: log é opcional, voo não */ }
@@ -57,6 +65,13 @@ export async function closePilotSession(playerId: string): Promise<void> {
       disconnectedAt: new Date(),
       durationSec: sql`GREATEST(0, EXTRACT(EPOCH FROM (now() - ${pilotSessions.connectedAt}))::int)`,
     }).where(and(eq(pilotSessions.playerId, playerId), isNull(pilotSessions.disconnectedAt)));
+    if (open.length) {
+      const dur = Math.max(0, Math.round((Date.now() - new Date(open[0].connectedAt).getTime()) / 1000));
+      void bumpAgg(open[0].callsign, "durationSec", dur).catch(() => undefined);
+      void db.update(dimPilot)
+        .set({ totalDurationSec: sql`${dimPilot.totalDurationSec} + ${dur}` })
+        .where(eq(dimPilot.callsign, open[0].callsign)).catch(() => undefined);
+    }
     if (open.length) void recordSimEvents([{ kind: "disconnect", playerId,
       callsign: open[0].callsign, aircraft: open[0].aircraft, airport: open[0].airport,
       detail: { durationSec: Math.max(0, Math.round((Date.now() - new Date(open[0].connectedAt).getTime()) / 1000)) } }]);
@@ -83,7 +98,7 @@ export async function listPilotSessions(limit = 200) {
 
 import { simEvents } from "@/db/schema";
 
-export const SIM_EVENT_KINDS = ["connect", "disconnect", "shot", "hit", "explosion", "crash", "splash", "kill", "death", "war", "peace", "help", "radio", "clearance_request", "clearance_granted", "protocol"] as const;
+export const SIM_EVENT_KINDS = ["connect", "disconnect", "shot", "hit", "explosion", "crash", "splash", "kill", "death", "war", "peace", "help", "radio", "clearance_request", "clearance_granted", "protocol", "landing_attempt"] as const;
 export type SimEventKind = (typeof SIM_EVENT_KINDS)[number];
 
 export async function recordSimEvents(rows: {
@@ -98,6 +113,7 @@ export async function recordSimEvents(rows: {
       aircraft: r.aircraft.slice(0, 24), airport: r.airport.slice(0, 8),
       detail: clean(r.detail, 2048),
     })));
+    await maintainWarehouse(valid);
   } catch { /* tabela ausente: dashboard espera, voo não */ }
 }
 
@@ -120,4 +136,113 @@ export async function listSimEvents(limit = 300, kind?: string, callsign?: strin
   return db.select().from(simEvents).where(where)
     .orderBy(desc(simEvents.id))
     .limit(Math.min(1000, Math.max(1, limit)));
+}
+
+// ---------------------------------------------------------------------------
+// Warehouse leve: dimensões + agregado diário mantidos incrementalmente na
+// escrita (lote assíncrono, fora do frame). Leitura do dashboard = agregado.
+// ---------------------------------------------------------------------------
+import { aggPilotDaily, dimAircraft, dimAirport, dimPilot, factLandingAttempt } from "@/db/schema";
+
+const dayUtc = () => new Date().toISOString().slice(0, 10);
+
+type AggCol = "sessions" | "durationSec" | "shots" | "hits" | "kills" | "deaths"
+  | "crashes" | "explosions" | "takeoffs" | "landings" | "goArounds"
+  | "unauthorized" | "radioCalls";
+
+async function bumpAgg(callsign: string, col: AggCol, by = 1, maxSpeedKt = 0): Promise<void> {
+  if (!callsign) return;
+  const day = dayUtc();
+  await db.insert(aggPilotDaily)
+    .values({ day, callsign, [col]: by, maxSpeedKt })
+    .onConflictDoUpdate({
+      target: [aggPilotDaily.day, aggPilotDaily.callsign],
+      set: {
+        [col]: sql`${aggPilotDaily[col]} + ${by}`,
+        ...(maxSpeedKt > 0
+          ? { maxSpeedKt: sql`GREATEST(${aggPilotDaily.maxSpeedKt}, ${maxSpeedKt})` } : {}),
+      },
+    });
+}
+
+async function touchDims(callsign: string, aircraft: string, airport: string): Promise<void> {
+  const now = new Date();
+  await Promise.all([
+    db.insert(dimPilot).values({ callsign, sessions: 1 })
+      .onConflictDoUpdate({ target: dimPilot.callsign,
+        set: { lastSeenAt: now, sessions: sql`${dimPilot.sessions} + 1` } }),
+    aircraft ? db.insert(dimAircraft).values({ aircraft, sessions: 1 })
+      .onConflictDoUpdate({ target: dimAircraft.aircraft,
+        set: { lastSeenAt: now, sessions: sql`${dimAircraft.sessions} + 1` } }) : Promise.resolve(),
+    airport ? db.insert(dimAirport).values({ airport, sessions: 1 })
+      .onConflictDoUpdate({ target: dimAirport.airport,
+        set: { lastSeenAt: now, sessions: sql`${dimAirport.sessions} + 1` } }) : Promise.resolve(),
+  ]);
+  await bumpAgg(callsign, "sessions");
+}
+
+const EVENT_AGG: Record<string, AggCol> = {
+  shot: "shots", hit: "hits", kill: "kills", death: "deaths",
+  crash: "crashes", splash: "crashes", explosion: "explosions",
+  radio: "radioCalls", help: "radioCalls", clearance_request: "radioCalls",
+};
+
+async function maintainWarehouse(rows: {
+  kind: string; playerId: string; callsign: string; aircraft: string; airport: string;
+  detail?: unknown;
+}[]): Promise<void> {
+  for (const r of rows) {
+    const d = (r.detail ?? {}) as Record<string, unknown>;
+    const col = EVENT_AGG[r.kind];
+    if (col) await bumpAgg(r.callsign, col, r.kind === "shot" ? Math.max(1, Number(d.count) || 1) : 1);
+    if (r.kind === "protocol") {
+      const action = String(d.action ?? "");
+      if (action.startsWith("decolou")) {
+        await bumpAgg(r.callsign, "takeoffs");
+        if (r.aircraft) await db.update(dimAircraft)
+          .set({ takeoffs: sql`${dimAircraft.takeoffs} + 1` })
+          .where(eq(dimAircraft.aircraft, r.aircraft));
+        if (r.airport) await db.update(dimAirport)
+          .set({ takeoffs: sql`${dimAirport.takeoffs} + 1` })
+          .where(eq(dimAirport.airport, r.airport));
+      }
+      if (action.startsWith("pousou")) await bumpAgg(r.callsign, "landings");
+      if (action.endsWith("_sem_autorizacao")) await bumpAgg(r.callsign, "unauthorized");
+    }
+    if (r.kind === "landing_attempt") {
+      const outcome = String(d.outcome ?? "touchdown");
+      await db.insert(factLandingAttempt).values({
+        playerId: r.playerId.slice(0, 64), callsign: r.callsign, aircraft: r.aircraft,
+        airport: r.airport, outcome: outcome.slice(0, 16),
+        speedKt: Number.isFinite(Number(d.speedKt)) ? Number(d.speedKt) : null,
+        vsFpm: Number.isFinite(Number(d.vsFpm)) ? Number(d.vsFpm) : null,
+        authorized: typeof d.authorized === "boolean" ? d.authorized : null,
+      });
+      if (outcome === "go_around") {
+        await bumpAgg(r.callsign, "goArounds");
+        if (r.airport) await db.update(dimAirport)
+          .set({ goArounds: sql`${dimAirport.goArounds} + 1` })
+          .where(eq(dimAirport.airport, r.airport));
+      }
+      if (outcome === "success") {
+        if (r.aircraft) await db.update(dimAircraft)
+          .set({ landings: sql`${dimAircraft.landings} + 1` })
+          .where(eq(dimAircraft.aircraft, r.aircraft));
+        if (r.airport) await db.update(dimAirport)
+          .set({ landings: sql`${dimAirport.landings} + 1` })
+          .where(eq(dimAirport.airport, r.airport));
+      }
+    }
+  }
+}
+
+export async function listWarehouse() {
+  const [agg, pilots, aircraft, airports, landings] = await Promise.all([
+    db.select().from(aggPilotDaily).orderBy(desc(aggPilotDaily.day)).limit(200),
+    db.select().from(dimPilot).orderBy(desc(dimPilot.sessions)).limit(50),
+    db.select().from(dimAircraft).orderBy(desc(dimAircraft.sessions)).limit(50),
+    db.select().from(dimAirport).orderBy(desc(dimAirport.sessions)).limit(50),
+    db.select().from(factLandingAttempt).orderBy(desc(factLandingAttempt.id)).limit(100),
+  ]);
+  return { agg, pilots, aircraft, airports, landings };
 }

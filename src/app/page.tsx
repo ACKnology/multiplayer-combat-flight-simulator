@@ -1262,6 +1262,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
   const clearanceRef = useRef({ taxi: false, takeoff: false, landing: false, airspace: false });
   const lastAtcToMeRef = useRef(0);
   const prevOnGroundRef = useRef<boolean | null>(null);
+  const approachRef = useRef<{ armed: boolean; touchedAt: number }>({ armed: false, touchedAt: 0 });
   const localId = useRef(-1);
   const onlineKey = useRef("");
 
@@ -1743,6 +1744,29 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
               logEvent("protocol", { action: clearanceRef.current.landing ? "pousou_autorizado" : "pousou_sem_autorizacao" });
           }
           prevOnGroundRef.current = s.onGround;
+          // fato: tentativa de pouso — aproximação baixa descendo arma;
+          // toque, arremetida (sobe sem tocar) e sucesso (rolou e parou)
+          const ap2 = approachRef.current;
+          if (!s.onGround && !s.crashed && s.aglFt < 600 && s.vsFpm < -200 && s.speedKt > 40)
+            ap2.armed = true;
+          if (ap2.armed && !s.onGround && s.vsFpm > 500 && s.aglFt > 900) {
+            ap2.armed = false;
+            logEvent("landing_attempt", { outcome: "go_around", speedKt: Math.round(s.speedKt),
+              vsFpm: Math.round(s.vsFpm), authorized: clearanceRef.current.landing });
+          }
+          if (ap2.armed && s.onGround && !s.crashed) {
+            ap2.armed = false;
+            ap2.touchedAt = Date.now();
+            logEvent("landing_attempt", { outcome: "touchdown", speedKt: Math.round(s.speedKt),
+              vsFpm: Math.round(s.vsFpm), authorized: clearanceRef.current.landing });
+          }
+          if (ap2.touchedAt && s.onGround && !s.crashed && s.speedKt < 25
+            && Date.now() - ap2.touchedAt > 3000) {
+            ap2.touchedAt = 0;
+            logEvent("landing_attempt", { outcome: "success", speedKt: Math.round(s.speedKt),
+              authorized: clearanceRef.current.landing });
+          }
+          if (s.crashed) { ap2.armed = false; ap2.touchedAt = 0; }
         },
         onRadio: addLocal,
         onLoading: (text, pct) => setLoading({ text, pct }),

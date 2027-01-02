@@ -304,6 +304,9 @@ export const pilotSessions = pgTable(
     lastSeenAt: timestamp("last_seen_at").notNull().defaultNow(),
     disconnectedAt: timestamp("disconnected_at"),
     durationSec: integer("duration_sec"),
+    maxSpeedKt: real("max_speed_kt").notNull().default(0),
+    speedSamples: integer("speed_samples").notNull().default(0),
+    speedSumKt: real("speed_sum_kt").notNull().default(0),
   },
   (t) => [
     index("pilot_sessions_connected_idx").on(t.connectedAt),
@@ -331,4 +334,84 @@ export const simEvents = pgTable(
     index("sim_events_kind_idx").on(t.kind, t.id),
     index("sim_events_callsign_idx").on(t.callsign, t.id),
   ]
+);
+
+// ============================================================================
+// Modelo de dados do log/dashboard (Chris, 02/01/2027) — espírito data
+// warehouse, leve: dimensões pequenas + fato de tentativas de pouso +
+// agregado diário por piloto mantido incrementalmente (dashboard lê o
+// agregado, sem varrer evento cru). Documentação: docs/log-modelo-dados.md
+// ============================================================================
+
+/** Dimensão piloto (chave natural: callsign, como ele se mostra no jogo). */
+export const dimPilot = pgTable("dim_pilot", {
+  callsign: text("callsign").primaryKey(),
+  firstSeenAt: timestamp("first_seen_at").notNull().defaultNow(),
+  lastSeenAt: timestamp("last_seen_at").notNull().defaultNow(),
+  sessions: integer("sessions").notNull().default(0),
+  totalDurationSec: integer("total_duration_sec").notNull().default(0),
+});
+
+/** Dimensão aeronave (id do catálogo) com contadores de uso. */
+export const dimAircraft = pgTable("dim_aircraft", {
+  aircraft: text("aircraft").primaryKey(),
+  sessions: integer("sessions").notNull().default(0),
+  takeoffs: integer("takeoffs").notNull().default(0),
+  landings: integer("landings").notNull().default(0),
+  lastSeenAt: timestamp("last_seen_at").notNull().defaultNow(),
+});
+
+/** Dimensão aeroporto (ICAO de decolagem/pouso) com contadores. */
+export const dimAirport = pgTable("dim_airport", {
+  airport: text("airport").primaryKey(),
+  sessions: integer("sessions").notNull().default(0),
+  takeoffs: integer("takeoffs").notNull().default(0),
+  landings: integer("landings").notNull().default(0),
+  goArounds: integer("go_arounds").notNull().default(0),
+  lastSeenAt: timestamp("last_seen_at").notNull().defaultNow(),
+});
+
+/** Fato: cada tentativa de pouso (toque, arremetida, sucesso, crash, splash). */
+export const factLandingAttempt = pgTable(
+  "fact_landing_attempt",
+  {
+    id: serial("id").primaryKey(),
+    playerId: text("player_id").notNull().default(""),
+    callsign: text("callsign").notNull().default(""),
+    aircraft: text("aircraft").notNull().default(""),
+    airport: text("airport").notNull().default(""),
+    outcome: text("outcome").notNull(), // touchdown|go_around|success|crash|splash
+    speedKt: real("speed_kt"),
+    vsFpm: real("vs_fpm"),
+    authorized: boolean("authorized"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("fact_landing_created_idx").on(t.createdAt),
+    index("fact_landing_pilot_idx").on(t.callsign, t.id),
+  ]
+);
+
+/** Agregado diário por piloto — dashboard lê daqui, não do evento cru. */
+export const aggPilotDaily = pgTable(
+  "agg_pilot_daily",
+  {
+    day: text("day").notNull(), // YYYY-MM-DD (UTC)
+    callsign: text("callsign").notNull(),
+    sessions: integer("sessions").notNull().default(0),
+    durationSec: integer("duration_sec").notNull().default(0),
+    shots: integer("shots").notNull().default(0),
+    hits: integer("hits").notNull().default(0),
+    kills: integer("kills").notNull().default(0),
+    deaths: integer("deaths").notNull().default(0),
+    crashes: integer("crashes").notNull().default(0),
+    explosions: integer("explosions").notNull().default(0),
+    takeoffs: integer("takeoffs").notNull().default(0),
+    landings: integer("landings").notNull().default(0),
+    goArounds: integer("go_arounds").notNull().default(0),
+    unauthorized: integer("unauthorized").notNull().default(0),
+    radioCalls: integer("radio_calls").notNull().default(0),
+    maxSpeedKt: real("max_speed_kt").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.day, t.callsign] })]
 );

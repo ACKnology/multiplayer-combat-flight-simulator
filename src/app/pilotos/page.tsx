@@ -25,6 +25,7 @@ const KIND_LABEL: Record<string, string> = {
   war: "⚔ Declarou guerra", peace: "🕊 Cessar-fogo", help: "🆘 Pediu help",
   radio: "🎙 Rádio", clearance_request: "📻 Pediu autorização",
   clearance_granted: "✅ Autorização recebida", protocol: "📋 Protocolo",
+  landing_attempt: "🛬 Tentativa de pouso",
 };
 
 const fmtTime = (iso: string) =>
@@ -43,6 +44,9 @@ function detailText(e: SimEventRow): string {
   if (d.clearance) parts.push(String(d.clearance));
   if (d.action) parts.push(String(d.action).replaceAll("_", " "));
   if (d.text) parts.push(`“${d.text}”`);
+  if (d.outcome) parts.push(String(d.outcome).replaceAll("_", " ")
+    + (d.speedKt != null ? ` · ${d.speedKt} kt` : "")
+    + (d.authorized === false ? " · sem autorização" : ""));
   return parts.join(" · ");
 }
 
@@ -50,6 +54,11 @@ export default function PilotosPage() {
   const [sessions, setSessions] = useState<PilotSessionRow[]>([]);
   const [events, setEvents] = useState<SimEventRow[]>([]);
   const [pending, setPending] = useState(false);
+  const [warehouse, setWarehouse] = useState<{
+    agg: Record<string, unknown>[]; pilots: Record<string, unknown>[];
+    aircraft: Record<string, unknown>[]; airports: Record<string, unknown>[];
+    landings: Record<string, unknown>[];
+  } | null>(null);
   const [kind, setKind] = useState("");
   const [pilot, setPilot] = useState("");
   const [now, setNow] = useState(Date.now());
@@ -67,6 +76,7 @@ export default function PilotosPage() {
       setSessions(j.sessions ?? []);
       setEvents(j.events ?? []);
       setPending(Boolean(j.pending));
+      setWarehouse(j.warehouse ?? null);
     } catch { /* mantém o que tem */ }
   }, [kind, pilot]);
 
@@ -261,6 +271,70 @@ export default function PilotosPage() {
             ))}
           </div>
         </section>
+
+        {warehouse && (
+          <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <h2 className="mb-3 font-display text-xs font-bold tracking-[0.25em] text-slate-400">
+              WAREHOUSE — AGREGADO DIÁRIO E DIMENSÕES
+            </h2>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[820px] border-collapse">
+                <thead><tr>
+                  <th className={th}>DIA</th><th className={th}>PILOTO</th><th className={th}>SESSÕES</th>
+                  <th className={th}>TEMPO</th><th className={th}>VEL. MÁX</th><th className={th}>TIROS</th>
+                  <th className={th}>KILLS/MORTES</th><th className={th}>DECOL./POUSO</th>
+                  <th className={th}>ARREMETIDAS</th><th className={th}>SEM AUT.</th><th className={th}>RÁDIO</th>
+                </tr></thead>
+                <tbody>
+                  {warehouse.agg.slice(0, 30).map((a, i) => (
+                    <tr key={i} className="border-t border-slate-800/70">
+                      <td className={td}>{String(a.day)}</td>
+                      <td className={`${td} font-bold text-slate-100`}>{String(a.callsign)}</td>
+                      <td className={td}>{String(a.sessions)}</td>
+                      <td className={td}>{formatDuration(Number(a.durationSec))}</td>
+                      <td className={td}>{Math.round(Number(a.maxSpeedKt))} kt</td>
+                      <td className={td}>{String(a.shots)}</td>
+                      <td className={td}>{String(a.kills)}/{String(a.deaths)}</td>
+                      <td className={td}>{String(a.takeoffs)}/{String(a.landings)}</td>
+                      <td className={td}>{String(a.goArounds)}</td>
+                      <td className={`${td} ${Number(a.unauthorized) ? "font-bold text-red-400" : ""}`}>{String(a.unauthorized)}</td>
+                      <td className={td}>{String(a.radioCalls)}</td>
+                    </tr>
+                  ))}
+                  {!warehouse.agg.length && (
+                    <tr><td colSpan={11} className={`${td} text-slate-500`}>Agregado ainda vazio — enche com as próximas sessões.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-4 grid gap-4 sm:grid-cols-3">
+              {([["PILOTOS (dim)", warehouse.pilots, (r: Record<string, unknown>) =>
+                  `${r.callsign} · ${r.sessions} sessões · ${formatDuration(Number(r.totalDurationSec))}`],
+                ["AERONAVES (dim)", warehouse.aircraft, (r: Record<string, unknown>) =>
+                  `${r.aircraft} · ${r.sessions} sessões · ${r.takeoffs} decol. · ${r.landings} pousos`],
+                ["AEROPORTOS (dim)", warehouse.airports, (r: Record<string, unknown>) =>
+                  `${r.airport} · ${r.sessions} sessões · ${r.takeoffs} decol. · ${r.landings} pousos · ${r.goArounds} arrem.`],
+              ] as const).map(([label, rows, fmt]) => (
+                <div key={label}>
+                  <div className="mb-1.5 text-[9px] font-bold tracking-widest text-slate-500">{label}</div>
+                  <ul className="space-y-1">
+                    {rows.slice(0, 8).map((r, i) => (
+                      <li key={i} className="truncate text-[11px] text-slate-300">{fmt(r)}</li>
+                    ))}
+                    {!rows.length && <li className="text-[11px] text-slate-600">—</li>}
+                  </ul>
+                </div>
+              ))}
+            </div>
+            {!!warehouse.landings.length && (
+              <p className="mt-3 text-[10px] leading-4 text-slate-500">
+                Últimas tentativas de pouso: {warehouse.landings.slice(0, 8).map((l) =>
+                  `${l.callsign} ${String(l.outcome).replaceAll("_", " ")} em ${l.airport}`
+                  + (l.speedKt != null ? ` a ${Math.round(Number(l.speedKt))} kt` : "")).join(" · ")}
+              </p>
+            )}
+          </section>
+        )}
 
         <section className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
           <h2 className="mb-2 font-display text-xs font-bold tracking-[0.25em] text-slate-400">COMPORTAMENTO POR PILOTO</h2>

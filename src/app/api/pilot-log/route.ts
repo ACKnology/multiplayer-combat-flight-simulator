@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listPilotSessions, listSimEvents } from "@/lib/pilotSessions";
+import { listPilotSessions, listSimEvents, listWarehouse } from "@/lib/pilotSessions";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +20,8 @@ export async function GET(req: NextRequest) {
         req.nextUrl.searchParams.get("kind") ?? undefined,
         req.nextUrl.searchParams.get("callsign") ?? undefined),
     ]);
-    return NextResponse.json({ sessions, events });
+    const warehouse = await listWarehouse().catch(() => null);
+    return NextResponse.json({ sessions, events, warehouse });
   } catch {
     return NextResponse.json({ sessions: [], events: [], pending: true });
   }
