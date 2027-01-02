@@ -2453,6 +2453,12 @@ export class FlightEngine {
     this.live?.setKeepAfterFollowMs(this.adsbKeepMinutes * 60000);
   }
 
+  /** Raio (km) da lista "tráfego real próximo"; mapa segue 500 km. */
+  setAdsbListRadiusKm(km: number) {
+    const v = Math.max(10, Math.min(500, Number.isFinite(km) ? km : 56));
+    if (this.live) this.live.listRadiusKm = v;
+  }
+
   /** Marca voo p/ permanecer (janela de tráfego): nunca expira. */
   setAdsbPinned(hex: string, on: boolean) {
     if (on) this.adsbPinned.add(hex); else this.adsbPinned.delete(hex);

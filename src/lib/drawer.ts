@@ -150,7 +150,46 @@ export function shouldUndock(side: DrawerSide, dx: number): boolean {
  */
 export function moveTabY(state: DrawerState, y: number, viewportHeight: number): DrawerState {
   if (!state.dock) return state;
-  return { ...state, y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 44)) };
+  // mesmo teto do clampDrawerToViewport (lingueta inteira na tela:
+  // top-3 + min-h-[52px] = 64px) — tetos diferentes faziam o clamp
+  // puxar a gaveta de volta durante o arrasto da lingueta
+  return { ...state, y: Math.min(Math.max(2, y), Math.max(2, viewportHeight - 64)) };
+}
+
+/**
+ * Gesto na linguetinha (Chris, 02/01/2027: handle da janela ADS-B
+ * "preso na lateral, não abre nem movimenta"). Causas no gesto antigo:
+ * qualquer movimento > 4px entre apertar e soltar contava como arrasto
+ * e SUPRIMIA o clique que abre/fecha — clique de verdade (mão, touchpad,
+ * toque) quase sempre anda mais que isso, então a gaveta não abria; e
+ * puxar a lingueta para dentro (gesto natural de abrir gaveta) não fazia
+ * nada, porque o arrasto só aceitava vertical. Agora:
+ *  - clique com tremida de até TAB_CLICK_SLOP px alterna abrir/fechar;
+ *  - puxar para dentro da tela abre; empurrar para fora fecha;
+ *  - arrasto predominantemente vertical move a gaveta na lateral.
+ * Decisão pura a partir do deslocamento total do gesto.
+ */
+export const TAB_CLICK_SLOP = 10;
+export const TAB_PULL_DISTANCE = 24;
+
+export type TabGesture = "toggle" | "open" | "close" | "move" | "none";
+
+export function tabGesture(
+  side: DrawerSide,
+  drawerOpen: boolean,
+  dx: number,
+  dy: number,
+): TabGesture {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return "none";
+  if (Math.hypot(dx, dy) <= TAB_CLICK_SLOP) return "toggle";
+  // para dentro da tela: esquerda puxa p/ direita, direita p/ esquerda
+  const inward = side === "left" ? dx : -dx;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    if (inward >= TAB_PULL_DISTANCE) return drawerOpen ? "none" : "open";
+    if (inward <= -TAB_PULL_DISTANCE) return drawerOpen ? "close" : "none";
+    return "none";
+  }
+  return "move";
 }
 
 /**

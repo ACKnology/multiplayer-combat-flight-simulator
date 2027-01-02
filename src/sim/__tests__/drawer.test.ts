@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   clampFloatPos, dockPos, drawerOffsetPx, floatState, releaseDrag,
-  moveTabY, sanitizeDrawer, shouldUndock, snapSide, toggleDrawer,
+  moveTabY, sanitizeDrawer, shouldUndock, snapSide, tabGesture, toggleDrawer,
 } from "../../lib/drawer";
 
 const VW = 1600, VH = 900, W = 300;
@@ -87,6 +87,26 @@ test("alça da linguetinha move a gaveta na lateral, presa à tela", () => {
   const docked = { dock: "right" as const, drawerOpen: false, x: VW - W, y: 100 };
   assert.equal(moveTabY(docked, 300, VH).y, 300);
   assert.equal(moveTabY(docked, -50, VH).y, 2);
-  assert.equal(moveTabY(docked, VH + 500, VH).y, VH - 44);
+  assert.equal(moveTabY(docked, VH + 500, VH).y, VH - 64);
   assert.deepEqual(moveTabY(floatState(10, 10), 300, VH), floatState(10, 10));
+});
+
+test("gesto na linguetinha: clique com tremida alterna, puxar abre, empurrar fecha, vertical move", () => {
+  // clique de verdade anda alguns px: continua alternando (bug ADS-B)
+  assert.equal(tabGesture("right", false, 6, 5), "toggle");
+  assert.equal(tabGesture("left", true, -8, 3), "toggle");
+  assert.equal(tabGesture("right", false, 0, 0), "toggle");
+  // puxar para dentro abre; empurrar para fora fecha
+  assert.equal(tabGesture("right", false, -40, 4), "open");
+  assert.equal(tabGesture("left", false, 40, -4), "open");
+  assert.equal(tabGesture("right", true, 40, 0), "close");
+  assert.equal(tabGesture("left", true, -40, 0), "close");
+  // já no estado pedido: nada (não alterna por engano)
+  assert.equal(tabGesture("right", true, -40, 0), "none");
+  assert.equal(tabGesture("right", false, 40, 0), "none");
+  // puxão curto demais não decide; vertical predominante move na lateral
+  assert.equal(tabGesture("right", false, -16, 2), "none");
+  assert.equal(tabGesture("right", false, 3, 60), "move");
+  assert.equal(tabGesture("left", true, -5, -60), "move");
+  assert.equal(tabGesture("right", false, Number.NaN, 0), "none");
 });

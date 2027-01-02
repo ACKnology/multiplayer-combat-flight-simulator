@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import {
   clampDrawerToViewport, clampFloatPos, drawerKeyAction, floatState, moveTabY, releaseDrag, sanitizeDrawer,
-  shouldUndock, snapSide, toggleDrawer, TAB_WIDTH,
+  shouldUndock, snapSide, tabGesture, toggleDrawer, TAB_WIDTH,
   type DrawerSide, type DrawerState,
 } from "@/lib/drawer";
 
@@ -307,9 +307,10 @@ export default function DrawerPanel({
   } | null>(null);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [snapHint, setSnapHint] = useState<DrawerSide | null>(null);
-  // alça da linguetinha: arrastar p/ cima/baixo move a gaveta na lateral;
-  // clique sem arrastar continua abrindo/fechando
-  const tabDrag = useRef<{ sy: number; oy: number; moved: boolean } | null>(null);
+  // alça da linguetinha: clique (com tremida) abre/fecha, puxar p/
+  // dentro abre / empurrar p/ fora fecha, arrastar na vertical move a
+  // gaveta na lateral — decisão pura em tabGesture (lib/drawer)
+  const tabDrag = useRef<{ sx: number; sy: number; oy: number } | null>(null);
   const tabNames = useDrawerTabNames();
   // nome escrito só na aba FECHADA e com a opção ligada; aberta não tem
   // abinha (recolhe pelo botãozinho no cantinho da própria janela)
@@ -460,20 +461,40 @@ export default function DrawerPanel({
             mesmo ponto fecha. */}
         {docked && !dragPos && (
           <button
-            onClick={() => { if (!tabDrag.current?.moved) toggle(); tabDrag.current = null; }}
+            onClick={(e) => {
+              // ponteiro: quem alterna é o pointerup (o clique pode ser
+              // suprimido após captura/arrasto); teclado (detail 0) aqui
+              if (e.detail === 0) toggle();
+            }}
             onPointerDown={(e) => {
-              tabDrag.current = { sy: e.clientY, oy: state.y, moved: false };
+              if (e.button !== 0) return; // botão direito é mouse-controle
+              tabDrag.current = { sx: e.clientX, sy: e.clientY, oy: state.y };
               (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
             }}
             onPointerMove={(e) => {
               const d = tabDrag.current;
-              if (!d) return;
-              const dy = e.clientY - d.sy;
-              if (Math.abs(dy) > 4) d.moved = true;
-              if (d.moved) setState(moveTabY(state, d.oy + dy, window.innerHeight));
+              if (!d || !state.dock) return;
+              const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
+              // só o arrasto vertical move durante o gesto; clique e
+              // puxão horizontal decidem ao soltar (tabGesture)
+              if (tabGesture(state.dock, state.drawerOpen, dx, dy) === "move") {
+                setState(moveTabY(state, d.oy + dy, window.innerHeight));
+              }
             }}
-            onPointerUp={() => { /* clique tratado no onClick; arrasto já moveu */ }}
+            onPointerUp={(e) => {
+              const d = tabDrag.current;
+              tabDrag.current = null;
+              if (!d || !state.dock) return;
+              const g = tabGesture(
+                state.dock, state.drawerOpen, e.clientX - d.sx, e.clientY - d.sy,
+              );
+              if (g === "toggle") toggle();
+              else if (g === "open" && !state.drawerOpen) toggle();
+              else if (g === "close" && state.drawerOpen) toggle();
+              // "move": a altura já foi aplicada durante o arrasto
+            }}
             onPointerCancel={() => { tabDrag.current = null; }}
+            onLostPointerCapture={() => { tabDrag.current = null; }}
             aria-label={state.drawerOpen ? `Fechar ${title}` : `Abrir ${title}`}
             aria-expanded={state.drawerOpen}
             title={state.drawerOpen ? `Fechar ${title} (a lingueta fica aqui)` : `Abrir ${title}`}

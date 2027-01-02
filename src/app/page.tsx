@@ -1121,6 +1121,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setAutoRespawn(o.autoRespawn ?? true);
     engineRef.current?.setAtcLanguageMode(normalizeAtcLanguageMode(o.atcLanguage));
     engineRef.current?.setAdsbKeepMinutes(o.adsbKeepMinutes ?? 3);
+    engineRef.current?.setAdsbListRadiusKm(o.adsbListRadiusKm ?? 56);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setLongFlight(o.longFlight ?? true);
     engineRef.current?.setHybridSound(o.hybridSound ?? true);
@@ -1186,6 +1187,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       engineRef.current?.setShips(next.ships ?? true);
       engineRef.current?.setAutoRespawn(next.autoRespawn ?? true);
       engineRef.current?.setAdsbKeepMinutes(next.adsbKeepMinutes ?? 3);
+      engineRef.current?.setAdsbListRadiusKm(next.adsbListRadiusKm ?? 56);
       engineRef.current?.setEnvDamage(next.envDamage ?? true);
       engineRef.current?.setLongFlight(next.longFlight ?? true);
       engineRef.current?.setHybridSound(next.hybridSound ?? true);
@@ -1452,6 +1454,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       localStorage.removeItem("sbvs-hud-status-pos");
       localStorage.removeItem("sbvs-hud-on"); // HUD volta ligado no reset
       localStorage.removeItem("sbvs-hud-adsb-follow");
+      localStorage.removeItem("sbvs-hud-adsb-follow-open");
       // controles de tela também voltam (Chris, 02/01/2027): limpa as
       // posições salvas do stick/manete/PTT/gavetas — posição inválida
       // ou fora da tela fazia os controles sumirem sem volta pelo reset
@@ -1842,6 +1845,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setShips(optionsRef.current.ships ?? true);
           engineRef.current?.setAtcLanguageMode(normalizeAtcLanguageMode(optionsRef.current.atcLanguage));
           engineRef.current?.setAdsbKeepMinutes(optionsRef.current.adsbKeepMinutes ?? 3);
+          engineRef.current?.setAdsbListRadiusKm(optionsRef.current.adsbListRadiusKm ?? 56);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
           engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
           engineRef.current?.setHybridSound(optionsRef.current.hybridSound ?? true);

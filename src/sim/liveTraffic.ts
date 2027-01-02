@@ -92,6 +92,8 @@ export interface LiveInfo {
   retryInSec: number;
   count: number; // renderizados
   total: number; // recebidos no raio
+  /** raio (km) da LISTA "tráfego real próximo" (mapa segue 500 km) */
+  listRadiusKm: number;
   flights: LiveFlightInfo[];
 }
 
@@ -409,6 +411,15 @@ export class LiveTraffic {
   private followHex: string | null = null;
   /** voos marcados na janela de tráfego p/ permanecer: nunca expiram */
   private pinnedHexes = new Set<string>();
+  /** cache do info() p/ a janela de tráfego: snapshot sai a 12/s, mas
+   *  ordenar/converter centenas de contatos (alcance 500 km) a cada
+   *  snapshot travava manipulação/cliques; 2×/s basta p/ a lista e o
+   *  objeto devolvido é o MESMO entre snapshots (memo do painel pula) */
+  private infoCache: { at: number; key: string; value: LiveInfo } | null = null;
+  /** raio da lista "tráfego real próximo" (km): padrão o antigo 30 NM
+   *  (~56 km); ajustável nas Opções, persistente; captação/mapa 500 km
+   *  não mudam com isto */
+  listRadiusKm = 56;
   /** permanência após parar de acompanhar (Opções; padrão 3 min) */
   keepAfterFollowMs = 180000;
   private disposed = false;
@@ -2556,10 +2567,37 @@ export class LiveTraffic {
     };
   }
 
+  /** contato distante (só-dado) como LiveFlightInfo, posição extrapolada */
+  private farToInfo(hex: string, f: FarContact, now: number): LiveFlightInfo {
+    const a = f.data;
+    const ageSec = Math.max(0, (now - f.fixAt) / 1000);
+    const gsMs = a.onGround ? 0 : a.gsKt / 1.94384;
+    const tr = (a.trackDeg * Math.PI) / 180;
+    const lat = a.lat + (Math.cos(tr) * gsMs * ageSec) / 111320;
+    const lon = ((a.lon + (Math.sin(tr) * gsMs * ageSec) /
+      (111320 * Math.max(0.2, Math.cos((a.lat * Math.PI) / 180))) + 540) % 360) - 180;
+    const [pLat, pLon] = this.frame.toLatLon(this.playerPos.x, this.playerPos.z);
+    const dLatKm = (lat - pLat) * 111.32;
+    const dLonKm = (lon - pLon) * 111.32 * Math.max(0.2, Math.cos((pLat * Math.PI) / 180));
+    return {
+      hex,
+      cs: a.flight || a.reg || hex.toUpperCase(),
+      type: a.type || a.category || "—",
+      reg: a.reg, desc: a.desc, squawk: a.squawk,
+      altFt: a.altFt, gsKt: Math.round(a.gsKt), vsFpm: Math.round(a.vsFpm),
+      distKm: Math.hypot(dLatKm, dLonKm),
+      onGround: a.onGround, emergency: emergencyOf(a),
+      lat, lon, trackDeg: a.trackDeg,
+      pinned: this.pinnedHexes.has(hex),
+    };
+  }
+
   /** dados completos de um voo (para o painel Live ATC e telemetria) */
   getFlight(hex: string): LiveFlightInfo | null {
     const e = this.entries.get(hex);
-    return e ? this.toInfo(e) : null;
+    if (e) return this.toInfo(e);
+    const f = this.far.get(hex);
+    return f ? this.farToInfo(hex, f, performance.now()) : null;
   }
 
   /** estado 3D completo para a câmera de acompanhamento do voo ADS-B */
@@ -2627,24 +2665,47 @@ export class LiveTraffic {
 
   info(): LiveInfo {
     const now = performance.now();
-    const flights: LiveFlightInfo[] = [...this.entries.values()]
-      // acompanhado/marcado/permanente nunca sai da janela, mesmo longe
+    // throttle: a lista da janela atualiza 2×/s (snapshot é 12×/s);
+    // mudança de status/liga-desliga fura o cache na hora
+    const key = `${this.enabled}|${this.status}|${this.followHex ?? ""}|${this.pinnedHexes.size}|${this.listRadiusKm}`;
+    const cache = this.infoCache;
+    if (cache && cache.key === key && now - cache.at < 500) return cache.value;
+    // perto (com modelo) + distante (só-dado, alcance inteiro): a janela
+    // virtualiza a lista, então centenas de contatos não pesam no DOM;
+    // acompanhado/marcado/permanente e emergência vêm primeiro
+    const near: LiveFlightInfo[] = [...this.entries.values()]
       .sort((a, b) => Number(this.isKept(b, now)) - Number(this.isKept(a, now))
         || Number(emergencyOf(b.data)) - Number(emergencyOf(a.data))
         || a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos))
-      .slice(0, 10)
       .map((e) => this.toInfo(e));
-    return {
+    const nearHexes = new Set(near.map((f) => f.hex));
+    const far: LiveFlightInfo[] = [];
+    for (const [hex, f] of this.far) {
+      if (!nearHexes.has(hex)) far.push(this.farToInfo(hex, f, now));
+    }
+    far.sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false)
+      || Number(b.emergency) - Number(a.emergency)
+      || a.distKm - b.distKm);
+    // refino do Chris: captação/mapa seguem 500 km, mas a LISTA da
+    // janela é "tráfego real próximo" — só o raio antigo de 30 NM
+    // (~56 km, o "raio 55 km" de antes); acompanhado/marcado nunca sai
+    const flights = [...near, ...far]
+      .filter((f) => f.distKm <= this.listRadiusKm || f.pinned || f.hex === this.followHex)
+      .slice(0, 600);
+    const value: LiveInfo = {
       on: this.enabled,
       status: this.status,
       source: this.source,
-      ageSec: Math.round((performance.now() - (this.lastOk || this.startedAt)) / 1000),
+      ageSec: Math.round((now - (this.lastOk || this.startedAt)) / 1000),
       retryInSec: this.status === "live" ? 0
-        : Math.max(0, Math.ceil((this.nextPollAt - performance.now()) / 1000)),
+        : Math.max(0, Math.ceil((this.nextPollAt - now) / 1000)),
       count: this.entries.size,
       total: Math.max(this.total, this.entries.size + this.far.size),
+      listRadiusKm: this.listRadiusKm,
       flights,
     };
+    this.infoCache = { at: now, key, value };
+    return value;
   }
 
   dispose() {

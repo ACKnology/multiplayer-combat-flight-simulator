@@ -47,6 +47,9 @@ export default function AdsbFollowOverlay({ flight, route, onExit, followMode = 
     <DrawerPanel
       title="ACOMPANHANDO"
       width={440}
+      // acima das outras gavetas (z-30): a linguetinha nunca fica sob
+      // outra janela encaixada na mesma lateral (Chris, 02/01/2027)
+      zIndex={35}
       drawer={drawer}
       className="pointer-events-auto relative rounded-lg border border-sky-500/70 bg-slate-950/90 px-4 py-3 shadow-[0_12px_40px_rgba(14,165,233,0.25)] backdrop-blur-md"
       onOpenDrawer={() => setOpen(true)}

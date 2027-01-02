@@ -154,6 +154,9 @@ export interface SimOptions {
       (Chris, 31/12/2026). Acompanhado ou marcado p/ permanecer nunca some.
       Padrão 3. */
   adsbKeepMinutes?: number;
+  /** raio (km) da lista "tráfego real próximo" da janela ADS-B:
+      padrão 56 (o antigo 30 NM); captação/mapa seguem 500 km */
+  adsbListRadiusKm?: number;
   /** danos ambientais (Frente 9): granizo/turbulência CB/gelo/raio/
       wind shear localizados na célula, cobrando por peça. Nasce
       LIGADO; desligado = clima só visual/clássico p/ A/B. */
@@ -589,6 +592,16 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
             onChange={(e) => set({ adsbKeepMinutes: Number(e.target.value) })}
             className="w-full accent-amber-400" aria-label="Minutos de permanência do voo ADS-B após parar de acompanhar" />
           <div className="text-[10px] leading-snug text-slate-500">Voo acompanhado nunca some (sem sinal, a posição é extrapolada). Ao parar de acompanhar, ele continua existindo por este tempo; marcado PERMANECER na janela de tráfego real, fica até desmarcar.</div>
+        </div>
+        <div className="rounded border border-slate-800 bg-slate-900/50 px-2.5 py-2">
+          <div className="flex items-center justify-between text-[11px] font-bold text-slate-200">
+            <span>Raio da lista de tráfego real próximo</span>
+            <span className="font-mono text-amber-300">{options.adsbListRadiusKm ?? 56} km</span>
+          </div>
+          <input type="range" min={10} max={500} step={2} value={options.adsbListRadiusKm ?? 56}
+            onChange={(e) => set({ adsbListRadiusKm: Number(e.target.value) })}
+            className="w-full accent-amber-400" aria-label="Raio em km da lista de tráfego real próximo" />
+          <div className="text-[10px] leading-snug text-slate-500">Só a lista da janela ADS-B (padrão 56 km, o raio próximo de antes). A captação e o mapa continuam mostrando tudo até 500 km, sem mudar com esta opção. Voo acompanhado ou marcado PERMANECER aparece na lista mesmo fora do raio.</div>
         </div>
         <Toggle on={options.gEffects ?? true} onClick={() => set({ gEffects: !(options.gEffects ?? true) })}
           label="Efeito de G no piloto (blackout · red-out)" hint="Ligado (padrão): manobra forte escurece as bordas da tela até o blackout em +G e avermelha no red-out em −G, como o corpo sente. Desligado: nem blackout nem red-out — a tela fica limpa em qualquer manobra. Só o efeito visual muda; física, limite estrutural e dano por excesso de G continuam iguais" />

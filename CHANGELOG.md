@@ -15,6 +15,12 @@ havia numeração de versão (a semântica começou na v2.1.0). Não há
 registro de v2.14.0 nos commits (salto de 2.13.1 para 2.15.0), nem de
 v2.0.0/v1.x.
 
+## v2.74.1 — 2027-01-02
+
+Handle da janela ADS-B (acompanhando) preso na lateral: gesto da linguetinha corrigido
+
+Causa: qualquer movimento maior que 4px entre apertar e soltar a linguetinha contava como arrasto e suprimia o clique que abre/fecha — clique de verdade quase sempre anda mais que isso, então a gaveta não abria; e puxar a lingueta para dentro (gesto natural de abrir gaveta) não fazia nada, porque o arrasto só aceitava vertical. Correção no gesto de todas as gavetas (decisão pura tabGesture): clique com tremida de até 10px alterna abrir/fechar decidido no soltar (sem depender do evento de clique, que pode ser suprimido após captura), puxar para dentro abre, empurrar para fora fecha, arrasto vertical move na lateral; botão direito não inicia o gesto (é mouse-controle) e captura perdida limpa o estado. Teto de altura da lingueta alinhado ao clamp da janela (64px) para não brigarem durante o arrasto. Janela ACOMPANHANDO acima das outras gavetas (z-35) para a linguetinha nunca ficar sob outra janela da mesma lateral; reset de janelas também limpa o estado aberto/fechado dela. Linguetinha fixa na mesma posição aberta/fechada preservada. Testes drawer com gesto novo. Janela ADS-B fluida com o alcance de 500 km sem reduzir alcance: captação e mapa seguem mostrando tudo até 500 km, mas a lista da janela vira "tráfego real próximo" só com o raio antigo de 30 NM (~56 km, acompanhado/marcado nunca sai), com o raio da lista × o do mapa dito no cabeçalho e opção nas Opções para ajustar esse raio da lista (persistente, padrão 56 km, sem tocar na captação/mapa de 500 km), e virtualização (só linhas visíveis no DOM), busca com debounce de 150 ms, linhas memoizadas pelo que aparece na tela e painel memoizado; no motor, info() com throttle de 500 ms devolvendo o mesmo objeto entre snapshots (snapshot é 12×/s), sem ordenar/converter centenas de contatos a cada quadro. Clique em voo distante seleciona e busca rota (getFlight alcança o contato distante).
+
 ## v2.74.0 — 2027-01-02
 
 ADS-B: simulador assume pouso/táxi ouvindo arremetida + colisão no solo sem inanição + contrail só em altitude
