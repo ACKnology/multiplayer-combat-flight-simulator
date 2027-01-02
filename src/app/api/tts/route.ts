@@ -55,7 +55,8 @@ async function fetchAzureTts(text: string, lang: TtsLang, voice: TtsVoice, urgen
   const region = process.env.AZURE_SPEECH_REGION;
   if (!key || !region) return null;
   // emoção na prosódia: urgência acelera e sobe o tom; calma é fraseologia
-  const prosody = urgency === "urgent" ? 'rate="+18%" pitch="+12%"' : 'rate="+4%" pitch="+0%"';
+  // sem pitch shift nenhum (Chris: voz de gente normal); urgência só acelera um pouco
+  const prosody = urgency === "urgent" ? 'rate="+10%" pitch="+0%"' : 'rate="+0%" pitch="+0%"';
   const ssml =
     `<speak version="1.0" xml:lang="${AZURE_LANG[lang]}">` +
     `<voice name="${AZURE_VOICES[lang][voice]}"><prosody ${prosody}>${xmlEscape(text)}</prosody></voice></speak>`;

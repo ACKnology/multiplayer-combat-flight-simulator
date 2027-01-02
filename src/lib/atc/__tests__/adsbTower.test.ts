@@ -139,7 +139,7 @@ test("fila: jogador > torre > ADS-B, PTT segura, expira, dedupe, clear", () => {
 
 // ---------------------------------------------------------------- voz
 const V = (name: string, lang = "pt-BR") => ({ name, lang, voiceURI: name });
-test("voz piloto: natural masculina preferida, estável, rate sempre 2.0", () => {
+test("voz piloto: natural masculina preferida, estável, cadência normal", () => {
   const voices = [
     V("Microsoft Francisca Online (Natural) - Portuguese (Brazil)"),
     V("Microsoft Antonio Online (Natural) - Portuguese (Brazil)"),
@@ -152,21 +152,22 @@ test("voz piloto: natural masculina preferida, estável, rate sempre 2.0", () =>
   assert.equal(a.source, "natural-masculina");
   assert.match(a.voiceURI!, /Antonio/);
   assert.equal(a.rate, RADIO_RATE);
-  assert.ok(a.pitch >= 0.78 && a.pitch <= 0.98);
+  assert.equal(a.pitch, 1); // sem pitch shift
 });
 test("voz piloto: sem natural masculina usa natural pt com pitch baixo; sem natural, fluida existente", () => {
   const onlyGoogle = pilotVoiceProfile("AZU2222", [V("Google português do Brasil"), V("Microsoft Daniel Desktop - Portuguese (Brazil)")]);
   assert.equal(onlyGoogle.source, "natural-pt"); // não cai na robótica Desktop
-  assert.ok(onlyGoogle.pitch <= 0.88);
-  assert.equal(onlyGoogle.rate, 2.0);
+  assert.equal(onlyGoogle.pitch, 1);
+  assert.equal(onlyGoogle.rate, RADIO_RATE);
   const roboticOnly = pilotVoiceProfile("AZU2222", [V("Microsoft Daniel Desktop - Portuguese (Brazil)"), V("eSpeak Portuguese")]);
   assert.equal(roboticOnly.source, "fluida-existente");
   assert.equal(roboticOnly.voiceURI, null);
-  assert.equal(roboticOnly.rate, 2.0);
+  assert.equal(roboticOnly.rate, RADIO_RATE);
 });
-test("pitch varia por indicativo mas é determinístico", () => {
+test("pitch sempre 1, sem pitch shift (voz de gente normal)", () => {
   const pitches = new Set(["GLO1", "AZU2", "TAM3", "PT-SOL", "GLO9999"].map((c) => pilotVoiceProfile(c, []).pitch));
-  assert.ok(pitches.size > 1);
+  assert.deepEqual([...pitches], [1]);
+  assert.ok(RADIO_RATE <= 1.2);
   assert.equal(callsignHash("glo1234"), callsignHash("GLO1234"));
 });
 

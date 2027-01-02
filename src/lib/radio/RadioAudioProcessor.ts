@@ -331,8 +331,10 @@ export class RadioAudioProcessor {
           // dobrado — voz fininha de bonequinho ininteligível (bug
           // reportado pelo Chris, 02/01/2027). Timbre natural; masc./
           // fem. vem da voz escolhida, não de deslocar o pitch.
-          const pitchFactor = opts.pitchFactor ?? 1;
-          const rate = 2.0 * pitchFactor;
+          // cadência normal de pessoa, sem pitch shift nenhum: o
+          // antigo 2.0× (× pitchFactor até 1,14) afinava a voz mesmo
+          // com preservesPitch (Chris, 02/01/2027).
+          const rate = 1.15;
           try {
             el.preservesPitch = true;
           } catch {
@@ -368,7 +370,7 @@ export class RadioAudioProcessor {
     const runBuffer = async (buf: AudioBuffer, est: number) => {
       // buffer não tem preservesPitch: rate 2.0 dobraria o tom
       // (bonequinho). Só a leve variação de quem fala, timbre natural.
-      void est; const rate = opts.pitchFactor ?? 1;
+      void est; const rate = 1; // buffer: qualquer rate ≠1 é pitch shift
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = rate;
@@ -406,7 +408,7 @@ export class RadioAudioProcessor {
 
     // agenda interferências pela duração estimada da fala (antes de tocar)
     const estTotal = items.reduce((acc, _it, i) => acc + estimateSpeechSeconds(chunks[Math.min(i, chunks.length - 1)] ?? opts.text), 0);
-    scheduleInterference(estTotal / 2); // fala toca em rate 2.0
+    scheduleInterference(estTotal / 1.15); // fala em cadência normal
 
     this.onStatus?.("transmitting");
     // guarda de segurança: nunca deixa a transmissão presa

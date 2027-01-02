@@ -154,7 +154,8 @@ export interface AtcSpeakerVoice {
 export function atcSpeakerVoice(speakerKey: string): AtcSpeakerVoice {
   const h = atcStationHash(speakerKey);
   const gender = (h >> 8) & 1 ? "female" : "male";
-  const frac = ((h >>> 16) % 100) / 100; // 0–0,99 estável por identidade
-  const pitchFactor = gender === "male" ? 0.86 + frac * 0.1 : 1.04 + frac * 0.1;
-  return { gender, pitchFactor };
+  // SEM pitch shift (Chris, 02/01/2027: voz de gente normal). O fator
+  // antigo (masc. 0,86–0,96 / fem. 1,04–1,14) multiplicava a cadência
+  // 2.0× e virava pitch-shift no caminho de buffer — voz fininha.
+  return { gender, pitchFactor: 1 };
 }

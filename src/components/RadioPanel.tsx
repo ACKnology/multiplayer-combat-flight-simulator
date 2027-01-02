@@ -40,8 +40,8 @@ export interface VoiceSettings {
 }
 
 export const DEFAULT_VOICE: VoiceSettings = {
-  rate: 2.0, // Chris: velocidade máxima consistente (torre e pilotos)
-  pitch: 0.92,
+  rate: 1.15, // cadência normal de pessoa (Chris, 02/01/2027)
+  pitch: 1, // sem pitch shift nenhum
   volume: 1,
   voiceURI: "",
   squelch: true,
@@ -293,8 +293,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     >
       {settings && (
         <div className="space-y-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2.5">
-          {slider("VELOCIDADE DA VOZ", "rate", 0.5, 2, 0.05, (v) => `${v.toFixed(2)}×`)}
-          {slider("TOM", "pitch", 0.5, 1.6, 0.05, (v) => v.toFixed(2))}
+          {slider("VELOCIDADE DA VOZ", "rate", 0.8, 1.35, 0.05, (v) => `${v.toFixed(2)}×`)}
           {slider("VOLUME", "volume", 0, 1, 0.05, (v) => `${Math.round(v * 100)}%`)}
           <label className="block text-[9px] font-bold tracking-wider text-slate-400">
             VOZ

@@ -81,8 +81,10 @@ export class RadioQueue<T> {
 
 // ------------------------------------------------------------------ voz piloto
 
-/** rate fixo pedido pelo Chris para torre e pilotos (nunca abaixo disso) */
-export const RADIO_RATE = 2.0;
+/** Cadência normal de pessoa (Chris, 02/01/2027: voz de gente normal,
+ * sem pitch shift). O antigo 2.0× deixava a voz fininha mesmo com
+ * preservesPitch — time-stretch forte afina o timbre. */
+export const RADIO_RATE = 1.15;
 
 export interface VoiceLike {
   name: string;
@@ -93,9 +95,9 @@ export interface VoiceLike {
 export interface PilotVoiceProfile {
   /** voz do navegador escolhida (null = usar a voz fluida existente) */
   voiceURI: string | null;
-  /** pitch estável por indicativo, dentro do inteligível (0,78–0,98) */
+  /** sempre 1: sem pitch shift nenhum (Chris, 02/01/2027) */
   pitch: number;
-  /** sempre 2.0 */
+  /** cadência normal (RADIO_RATE) */
   rate: number;
   source: "natural-masculina" | "natural-pt" | "fluida-existente";
 }
@@ -132,7 +134,7 @@ export function callsignHash(callsign: string): number {
  */
 export function pilotVoiceProfile(callsign: string, voices: VoiceLike[], lang: "pt" | "en" | "es" = "pt"): PilotVoiceProfile {
   const h = callsignHash(callsign);
-  const pitch = 0.78 + (h % 21) / 100; // 0,78–0,98
+  const pitch = 1; // sem pitch shift: masc./fem. vem da voz escolhida
   // voz no idioma de quem fala (ATC pt/en/es/misturado)
   const pt = voices.filter((v) => v.lang.toLowerCase().replace("_", "-").startsWith(lang));
   const naturalMale = pt.filter((v) => isNaturalVoice(v) && isMaleVoice(v));
@@ -141,7 +143,7 @@ export function pilotVoiceProfile(callsign: string, voices: VoiceLike[], lang: "
   }
   const naturalPt = pt.filter((v) => isNaturalVoice(v));
   if (naturalPt.length) {
-    return { voiceURI: naturalPt[h % naturalPt.length].voiceURI, pitch: Math.min(pitch, 0.88), rate: RADIO_RATE, source: "natural-pt" };
+    return { voiceURI: naturalPt[h % naturalPt.length].voiceURI, pitch, rate: RADIO_RATE, source: "natural-pt" };
   }
   return { voiceURI: null, pitch, rate: RADIO_RATE, source: "fluida-existente" };
 }

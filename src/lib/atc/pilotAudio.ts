@@ -18,7 +18,7 @@ export function stopPilotAudio() {
  * Fala o texto e resolve quando termina (ou falha — chamador decide fallback).
  * Retorna false se não conseguiu tocar nada.
  */
-export async function playFluentRadioVoice(text: string, volume: number, band: { hp: number; lp: number } = { hp: 380, lp: 3000 }, lang: AtcLanguage = "pt", urgency: "urgent" | "calm" = "calm", voice: { gender: "male" | "female"; pitchFactor: number } = { gender: "female", pitchFactor: 1 }): Promise<boolean> {
+export async function playFluentRadioVoice(text: string, volume: number, band: { hp: number; lp: number } = { hp: 180, lp: 4200 }, lang: AtcLanguage = "pt", urgency: "urgent" | "calm" = "calm", voice: { gender: "male" | "female"; pitchFactor: number } = { gender: "female", pitchFactor: 1 }): Promise<boolean> {
   if (typeof window === "undefined") return false;
   stopPilotAudio();
   let url: string;
@@ -60,8 +60,8 @@ export async function playFluentRadioVoice(text: string, volume: number, band: {
       // vira bonequinho fininho ininteligível (bug 02/01/2027).
       // Masc./fem. vem da voz; aqui só cadência leve por quem fala.
       try { el.preservesPitch = true; } catch { /* navegador antigo */ }
-      el.defaultPlaybackRate = RADIO_RATE * voice.pitchFactor;
-      el.playbackRate = RADIO_RATE * voice.pitchFactor;
+      el.defaultPlaybackRate = RADIO_RATE;
+      el.playbackRate = RADIO_RATE;
       // efeito de rádio leve via Web Audio; sem ele, volume direto no elemento
       try {
         ctx ??= new AudioContext();

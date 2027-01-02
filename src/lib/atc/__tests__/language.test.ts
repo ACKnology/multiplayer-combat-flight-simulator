@@ -59,8 +59,7 @@ test("voz masc./fem. consistente por estação/aeronave, tom na faixa", () => {
   for (const k of keys) assert.deepEqual(atcSpeakerVoice(k), atcSpeakerVoice(k));
   assert.deepEqual([...new Set(voices.map((v) => v.gender))].sort(), ["female", "male"]);
   for (const v of voices) {
-    if (v.gender === "male") assert.ok(v.pitchFactor >= 0.86 && v.pitchFactor <= 0.96);
-    else assert.ok(v.pitchFactor >= 1.04 && v.pitchFactor <= 1.14);
+    assert.equal(v.pitchFactor, 1); // sem pitch shift nenhum
   }
 });
 
