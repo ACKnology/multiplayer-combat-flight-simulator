@@ -21,7 +21,7 @@ export interface RadioProcessorLike {
 }
 
 export interface RadioManagerDeps {
-  fetchAudio?: (text: string, signal?: AbortSignal) => Promise<ArrayBuffer>;
+  fetchAudio?: (text: string, signal?: AbortSignal, lang?: "pt" | "en" | "es", urgency?: "urgent" | "calm", voiceGender?: "male" | "female") => Promise<ArrayBuffer>;
   processor?: RadioProcessorLike;
   maxQueue?: number;
 }
@@ -31,11 +31,11 @@ interface QueueItem {
   resolve: (r: RadioTxResult) => void;
 }
 
-const defaultFetchAudio = async (text: string, signal?: AbortSignal): Promise<ArrayBuffer> => {
+const defaultFetchAudio = async (text: string, signal?: AbortSignal, lang: "pt" | "en" | "es" = "pt", urgency: "urgent" | "calm" = "calm", voiceGender: "male" | "female" = "female"): Promise<ArrayBuffer> => {
   const r = await fetch("/api/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, lang, urgency, voice: voiceGender }),
     signal,
   });
   if (!r.ok) throw new Error(`tts HTTP ${r.status}`);
@@ -146,7 +146,7 @@ export class RadioCommunicationManager {
       if (proc.ensureRunning && !(await proc.ensureRunning())) {
         return this.fail("audio-unavailable", "AudioContext bloqueado pelo navegador");
       }
-      const parts = await Promise.all(chunks.map((c) => this.deps.fetchAudio(c)));
+      const parts = await Promise.all(chunks.map((c) => this.deps.fetchAudio(c, undefined, opts.lang ?? "pt", opts.urgency ?? "calm", opts.voiceGender ?? "female")));
       await proc.transmit(parts, { ...opts, chunks });
       // usuário desligou os efeitos ou interrompeu durante a fala → não conta como sucesso
       if (epoch !== this.epoch || !this.settings.enabled) return { ok: false, reason: "aborted" };

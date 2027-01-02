@@ -18,6 +18,10 @@ import { Scars } from "./scars";
 import { DamageRegistry, segSphere, type Damageable, type WeaponType } from "./damage";
 import { WeaponSystem, type PlayerState, type Warning } from "./weapons";
 import { TrafficSystem } from "./traffic";
+import {
+  normalizeAtcLanguageMode, resolveAtcLanguage, translateRadioText,
+  type AtcLanguage, type AtcLanguageMode,
+} from "../lib/atc/language";
 import { LiveTraffic, type LiveFollowState, type LiveInfo } from "./liveTraffic";
 import type { FollowMode } from "./adsbRupture";
 import { Precip } from "./precip";
@@ -309,7 +313,7 @@ export interface EngineOpts {
   importedVisual?: ImportedModelRef | null;
   arcade: boolean;
   onSnapshot: (s: Snapshot) => void;
-  onRadio: (callsign: string, text: string, kind: "pilot" | "atc" | "system") => void;
+  onRadio: (callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage) => void;
   onLoading: (text: string, pct: number) => void;
   onReady: () => void;
   onRemoteHit: (targetId: string, dmg: number, weapon: string) => void;
@@ -592,6 +596,8 @@ export class FlightEngine {
   private wakeSys!: WakeSystem;
   /** navios: AIS real (Open Waters) + sintético de porto sem cobertura */
   shipsOn = true;
+  /** idioma do ATC (Opções): pt/en/es/mixed */
+  private atcLanguageMode: AtcLanguageMode = "pt";
   private shipSys: ShipSystem | null = null;
   /** sustentação do último passo (p/ circulação da própria esteira) */
   private liftNNow = 0;
@@ -756,10 +762,23 @@ export class FlightEngine {
 
   constructor(container: HTMLElement, opts: EngineOpts) {
     const origRadio = opts.onRadio;
-    this.opts = { ...opts, onRadio: (c, t, k) => {
-      this.mcpLog.push({ at: new Date(this.simMs).toISOString(), from: c, text: t, kind: k });
+    this.opts = { ...opts, onRadio: (c, t, k, lang) => {
+      // idioma do ATC: fala de controlador/piloto sai no idioma de quem
+      // fala (no misturado, consistente por estação/aeronave); SISTEMA
+      // é interface e fica em português. Texto livre sem fragmento
+      // conhecido (ex.: mensagem MCP escrita por IA) sai como veio,
+      // só com a voz no idioma da estação.
+      let callsign = c, text = t, speakLang = lang;
+      if (k === "atc" || k === "pilot") {
+        speakLang = lang ?? resolveAtcLanguage(this.atcLanguageMode, c);
+        if (!lang) {
+          text = translateRadioText(t, speakLang);
+          callsign = translateRadioText(c, speakLang);
+        }
+      }
+      this.mcpLog.push({ at: new Date(this.simMs).toISOString(), from: callsign, text, kind: k });
       if (this.mcpLog.length > 200) this.mcpLog.splice(0, this.mcpLog.length - 200);
-      origRadio(c, t, k);
+      origRadio(callsign, text, k, speakLang);
     } };
     this.spec = byId(opts.aircraftId);
     this.ammo = { ...this.spec.loadout };
@@ -1994,6 +2013,12 @@ export class FlightEngine {
   setContrail(on: boolean) {
     this.contrailOn = on;
     this.wakeSys?.setContrailEnabled(on);
+  }
+
+  /** Idioma do ATC (Opções): pt/en/es/mixed. Vale p/ as próximas
+   *  falas do tráfego/torre do motor; quem já falou não muda. */
+  setAtcLanguageMode(mode: AtcLanguageMode) {
+    this.atcLanguageMode = normalizeAtcLanguageMode(mode);
   }
 
   /** Liga/desliga navios (AIS real + sintético de porto). Desligado:
@@ -6420,7 +6445,13 @@ export class FlightEngine {
         else if (cmd === "hold") pl.holdTimer = Math.max(pl.holdTimer, num("seconds", 60));
         else if (cmd === "release") { pl.goAround = false; pl.holdTimer = 0; }
         else return { ok: false, message: `comando de tráfego desconhecido: ${cmd}` };
-        this.opts.onRadio("TORRE", `${pl.callsign}, ${cmd === "go_around" ? "arremeta" : cmd === "hold" ? "mantenha posição" : "autorizado a prosseguir"}.`, "atc");
+        const mcpLang = resolveAtcLanguage(this.atcLanguageMode, "TORRE");
+        const mcpPhrase = cmd === "go_around"
+          ? (mcpLang === "en" ? "go around" : mcpLang === "es" ? "motor y al aire" : "arremeta")
+          : cmd === "hold"
+            ? (mcpLang === "en" ? "hold position" : mcpLang === "es" ? "mantenga posición" : "mantenha posição")
+            : (mcpLang === "en" ? "cleared to proceed" : mcpLang === "es" ? "autorizado a proseguir" : "autorizado a prosseguir");
+        this.opts.onRadio(mcpLang === "en" ? "TOWER" : "TORRE", `${pl.callsign}, ${mcpPhrase}.`, "atc", mcpLang);
         break;
       }
       case "adsb_select": this.setSelectedAdsb(a.hex === null ? null : str("hex")); break;

@@ -41,7 +41,7 @@ import { toggleDrawerWindow } from "@/components/DrawerPanel";
 import type { FlightRouteInfo } from "@/app/api/adsb/route/route";
 import { RadioAudioProcessor } from "@/lib/radio/RadioAudioProcessor";
 import { RadioCommunicationManager } from "@/lib/radio/RadioCommunicationManager";
-import { cleanForTts } from "@/lib/radio/text";
+import { cleanForTts, speechUrgency } from "@/lib/radio/text";
 import { icaoSpeech } from "@/lib/atc/phonetic";
 import { deleteAircraftRemote, loadCatalog, refFromEntry, setVisualSource, visualSourceFor, type CatalogDto, type ImportedModelRef, type VisualSource } from "@/lib/aircraft/catalog/client";
 import type { VisualDiagnostics } from "@/lib/aircraft/factory";
@@ -50,6 +50,10 @@ import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
 import { AdsbTowerDirector } from "@/lib/atc/adsbTower";
 import { RadioQueue, RADIO_RATE, pilotVoiceProfile } from "@/lib/atc/radioQueue";
 import { playFluentRadioVoice, stopPilotAudio } from "@/lib/atc/pilotAudio";
+import {
+  atcLangTag, atcStationLabel, atcStationName, normalizeAtcLanguageMode,
+  atcSpeakerVoice, resolveAtcLanguage, translateRadioText, type AtcLanguage,
+} from "@/lib/atc/language";
 
 const HangarPreview = dynamic(() => import("@/components/HangarPreview"), { ssr: false });
 
@@ -1069,6 +1073,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     engineRef.current?.setLocalizedDamage(o.localizedDamage ?? true);
     engineRef.current?.setAdsbRupture(o.adsbRupture ?? true);
     engineRef.current?.setShips(o.ships ?? true);
+    engineRef.current?.setAtcLanguageMode(normalizeAtcLanguageMode(o.atcLanguage));
     engineRef.current?.setAdsbKeepMinutes(o.adsbKeepMinutes ?? 3);
     engineRef.current?.setEnvDamage(o.envDamage ?? true);
     engineRef.current?.setLongFlight(o.longFlight ?? true);
@@ -1418,19 +1423,34 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
    * consistente na torre e nos pilotos). Resolve quando a fala termina —
    * é isso que permite à fila nunca sobrepor duas vozes.
    */
-  const speakNative = useCallback((text: string, isAtc: boolean, pilot?: { voiceURI: string | null; pitch: number }) => {
+  const speakNative = useCallback((text: string, isAtc: boolean, pilot?: { voiceURI: string | null; pitch: number }, lang: AtcLanguage = "pt", speaker?: { gender: "male" | "female"; pitchFactor: number; urgency: "urgent" | "calm" }) => {
     return new Promise<void>((resolve) => {
       if (typeof window === "undefined" || !window.speechSynthesis) { resolve(); return; }
       const v = voiceRef.current;
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = "pt-BR";
+      u.lang = atcLangTag(lang);
       u.rate = Math.max(RADIO_RATE, v.rate ?? RADIO_RATE);
       const muteK = mutedRef.current || radioMutedRef.current ? 0 : 1;
       u.volume = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1) * muteK));
-      u.pitch = pilot ? pilot.pitch : isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
+      // emoção + tom próprio de quem fala (masc./fem. por estação/aeronave)
+      const basePitch = pilot ? pilot.pitch : isAtc ? v.pitch : Math.min(2, v.pitch * 1.2);
+      u.pitch = Math.min(2, Math.max(0.5, basePitch * (speaker?.pitchFactor ?? 1) * (speaker?.urgency === "urgent" ? 1.12 : 1)));
+      if (speaker?.urgency === "urgent") u.rate = Math.min(3, u.rate * 1.08);
       const voices = window.speechSynthesis.getVoices();
-      const pts = voices.filter((x) => x.lang.toLowerCase().startsWith("pt"));
-      const chosen = voices.find((x) => x.voiceURI === v.voiceURI) ?? pts[0] ?? null;
+      // voz no idioma de quem fala; a voz escolhida pelo usuário só vale
+      // se for daquele idioma (senão uma voz pt leria inglês com sotaque)
+      const pts = voices.filter((x) => x.lang.toLowerCase().replace("_", "-").startsWith(lang));
+      const userVoice = voices.find((x) => x.voiceURI === v.voiceURI);
+      // fallback nativo: voz neural/natural do navegador (Edge) no idioma
+      // e gênero de quem fala, antes de qualquer voz robótica do sistema
+      const natural = pts.filter((x) => /natural|neural|online|premium|enhanced|google/i.test(x.name));
+      const gendered = speaker
+        ? natural.filter((x) => speaker.gender === "male"
+            ? /antonio|antônio|daniel|felipe|guy|christopher|eric|alvaro|álvaro|jorge|raul|raúl/i.test(x.name)
+            : /francisca|thalita|jenny|aria|elvira|dalia|paulina/i.test(x.name))
+        : [];
+      const chosen = (userVoice && pts.includes(userVoice) ? userVoice : undefined)
+        ?? gendered[0] ?? natural[0] ?? pts[0] ?? null;
       u.voice = pilot?.voiceURI
         ? voices.find((x) => x.voiceURI === pilot.voiceURI) ?? chosen
         : isAtc ? chosen : pts.find((x) => x !== chosen) ?? chosen;
@@ -1453,46 +1473,54 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
     if (!fx.enabled && !ttsRef.current) return;
     const isAtc = m.kind === "atc";
     if (!isAtc && !(v.pilots && m.kind === "pilot" && m.playerId !== config.playerId)) return;
-    const clean = cleanForTts(m.text);
-    const spoken = icaoSpeech(clean);
-    const text = isAtc || m.adsbHex ? spoken : `${icaoSpeech(m.callsign)}: ${spoken}`;
+    // idioma de quem fala: vem na mensagem (geradores) ou resolve pela
+    // estação/aeronave; piloto humano de outro jogador fica em pt
+    const lang: AtcLanguage = m.lang
+      ?? (m.kind === "atc" || m.adsbHex
+        ? resolveAtcLanguage(normalizeAtcLanguageMode(optionsRef.current.atcLanguage), m.callsign)
+        : "pt");
+    const clean = cleanForTts(m.text, lang);
+    const spoken = icaoSpeech(clean, lang);
+    const text = isAtc || m.adsbHex ? spoken : `${icaoSpeech(m.callsign, lang)}: ${spoken}`;
     const gain = Math.min(1, Math.max(0, v.volume * (mixerRef.current?.simEffectiveVolume() ?? 1)));
+    // voz de quem fala: masc./fem. + tom próprio, consistente por
+    // estação/aeronave; urgência vira emoção na prosódia
+    const speaker = atcSpeakerVoice(m.adsbHex ?? m.callsign);
+    const urgency = speechUrgency(m.text);
 
-    // Piloto ADS-B: voz masculina natural do navegador variando por aeronave
-    // (rate 2.0, pitch estável por indicativo); sem voz natural, a voz fluida
-    // já existente (/api/tts) em rate 2.0 com rádio leve — nunca robótica.
-    if (m.adsbHex && m.kind === "pilot") {
+    // TODA fala de ATC/piloto passa pelo efeito de rádio (Chris,
+    // 02/01/2027): voz neural/fluida (/api/tts no idioma, gênero e
+    // urgência de quem fala) sob bandpass/compressão/squelch do DSP.
+    // O TTS nativo do navegador não entra no Web Audio, então ele é só
+    // fallback quando a voz fluida falha — preferindo voz Natural.
+    if (m.adsbHex) {
+      const band = isAtc ? { hp: 300, lp: 3400 } : { hp: 450, lp: 2600 };
+      if (await playFluentRadioVoice(text, gain, band, lang, urgency, speaker)) return;
       const voices = window.speechSynthesis?.getVoices() ?? [];
-      const profile = pilotVoiceProfile(m.callsign, voices);
-      if (profile.voiceURI) { await speakNative(text, false, profile); return; }
-      if (await playFluentRadioVoice(text, gain, { hp: 450, lp: 2600 })) return;
-      await speakNative(text, false, profile);
+      const profile = pilotVoiceProfile(m.callsign, voices, lang);
+      await speakNative(text, isAtc, m.kind === "pilot" ? profile : undefined, lang, { ...speaker, urgency });
       return;
     }
-    // Torre falando com ADS-B: voz fluida existente em rate 2.0 garantido
-    // (o processador de rádio acelera p/ cadência estimada, sem garantir 2.0).
-    if (m.adsbHex && isAtc && fx.enabled) {
-      if (await playFluentRadioVoice(text, gain, { hp: 300, lp: 3400 })) return;
-      await speakNative(text, true);
-      return;
+    const mgr = getRadioManager();
+    mgr.configure({ ...fx, enabled: true });
+    const res = await mgr.transmit({
+      text,
+      lang,
+      urgency,
+      voiceGender: speaker.gender,
+      pitchFactor: speaker.pitchFactor,
+      profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
+      gain,
+      staticIntensity: fx.staticIntensity,
+      interference: fx.interference,
+      pttSound: fx.pttSound,
+      endSound: fx.endSound,
+      label: m.callsign,
+    }).catch(() => ({ ok: false as const }));
+    if (!res.ok) {
+      radioProcRef.current?.stopAll();
+      await speakNative(text, isAtc, undefined, lang, { ...speaker, urgency });
     }
-    if (fx.enabled) {
-      const mgr = getRadioManager();
-      mgr.configure(fx);
-      const res = await mgr.transmit({
-        text,
-        profile: profileForMessage(isAtc ? "atc" : "pilot", fx.profile),
-        gain,
-        staticIntensity: fx.staticIntensity,
-        interference: fx.interference,
-        pttSound: fx.pttSound,
-        endSound: fx.endSound,
-        label: m.callsign,
-      }).catch(() => ({ ok: false as const }));
-      if (!res.ok) radioProcRef.current?.stopAll();
-      return;
-    }
-    await speakNative(text, isAtc);
   }, [config.playerId, speakNative]);
 
   /** Drena a fila: um por vez, prioridade jogador > torre > ADS-B, pausa no PTT. */
@@ -1547,22 +1575,29 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
       const fresh = incoming.filter((m) => !ids.has(m.id));
       if (!fresh.length) return prev;
       for (const m of fresh) {
+        // ATC vindo do sync (gerado p/ outro jogador) sem idioma:
+        // resolve pela estação e traduz as frases-padrão p/ exibição/voz
+        if (m.kind === "atc" && !m.lang) {
+          m.lang = resolveAtcLanguage(normalizeAtcLanguageMode(optionsRef.current.atcLanguage), m.callsign);
+          m.text = translateRadioText(m.text, m.lang);
+          m.callsign = translateRadioText(m.callsign, m.lang);
+        }
         if (!silent) speak(m);
         const eng = engineRef.current;
         const t = norm(m.text);
         if (eng && m.kind === "atc" && !m.adsbHex && t.includes(norm(config.callsign))) {
-          if (t.includes("AUTORIZADO DECOLAR")) eng.setClearance({ takeoff: true, airspace: true });
-          if (t.includes("AUTORIZADO TAXI")) eng.setClearance({ taxi: true });
-          if (t.includes("AUTORIZADO POUSO") || t.includes("TOQUE E ARREMETIDA")) eng.setClearance({ landing: true, airspace: true });
-          if (["INGRESSO NA ZONA", "IDENTIFICADO RADAR", "CONTATO RADAR", "PASSAGEM BAIXA", "MAYDAY"].some((k) => t.includes(k))) eng.setClearance({ airspace: true });
+          if (["AUTORIZADO DECOLAR", "CLEARED FOR TAKEOFF", "AUTORIZADO A DESPEGAR"].some((k) => t.includes(k))) eng.setClearance({ takeoff: true, airspace: true });
+          if (["AUTORIZADO TAXI", "TAXI TO HOLDING POINT", "RUEDE AL PUNTO DE ESPERA"].some((k) => t.includes(k))) eng.setClearance({ taxi: true });
+          if (["AUTORIZADO POUSO", "TOQUE E ARREMETIDA", "CLEARED TO LAND", "CLEARED TOUCH AND GO", "AUTORIZADO A ATERRIZAR", "AUTORIZADO TOMA Y DESPEGUE"].some((k) => t.includes(k))) eng.setClearance({ landing: true, airspace: true });
+          if (["INGRESSO NA ZONA", "IDENTIFICADO RADAR", "CONTATO RADAR", "PASSAGEM BAIXA", "MAYDAY", "CLEARED INTO THE CONTROL ZONE", "RADAR IDENTIFIED", "RADAR CONTACT", "LOW PASS", "INGRESO A LA ZONA", "IDENTIFICADO RADAR", "CONTACTO RADAR", "PASADA BAJA"].some((k) => t.includes(k))) eng.setClearance({ airspace: true });
         }
       }
       return [...prev, ...fresh].slice(-300);
     });
   }, [config.callsign, speak]);
 
-  const addLocal = useCallback((callsign: string, text: string, kind: "pilot" | "atc" | "system") => {
-    addMsgs([{ id: localId.current--, callsign, channel: kind === "system" ? "local" : "tower", text, kind }]);
+  const addLocal = useCallback((callsign: string, text: string, kind: "pilot" | "atc" | "system", lang?: AtcLanguage) => {
+    addMsgs([{ id: localId.current--, callsign, channel: kind === "system" ? "local" : "tower", text, kind, lang }]);
   }, [addMsgs]);
 
   const sendChat = useCallback(async (channel: string, text: string, kind: "pilot" | "system" = "pilot") => {
@@ -1575,6 +1610,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           playerId: config.playerId, callsign: config.callsign, channel, text, kind,
           airport: ap.icao, runway: config.runway, noAtc: snapRef.current ? !snapRef.current.towerAlive : false,
           wind: snapRef.current?.wx.wind, qnh: snapRef.current?.wx.qnh,
+          atcLang: normalizeAtcLanguageMode(optionsRef.current.atcLanguage),
         }),
       });
       const j = await r.json();
@@ -1609,15 +1645,16 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         elevFt: ap.elevFt,
         playerOnRunway: data.playerOnRunway,
         playerCallsign: config.callsign,
+        langMode: normalizeAtcLanguageMode(optionsRef.current.atcLanguage),
       }, Date.now());
       if (!ex) return;
       const towerMsg: RadioMsg = {
-        id: localId.current--, callsign: `TORRE ${ap.atcName.toUpperCase()}`,
-        channel: "tower", text: ex.towerText, kind: "atc", prio: "adsb", adsbHex: ex.hex,
+        id: localId.current--, callsign: atcStationLabel("tower", ap.atcName, ap.appName, ex.towerLang),
+        channel: "tower", text: ex.towerText, kind: "atc", prio: "adsb", adsbHex: ex.hex, lang: ex.towerLang,
       };
       const pilotMsg = (text: string): RadioMsg => ({
         id: localId.current--, callsign: ex.callsign,
-        channel: "tower", text, kind: "pilot", prio: "adsb", adsbHex: ex.hex,
+        channel: "tower", text, kind: "pilot", prio: "adsb", adsbHex: ex.hex, lang: ex.pilotLang,
       });
       addMsgs(ex.first === "pilot"
         ? [pilotMsg(ex.pilotText), towerMsg]
@@ -1681,6 +1718,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
           engineRef.current?.setLocalizedDamage(optionsRef.current.localizedDamage ?? true);
           engineRef.current?.setAdsbRupture(optionsRef.current.adsbRupture ?? true);
           engineRef.current?.setShips(optionsRef.current.ships ?? true);
+          engineRef.current?.setAtcLanguageMode(normalizeAtcLanguageMode(optionsRef.current.atcLanguage));
           engineRef.current?.setAdsbKeepMinutes(optionsRef.current.adsbKeepMinutes ?? 3);
           engineRef.current?.setEnvDamage(optionsRef.current.envDamage ?? true);
           engineRef.current?.setLongFlight(optionsRef.current.longFlight ?? true);
@@ -1966,7 +2004,14 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
 
   const testVoice = () => {
     window.speechSynthesis?.cancel();
-    speak({ id: 0, callsign: `TORRE ${ap.atcName.toUpperCase()}`, channel: "tower", kind: "atc", text: `${config.callsign}, Torre ${ap.atcName}, teste de voz. Vento ${windFor(config.runway)}, pista ${config.runway}, autorizado decolar.` });
+    const lang = resolveAtcLanguage(normalizeAtcLanguageMode(optionsRef.current.atcLanguage), `${ap.icao}:tower`);
+    const twr = atcStationName("tower", ap.atcName, ap.appName, lang);
+    const text = lang === "en"
+      ? `${config.callsign}, ${twr}, voice test. Wind ${windFor(config.runway)}, runway ${config.runway}, cleared for takeoff.`
+      : lang === "es"
+        ? `${config.callsign}, ${twr}, prueba de voz. Viento ${windFor(config.runway)}, pista ${config.runway}, autorizado a despegar.`
+        : `${config.callsign}, ${twr}, teste de voz. Vento ${windFor(config.runway)}, pista ${config.runway}, autorizado decolar.`;
+    speak({ id: 0, callsign: atcStationLabel("tower", ap.atcName, ap.appName, lang), channel: "tower", kind: "atc", text, lang });
   };
 
   // botões sobre a caixa fumê: ativado = verde-claro cheio c/ texto escuro
@@ -2053,6 +2098,7 @@ function SimView({ config, onExit }: { config: FlightConfig; onExit: () => void 
         radioStatus={radioStatus}
         onPtt={(o) => { pttOpenRef.current = o; engineRef.current?.pttClick(o); if (!o) drainRadio(); }}
         crashed={snap?.crashed ?? false}
+        atcLanguage={normalizeAtcLanguageMode(options.atcLanguage)}
       />
       </div>
       )}

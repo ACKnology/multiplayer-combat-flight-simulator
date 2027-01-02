@@ -5,6 +5,7 @@ import { DEFAULT_RADIO_FX, normalizeRadioFx } from "@/lib/radio/settings";
 import { RADIO_PROFILES, RADIO_PROFILE_IDS } from "@/lib/radio/profiles";
 import { txStatusLabel } from "@/lib/radio/text";
 import type { RadioFxSettings } from "@/lib/radio/types";
+import { atcLangTag, type AtcLanguage, type AtcLanguageMode } from "@/lib/atc/language";
 import PanelShell from "./PanelShell";
 import FilterableSelect from "./FilterableSelect";
 
@@ -19,6 +20,8 @@ export interface RadioMsg {
   prio?: "player" | "tower" | "adsb";
   /** tráfego ADS-B: piloto com voz masculina própria / torre rate 2.0 */
   adsbHex?: string;
+  /** idioma de quem fala (ATC pt/en/es/misturado): TTS acompanha */
+  lang?: AtcLanguage;
 }
 
 export interface VoiceSettings {
@@ -75,6 +78,9 @@ interface Props {
   onPtt?: (open: boolean) => void;
   /** aeronave perdida: Enter renasce (motor), não abre o chat */
   crashed?: boolean;
+  /** idioma do ATC (Opções): reconhecimento de voz do PTT acompanha
+   *  en/es; pt e misturado ficam em pt-BR (a língua do jogador) */
+  atcLanguage?: AtcLanguageMode;
 }
 
 type SpeechRecognitionLike = {
@@ -84,7 +90,7 @@ type SpeechRecognitionLike = {
   start: () => void; stop: () => void;
 };
 
-export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioMuted = false, onToggleRadioMute, radioStatus = "idle", onPtt, crashed = false }: Props) {
+export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, setVoice, onTestVoice, online, myId, freqs, open, setOpen, radioMuted = false, onToggleRadioMute, radioStatus = "idle", onPtt, crashed = false, atcLanguage = "pt" }: Props) {
   // recolhido/expandido é estado próprio: recolher deixa cabeçalho ou
   // linguetinha da gaveta p/ reabrir; sumir só com J/botão RÁDIO
   const [expanded, setExpanded] = useState(() => {
@@ -140,7 +146,7 @@ export default function RadioPanel({ messages, onSend, ttsOn, setTtsOn, voice, s
     if (!SR || recRef.current) return;
     try {
       const rec = new (SR as new () => SpeechRecognitionLike)();
-      rec.lang = "pt-BR";
+      rec.lang = atcLanguage === "en" || atcLanguage === "es" ? atcLangTag(atcLanguage) : "pt-BR";
       rec.continuous = true;
       rec.interimResults = false;
       rec.onresult = (e) => {

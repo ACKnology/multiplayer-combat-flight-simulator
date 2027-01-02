@@ -4,6 +4,7 @@ import type { Snapshot } from "@/sim/engine";
 import { X, Settings, Clock, SunMedium, Rows3, Smartphone, Hand, Sparkles, Waves, Lightbulb, GripVertical, PanelLeft, PictureInPicture2, Info } from "lucide-react";
 import DrawerPanel, { RollToggle, RollUp, useDrawer, useRolled } from "./DrawerPanel";
 import type { OceanMode } from "@/sim/ocean";
+import type { AtcLanguageMode } from "@/lib/atc/language";
 
 export interface SimOptions {
   autoHideToolbar: boolean;
@@ -184,6 +185,11 @@ export interface SimOptions {
    *  = tela limpa em qualquer manobra — física e dano estrutural
    *  por G não mudam. */
   gEffects?: boolean;
+  /** idioma do ATC (Chris, 02/01/2027): pt (padrão) / en / es /
+   *  mixed — no misturado cada estação e aeronave tem seu idioma
+   *  consistente e o tráfego alterna pt/en/es; a fala ao jogador vem
+   *  no idioma da estação. Fraseologia, texto e voz acompanham. */
+  atcLanguage?: AtcLanguageMode;
 }
 
 export const DEFAULT_OPTIONS: SimOptions = {
@@ -230,6 +236,7 @@ export const DEFAULT_OPTIONS: SimOptions = {
   drawerTabNames: false,
   trafficGlbOnly: false,
   gEffects: true,
+  atcLanguage: "pt",
 };
 
 interface Props {
@@ -542,6 +549,31 @@ export default function OptionsPanel({ open, onClose, snap, glare, setGlare, opt
           label="PolygonOffset na água" hint="Faz a água vencer o empate de profundidade com os tiles" />
         <Toggle on={options.dynamicNearFar} onClick={() => set({ dynamicNearFar: !options.dynamicNearFar })}
           label="Near/Far dinâmico da câmera" hint="Ajusta a precisão de profundidade conforme a altitude" />
+
+        {/* idioma do ATC: pt / en / es / misturado */}
+        <div title={!showHints ? "Fraseologia, texto do rádio e voz do controlador e do tráfego no idioma escolhido. Misturado: cada estação e aeronave com seu idioma consistente, alternando pt/en/es como num espaço aéreo internacional" : undefined} className="rounded-lg border border-slate-700 bg-slate-900/70 p-2.5">
+          <div className="mb-1 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-slate-400">IDIOMA DO ATC</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 min-[560px]:grid-cols-4">
+            {([
+              ["pt", "PORTUGUÊS"],
+              ["en", "ENGLISH"],
+              ["es", "ESPAÑOL"],
+              ["mixed", "MIXED"],
+            ] as const).map(([mode, label]) => (
+              <button key={mode} onClick={() => set({ atcLanguage: mode })}
+                className={`rounded-lg border py-2 text-[9px] font-bold ${(options.atcLanguage ?? "pt") === mode ? "border-sky-400/70 bg-sky-500/15 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {showHints && <p className="mt-1 text-[9px] leading-3.5 text-slate-500">
+            {(options.atcLanguage ?? "pt") === "mixed"
+              ? "Misturado: torre, solo, aproximação e cada aeronave com seu idioma (pt/en/es), consistente por estação/aeronave — ninguém troca no meio da conversa, e a fala dirigida a você pode vir em qualquer um dos três. Voz acompanha o idioma de cada fala."
+              : "Fraseologia, texto do rádio e voz do controlador e do tráfego neste idioma. Você pode pedir em português, inglês ou espanhol que a torre entende."}
+          </p>}
+        </div>
 
         {/* ATC ao vivo (torre real, serviço externo) */}
         <Toggle on={options.liveAtc} onClick={() => set({ liveAtc: !options.liveAtc })}

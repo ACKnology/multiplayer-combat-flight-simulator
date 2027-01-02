@@ -130,10 +130,11 @@ export function callsignHash(callsign: string): number {
  *    uma voz robótica do sistema.
  * Pitch varia por indicativo; rate é sempre 2.0.
  */
-export function pilotVoiceProfile(callsign: string, voices: VoiceLike[]): PilotVoiceProfile {
+export function pilotVoiceProfile(callsign: string, voices: VoiceLike[], lang: "pt" | "en" | "es" = "pt"): PilotVoiceProfile {
   const h = callsignHash(callsign);
   const pitch = 0.78 + (h % 21) / 100; // 0,78–0,98
-  const pt = voices.filter(isPtVoice);
+  // voz no idioma de quem fala (ATC pt/en/es/misturado)
+  const pt = voices.filter((v) => v.lang.toLowerCase().replace("_", "-").startsWith(lang));
   const naturalMale = pt.filter((v) => isNaturalVoice(v) && isMaleVoice(v));
   if (naturalMale.length) {
     return { voiceURI: naturalMale[h % naturalMale.length].voiceURI, pitch, rate: RADIO_RATE, source: "natural-masculina" };

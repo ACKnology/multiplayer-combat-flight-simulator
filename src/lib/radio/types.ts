@@ -48,6 +48,14 @@ export interface RadioTxResult {
 export interface RadioTxOptions {
   /** Texto já limpo para fala (o mesmo que iria ao TTS). */
   text: string;
+  /** idioma de quem fala (ATC pt/en/es): voz fluida acompanha */
+  lang?: "pt" | "en" | "es";
+  /** emoção: urgente sobe ritmo/tom na síntese */
+  urgency?: "urgent" | "calm";
+  /** voz de quem fala, consistente por estação/aeronave */
+  voiceGender?: "male" | "female";
+  /** tom próprio de quem fala, aplicado no DSP de rádio */
+  pitchFactor?: number;
   /** Blocos exatos enviados ao provedor (para estimar a cadência de cada parte). */
   chunks?: string[];
   profile: RadioProfileId;

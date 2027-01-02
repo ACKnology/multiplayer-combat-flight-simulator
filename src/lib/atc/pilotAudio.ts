@@ -1,9 +1,10 @@
-// Voz fluida já existente do simulador (/api/tts, pt-BR, sem custo/chave nova)
+// Voz fluida já existente do simulador (/api/tts no idioma de quem fala, sem custo/chave nova)
 // para os pilotos ADS-B quando o navegador não tem voz pt natural masculina.
 // Acelera para rate 2.0 preservando o tom (preservesPitch) e aplica um efeito
 // de rádio LEVE (passa-faixa) sem robotizar. Uma fala por vez; stop() corta.
 
 import { RADIO_RATE } from "./radioQueue";
+import type { AtcLanguage } from "./language";
 
 let ctx: AudioContext | null = null;
 let current: { stop: () => void } | null = null;
@@ -17,7 +18,7 @@ export function stopPilotAudio() {
  * Fala o texto e resolve quando termina (ou falha — chamador decide fallback).
  * Retorna false se não conseguiu tocar nada.
  */
-export async function playFluentRadioVoice(text: string, volume: number, band: { hp: number; lp: number } = { hp: 380, lp: 3000 }): Promise<boolean> {
+export async function playFluentRadioVoice(text: string, volume: number, band: { hp: number; lp: number } = { hp: 380, lp: 3000 }, lang: AtcLanguage = "pt", urgency: "urgent" | "calm" = "calm", voice: { gender: "male" | "female"; pitchFactor: number } = { gender: "female", pitchFactor: 1 }): Promise<boolean> {
   if (typeof window === "undefined") return false;
   stopPilotAudio();
   let url: string;
@@ -25,7 +26,7 @@ export async function playFluentRadioVoice(text: string, volume: number, band: {
     const r = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: text.slice(0, 220) }),
+      body: JSON.stringify({ text: text.slice(0, 220), lang, urgency, voice: voice.gender }),
     });
     if (!r.ok) return false;
     const buf = await r.arrayBuffer();
@@ -55,9 +56,11 @@ export async function playFluentRadioVoice(text: string, volume: number, band: {
     const timer = window.setTimeout(() => done(true), 30000);
 
     const start = () => {
-      try { el.preservesPitch = true; } catch { /* navegador antigo */ }
-      el.defaultPlaybackRate = RADIO_RATE;
-      el.playbackRate = RADIO_RATE;
+      // tom próprio de quem fala: sem preservar pitch, o rate vira tom
+      // (masc. mais grave/lento, fem. mais agudo) sob o efeito de rádio
+      try { el.preservesPitch = voice.pitchFactor === 1; } catch { /* navegador antigo */ }
+      el.defaultPlaybackRate = RADIO_RATE * voice.pitchFactor;
+      el.playbackRate = RADIO_RATE * voice.pitchFactor;
       // efeito de rádio leve via Web Audio; sem ele, volume direto no elemento
       try {
         ctx ??= new AudioContext();

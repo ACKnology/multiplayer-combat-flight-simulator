@@ -326,9 +326,12 @@ export class RadioAudioProcessor {
         const ready = () => {
           el.removeEventListener("error", fail);
           void est;
-          const rate = 2.0; // velocidade das vozes ATC sempre 2.0 (pedido do Chris)
+          // cadência 2.0 × tom próprio de quem fala (masc./fem. por
+          // estação/aeronave): sem preservar pitch, rate vira tom
+          const pitchFactor = opts.pitchFactor ?? 1;
+          const rate = 2.0 * pitchFactor;
           try {
-            el.preservesPitch = true;
+            el.preservesPitch = pitchFactor === 1;
           } catch {
             /* navegadores antigos: segue com o tom original */
           }
@@ -360,7 +363,7 @@ export class RadioAudioProcessor {
     };
 
     const runBuffer = async (buf: AudioBuffer, est: number) => {
-      void est; const rate = 2.0; // velocidade das vozes ATC sempre 2.0 (pedido do Chris)
+      void est; const rate = 2.0 * (opts.pitchFactor ?? 1); // cadência 2.0 × tom de quem fala
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = rate;

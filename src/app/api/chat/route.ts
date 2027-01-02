@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { messages } from "@/db/schema";
 import { and, desc, eq, gt, or } from "drizzle-orm";
 import { atcName, atcReply } from "@/lib/atc";
+import { normalizeAtcLanguageMode } from "@/lib/atc/language";
 import { airportByIcao, runwayEnds } from "@/sim/airports";
 
 export const dynamic = "force-dynamic";
@@ -32,7 +33,7 @@ export async function POST(req: NextRequest) {
   const airport = channel === "global" ? "" : ap.icao;
 
   const [inserted] = await db.insert(messages).values({ playerId, callsign, channel, text, kind, airport }).returning();
-  const created = [inserted];
+  const created: Record<string, unknown>[] = [inserted];
 
   if (kind === "pilot" && ["tower", "ground", "approach"].includes(channel)) {
     if (b.noAtc) {
@@ -45,13 +46,16 @@ export async function POST(req: NextRequest) {
       const wind = typeof b.wind === "string" && /^\d{3}°\/\d{2}kt$/.test(b.wind) ? b.wind : undefined;
       const qnhN = Number(b.qnh);
       const qnh = Number.isFinite(qnhN) && qnhN > 900 && qnhN < 1100 ? Math.round(qnhN) : undefined;
-      const reply = atcReply(playerId, callsign, channel, text, ap, runway, { wind, qnh });
+      // idioma do ATC escolhido nas Opções do jogador (pt/en/es/mixed);
+      // no misturado a estação tem idioma próprio consistente
+      const reply = atcReply(playerId, callsign, channel, text, ap, runway, { wind, qnh }, normalizeAtcLanguageMode(b.atcLang));
       if (reply) {
         const [atc] = await db
           .insert(messages)
-          .values({ playerId: "atc", callsign: atcName(channel, ap), channel, text: reply.text, kind: "atc", airport })
+          .values({ playerId: "atc", callsign: atcName(channel, ap, reply.lang), channel, text: reply.text, kind: "atc", airport })
           .returning();
-        created.push(atc);
+        // lang não é coluna: vai junto na resposta p/ o TTS acompanhar
+        created.push({ ...atc, lang: reply.lang });
       }
     }
   }

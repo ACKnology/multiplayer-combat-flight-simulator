@@ -7,6 +7,15 @@
 //
 // Isto NÃO é a torre conversacional com LLM (guardada) nem o ATC ao vivo
 // (Broadcastify): é o ATC do simulador, módulo distinto.
+//
+// Idioma (Chris, 02/01/2027): pt/en/es ou misturado — no misturado a
+// torre tem o idioma dela (pelo nome da estação) e cada aeronave o
+// dela (pelo hex), consistentes; a troca alterna idiomas como num
+// espaço aéreo internacional, sem ninguém trocar no meio da conversa.
+import {
+  atcStationName, normalizeAtcLanguageMode, resolveAtcLanguage,
+  type AtcLanguage, type AtcLanguageMode,
+} from "./language";
 
 export interface AdsbTowerContact {
   hex: string;
@@ -45,6 +54,8 @@ export interface AdsbTowerContext {
   /** jogador ocupando a pista ativa (torre manda liberar) */
   playerOnRunway?: boolean;
   playerCallsign?: string;
+  /** idioma do ATC (Opções); padrão português */
+  langMode?: AtcLanguageMode;
 }
 
 export interface TowerExchange {
@@ -58,6 +69,9 @@ export interface TowerExchange {
   towerText: string;
   /** readback do piloto após a instrução (quando a torre fala primeiro) */
   readbackText?: string;
+  /** idioma de cada lado da troca (TTS acompanha quem fala) */
+  towerLang: AtcLanguage;
+  pilotLang: AtcLanguage;
 }
 
 const angDiff = (a: number, b: number) => {
@@ -254,59 +268,107 @@ function buildExchange(
   occupantCallsign?: string
 ): TowerExchange {
   const cs = c.callsign.toUpperCase();
-  const twr = `Torre ${ctx.towerName}`;
-  const rwy = `pista ${ctx.runway}`;
+  const mode = normalizeAtcLanguageMode(ctx.langMode);
+  const towerLang = resolveAtcLanguage(mode, `tower:${ctx.towerName}`);
+  const pilotLang = resolveAtcLanguage(mode, c.hex || cs);
+  const twrOf = (lang: AtcLanguage) => atcStationName("tower", ctx.towerName, "", lang);
+  const rwyOf = (lang: AtcLanguage) => (lang === "en" ? `runway ${ctx.runway}` : `pista ${ctx.runway}`);
+  const windOf = (lang: AtcLanguage) => (lang === "en" ? `wind ${ctx.wind}` : lang === "es" ? `viento ${ctx.wind}` : `vento ${ctx.wind}`);
+  const pick = (lang: AtcLanguage, pt: string, en: string, es: string) =>
+    lang === "en" ? en : lang === "es" ? es : pt;
+  const base = { hex: c.hex, callsign: cs, phase, sequence, towerLang, pilotLang };
   switch (phase) {
     case "approach": {
-      const seq = sequence && sequence > 1 ? ` Número ${sequence} na sequência.` : "";
+      const seq = sequence && sequence > 1
+        ? pick(towerLang, ` Número ${sequence} na sequência.`, ` Number ${sequence} in sequence.`, ` Número ${sequence} en la secuencia.`)
+        : "";
       return {
-        hex: c.hex, callsign: cs, phase, sequence, first: "tower",
-        towerText: `${cs}, ${twr}, continue aproximação ${rwy}, vento ${ctx.wind}.${seq}`,
+        ...base, first: "tower",
+        towerText: pick(towerLang,
+          `${cs}, ${twrOf(towerLang)}, continue aproximação ${rwyOf(towerLang)}, vento ${ctx.wind}.${seq}`,
+          `${cs}, ${twrOf(towerLang)}, continue approach ${rwyOf(towerLang)}, ${windOf(towerLang)}.${seq}`,
+          `${cs}, ${twrOf(towerLang)}, continúe aproximación ${rwyOf(towerLang)}, viento ${ctx.wind}.${seq}`),
         pilotText: "",
-        readbackText: `Continue aproximação ${rwy}, ${cs}.`,
+        readbackText: pick(pilotLang,
+          `Continue aproximação ${rwyOf(pilotLang)}, ${cs}.`,
+          `Continue approach ${rwyOf(pilotLang)}, ${cs}.`,
+          `Continúo aproximación ${rwyOf(pilotLang)}, ${cs}.`),
       };
     }
     case "final": {
       // piloto chama na reta final; glide slope só se o dado sustenta
-      const glide = onGlideSlope(c, ctx.elevFt) ? ", no glide slope" : "";
-      const pilotText = `${twr}, ${cs}, reta final ${rwy}${glide}.`;
+      const glide = onGlideSlope(c, ctx.elevFt)
+        ? pick(pilotLang, ", no glide slope", ", on glide slope", ", en la senda de planeo")
+        : "";
+      const pilotText = pick(pilotLang,
+        `${twrOf(pilotLang)}, ${cs}, reta final ${rwyOf(pilotLang)}${glide}.`,
+        `${twrOf(pilotLang)}, ${cs}, final ${rwyOf(pilotLang)}${glide}.`,
+        `${twrOf(pilotLang)}, ${cs}, final ${rwyOf(pilotLang)}${glide}.`);
       if (sequence && sequence > 1) {
         return {
-          hex: c.hex, callsign: cs, phase, sequence, first: "pilot", pilotText,
-          towerText: `${cs}, ${twr}, continue aproximação, número ${sequence} na sequência, ${rwy}, vento ${ctx.wind}.`,
+          ...base, first: "pilot", pilotText,
+          towerText: pick(towerLang,
+            `${cs}, ${twrOf(towerLang)}, continue aproximação, número ${sequence} na sequência, ${rwyOf(towerLang)}, vento ${ctx.wind}.`,
+            `${cs}, ${twrOf(towerLang)}, continue approach, number ${sequence} in sequence, ${rwyOf(towerLang)}, ${windOf(towerLang)}.`,
+            `${cs}, ${twrOf(towerLang)}, continúe aproximación, número ${sequence} en la secuencia, ${rwyOf(towerLang)}, viento ${ctx.wind}.`),
         };
       }
       // pouso liberado; se há aeronave na pista (ADS-B ou jogador), manda liberar
+      const vacate = (who: string) => pick(towerLang,
+        ` ${who}, livre a pista imediatamente, tráfego em reta final.`,
+        ` ${who}, vacate the runway immediately, traffic on final.`,
+        ` ${who}, libere la pista inmediatamente, tránsito en final.`);
       const clear = occupantCallsign
-        ? ` ${occupantCallsign.toUpperCase()}, livre a pista imediatamente, tráfego em reta final.`
+        ? vacate(occupantCallsign.toUpperCase())
         : ctx.playerOnRunway
-          ? ` ${ctx.playerCallsign ?? "Aeronave na pista"}, livre a pista imediatamente, tráfego em reta final.`
+          ? vacate(ctx.playerCallsign ?? pick(towerLang, "Aeronave na pista", "Aircraft on the runway", "Aeronave en la pista"))
           : "";
       return {
-        hex: c.hex, callsign: cs, phase, sequence, first: "pilot", pilotText,
-        towerText: `${cs}, ${twr}, vento ${ctx.wind}, ${rwy}, autorizado pouso.${clear}`,
+        ...base, first: "pilot", pilotText,
+        towerText: pick(towerLang,
+          `${cs}, ${twrOf(towerLang)}, vento ${ctx.wind}, ${rwyOf(towerLang)}, autorizado pouso.${clear}`,
+          `${cs}, ${twrOf(towerLang)}, ${windOf(towerLang)}, ${rwyOf(towerLang)}, cleared to land.${clear}`,
+          `${cs}, ${twrOf(towerLang)}, viento ${ctx.wind}, ${rwyOf(towerLang)}, autorizado a aterrizar.${clear}`),
       };
     }
     case "rollout":
       return {
-        hex: c.hex, callsign: cs, phase, first: "tower",
-        towerText: `${cs}, ${twr}, bem-vindo. Livre a pista pela primeira saída disponível e chame o Solo em ${ctx.groundFreq}.`,
+        ...base, first: "tower",
+        towerText: pick(towerLang,
+          `${cs}, ${twrOf(towerLang)}, bem-vindo. Livre a pista pela primeira saída disponível e chame o Solo em ${ctx.groundFreq}.`,
+          `${cs}, ${twrOf(towerLang)}, welcome. Vacate via the first available exit and contact Ground on ${ctx.groundFreq}.`,
+          `${cs}, ${twrOf(towerLang)}, bienvenido. Libere la pista por la primera salida disponible y llame a Rodaje en ${ctx.groundFreq}.`),
         pilotText: "",
-        readbackText: `Livre a pista, chamando o Solo, ${cs}.`,
+        readbackText: pick(pilotLang,
+          `Livre a pista, chamando o Solo, ${cs}.`,
+          `Vacating, contacting Ground, ${cs}.`,
+          `Liberando la pista, llamando a Rodaje, ${cs}.`),
       };
     case "takeoff":
       return {
-        hex: c.hex, callsign: cs, phase, first: "tower",
-        towerText: `${cs}, ${twr}, vento ${ctx.wind}, ${rwy}, autorizado decolar.`,
+        ...base, first: "tower",
+        towerText: pick(towerLang,
+          `${cs}, ${twrOf(towerLang)}, vento ${ctx.wind}, ${rwyOf(towerLang)}, autorizado decolar.`,
+          `${cs}, ${twrOf(towerLang)}, ${windOf(towerLang)}, ${rwyOf(towerLang)}, cleared for takeoff.`,
+          `${cs}, ${twrOf(towerLang)}, viento ${ctx.wind}, ${rwyOf(towerLang)}, autorizado a despegar.`),
         pilotText: "",
-        readbackText: `Autorizado decolar ${rwy}, ${cs}.`,
+        readbackText: pick(pilotLang,
+          `Autorizado decolar ${rwyOf(pilotLang)}, ${cs}.`,
+          `Cleared for takeoff ${rwyOf(pilotLang)}, ${cs}.`,
+          `Autorizado a despegar ${rwyOf(pilotLang)}, ${cs}.`),
       };
     case "climb":
       return {
-        hex: c.hex, callsign: cs, phase, first: "tower",
-        towerText: `${cs}, ${twr}, subida autorizada. Contate ${ctx.appName} em ${ctx.appFreq}, boa subida.`,
+        ...base, first: "tower",
+        towerText: pick(towerLang,
+          `${cs}, ${twrOf(towerLang)}, subida autorizada. Contate ${ctx.appName} em ${ctx.appFreq}, boa subida.`,
+          `${cs}, ${twrOf(towerLang)}, climb approved. Contact ${ctx.appName} on ${ctx.appFreq}, good climb.`,
+          `${cs}, ${twrOf(towerLang)}, ascenso autorizado. Contacte ${ctx.appName} en ${ctx.appFreq}, buen ascenso.`),
         pilotText: "",
-        readbackText: `Chamando ${ctx.appName}, ${cs}.`,
+        readbackText: pick(pilotLang,
+          `Chamando ${ctx.appName}, ${cs}.`,
+          `Contacting ${ctx.appName}, ${cs}.`,
+          `Llamando a ${ctx.appName}, ${cs}.`),
       };
   }
 }

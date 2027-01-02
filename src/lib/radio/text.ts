@@ -1,10 +1,11 @@
 // Utilidades de texto para o TTS (limpeza e fatiamento) — puras e testáveis.
 
 /** Mesma limpeza aplicada hoje, centralizada para os dois caminhos (nativo e processado). */
-export function cleanForTts(text: string): string {
+export function cleanForTts(text: string, lang: "pt" | "en" | "es" = "pt"): string {
+  const wind = lang === "en" ? "$1 degrees, $2 knots" : lang === "es" ? "$1 grados, $2 nudos" : "$1 graus, $2 nós";
   return text
     .replace(/[✈💥◈◇📻🎯👏🔧⚠ℹ★]/gu, "")
-    .replace(/(\d{3})°\/(\d{2})kt/g, "$1 graus, $2 nós")
+    .replace(/(\d{3})°\/(\d{2})kt/g, wind)
     .replace(/\bQNH\b/g, "Q N H")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -83,4 +84,15 @@ export function estimateSpeechSeconds(text: string): number {
   const pauses = (clean.match(/[,.;:!?]/g) ?? []).length;
   const digits = (clean.match(/\d/g) ?? []).length;
   return Math.max(0.9, words / 2.55 + pauses * 0.12 + digits * 0.02);
+}
+
+/**
+ * Urgência da fala (emoção na voz): Mayday/arremetida/cessar-fogo sobem
+ * ritmo e tom; o resto é fraseologia calma de controlador. Vale p/ o
+ * SSML do Azure, p/ a prosódia do TTS nativo e p/ o cache do /api/tts.
+ */
+export function speechUrgency(text: string): "urgent" | "calm" {
+  return /mayday|arremet|go around|motor y al aire|cessar fogo|cease fire|cese el fuego|emerg[êe]ncia|emergency|emergencia|fogo|fire|fuego|imediatamente|immediately|inmediatamente/i.test(text)
+    ? "urgent"
+    : "calm";
 }
