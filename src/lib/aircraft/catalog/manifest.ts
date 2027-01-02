@@ -19,6 +19,7 @@
 import { sanitizeKeyframes, type ArticulationDef, type LabChannel, type LabConfig } from "../articulation";
 import { ensureUniqueTreeIds, normalizeTreeOrder } from "../elementTree";
 import { sanitizeSeparations } from "../separationDef";
+import { sanitizeBinding } from "../metricBinding";
 import type { CustomAircraftParams } from "@/sim/aircraft";
 export type { CustomAircraftParams };
 
@@ -514,8 +515,13 @@ function validateArticulation(v: V, raw: unknown, path: string): ArticulationDef
   // agrupamento em árvore (arrastar sobre outra no Laboratório); inválido = raiz
   const parentId = o.parentId === undefined || o.parentId === null ? undefined
     : (v.str(o.parentId, `${path}.parentId`, { re: ID_RE }) as string | undefined);
+  const binding = sanitizeBinding(o.binding);
+  if (o.binding !== undefined && o.binding !== null && !binding) {
+    v.warn(`${path}.binding`, "vínculo com métrica inválido — ignorado, vale o canal da articulação");
+  }
   return {
     id, label, channel, object, objectName, axis, reverse, neutral, min, max, slew, gain,
+    ...(binding ? { binding } : {}),
     ...(translate ? { translate } : {}),
     pivot, autoPivot, enabled, manual: null,
     ...(rangeStart !== undefined ? { rangeStart } : {}),

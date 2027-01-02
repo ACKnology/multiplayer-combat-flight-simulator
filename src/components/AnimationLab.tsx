@@ -30,6 +30,7 @@ import {
   REST_LABEL, ACTION_LABEL, calibrationFromPoses, calibrationFromRest,
   posesFromDef, cmdStart, cmdEnd, isBipolar,
 } from "@/lib/aircraft/poseCalibration";
+import { SIM_METRICS, metricDef, type MetricBindingSpec } from "@/lib/aircraft/metricBinding";
 import {
   flattenTree, moveTreeItemBy, removeTreeItem, subtreeIds, treeRootId, type DropZone,
 } from "@/lib/aircraft/elementTree";
@@ -100,6 +101,7 @@ interface CalibState {
 export default function AnimationLab(p: Props) {
   const [openIds, setOpenIds] = useState<Set<string>>(new Set());
   const [manualVals, setManualVals] = useState<Record<string, number>>({});
+  const [stickVals, setStickVals] = useState<Record<string, { pitch: number; roll: number }>>({});
   // prévia do curso do acionamento (keyframes): arrastar move TODOS os
   // elementos do canal juntos, cada um só dentro da sua faixa
   const [courseChannel, setCourseChannel] = useState<LabChannel>("gear");
@@ -670,6 +672,84 @@ export default function AnimationLab(p: Props) {
                       <Row label="ESCALA (°)">
                         <input type="number" step={1} value={d.gain} onChange={(e) => patch(d.id, { gain: Number(e.target.value) })} className={numCls} />
                       </Row>
+                    )}
+                  </div>
+
+                  {/* vínculo elemento ↔ métrica da simulação */}
+                  <div className="rounded border border-violet-800/50 bg-slate-950/60 p-1.5">
+                    <div className="mb-1 flex items-center justify-between font-mono text-[9px]">
+                      <span className="text-violet-300">VÍNCULO COM MÉTRICA</span>
+                      <span className="text-violet-200">{d.binding ? (d.binding.kind === "stick2d" ? "manche 2 eixos" : metricDef(d.binding.metric)?.label) : "pelo canal"}</span>
+                    </div>
+                    <FilterableSelect
+                      value={d.binding ? (d.binding.kind === "stick2d" ? "__stick2d" : d.binding.metric) : ""}
+                      onChange={(v) => {
+                        if (!v) patch(d.id, { binding: undefined, manualStick: null });
+                        else if (v === "__stick2d") patch(d.id, { binding: { kind: "stick2d", metric: "stickPitch", maxTiltDeg: 22 }, autoPivot: true });
+                        else {
+                          const m = metricDef(v);
+                          patch(d.id, { binding: { kind: "metric", metric: v as MetricBindingSpec["metric"], inputMin: m?.min, inputMax: m?.max } });
+                        }
+                      }}
+                      className={inputCls} ariaLabel="Métrica da simulação vinculada"
+                      searchPlaceholder="digite a métrica… (ex.: manete, mistura)"
+                      options={[
+                        { value: "", label: "— sem vínculo (segue o COMANDO SBVS) —" },
+                        { value: "__stick2d", label: "🕹 Manche livre 2 eixos (arfagem + rolagem, diagonal)" },
+                        ...SIM_METRICS.map((m) => ({ value: m.id, label: `${m.group} · ${m.label}${m.live ? "" : " (preparada)"}` })),
+                      ]} />
+                    {d.binding?.kind === "metric" && (
+                      <div className="mt-1.5 space-y-1.5">
+                        <div className="grid grid-cols-2 gap-1">
+                          <Row label={`MÉTRICA MÍN${metricDef(d.binding.metric)?.unit ? ` (${metricDef(d.binding.metric)?.unit})` : ""}`}>
+                            <input type="number" step="any" value={d.binding.inputMin ?? metricDef(d.binding.metric)?.min ?? 0}
+                              onChange={(e) => patch(d.id, { binding: { ...d.binding!, inputMin: Number(e.target.value) } })} className={numCls} />
+                          </Row>
+                          <Row label={`MÉTRICA MÁX${metricDef(d.binding.metric)?.unit ? ` (${metricDef(d.binding.metric)?.unit})` : ""}`}>
+                            <input type="number" step="any" value={d.binding.inputMax ?? metricDef(d.binding.metric)?.max ?? 1}
+                              onChange={(e) => patch(d.id, { binding: { ...d.binding!, inputMax: Number(e.target.value) } })} className={numCls} />
+                          </Row>
+                        </div>
+                        {metricDef(d.binding.metric)?.note && (
+                          <p className="text-[8px] leading-3 text-amber-400/90">{metricDef(d.binding.metric)?.note}.</p>
+                        )}
+                        <p className="text-[8px] leading-3 text-slate-600">
+                          Curso da métrica acima → limites de atuação do elemento (neutro/mín/máx/ganho/invertido, eixo e pivô). Repouso = pose autorada; acionado = extremo do curso. Salve no catálogo para valer em voo.
+                        </p>
+                      </div>
+                    )}
+                    {d.binding?.kind === "stick2d" && (
+                      <div className="mt-1.5 space-y-1.5">
+                        <div className="grid grid-cols-3 gap-1">
+                          <Row label="CONE MÁX°">
+                            <input type="number" min={1} max={60} step={1} value={d.binding.maxTiltDeg ?? 22}
+                              onChange={(e) => patch(d.id, { binding: { ...d.binding!, maxTiltDeg: Math.max(1, Math.min(60, Number(e.target.value) || 22)) } })} className={numCls} />
+                          </Row>
+                          <Row label="ARFAGEM">
+                            <button onClick={() => patch(d.id, { binding: { ...d.binding!, invertPitch: !d.binding!.invertPitch } })} className={`${btn} w-full ${d.binding.invertPitch ? activeBtn : ""}`}>{d.binding.invertPitch ? "INVERTIDA" : "NORMAL"}</button>
+                          </Row>
+                          <Row label="ROLAGEM">
+                            <button onClick={() => patch(d.id, { binding: { ...d.binding!, invertRoll: !d.binding!.invertRoll } })} className={`${btn} w-full ${d.binding.invertRoll ? activeBtn : ""}`}>{d.binding.invertRoll ? "INVERTIDA" : "NORMAL"}</button>
+                          </Row>
+                        </div>
+                        {([["pitch", "PRÉVIA ARFAGEM"], ["roll", "PRÉVIA ROLAGEM"]] as const).map(([k, label]) => (
+                          <div key={k} className="flex items-center gap-1.5">
+                            <span className="w-24 shrink-0 font-mono text-[8px] text-slate-500">{label}</span>
+                            <input type="range" min={-1} max={1} step={0.02} value={stickVals[d.id]?.[k] ?? 0}
+                              onChange={(e) => {
+                                const next = { pitch: stickVals[d.id]?.pitch ?? 0, roll: stickVals[d.id]?.roll ?? 0, [k]: Number(e.target.value) };
+                                setStickVals((s) => ({ ...s, [d.id]: next }));
+                                p.getArt()?.setManualStick(d.id, next);
+                              }} className="min-w-0 flex-1 accent-violet-400" aria-label={`${label} de ${d.label}`} />
+                          </div>
+                        ))}
+                        {stickVals[d.id] && (
+                          <button onClick={() => { setStickVals((s) => { const n = { ...s }; delete n[d.id]; return n; }); p.getArt()?.setManualStick(d.id, null); }} className={`${btn} w-full`}>VOLTAR AO COMANDO</button>
+                        )}
+                        <p className="text-[8px] leading-3 text-slate-600">
+                          Manche livre: arfagem + rolagem combinadas (diagonal) com inclinação limitada pelo cone — diagonal cheia inclina o mesmo que um eixo cheio. Pivô na base do manche (AUTO ou manual abaixo); sem torção e sem descolar do pivô. Salve no catálogo para valer em voo.
+                        </p>
+                      </div>
                     )}
                   </div>
 

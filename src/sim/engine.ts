@@ -4975,6 +4975,15 @@ export class FlightEngine {
       gearLegPos: this.gearLegsOn
         ? { nose: this.gearLegs.nose.pos, left: this.gearLegs.left.pos, right: this.gearLegs.right.pos }
         : undefined,
+      // métricas p/ vínculos elemento↔métrica do Inspector (manche/manete/
+      // instrumentos); mistura/afogador/passo ainda sem fonte = repouso
+      metrics: {
+        throttleLever: this.throttle, n1: this.rpm, propRpm: this.rpm,
+        airspeedKt: V * 1.94384, altitudeFt: this.pos.y * 3.28084,
+        headingDeg: ((Math.atan2(fwd.x, -fwd.z) * 180) / Math.PI + 360) % 360,
+        verticalSpeedFpm: this.vel.y * 196.85, gForce: this.gForce,
+        fuelFrac: this.fuel, aoaDeg: (alpha * 180) / Math.PI,
+      },
     });
 
     // condensação nas pontas das asas: linha branca contínua (sem bolotinhas).

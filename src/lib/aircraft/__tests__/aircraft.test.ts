@@ -1,3 +1,4 @@
+import "./metricBinding.test.ts";
 import "./articulation.test.ts";
 import "./import.test.ts";
 import "./grounding.test.ts";

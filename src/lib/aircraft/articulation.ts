@@ -16,6 +16,8 @@
  */
 import * as THREE from "three";
 import { sanitizeSeparations, type SeparationDef } from "./separationDef";
+import { normalizeMetric, sanitizeBinding, stickTilt, type MetricBindingSpec } from "./metricBinding";
+export type { MetricBindingSpec };
 import {
   distributeCourseRanges, moveTreeItem, normalizeTreeOrder, sanitizeTree,
   subtreeIds, treeRootId, type DropZone,
@@ -59,6 +61,8 @@ export interface ArticulationState {
   wheel?: number;
   /** capô 0..1 (carro) */
   hood?: number;
+  /** métricas da simulação p/ vínculos elemento↔métrica (metricBinding.ts) */
+  metrics?: Record<string, number | undefined>;
 }
 
 export interface ArticulationDef {
@@ -110,6 +114,14 @@ export interface ArticulationDef {
   parentId?: string | null;
   confidence?: number;
   source?: "alias" | "manual" | "preset";
+  /**
+   * Vínculo elemento↔métrica da simulação (metricBinding.ts): presente, o
+   * comando vem da métrica (ou do manche 2 eixos) em vez do canal; limites
+   * de atuação continuam em neutral/min/max/gain/reverse/axis/pivot.
+   */
+  binding?: MetricBindingSpec;
+  /** prévia manual do manche 2 eixos (não persiste) */
+  manualStick?: { pitch: number; roll: number } | null;
 }
 
 /** Estado bruto do motor de voo (mesma forma de `AircraftState` do controller). */
@@ -120,6 +132,8 @@ export interface FlightVisualState {
   gearLegPos?: { nose: number; left: number; right: number };
   eng: number; propAngle?: number; mainRotorAngle?: number; tailRotorAngle?: number;
   reverser?: number; door?: number;
+  /** métricas extras do voo (manete, N1, instrumentos…) p/ os vínculos */
+  metrics?: Record<string, number | undefined>;
 }
 
 /** Conversão ÚNICA dos estados físicos do simulador → canais de articulação visual.
@@ -142,6 +156,13 @@ export function toArticulationState(s: FlightVisualState, dt = 0): ArticulationS
     canopy: s.door ?? 0,
     doors: s.door ?? 0,
     brake: s.spoilerPos,
+    metrics: {
+      stickPitch: s.pitchIn, stickRoll: s.rollIn, rudderPedals: s.yawIn,
+      throttleLever: s.eng, n1: s.eng, propRpm: s.eng,
+      flaps: s.flaps, gear: s.gearPos, spoiler: s.spoilerPos, brake: s.spoilerPos,
+      canopy: s.door ?? 0, reverser: s.reverser ?? 0,
+      ...(s.metrics ?? {}),
+    },
   };
 }
 
@@ -163,7 +184,16 @@ export interface LabConfig {
 export const LAB_GROUPS: {
   key: string; label: string; channel: LabChannel; aliases: RegExp; axis: [number, number, number];
   min: number; max: number; gain: number; group: string;
+  /** vínculo elemento↔métrica sugerido junto (manche/manete/controles de motor) */
+  binding?: MetricBindingSpec;
 }[] = [
+  { key: "stick", label: "Manche (2 eixos)", channel: "custom", aliases: /^(stick|manche|control[_.\- ]?stick|joystick|yoke|sidestick)$/i, axis: [1, 0, 0], min: -22, max: 22, gain: 22, group: "Cabine", binding: { kind: "stick2d", metric: "stickPitch", maxTiltDeg: 22 } },
+  { key: "throttleLever", label: "Manete de potência", channel: "throttle", aliases: /^(throttle[_.\- ]?lever|manete|power[_.\- ]?lever|throttle[_.\- ]?quadrant)$/i, axis: [1, 0, 0], min: 0, max: 40, gain: 40, group: "Cabine", binding: { kind: "metric", metric: "throttleLever", inputMin: 0, inputMax: 1 } },
+  { key: "mixtureLever", label: "Manete de mistura", channel: "custom", aliases: /^(mixture[_.\- ]?lever|mistura)$/i, axis: [1, 0, 0], min: 0, max: 40, gain: 40, group: "Cabine", binding: { kind: "metric", metric: "mixture", inputMin: 0, inputMax: 1 } },
+  { key: "carbHeatLever", label: "Aquecimento do carburador", channel: "custom", aliases: /^(carb[_.\- ]?heat|carburador)$/i, axis: [1, 0, 0], min: 0, max: 40, gain: 40, group: "Cabine", binding: { kind: "metric", metric: "carbHeat", inputMin: 0, inputMax: 1 } },
+  { key: "chokeLever", label: "Afogador", channel: "custom", aliases: /^(choke|afogador)$/i, axis: [1, 0, 0], min: 0, max: 40, gain: 40, group: "Cabine", binding: { kind: "metric", metric: "choke", inputMin: 0, inputMax: 1 } },
+  { key: "propPitchLever", label: "Manete de passo da hélice", channel: "custom", aliases: /^(prop[_.\- ]?pitch[_.\- ]?lever|passo[_.\- ]?helice)$/i, axis: [1, 0, 0], min: 0, max: 40, gain: 40, group: "Cabine", binding: { kind: "metric", metric: "propPitch", inputMin: 0, inputMax: 1 } },
+  { key: "rudderPedals", label: "Pedais do leme", channel: "rudder", aliases: /^(rudder[_.\- ]?pedals?|pedais)$/i, axis: [1, 0, 0], min: -20, max: 20, gain: 20, group: "Cabine", binding: { kind: "metric", metric: "rudderPedals", inputMin: -1, inputMax: 1 } },
   { key: "aileronLeft", label: "Aileron esquerdo", channel: "aileron", aliases: /^(aileron[_\-.]?l(eft)?|l(eft)[_\-.]?aileron|ail[_\-.]?l|esq[_\-.]?aileron)$/i, axis: [1, 0, 0], min: -20, max: 20, gain: 20, group: "Superfícies" },
   { key: "aileronRight", label: "Aileron direito", channel: "aileron", aliases: /^(aileron[_\-.]?r(ight)?|r(ight)[_\-.]?aileron|ail[_\-.]?r|dir[_\-.]?aileron)$/i, axis: [1, 0, 0], min: -20, max: 20, gain: 20, group: "Superfícies" },
   { key: "elevatorLeft", label: "Profundor esquerdo", channel: "elevator", aliases: /^(elevator[_\-.]?l(eft)?|elev[_\-.]?l|l(eft)[_\-.]?elevator)$/i, axis: [1, 0, 0], min: -25, max: 25, gain: 25, group: "Superfícies" },
@@ -230,6 +260,7 @@ function defFromGroup(
     neutral: 0, min: g.min, max: g.max, gain: g.gain, slew: 8,
     pivot: null, autoPivot: source !== "manual", enabled: true, manual: null,
     confidence, source,
+    ...(g.binding ? { binding: { ...g.binding } } : {}),
   };
 }
 
@@ -414,6 +445,8 @@ interface Bound {
   basePos: THREE.Vector3;
   q: THREE.Quaternion;
   value: number; // graus atuais
+  stickPitch: number; // manche 2 eixos suavizado
+  stickRoll: number;
 }
 
 interface NodeGroup {
@@ -433,6 +466,8 @@ const cloneDef = (d: ArticulationDef): ArticulationDef => ({
     ? { vector: [...d.translate.vector] as [number, number, number], distance: d.translate.distance }
     : undefined,
   keyframes: d.keyframes ? d.keyframes.map((k) => ({ ...k })) : undefined,
+  binding: d.binding ? { ...d.binding } : undefined,
+  manualStick: d.manualStick ? { ...d.manualStick } : d.manualStick,
 });
 
 /**
@@ -503,7 +538,7 @@ export class ArticulationEngine {
       this.bounds.set(d.id, {
         def: d, node, pivotGroup: null, groupKey: node.uuid,
         baseQuat: node.quaternion.clone(), basePos: node.position.clone(),
-        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0,
+        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0, stickPitch: 0, stickRoll: 0,
       });
       return;
     }
@@ -538,7 +573,7 @@ export class ArticulationEngine {
       this.bounds.set(d.id, {
         def: d, node: wrap, pivotGroup: wrap, groupKey: node.uuid,
         baseQuat: wrap.quaternion.clone(), basePos: wrap.position.clone(),
-        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0,
+        q: new THREE.Quaternion(), value: savedValues?.get(d.id) ?? 0, stickPitch: 0, stickRoll: 0,
       });
       prev = desired[i];
       container = wrap;
@@ -652,7 +687,12 @@ export class ArticulationEngine {
     if (d) d.manual = v === null ? null : clamp(v, -1, 1);
   }
   clearManuals() {
-    for (const d of this.defs) d.manual = null;
+    for (const d of this.defs) { d.manual = null; d.manualStick = null; }
+  }
+  /** prévia manual do manche 2 eixos (diagonal) no laboratório */
+  setManualStick(id: string, v: { pitch: number; roll: number } | null) {
+    const d = this.defs.find((x) => x.id === id);
+    if (d) d.manualStick = v ? { pitch: clamp(v.pitch, -1, 1), roll: clamp(v.roll, -1, 1) } : null;
   }
 
   /** sequência automática de teste (seno) sobre um ou mais canais */
@@ -685,8 +725,32 @@ export class ArticulationEngine {
 
     for (const b of this.bounds.values()) {
       const d = b.def;
+      // manche livre 2 eixos: inclinação composta no cone, pivô na base
+      if (d.binding?.kind === "stick2d") {
+        const m = testState.metrics ?? {};
+        const tp = d.manualStick ? d.manualStick.pitch : (m.stickPitch ?? testState.elevator ?? 0);
+        const tr = d.manualStick ? d.manualStick.roll : (m.stickRoll ?? testState.aileron ?? 0);
+        const k = d.slew > 0 ? 1 - Math.exp(-d.slew * dt) : 1;
+        b.stickPitch = THREE.MathUtils.lerp(b.stickPitch, clamp(tp, -1, 1), k);
+        b.stickRoll = THREE.MathUtils.lerp(b.stickRoll, clamp(tr, -1, 1), k);
+        const tilt = stickTilt(
+          d.binding.invertPitch ? -b.stickPitch : b.stickPitch,
+          d.binding.invertRoll ? -b.stickRoll : b.stickRoll,
+          d.binding.maxTiltDeg,
+        );
+        b.value = tilt.tiltDeg;
+        const axis = new THREE.Vector3(...tilt.axis).normalize();
+        b.q.setFromAxisAngle(axis, (tilt.tiltDeg * Math.PI) / 180);
+        b.node.quaternion.copy(b.baseQuat).multiply(b.q);
+        b.node.position.copy(b.basePos);
+        continue;
+      }
       // manual (-1..1) → graus; estado do comando (-1..1 ou 0..1) → graus via gain
-      let cmd = d.manual !== null ? d.manual : stateValue(d.channel, testState);
+      // vínculo com métrica: comando vem da métrica normalizada (sem fonte =
+      // repouso, métrica preparada); manual da prévia continua mandando
+      let cmd = d.manual !== null ? d.manual
+        : d.binding ? normalizeMetric(d.binding, testState.metrics?.[d.binding.metric] ?? NaN)
+        : stateValue(d.channel, testState);
       // faixa de atuação (keyframes): o elemento só se move dentro da sua
       // janela do curso; fora dela fica no extremo. Faixa 0–100% = identidade
       // exata (elementos existentes não mudam nada).
@@ -747,7 +811,7 @@ export class ArticulationEngine {
   serialize(aircraftId: string, name: string, clip: LabConfig["clip"], preset: LabConfig["preset"], vehicleType: VehicleType = "aircraft", separations: SeparationDef[] = []): LabConfig {
     return {
       version: 1, aircraftId, name, preset, vehicleType,
-      articulations: this.defs.map((d) => ({ ...d, manual: null })),
+      articulations: this.defs.map((d) => ({ ...d, manual: null, manualStick: null })),
       separations: separations.map((d) => ({
         ...d,
         sources: d.sources.map((x) => ({ ...x, ancestors: [...x.ancestors] })),
@@ -798,7 +862,7 @@ function parseLabConfig(raw: string | null): LabConfig | null {
   try {
     const c = JSON.parse(raw) as LabConfig;
     return c.version === 1 && Array.isArray(c.articulations)
-      ? { ...c, articulations: normalizeTreeOrder(sanitizeTree(c.articulations)), separations: sanitizeSeparations(c.separations) }
+      ? { ...c, articulations: normalizeTreeOrder(sanitizeTree(c.articulations)).map((d) => ({ ...d, binding: sanitizeBinding(d.binding), manualStick: null })), separations: sanitizeSeparations(c.separations) }
       : null;
   } catch { return null; }
 }
