@@ -78,6 +78,9 @@ interface EmitState {
   /** cabeça viva do contrail: posição ATUAL da aeronave (atualizada a
    *  cada chamada) p/ a fita nascer contínua até ela, sem degrau */
   headX: number; headY: number; headZ: number; headOn: boolean;
+  /** últimos pontos emitidos (nascimento inercial, como a fumaça) */
+  lastX: number; lastY: number; lastZ: number; lastInit: boolean;
+  prevX: number; prevY: number; prevZ: number; prevInit: boolean;
 }
 
 /** Fita de quads com alpha por vértice + queda por curvatura (etapa 8). */
@@ -226,13 +229,243 @@ class SegmentRibbon {
   }
 }
 
+
+/**
+ * Fita de vapor do contrail na MESMA lógica do rastro de fumaça do
+ * motor (fx.ts CondensationRibbon), sem tocar na fumaça: vértices
+ * COMPARTILHADOS numa tira contínua (não quads independentes — era
+ * isso que desenhava quadros/espículas em curva, com a lateral de
+ * cada quad recalculada e virando de um trecho p/ outro), centro
+ * suavizado por Catmull-Rom, lateral com transporte paralelo
+ * suavizado ao longo da tira, ruído de vapor pela coordenada de
+ * arco (aS, como na fumaça) e UMA camada só — sem bordas de
+ * halo/núcleo que virem linhas. Perfil dissolve (alpha e derivada
+ * zero na borda) e o ruído corrói a borda: vapor, não geometria.
+ */
+interface StripPoint { x: number; y: number; z: number; w: number; a: number; s: number }
+
+class ContrailStrip {
+  readonly mesh: THREE.Mesh;
+  private baseColor: [number, number, number];
+  private posAttr: THREE.BufferAttribute;
+  private alphaAttr: THREE.BufferAttribute;
+  private edgeAttr: THREE.BufferAttribute;
+  private sAttr: THREE.BufferAttribute;
+  private idxAttr: THREE.BufferAttribute;
+  readonly maxPoints: number;
+  points = 0;
+  private indices = 0;
+  private prevSide: [number, number, number] | null = null;
+
+  constructor(maxPoints: number, color: [number, number, number], renderOrder: number) {
+    this.maxPoints = maxPoints;
+    this.baseColor = color;
+    const geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(new Float32Array(maxPoints * 2 * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.alphaAttr = new THREE.BufferAttribute(new Float32Array(maxPoints * 2), 1).setUsage(THREE.DynamicDrawUsage);
+    this.sAttr = new THREE.BufferAttribute(new Float32Array(maxPoints * 2), 1).setUsage(THREE.DynamicDrawUsage);
+    this.edgeAttr = new THREE.BufferAttribute(new Float32Array(maxPoints * 2), 1);
+    for (let i = 0; i < maxPoints; i++) {
+      this.edgeAttr.setX(i * 2, -1); this.edgeAttr.setX(i * 2 + 1, 1);
+    }
+    this.idxAttr = new THREE.BufferAttribute(new Uint32Array(maxPoints * 6), 1).setUsage(THREE.DynamicDrawUsage);
+    geo.setIndex(this.idxAttr);
+    geo.setAttribute("position", this.posAttr);
+    geo.setAttribute("aAlpha", this.alphaAttr);
+    geo.setAttribute("aEdge", this.edgeAttr);
+    geo.setAttribute("aS", this.sAttr);
+    geo.setDrawRange(0, 0);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      // premultiplicado, igual à fumaça e à correção das linhas
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+      uniforms: {
+        uColor: { value: new THREE.Vector3(...color) },
+        uCurvatureK: curvatureUniforms.uCurvatureK,
+        uCurvatureCamXZ: curvatureUniforms.uCurvatureCamXZ,
+      },
+      vertexShader: `
+        attribute float aAlpha; attribute float aEdge; attribute float aS;
+        varying float vA; varying float vE; varying float vS;
+        uniform float uCurvatureK; uniform vec2 uCurvatureCamXZ;
+        #include <logdepthbuf_pars_vertex>
+        void main(){
+          vA = aAlpha; vE = aEdge; vS = aS;
+          vec3 p = (modelMatrix * vec4(position, 1.0)).xyz;
+          vec2 d = p.xz - uCurvatureCamXZ;
+          p.y -= uCurvatureK * dot(d, d) / ${(2 * EARTH_RADIUS_M).toFixed(1)};
+          gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+          #include <logdepthbuf_vertex>
+        }`,
+      fragmentShader: `
+        uniform vec3 uColor;
+        varying float vA; varying float vE; varying float vS;
+        #include <logdepthbuf_pars_fragment>
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float vnoise(vec2 p){
+          vec2 i = floor(p); vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+                     mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+        }
+        void main(){
+          #include <logdepthbuf_fragment>
+          float edge = 1.0 - abs(vE);
+          // vapor pela coordenada de arco, como no rastro de fumaça:
+          // ondulação contínua ao longo da esteira, sem costura
+          float n = vnoise(vec2(vS, vE * 1.6)) * 0.65
+                  + vnoise(vec2(vS * 2.7, vE * 3.4)) * 0.35;
+          // perfil que dissolve + borda corroída pelo ruído:
+          // nenhuma linha, nenhum quadro, nenhuma espícula
+          float prof = edge * edge * (3.0 - 2.0 * edge);
+          float a = vA * pow(prof, 1.2) * (0.45 + 0.85 * n);
+          if (a < 0.003) discard;
+          gl_FragColor = vec4(uColor * a, a);
+        }`,
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = renderOrder;
+    this.mesh.visible = false;
+  }
+
+  /** Cor HDR conforme a luz do dia (mesma conta da fita antiga). */
+  setLight(daylight01: number) {
+    const gain = 0.05 + 2.85 * Math.max(0, Math.min(1, daylight01));
+    const u = (this.mesh.material as THREE.ShaderMaterial).uniforms;
+    (u.uColor.value as THREE.Vector3).set(
+      this.baseColor[0] * gain, this.baseColor[1] * gain, this.baseColor[2] * gain);
+  }
+
+  begin() { this.points = 0; this.indices = 0; this.prevSide = null; }
+
+  /** Quebra a tira (salto/teleporte/buraco): próximo ponto não liga. */
+  breakStrip() { this.prevSide = null; }
+
+  /**
+   * Acrescenta um ponto do centro já suavizado. A lateral é
+   * dir × p/ câmera, mas com transporte paralelo: projetada no
+   * plano perpendicular à direção e misturada com a anterior —
+   * nunca vira de repente (era a virada que fazia espícula).
+   */
+  point(
+    x: number, y: number, z: number,
+    dirX: number, dirY: number, dirZ: number,
+    halfWidth: number, alpha: number, sCoord: number,
+    camX: number, camY: number, camZ: number,
+  ) {
+    if (this.points >= this.maxPoints) return;
+    let tx = camX - x, ty = camY - y, tz = camZ - z;
+    const tl = Math.hypot(tx, ty, tz) || 1;
+    tx /= tl; ty /= tl; tz /= tl;
+    let sx = dirY * tz - dirZ * ty, sy = dirZ * tx - dirX * tz, sz = dirX * ty - dirY * tx;
+    let sl = Math.hypot(sx, sy, sz);
+    if (sl < 1e-4) {
+      // olhando ao longo da esteira: mantém a lateral anterior
+      if (this.prevSide) { [sx, sy, sz] = this.prevSide; sl = 1; }
+      else { sx = 0; sy = 1; sz = 0; sl = 1; }
+    }
+    sx /= sl; sy /= sl; sz /= sl;
+    if (this.prevSide) {
+      let [px, py, pz] = this.prevSide;
+      if (px * sx + py * sy + pz * sz < 0) { px = -px; py = -py; pz = -pz; }
+      // transporte paralelo: tira a componente ao longo da direção
+      const d = px * dirX + py * dirY + pz * dirZ;
+      px -= dirX * d; py -= dirY * d; pz -= dirZ * d;
+      const pl = Math.hypot(px, py, pz);
+      if (pl > 1e-4) {
+        px /= pl; py /= pl; pz /= pl;
+        sx = px + (sx - px) * 0.35; sy = py + (sy - py) * 0.35; sz = pz + (sz - pz) * 0.35;
+        const ml = Math.hypot(sx, sy, sz) || 1;
+        sx /= ml; sy /= ml; sz /= ml;
+      }
+    }
+    const i = this.points * 2;
+    this.posAttr.setXYZ(i, x - sx * halfWidth, y - sy * halfWidth, z - sz * halfWidth);
+    this.posAttr.setXYZ(i + 1, x + sx * halfWidth, y + sy * halfWidth, z + sz * halfWidth);
+    this.alphaAttr.setX(i, alpha); this.alphaAttr.setX(i + 1, alpha);
+    this.sAttr.setX(i, sCoord); this.sAttr.setX(i + 1, sCoord);
+    if (this.prevSide && this.points > 0) {
+      const a = i - 2;
+      this.idxAttr.setXYZ(this.indices / 3, a, a + 1, i);
+      this.idxAttr.setXYZ(this.indices / 3 + 1, a + 1, i + 1, i);
+      this.indices += 6;
+    }
+    this.prevSide = [sx, sy, sz];
+    this.points++;
+  }
+
+  end() {
+    this.mesh.geometry.setDrawRange(0, this.indices);
+    this.posAttr.needsUpdate = true;
+    this.alphaAttr.needsUpdate = true;
+    this.sAttr.needsUpdate = true;
+    this.idxAttr.needsUpdate = true;
+    this.mesh.visible = this.indices > 0;
+  }
+
+  dispose(scene: THREE.Scene) {
+    scene.remove(this.mesh);
+    this.mesh.geometry.dispose();
+    (this.mesh.material as THREE.Material).dispose();
+  }
+}
+
+
+/**
+ * Desenha uma tira de contrail: subdivide o centro com Catmull-Rom
+ * (curva lisa mesmo com emissão espaçada e no desbaste dos trechos
+ * velhos — nada de quadro quebrado em curva) e entrega pontos com
+ * direção dos vizinhos p/ a lateral suavizada da ContrailStrip.
+ */
+function drawStrip(rib: ContrailStrip, ctrl: StripPoint[], cameraPos: Vec3Like) {
+  if (ctrl.length < 2) return;
+  const pts: StripPoint[] = [];
+  for (let i = 0; i < ctrl.length - 1; i++) {
+    const p0 = ctrl[Math.max(0, i - 1)], p1 = ctrl[i];
+    const p2 = ctrl[i + 1], p3 = ctrl[Math.min(ctrl.length - 1, i + 2)];
+    const span = Math.hypot(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
+    // passo de subdivisão ~ largura da esteira: perto fino, longe
+    // (largo e diluído) grosso sem transição visível
+    const step = Math.max(14, Math.min(p1.w, p2.w) * 1.1);
+    const sub = Math.max(1, Math.min(8, Math.ceil(span / step)));
+    for (let j = 0; j < sub; j++) {
+      const t = j / sub, t2 = t * t, t3 = t2 * t;
+      const cr = (a: number, b: number, c: number, d: number) =>
+        0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      pts.push({
+        x: cr(p0.x, p1.x, p2.x, p3.x),
+        y: cr(p0.y, p1.y, p2.y, p3.y),
+        z: cr(p0.z, p1.z, p2.z, p3.z),
+        w: Math.max(0.4, cr(p0.w, p1.w, p2.w, p3.w)),
+        a: Math.max(0, cr(p0.a, p1.a, p2.a, p3.a)),
+        s: p1.s + (p2.s - p1.s) * t,
+      });
+    }
+  }
+  pts.push(ctrl[ctrl.length - 1]);
+  rib.breakStrip();
+  for (let i = 0; i < pts.length; i++) {
+    const q = pts[i];
+    const qa = pts[Math.max(0, i - 1)], qb = pts[Math.min(pts.length - 1, i + 1)];
+    let dx = qb.x - qa.x, dy = qb.y - qa.y, dz = qb.z - qa.z;
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    dx /= dl; dy /= dl; dz /= dl;
+    rib.point(q.x, q.y, q.z, dx, dy, dz, q.w, q.a, q.s,
+      cameraPos.x, cameraPos.y, cameraPos.z);
+  }
+  rib.breakStrip();
+}
+
 export class WakeSystem {
   private scene: THREE.Scene;
   private wakeSegs: WakeSeg[] = [];
   private contrailSegs: ContrailSeg[] = [];
   private emitters = new Map<string, EmitState>();
   private wakeRibbon: SegmentRibbon;
-  private contrailRibbon: SegmentRibbon;
+  private contrailRibbon: ContrailStrip;
   private readonly wakeCap: number;
   private readonly contrailCap: number;
   wakeEnabled = true;
@@ -243,7 +476,7 @@ export class WakeSystem {
     this.wakeCap = quality === "low" ? 450 : quality === "medium" ? 750 : 1050;
     this.contrailCap = quality === "low" ? 650 : quality === "medium" ? 1050 : 1450;
     this.wakeRibbon = new SegmentRibbon(this.wakeCap * 2, [1.04, 1.05, 1.07], 5);
-    this.contrailRibbon = new SegmentRibbon(this.contrailCap * 2 + 128, [0.98, 1.0, 1.05], 4, true);
+    this.contrailRibbon = new ContrailStrip(this.contrailCap * 6 + 512, [0.98, 1.0, 1.05], 4);
     scene.add(this.wakeRibbon.mesh);
     scene.add(this.contrailRibbon.mesh);
     this.setDaylight(1); // até o primeiro setEnvironment do motor
@@ -276,6 +509,8 @@ export class WakeSystem {
         wakeX: 0, wakeY: 0, wakeZ: 0, wakeSeq: 0, wakeInit: false,
         contrailX: 0, contrailY: 0, contrailZ: 0, contrailSeq: 0, contrailInit: false,
         headX: 0, headY: 0, headZ: 0, headOn: false,
+        lastX: 0, lastY: 0, lastZ: 0, lastInit: false,
+        prevX: 0, prevY: 0, prevZ: 0, prevInit: false,
       };
       this.emitters.set(src, e);
     }
@@ -330,8 +565,16 @@ export class WakeSystem {
   ) {
     if (!this.contrailEnabled) return;
     const e = this.emitter(src);
-    // cabeça viva acompanha a aeronave a cada quadro (nascimento contínuo)
-    e.headX = pos.x; e.headY = pos.y; e.headZ = pos.z;
+    // cabeça viva acompanha a aeronave a cada quadro (nascimento
+    // contínuo), amortecida como a cabeça do rastro de fumaça: a
+    // sacudida de alta frequência não entra na esteira; curva
+    // sustentada entra, porque o desvio persiste quadro a quadro
+    if (!e.headOn) { e.headX = pos.x; e.headY = pos.y; e.headZ = pos.z; }
+    else {
+      e.headX += (pos.x - e.headX) * 0.4;
+      e.headY += (pos.y - e.headY) * 0.4;
+      e.headZ += (pos.z - e.headZ) * 0.4;
+    }
     if (!e.contrailInit) {
       e.contrailInit = true; e.contrailX = pos.x; e.contrailY = pos.y; e.contrailZ = pos.z;
       return;
@@ -340,13 +583,30 @@ export class WakeSystem {
     const dist = Math.hypot(dx, dy, dz);
     if (dist < spacingM) return;
     e.contrailX = pos.x; e.contrailY = pos.y; e.contrailZ = pos.z;
-    if (dist > spacingM * 9) { e.headOn = false; return; } // teleporte/respawn
+    if (dist > spacingM * 9) { // teleporte/respawn
+      e.headOn = false; e.lastInit = false; e.prevInit = false; return;
+    }
     const p = make();
     if (!p) { e.headOn = false; return; } // Schmidt–Appleman barrou: solta a cabeça
     e.headOn = true;
+    // INERCIAL, igual ao rastro de fumaça do motor: o ponto novo
+    // nasce amortecido em direção à trajetória prevista pelos dois
+    // pontos anteriores (só 45% do desvio instantâneo); depois de
+    // emitido fica no ar e só advecta com o vento (update)
+    let ex = pos.x, ey = pos.y, ez = pos.z;
+    if (e.lastInit && e.prevInit) {
+      const px = e.lastX + (e.lastX - e.prevX);
+      const py = e.lastY + (e.lastY - e.prevY);
+      const pz = e.lastZ + (e.lastZ - e.prevZ);
+      ex = px + (pos.x - px) * 0.45;
+      ey = py + (pos.y - py) * 0.45;
+      ez = pz + (pos.z - pz) * 0.45;
+    }
+    e.prevX = e.lastX; e.prevY = e.lastY; e.prevZ = e.lastZ; e.prevInit = e.lastInit;
+    e.lastX = ex; e.lastY = ey; e.lastZ = ez; e.lastInit = true;
     this.contrailSegs.push({
       src, seq: e.contrailSeq++,
-      x: pos.x, y: pos.y, z: pos.z, age: 0,
+      x: ex, y: ey, z: ez, age: 0,
       lifeS: p.lifeS, width: p.width0M, width0: p.width0M,
       growthMs: p.growthMs, strength01: p.strength01, sink0: p.sinkMs, vx: 0, vz: 0,
     });
@@ -464,57 +724,56 @@ export class WakeSystem {
       }
       const rib = this.contrailRibbon;
       rib.begin();
-      const lastBySrc = new Map<string, ContrailSeg>();
       const alphaOf = (q: ContrailSeg, fadeDist: number) => contrailAlpha({
         ageS: q.age, lifeS: q.lifeS, widthM: q.width,
         width0M: q.width0, strength01: q.strength01,
       }) * fadeDist;
-      // fita de vapor em duas camadas: halo largo e tênue + miolo
-      const vaporQuad = (
-        ax: number, ay: number, az: number, bx: number, by: number, bz: number,
-        wA: number, wB: number, aA: number, aB: number,
-      ) => {
-        // halo estreito e tênue + núcleo: as duas bordas dissolvem
-        // (perfil smoothstep no shader), sem as 4 linhas de contorno
-        rib.quad(ax, ay, az, bx, by, bz, wA * 1.55, wB * 1.55, aA * 0.2, aB * 0.2,
-          cameraPos.x, cameraPos.y, cameraPos.z);
-        rib.quad(ax, ay, az, bx, by, bz, wA * 0.72, wB * 0.72, aA, aB,
-          cameraPos.x, cameraPos.y, cameraPos.z);
-      };
+      // agrupa por aeronave, na ordem de emissão (velho -> novo)
+      const bySrc = new Map<string, ContrailSeg[]>();
       for (const s of segs) {
-        const prev = lastBySrc.get(s.src);
-        lastBySrc.set(s.src, s);
-        if (!prev) continue;
-        // continuidade por distância (não por seq): o desbaste dos
-        // trechos velhos não abre buraco; salto/teleporte, sim
-        const gap = Math.hypot(s.x - prev.x, s.y - prev.y, s.z - prev.z);
-        if (gap > 2600) continue;
-        const distCam = Math.hypot(s.x - cameraPos.x, s.y - cameraPos.y, s.z - cameraPos.z);
-        if (distCam > 120000) continue;
-        const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
-        vaporQuad(
-          prev.x, prev.y, prev.z, s.x, s.y, s.z,
-          prev.width / 2, s.width / 2,
-          alphaOf(prev, fadeDist), alphaOf(s, fadeDist),
-        );
+        const arr = bySrc.get(s.src);
+        if (arr) arr.push(s); else bySrc.set(s.src, [s]);
       }
-      // cabeça viva: fita contínua do trecho mais novo ATÉ a aeronave
-      // agora — nasce vapor perceptível junto a ela, sem degrau/jump
-      for (const [src, s] of lastBySrc) {
+      for (const [src, arr] of bySrc) {
+        // pontos de controle: segmentos + cabeça viva até a aeronave
+        const ctrl: StripPoint[] = [];
+        let sCoord = 0;
+        let px = 0, py = 0, pz = 0, hasPrev = false;
+        const pushCtrl = (x: number, y: number, z: number, w: number, a: number) => {
+          if (hasPrev) {
+            const d = Math.hypot(x - px, y - py, z - pz);
+            // coordenada de arco em unidades de largura, como o aS
+            // da fumaça: o ruído de vapor tem escala da esteira
+            sCoord += d / Math.max(6, w * 2) * 0.55;
+          }
+          ctrl.push({ x, y, z, w, a, s: sCoord });
+          px = x; py = y; pz = z; hasPrev = true;
+        };
+        for (const q of arr) {
+          const distCam = Math.hypot(q.x - cameraPos.x, q.y - cameraPos.y, q.z - cameraPos.z);
+          if (distCam > 120000) { hasPrev = false; continue; }
+          const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
+          if (hasPrev && Math.hypot(q.x - px, q.y - py, q.z - pz) > 2600) {
+            // salto/teleporte: fecha esta tira e começa outra
+            drawStrip(rib, ctrl, cameraPos);
+            ctrl.length = 0; hasPrev = false;
+          }
+          // camada única um pouco mais larga/forte que o núcleo
+          // antigo (o halo somava ~20% por cima dele)
+          pushCtrl(q.x, q.y, q.z, q.width * 0.58, alphaOf(q, fadeDist) * 1.12);
+        }
         const e = this.emitters.get(src);
-        if (!e?.headOn) continue;
-        const gap = Math.hypot(e.headX - s.x, e.headY - s.y, e.headZ - s.z);
-        if (gap < 2 || gap > 900) continue;
-        const distCam = Math.hypot(e.headX - cameraPos.x, e.headY - cameraPos.y, e.headZ - cameraPos.z);
-        if (distCam > 120000) continue;
-        const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
-        const aSeg = Math.max(alphaOf(s, fadeDist), s.strength01 * 0.3 * fadeDist);
-        const aHead = s.strength01 * 0.16 * fadeDist; // vapor recém-nascido, tênue
-        vaporQuad(
-          s.x, s.y, s.z, e.headX, e.headY, e.headZ,
-          s.width / 2, s.width0 * 0.24,
-          aSeg, aHead,
-        );
+        const last = arr[arr.length - 1];
+        if (e?.headOn && last) {
+          const gap = Math.hypot(e.headX - last.x, e.headY - last.y, e.headZ - last.z);
+          const distCam = Math.hypot(e.headX - cameraPos.x, e.headY - cameraPos.y, e.headZ - cameraPos.z);
+          if (gap >= 2 && gap <= 900 && distCam <= 120000) {
+            const fadeDist = Math.max(0, Math.min(1, (120000 - distCam) / 40000));
+            const aHead = last.strength01 * 0.18 * fadeDist; // vapor recém-nascido, tênue
+            pushCtrl(e.headX, e.headY, e.headZ, last.width0 * 0.3, aHead);
+          }
+        }
+        drawStrip(rib, ctrl, cameraPos);
       }
       rib.end();
     }
