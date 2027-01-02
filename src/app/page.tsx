@@ -62,6 +62,9 @@ import {
 } from "@/lib/atc/language";
 
 const HangarPreview = dynamic(() => import("@/components/HangarPreview"), { ssr: false });
+// Log de atualizacoes: painel + dados carregados sob demanda, fora do
+// carregamento inicial do hangar.
+const ChangelogPanel = dynamic(() => import("@/components/ChangelogPanel"), { ssr: false });
 
 interface FlightConfig {
   aircraftId: string;
@@ -284,6 +287,7 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
   const [visualDiag, setVisualDiag] = useState<{ d: VisualDiagnostics | null; loading: boolean }>({ d: null, loading: false });
   const [customSpecs, setCustomSpecs] = useState<AircraftSpec[]>([]);
   const [deleteMsg, setDeleteMsg] = useState<string | null>(null);
+  const [showChangelog, setShowChangelog] = useState(false);
   const reloadCatalog = useCallback(async (force = true) => {
     const c = await loadCatalog(force);
     // Aeronaves novas (custom-*) entram na lista do hangar mesmo se o campo
@@ -973,8 +977,16 @@ function Hangar({ onStart }: { onStart: (c: FlightConfig) => void }) {
           >
             <ScrollText size={13} /> LOG DE PILOTOS E EVENTOS
           </Link>
+          <button
+            onClick={() => setShowChangelog(true)}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded border border-slate-700 bg-slate-900/60 py-2.5 text-[10px] font-bold tracking-widest text-slate-300 transition hover:border-amber-500/60 hover:text-amber-300"
+          >
+            <ScrollText size={13} /> LOG DE ATUALIZAÇÕES
+          </button>
         </section>
       </main>
+
+      {showChangelog && <ChangelogPanel onClose={() => setShowChangelog(false)} />}
 
       {/* fallback manual de compartilhamento (quando o navegador bloqueia cópia automática) */}
       {shareState === "error" && (

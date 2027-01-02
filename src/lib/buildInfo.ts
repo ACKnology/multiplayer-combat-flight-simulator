@@ -11,9 +11,14 @@
 // das variaveis de sistema do deploy (VERCEL_GIT_COMMIT_SHA etc.), entao o
 // hash muda a cada publicacao e bate com o commit publicado.
 // Fora da Vercel (dev local) o hash cai para "dev".
+//
+// LOG DE ATUALIZACOES: toda nova versao entra no historico exibido no
+// hangar. No MESMO commit que sobe o APP_VERSION, adicione a entrada nova
+// no topo de CHANGELOG_ENTRIES (src/lib/changelog.ts) e do CHANGELOG.md
+// da raiz. Instrucoes completas no cabecalho de src/lib/changelog.ts.
 
 /** Versao semantica atual do simulador. */
-export const APP_VERSION = "2.70.0";
+export const APP_VERSION = "2.71.0";
 
 export interface BuildInfo {
   /** Rotulo curto exibido ao lado do nome, ex.: "v2.2.0 · 722514d · teste". */
